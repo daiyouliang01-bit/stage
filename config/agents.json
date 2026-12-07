@@ -1,0 +1,108 @@
+{
+  "patterns": [
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "bundleMatch": [
+        "com.google.antigravity",
+        "antigravity"
+      ],
+      "modeLabel": "Workspace Agent"
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "bundleMatch": [
+        "com.anthropic.claudefordesktop",
+        "claude"
+      ],
+      "modeLabel": "Desktop & Code"
+    },
+    {
+      "id": "omp",
+      "name": "OMP",
+      "bundleMatch": [
+        "local.cli.omp",
+        "omp"
+      ],
+      "modeLabel": "CLI RPC",
+      "cliCommand": "omp"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "bundleMatch": [
+        "local.cli.codex",
+        "codex"
+      ],
+      "modeLabel": "CLI / Workspace",
+      "cliCommand": "codex"
+    },
+    {
+      "id": "trae",
+      "name": "Trae CN",
+      "bundleMatch": [
+        "trae"
+      ],
+      "modeLabel": "AI IDE"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "bundleMatch": [
+        "opencode"
+      ],
+      "modeLabel": "AI Coding"
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode",
+      "bundleMatch": [
+        "zcode"
+      ],
+      "modeLabel": "AI Coding"
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "bundleMatch": [
+        "cursor"
+      ],
+      "modeLabel": "AI IDE"
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "bundleMatch": [
+        "com.openai.chat",
+        "chatgpt"
+      ],
+      "modeLabel": "Desktop Assistant"
+    },
+    {
+      "id": "doubao",
+      "name": "Doubao",
+      "bundleMatch": [
+        "doubao"
+      ],
+      "modeLabel": "Desktop Assistant"
+    },
+    {
+      "id": "workbuddy",
+      "name": "WorkBuddy",
+      "bundleMatch": [
+        "workbuddy"
+      ],
+      "modeLabel": "AI Companion"
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek Harness",
+      "bundleMatch": [
+        "deepseek"
+      ],
+      "modeLabel": "AI Assistant"
+    }
+  ],
+  "customAgents": []
+}

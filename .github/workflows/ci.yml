@@ -1,0 +1,26 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos-tests:
+    name: Pure Logic Tests & Swift Build
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Swift toolchain
+        run: swift --version
+
+      - name: Run unit tests
+        run: ./scripts/test.sh
+
+      - name: Build MacStage target
+        working-directory: macos-app
+        run: swift build

@@ -1,0 +1,14 @@
+.DS_Store
+node_modules/
+dist/
+.cache/
+*.db-shm
+*.db-wal
+build/
+__pycache__/
+.build/
+.swiftpm/
+*.sb-*
+data/macstage.db
+.env.local
+docs/promo/*.mp4

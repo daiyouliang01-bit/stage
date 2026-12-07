@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleExecutable</key><string>MacStage</string>
+  <key>CFBundleIdentifier</key><string>local.macstage.desktop</string>
+  <key>CFBundleName</key><string>MacStage</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSScreenCaptureUsageDescription</key><string>MacStage 需要屏幕录制权限以实时超清同步桌面应用与 Agent 窗口界面。</string>
+  <key>NSAppleEventsUsageDescription</key><string>MacStage 需要控制“系统事件”的权限，以便在切换黑夜/白天模式时同步所有支持跟随系统的 App 外观。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict>
+</plist>
