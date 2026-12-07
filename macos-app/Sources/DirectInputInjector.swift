@@ -26,6 +26,69 @@ enum SendKeyStyle: String, Codable, CaseIterable {
 
 @MainActor
 enum DirectInputInjector {
+  private static var isInjecting = false
+  private static var transactionWaiters: [CheckedContinuation<Void, Never>] = []
+
+  private static func withSerialTransaction<T>(_ body: () async -> T) async -> T {
+    if isInjecting {
+      await withCheckedContinuation { cont in
+        transactionWaiters.append(cont)
+      }
+    }
+    isInjecting = true
+    defer {
+      if transactionWaiters.isEmpty {
+        isInjecting = false
+      } else {
+        let next = transactionWaiters.removeFirst()
+        next.resume()
+      }
+    }
+    return await body()
+  }
+
+  private static func capturePasteboardSnapshot(maxTotalBytes: Int = 32 * 1024 * 1024) -> [[(NSPasteboard.PasteboardType, Data)]] {
+    let pb = NSPasteboard.general
+    guard let items = pb.pasteboardItems else { return [] }
+    var total = 0
+    var snapshot: [[(NSPasteboard.PasteboardType, Data)]] = []
+    for item in items {
+      var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+      for type in item.types {
+        if let data = item.data(forType: type) {
+          total += data.count
+          if total > maxTotalBytes { return [] }
+          pairs.append((type, data))
+        }
+      }
+      if !pairs.isEmpty { snapshot.append(pairs) }
+    }
+    return snapshot
+  }
+
+  private static func schedulePasteboardRestore(
+    snapshot: [[(NSPasteboard.PasteboardType, Data)]],
+    expectedChangeCount: Int,
+    shelf: ClipboardShelfService?
+  ) {
+    guard !snapshot.isEmpty else { return }
+    Task { @MainActor in
+      // 异步等待目标 App 完成 ⌘V 读取后再恢复完整剪贴板（不阻塞发送调用返回）
+      try? await Task.sleep(nanoseconds: 450_000_000)
+      let pb = NSPasteboard.general
+      guard pb.changeCount == expectedChangeCount else { return }
+      pb.clearContents()
+      let restoredItems: [NSPasteboardItem] = snapshot.map { pairs in
+        let item = NSPasteboardItem()
+        for (t, d) in pairs { item.setData(d, forType: t) }
+        return item
+      }
+      if !restoredItems.isEmpty {
+        pb.writeObjects(restoredItems)
+        shelf?.markInternalClipboardWrite()
+      }
+    }
+  }
   static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
     if prompt {
       let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -60,31 +123,25 @@ enum DirectInputInjector {
     returnFocusToMacStage: Bool = true,
     elevateMacStage: Bool = true
   ) async -> (ok: Bool, needsAuth: Bool) {
-    let pb = NSPasteboard.general
-    let previousText = pb.string(forType: .string)
-    pb.clearContents()
-    pb.setString(text, forType: .string)
-    shelf?.markInternalClipboardWrite()
+    await withSerialTransaction {
+      let pb = NSPasteboard.general
+      let snapshot = capturePasteboardSnapshot()
+      pb.clearContents()
+      pb.setString(text, forType: .string)
+      let expectedChange = pb.changeCount
+      shelf?.markInternalClipboardWrite()
 
-    let res = await pasteAndOptionallySend(
-      bundleId: bundleId,
-      keyStyle: keyStyle,
-      windowTitle: windowTitle,
-      windowBounds: windowBounds,
-      returnFocusToMacStage: returnFocusToMacStage,
-      elevateMacStage: elevateMacStage
-    )
-
-    if let prev = previousText, prev != text {
-      // 给 Electron / 自绘应用留足 450ms 完成粘贴，避免剪贴板过早被还原成旧文本
-      try? await Task.sleep(nanoseconds: 450_000_000)
-      if NSPasteboard.general.string(forType: .string) == text {
-        pb.clearContents()
-        pb.setString(prev, forType: .string)
-        shelf?.markInternalClipboardWrite()
-      }
+      let res = await pasteAndOptionallySend(
+        bundleId: bundleId,
+        keyStyle: keyStyle,
+        windowTitle: windowTitle,
+        windowBounds: windowBounds,
+        returnFocusToMacStage: returnFocusToMacStage,
+        elevateMacStage: elevateMacStage
+      )
+      schedulePasteboardRestore(snapshot: snapshot, expectedChangeCount: expectedChange, shelf: shelf)
+      return res
     }
-    return res
   }
 
   static func sendImage(
@@ -97,19 +154,25 @@ enum DirectInputInjector {
     returnFocusToMacStage: Bool = true,
     elevateMacStage: Bool = true
   ) async -> (ok: Bool, needsAuth: Bool) {
-    let pb = NSPasteboard.general
-    pb.clearContents()
-    pb.writeObjects([image])
-    shelf?.markInternalClipboardWrite()
+    await withSerialTransaction {
+      let pb = NSPasteboard.general
+      let snapshot = capturePasteboardSnapshot()
+      pb.clearContents()
+      pb.writeObjects([image])
+      let expectedChange = pb.changeCount
+      shelf?.markInternalClipboardWrite()
 
-    return await pasteAndOptionallySend(
-      bundleId: bundleId,
-      keyStyle: keyStyle,
-      windowTitle: windowTitle,
-      windowBounds: windowBounds,
-      returnFocusToMacStage: returnFocusToMacStage,
-      elevateMacStage: elevateMacStage
-    )
+      let res = await pasteAndOptionallySend(
+        bundleId: bundleId,
+        keyStyle: keyStyle,
+        windowTitle: windowTitle,
+        windowBounds: windowBounds,
+        returnFocusToMacStage: returnFocusToMacStage,
+        elevateMacStage: elevateMacStage
+      )
+      schedulePasteboardRestore(snapshot: snapshot, expectedChangeCount: expectedChange, shelf: shelf)
+      return res
+    }
   }
 
   static func sendFileURL(
@@ -122,19 +185,25 @@ enum DirectInputInjector {
     returnFocusToMacStage: Bool = true,
     elevateMacStage: Bool = true
   ) async -> (ok: Bool, needsAuth: Bool) {
-    let pb = NSPasteboard.general
-    pb.clearContents()
-    pb.writeObjects([fileURL as NSURL])
-    shelf?.markInternalClipboardWrite()
+    await withSerialTransaction {
+      let pb = NSPasteboard.general
+      let snapshot = capturePasteboardSnapshot()
+      pb.clearContents()
+      pb.writeObjects([fileURL as NSURL])
+      let expectedChange = pb.changeCount
+      shelf?.markInternalClipboardWrite()
 
-    return await pasteAndOptionallySend(
-      bundleId: bundleId,
-      keyStyle: keyStyle,
-      windowTitle: windowTitle,
-      windowBounds: windowBounds,
-      returnFocusToMacStage: returnFocusToMacStage,
-      elevateMacStage: elevateMacStage
-    )
+      let res = await pasteAndOptionallySend(
+        bundleId: bundleId,
+        keyStyle: keyStyle,
+        windowTitle: windowTitle,
+        windowBounds: windowBounds,
+        returnFocusToMacStage: returnFocusToMacStage,
+        elevateMacStage: elevateMacStage
+      )
+      schedulePasteboardRestore(snapshot: snapshot, expectedChangeCount: expectedChange, shelf: shelf)
+      return res
+    }
   }
 
   private static func pasteAndOptionallySend(
@@ -177,20 +246,31 @@ enum DirectInputInjector {
       win.resignKey()
     }
 
-    // Locate target window & chat composer input box via Accessibility before activating
+    // 后台执行 AX 输入框定位，避免阻塞 @MainActor 主线程
     let pid = targetApp.processIdentifier
-    focusChatInputInWindow(pid: pid, windowTitle: windowTitle, windowBounds: windowBounds)
+    await Task.detached(priority: .userInitiated) {
+      Self.focusChatInputInWindow(pid: pid, windowTitle: windowTitle, windowBounds: windowBounds)
+    }.value
 
     await activateTargetAppReliably(targetApp, pid: pid)
     try? await Task.sleep(nanoseconds: 90_000_000)
 
-    // Re-ensure input field focus once active
-    focusChatInputIfNotAlreadyFocused(pid: pid, windowTitle: windowTitle, windowBounds: windowBounds)
+    await Task.detached(priority: .userInitiated) {
+      Self.focusChatInputIfNotAlreadyFocused(pid: pid, windowTitle: windowTitle, windowBounds: windowBounds)
+    }.value
+
+    // 二次校验目标 App 仍在最前台，防止用户投递瞬间切走窗口导致内容误发到错误窗口
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+      return (false, false)
+    }
 
     postKey(virtualKey: 0x09, flags: .maskCommand)
 
     if keyStyle != .pasteOnly {
       try? await Task.sleep(nanoseconds: 75_000_000)
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        return (false, false)
+      }
       let flags: CGEventFlags = (keyStyle == .cmdEnter) ? .maskCommand : []
       postKey(virtualKey: 0x24, flags: flags)
     }
@@ -223,12 +303,13 @@ enum DirectInputInjector {
     }
   }
 
-  private static func focusChatInputInWindow(
+  private nonisolated static func focusChatInputInWindow(
     pid: pid_t,
     windowTitle: String?,
     windowBounds: WindowBounds?
   ) {
     let appEl = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.6)
     let allowChromiumAX = AXWindowGateway.supportsChromiumAXFlags(pid: pid)
     if allowChromiumAX {
       _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -237,6 +318,7 @@ enum DirectInputInjector {
     guard let targetWin = locateTargetAXWindow(appEl: appEl, titleHint: windowTitle, boundsHint: windowBounds) else {
       return
     }
+    AXWindowGateway.applyTimeout(targetWin, seconds: 0.6)
     _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(targetWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     _ = AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
@@ -250,21 +332,25 @@ enum DirectInputInjector {
     }
   }
 
-  private static func focusChatInputIfNotAlreadyFocused(
+  private nonisolated static func focusChatInputIfNotAlreadyFocused(
     pid: pid_t,
     windowTitle: String?,
     windowBounds: WindowBounds?
   ) {
     let appEl = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.6)
     var focusedRef: CFTypeRef?
     if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-       let focused = focusedRef {
-      let role = readString(focused as! AXUIElement, attribute: kAXRoleAttribute as CFString)
+       let focused = focusedRef,
+       CFGetTypeID(focused) == AXUIElementGetTypeID() {
+      let focusedEl = unsafeBitCast(focused, to: AXUIElement.self)
+      let role = readString(focusedEl, attribute: kAXRoleAttribute as CFString)
       if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
         return
       }
     }
     if let targetWin = locateTargetAXWindow(appEl: appEl, titleHint: windowTitle, boundsHint: windowBounds) {
+      AXWindowGateway.applyTimeout(targetWin, seconds: 0.6)
       if !focusBestInputField(in: targetWin, windowBounds: readFrame(of: targetWin)),
          AXWindowGateway.supportsChromiumAXFlags(pid: pid) {
         AXWindowGateway.withEnhancedUIEnabled(pid: pid) {
@@ -274,7 +360,7 @@ enum DirectInputInjector {
     }
   }
 
-  private static func locateTargetAXWindow(
+  private nonisolated static func locateTargetAXWindow(
     appEl: AXUIElement,
     titleHint: String?,
     boundsHint: WindowBounds?
@@ -316,7 +402,7 @@ enum DirectInputInjector {
   }
 
   @discardableResult
-  private static func focusBestInputField(in root: AXUIElement, windowBounds: CGRect?) -> Bool {
+  private nonisolated static func focusBestInputField(in root: AXUIElement, windowBounds: CGRect?) -> Bool {
     var candidates: [(el: AXUIElement, score: Double)] = []
     let winRect = windowBounds ?? CGRect(x: 0, y: 0, width: 1000, height: 700)
     var visited = 0
@@ -353,7 +439,7 @@ enum DirectInputInjector {
     return false
   }
 
-  private static func readString(_ el: AXUIElement, attribute: CFString) -> String {
+  private nonisolated static func readString(_ el: AXUIElement, attribute: CFString) -> String {
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, attribute, &val) == .success, let str = val as? String else {
       return ""
@@ -361,18 +447,20 @@ enum DirectInputInjector {
     return str
   }
 
-  private static func readFrame(of el: AXUIElement) -> CGRect? {
+  private nonisolated static func readFrame(of el: AXUIElement) -> CGRect? {
     var posRef: CFTypeRef?
     var sizeRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
           AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-          let pv = posRef, let sv = sizeRef else {
+          let pv = posRef, let sv = sizeRef,
+          CFGetTypeID(pv) == AXValueGetTypeID(),
+          CFGetTypeID(sv) == AXValueGetTypeID() else {
       return nil
     }
     var pt = CGPoint.zero
     var sz = CGSize.zero
-    guard AXValueGetValue(pv as! AXValue, .cgPoint, &pt),
-          AXValueGetValue(sv as! AXValue, .cgSize, &sz) else {
+    guard AXValueGetValue(unsafeBitCast(pv, to: AXValue.self), .cgPoint, &pt),
+          AXValueGetValue(unsafeBitCast(sv, to: AXValue.self), .cgSize, &sz) else {
       return nil
     }
     return CGRect(origin: pt, size: sz)

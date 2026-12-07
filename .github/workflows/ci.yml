@@ -22,5 +22,4 @@ jobs:
         run: ./scripts/test.sh
 
       - name: Build MacStage target
-        working-directory: macos-app
         run: swift build

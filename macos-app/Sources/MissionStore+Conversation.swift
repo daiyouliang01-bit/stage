@@ -79,6 +79,8 @@ extension MissionStore {
       )
       appendAndPersistMessage(initialReply)
 
+      var streamFinished = false
+      var lastPersistAt: CFAbsoluteTime = 0
       let started = agentRunner.runPrompt(
         entityId: entity.id,
         bundleId: entity.bundleId,
@@ -86,25 +88,35 @@ extension MissionStore {
         prompt: prompt,
         cwd: entity.cwd ?? projectRoot,
         onChunk: { [weak self] chunk in
-          guard let self else { return }
-          let txt = chunk.isEmpty ? "正在生成响应…" : chunk
+          guard let self, !streamFinished else { return }
+          let capped = chunk.count > 1_000_000 ? String(chunk.suffix(1_000_000)) : chunk
+          let txt = capped.isEmpty ? "正在生成响应…" : capped
           if let idx = self.messages.firstIndex(where: { $0.id == replyId }) {
             self.messages[idx].text = txt
             self.messages[idx].status = "streaming"
             self.messages[idx].progress = 60
           }
-          self.storage.updateMessage(id: replyId, text: txt, status: "streaming", progress: 60)
-          self.runningAgentIds = self.agentRunner.runningEntityIds
+          let now = CFAbsoluteTimeGetCurrent()
+          if now - lastPersistAt >= 1.5 {
+            lastPersistAt = now
+            self.storage.updateMessage(id: replyId, text: txt, status: "streaming", progress: 60)
+          }
+          let nextRunning = self.agentRunner.runningEntityIds
+          if self.runningAgentIds != nextRunning {
+            self.runningAgentIds = nextRunning
+          }
         },
         onDone: { [weak self] finalTxt, ok, _ in
           guard let self else { return }
+          streamFinished = true
+          let capped = finalTxt.count > 1_000_000 ? String(finalTxt.suffix(1_000_000)) : finalTxt
           let st = ok ? "final" : "error"
           if let idx = self.messages.firstIndex(where: { $0.id == replyId }) {
-            self.messages[idx].text = finalTxt
+            self.messages[idx].text = capped
             self.messages[idx].status = st
             self.messages[idx].progress = 100
           }
-          self.storage.updateMessage(id: replyId, text: finalTxt, status: st, progress: 100)
+          self.storage.updateMessage(id: replyId, text: capped, status: st, progress: 100)
           self.runningAgentIds = self.agentRunner.runningEntityIds
           self.recomputeEntities()
         }

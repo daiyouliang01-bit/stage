@@ -57,6 +57,13 @@ final class WindowVideoSinkLayerHost {
     pendingLock.unlock()
   }
 
+  var hasPendingFrame: Bool {
+    pendingLock.lock()
+    let has = hasPendingSurface
+    pendingLock.unlock()
+    return has
+  }
+
   func flushPendingFrameIfNeeded() -> Bool {
     pendingLock.lock()
     guard hasPendingSurface, let surface = pendingSurface, let pb = pendingPixelBuffer else {
@@ -132,14 +139,22 @@ final class WindowVideoSinkLayerHost {
 private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   let entityId: String
   let windowId: UInt32
-  private(set) var windowSize: CGSize
+  private let stateLock = NSLock()
+  nonisolated(unsafe) private var _windowSize: CGSize
   private(set) var cropROI: CropROI
   private(set) var targetPointSize: CGSize
   private(set) var currentFPS: Int32
-  private var stream: SCStream?
+  nonisolated(unsafe) private var stream: SCStream?
+  nonisolated(unsafe) private var _isStopped = false
+  private var firstFrameFallbackTask: Task<Void, Never>?
+  var onDidStop: (@Sendable () -> Void)?
   private let sampleQueue: DispatchQueue
   private weak var host: WindowVideoSinkLayerHost?
   private let backingScale: CGFloat
+
+  var isStopped: Bool {
+    stateLock.withLock { _isStopped }
+  }
 
   init(
     entityId: String,
@@ -152,31 +167,38 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
   ) {
     self.entityId = entityId
     self.windowId = window.windowID
-    self.windowSize = window.frame.size
+    self._windowSize = window.frame.size
     self.cropROI = roi
     self.targetPointSize = targetPointSize
     self.currentFPS = fps
     self.backingScale = backingScale
     self.host = host
-    self.sampleQueue = DispatchQueue(label: "macstage.scstream.\(window.windowID)", qos: .userInteractive)
+    self.sampleQueue = DispatchQueue(
+      label: "macstage.scstream.\(window.windowID)",
+      qos: fps >= 30 ? .userInitiated : .utility
+    )
     super.init()
   }
 
   func start(with window: SCWindow) async throws {
     let filter = SCContentFilter(desktopIndependentWindow: window)
-    let (cfg, usesHW) = makeConfig(for: window.frame.size, roi: cropROI, targetPoints: targetPointSize, fps: currentFPS)
+    let winSize = window.frame.size
+    let (cfg, usesHW) = makeConfig(for: winSize, roi: cropROI, targetPoints: targetPointSize, fps: currentFPS)
     await MainActor.run {
       host?.setUsesHardwareSourceRect(usesHW)
     }
     let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
     try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
     try await scStream.startCapture()
-    self.stream = scStream
+    stateLock.withLock {
+      self.stream = scStream
+      self._isStopped = false
+    }
 
-    let winSize = window.frame.size
-    Task { @MainActor [weak self] in
+    firstFrameFallbackTask?.cancel()
+    firstFrameFallbackTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 80_000_000)
-      guard let self, let host = self.host, host.latestContents == nil else { return }
+      guard !Task.isCancelled, let self, !self.isStopped, let host = self.host, host.latestContents == nil else { return }
       if let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
         host.pushCGImage(cg, logicalSize: winSize)
       }
@@ -184,14 +206,18 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
   }
 
   func updateIfNeeded(window: SCWindow, roi: CropROI, targetPoints: CGSize, targetFPS: Int32) async {
-    guard let stream else { return }
+    let (stopped, activeStream, prevSize) = stateLock.withLock { (_isStopped, stream, _windowSize) }
+    guard !stopped, let activeStream else { return }
+
     let nextSize = window.frame.size
-    let sizeChanged = abs(nextSize.width - windowSize.width) > 4 || abs(nextSize.height - windowSize.height) > 4
+    let sizeChanged = abs(nextSize.width - prevSize.width) > 4 || abs(nextSize.height - prevSize.height) > 4
     let ptChanged = abs(targetPoints.width - targetPointSize.width) > 16 || abs(targetPoints.height - targetPointSize.height) > 16
     let roiChanged = roi != cropROI
     guard sizeChanged || ptChanged || roiChanged || targetFPS != currentFPS else { return }
 
-    windowSize = nextSize
+    stateLock.withLock {
+      self._windowSize = nextSize
+    }
     cropROI = roi
     targetPointSize = targetPoints
     currentFPS = targetFPS
@@ -199,12 +225,17 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
     await MainActor.run {
       host?.setUsesHardwareSourceRect(usesHW)
     }
-    try? await stream.updateConfiguration(cfg)
+    try? await activeStream.updateConfiguration(cfg)
   }
 
   func stop() {
+    firstFrameFallbackTask?.cancel()
+    firstFrameFallbackTask = nil
+    stateLock.lock()
     let active = stream
     stream = nil
+    _isStopped = true
+    stateLock.unlock()
     if let active {
       Task.detached {
         try? await active.stopCapture()
@@ -267,11 +298,18 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
       return
     }
 
-    host?.enqueuePendingSurface(surface, pixelBuffer: pixelBuffer, logicalSize: windowSize)
+    stateLock.lock()
+    let sz = _windowSize
+    stateLock.unlock()
+    host?.enqueuePendingSurface(surface, pixelBuffer: pixelBuffer, logicalSize: sz)
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
+    stateLock.lock()
     self.stream = nil
+    self._isStopped = true
+    stateLock.unlock()
+    onDidStop?()
   }
 }
 
@@ -297,12 +335,14 @@ final class WindowStreamPool {
           self.flushTask = nil
           break
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (_, host) in self.hostsByEntityId {
-          _ = host.flushPendingFrameIfNeeded()
+        if self.hostsByEntityId.values.contains(where: \.hasPendingFrame) {
+          CATransaction.begin()
+          CATransaction.setDisableActions(true)
+          for (_, host) in self.hostsByEntityId {
+            _ = host.flushPendingFrameIfNeeded()
+          }
+          CATransaction.commit()
         }
-        CATransaction.commit()
 
         let intervalNs: UInt64 = self.hasHighPriorityStream ? 33_000_000 : 100_000_000
         try? await Task.sleep(nanoseconds: intervalNs)
@@ -343,7 +383,7 @@ final class WindowStreamPool {
     defer { isSyncing = false }
     let gen = stopGeneration
 
-    let backingScale = max(2.0, NSScreen.main?.backingScaleFactor ?? 2.0)
+    let backingScale = max(1.0, min(2.0, NSScreen.main?.backingScaleFactor ?? 2.0))
 
     do {
       let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -371,22 +411,31 @@ final class WindowStreamPool {
         guard stopGeneration == gen else { return cachedSizes }
         let ent = spec.entity
         let matchedWindow: SCWindow? = {
-          if let wid = ent.windowId,
-             let exact = windows.first(where: { Int($0.windowID) == wid }) {
-            return exact
+          if let wid = ent.windowId {
+            if let exact = windows.first(where: { Int($0.windowID) == wid }) {
+              return exact
+            }
+            // 多窗实体精确 windowId 失配时不乱回退同 bundle 最大窗（防误抓其他会话）；仅单窗时允许回退
+            let sameBundle = windows.filter { $0.owningApplication?.bundleIdentifier == ent.bundleId }
+            return sameBundle.count == 1 ? sameBundle.first : nil
           }
           return windows
             .filter { $0.owningApplication?.bundleIdentifier == ent.bundleId }
             .max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }
         }()
 
-        guard let win = matchedWindow else { continue }
+        guard let win = matchedWindow else {
+          if let stale = activeStreamsByEntityId.removeValue(forKey: ent.id) {
+            stale.stop()
+          }
+          continue
+        }
         sizes[ent.id] = win.frame.size
         let targetFPS: Int32 = spec.highPriority ? 30 : 8
         let desiredROI = spec.useHardwareCrop ? spec.cropROI : .full
 
         if let existing = activeStreamsByEntityId[ent.id] {
-          if existing.windowId == win.windowID {
+          if existing.windowId == win.windowID && !existing.isStopped {
             await existing.updateIfNeeded(
               window: win,
               roi: desiredROI,
@@ -411,6 +460,14 @@ final class WindowStreamPool {
           backingScale: backingScale,
           host: sinkHost
         )
+        managed.onDidStop = { [weak self, weak managed] in
+          Task { @MainActor [weak self, weak managed] in
+            guard let self, let managed else { return }
+            if self.activeStreamsByEntityId[ent.id] === managed {
+              self.activeStreamsByEntityId.removeValue(forKey: ent.id)
+            }
+          }
+        }
         do {
           try await managed.start(with: win)
           guard stopGeneration == gen else {

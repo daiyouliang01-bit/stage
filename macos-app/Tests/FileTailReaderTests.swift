@@ -34,5 +34,15 @@ enum FileTailReaderTests {
       let parsed = LocalQuotaParser.parseCodexSessionRateLimits(single, fallbackUpdatedAt: Date(timeIntervalSince1970: 1_700_000_000))
       check(parsed != nil && parsed?.windows.first?.remainingPercent == 90, "单行完整 JSON 解析")
     }
+
+    test("readTailData 严格限制读取字节数不超过 maxBytes") {
+      let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("macstage-tail-limit-\(UUID().uuidString).jsonl").path
+      defer { try? FileManager.default.removeItem(atPath: tmp) }
+      let payload = Data(repeating: 0x41, count: 1024)
+      try? payload.write(to: URL(fileURLWithPath: tmp))
+      let res = FileTailReader.readTailData(path: tmp, maxBytes: 128)
+      check(res?.data.count == 128 && res?.truncatedFromStart == true, "readTailData 不超过 maxBytes")
+    }
   }
 }

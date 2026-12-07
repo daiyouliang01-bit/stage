@@ -10,7 +10,8 @@ enum FileTailReader {
     guard endOffset > 0 else { return (Data(), false) }
     let startOffset = endOffset > maxBytes ? endOffset - maxBytes : 0
     try? fh.seek(toOffset: startOffset)
-    guard let data = try? fh.readToEnd() else { return nil }
+    let limit = Int(min(maxBytes, UInt64(Int.max)))
+    guard let data = try? fh.read(upToCount: limit) else { return nil }
     return (data, startOffset > 0)
   }
 

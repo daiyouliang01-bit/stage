@@ -1,9 +1,11 @@
 import Foundation
+import os
 import SQLite3
 
 private let SQLITE_TRANSIENT_VALUE = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 final class StorageService {
+  private static let log = Logger(subsystem: "local.macstage.desktop", category: "storage")
   let appSupportDir: URL
   let dbPath: String
   let agentsConfigPath: String
@@ -57,6 +59,10 @@ final class StorageService {
   func close() {
     queue.sync {
       if let db {
+        let cpRc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        if cpRc != SQLITE_OK {
+          Self.log.warning("wal checkpoint exited with code \(cpRc)")
+        }
         sqlite3_close_v2(db)
         self.db = nil
       }
@@ -65,12 +71,15 @@ final class StorageService {
 
   private func openAndMigrateDB() {
     var handle: OpaquePointer?
-    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-    guard sqlite3_open_v2(dbPath, &handle, flags, nil) == SQLITE_OK, let handle else {
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
+    let openRc = sqlite3_open_v2(dbPath, &handle, flags, nil)
+    guard openRc == SQLITE_OK, let handle else {
+      Self.log.error("sqlite3_open_v2 failed with code \(openRc)")
       return
     }
     db = handle
     exec("PRAGMA journal_mode = WAL;")
+    exec("PRAGMA synchronous = NORMAL;")
     exec("PRAGMA busy_timeout = 3000;")
     exec("""
       CREATE TABLE IF NOT EXISTS messages (
@@ -87,6 +96,7 @@ final class StorageService {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_messages_entity ON messages(entity_id, sub_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
 
       CREATE TABLE IF NOT EXISTS todos (
         id TEXT PRIMARY KEY,
@@ -98,6 +108,7 @@ final class StorageService {
         created_at TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_todos_updated ON todos(updated_at);
 
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
@@ -109,7 +120,10 @@ final class StorageService {
 
   private func exec(_ sql: String) {
     guard let db else { return }
-    sqlite3_exec(db, sql, nil, nil, nil)
+    let rc = sqlite3_exec(db, sql, nil, nil, nil)
+    if rc != SQLITE_OK {
+      Self.log.error("sqlite3_exec failed with code \(rc)")
+    }
   }
 
   // MARK: - Messages
@@ -118,8 +132,13 @@ final class StorageService {
       guard let db else { return [] }
       var stmt: OpaquePointer?
       let sql = "SELECT id, entity_id, sub_id, role, author, text, time_label, status, progress, attachments_json, created_at FROM messages ORDER BY created_at ASC;"
-      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+      let prepRc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+      guard prepRc == SQLITE_OK else {
+        Self.log.error("loadMessages prepare failed code \(prepRc)")
+        return []
+      }
       defer { sqlite3_finalize(stmt) }
+      let decoder = JSONDecoder()
       var items: [StoredMessage] = []
       while sqlite3_step(stmt) == SQLITE_ROW {
         let id = colText(stmt, 0)
@@ -133,7 +152,7 @@ final class StorageService {
         let progress: Int? = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, 8))
         var attachments: [String]? = nil
         if let rawAtt = colOptText(stmt, 9), let data = rawAtt.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+           let decoded = try? decoder.decode([String].self, from: data) {
           attachments = decoded
         }
         let createdAt = Double(sqlite3_column_int64(stmt, 10))
@@ -179,7 +198,10 @@ final class StorageService {
       sqlite3_bind_null(stmt, 10)
     }
     sqlite3_bind_int64(stmt, 11, Int64(msg.createdAt))
-    sqlite3_step(stmt)
+    let rc = sqlite3_step(stmt)
+    if rc != SQLITE_DONE {
+      Self.log.error("insertMessageSync step failed code \(rc)")
+    }
   }
 
   func updateMessage(id: String, text: String, status: String, progress: Int?) {
@@ -187,7 +209,11 @@ final class StorageService {
       guard let db = self?.db else { return }
       var stmt: OpaquePointer?
       let sql = "UPDATE messages SET text = ?, status = ?, progress = ? WHERE id = ?;"
-      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+      let prepRc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+      guard prepRc == SQLITE_OK else {
+        Self.log.error("updateMessage prepare failed code \(prepRc)")
+        return
+      }
       defer { sqlite3_finalize(stmt) }
       self?.bindText(stmt, 1, text)
       self?.bindText(stmt, 2, status)
@@ -197,7 +223,10 @@ final class StorageService {
         sqlite3_bind_null(stmt, 3)
       }
       self?.bindText(stmt, 4, id)
-      sqlite3_step(stmt)
+      let rc = sqlite3_step(stmt)
+      if rc != SQLITE_DONE {
+        Self.log.error("updateMessage step failed code \(rc)")
+      }
     }
   }
 
@@ -322,7 +351,10 @@ final class StorageService {
       self.bindText(stmt, 1, key)
       self.bindText(stmt, 2, raw)
       sqlite3_bind_int64(stmt, 3, nowMs)
-      sqlite3_step(stmt)
+      let rc = sqlite3_step(stmt)
+      if rc != SQLITE_DONE {
+        Self.log.error("saveSetting step failed key=\(key, privacy: .public) code \(rc)")
+      }
     }
   }
 

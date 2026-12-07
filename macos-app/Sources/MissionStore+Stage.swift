@@ -510,6 +510,13 @@ extension MissionStore {
     }
   }
 
+  /// 点 Dock 重开主窗或从最小化还原时恢复卡片采集与录屏同步。
+  func resumeAfterWindowReopen() {
+    appCardService.isScanningAllowed = (viewMode == .spatial)
+    captureService.start()
+    syncCaptureTargets()
+  }
+
   /// 舞台三点红键：归还全部外部窗口，关闭浮动舞台并隐藏主窗口（保留后台驻留，点 Dock 图标可重开）。
   func closeStageWindow() {
     pendingDeminiaturizeMode = nil

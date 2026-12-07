@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
 
 ## 隐私与安全承诺
 
-- **纯本地桌面应用**：无外部服务器、无后台统计上报、无监听网络端口；所有状态仅保存在本机 `~/Library/Application Support/MacStage/`。
+- **本地存储为主 + 可选代理测速说明**：无自有后端服务器、无后台统计上报、无监听网络端口；所有业务状态仅保存在本机 `~/Library/Application Support/MacStage/`。仅当开启可选的 FlClash 代理延迟检测时，会每隔 `12s` 通过本机代理向 `https://www.gstatic.com/generate_204` 发送一次轻量 `204` 探针（不携带任何用户数据或凭据）。
 - **不读取账号密钥与 Token**：订阅额度仅解析公开/本地状态文件中的剩余比例与重置时间，不触碰 OAuth/API Key。
 - **安全权限边界**：
   - **辅助功能（必须）**：用于调整真实窗口几何位置、置顶窗口与读写标准控件信息；支持原生借还日志（退出或主动归还时恢复原位置与尺寸，见 [ADR-0006](docs/decisions/0006-borrow-and-return-windows.md)）。
@@ -99,11 +99,11 @@ cd stage
 
 ### Package.swift 增量编译与真机验证
 ```bash
-# 完整 Xcode 环境
-cd macos-app && swift build
+# 完整 Xcode 环境（根目录即 Package.swift 所在处）
+swift build
 
 # 仅 CommandLineTools 且默认 SDK 缺 SwiftUIMacros 时：
-cd macos-app && SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift build --build-system native
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift build --build-system native
 
 # 开发构建后运行真机端到端层级与延迟验证
 ./scripts/build.sh && python3 scripts/verify_stage.py

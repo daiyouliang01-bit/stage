@@ -24,6 +24,7 @@ final class LiveWindowCaptureService: ObservableObject {
   private var missingIconKeys: Set<String> = []
   private var targetSpecs: [CaptureTargetSpec] = []
   private var loopTask: Task<Void, Never>?
+  private var activeObservers: [NSObjectProtocol] = []
   private var isCapturing = false
 
   func start() {
@@ -34,6 +35,35 @@ final class LiveWindowCaptureService: ObservableObject {
       }
       self.isAuthorized = true
       self.frameTickVersion &+= 1
+    }
+    if activeObservers.isEmpty {
+      let become = NotificationCenter.default.addObserver(
+        forName: NSApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, !self.targetSpecs.isEmpty, !self.isPausedForInteraction else { return }
+          Task { [weak self] in
+            guard let self else { return }
+            await self.syncAndCaptureTick(specs: self.targetSpecs)
+          }
+        }
+      }
+      let resign = NotificationCenter.default.addObserver(
+        forName: NSApplication.didResignActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          // 未开启高优裁剪预览时，切到后台立即停掉所有 SCStream 释放 GPU/WindowServer 占用
+          if !self.targetSpecs.contains(where: \.highPriority) {
+            self.streamPool.stopAll()
+          }
+        }
+      }
+      activeObservers = [become, resign]
     }
     guard loopTask == nil else { return }
     loopTask = Task { [weak self] in
@@ -49,18 +79,26 @@ final class LiveWindowCaptureService: ObservableObject {
   func stop() {
     loopTask?.cancel()
     loopTask = nil
+    for obs in activeObservers {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    activeObservers.removeAll()
     streamPool.stopAll()
   }
 
   func updateSpecs(_ specs: [CaptureTargetSpec]) {
+    guard specs != targetSpecs else { return }
     self.targetSpecs = specs
     if specs.isEmpty {
-      streamPool.stopAll()
+      if streamPool.activeStreamCount > 0 {
+        streamPool.stopAll()
+      }
       return
     }
-    if hasNativeScreenAccess && !isPausedForInteraction {
-      Task {
-        await syncAndCaptureTick(specs: specs)
+    if hasNativeScreenAccess && !isPausedForInteraction && (NSApp.isActive || specs.contains(where: \.highPriority)) {
+      Task { [weak self] in
+        guard let self else { return }
+        await self.syncAndCaptureTick(specs: self.targetSpecs)
       }
     }
   }
@@ -137,7 +175,15 @@ final class LiveWindowCaptureService: ObservableObject {
 
   private func syncAndCaptureTick(specs: [CaptureTargetSpec]) async {
     if specs.isEmpty {
-      streamPool.stopAll()
+      if streamPool.activeStreamCount > 0 {
+        streamPool.stopAll()
+      }
+      return
+    }
+    if !NSApp.isActive && !specs.contains(where: \.highPriority) {
+      if streamPool.activeStreamCount > 0 {
+        streamPool.stopAll()
+      }
       return
     }
     guard !isCapturing else { return }

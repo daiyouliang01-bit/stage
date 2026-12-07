@@ -166,8 +166,8 @@ extension MissionStore {
       "-e",
       "tell application \"System Events\" to tell appearance preferences to set dark mode to \(flag)"
     ]
-    proc.standardOutput = Pipe()
-    proc.standardError = Pipe()
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
     do {
       try proc.run()
       let deadline = Date().addingTimeInterval(1.0)
@@ -197,15 +197,21 @@ extension MissionStore {
         "tell application \"System Events\" to tell appearance preferences to set dark mode to \(flag)"
       ]
       let errPipe = Pipe()
-      proc.standardOutput = Pipe()
+      proc.standardOutput = FileHandle.nullDevice
       proc.standardError = errPipe
       var exitCode: Int32 = -1
       var errText = ""
       do {
         try proc.run()
-        proc.waitUntilExit()
-        exitCode = proc.terminationStatus
+        let timeoutItem = DispatchWorkItem { [weak proc] in
+          if proc?.isRunning == true { proc?.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0, execute: timeoutItem)
+        // 先排空 stderr 再 waitUntilExit，避免 64KB Pipe 缓冲区写满引发经典死锁
         let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        timeoutItem.cancel()
+        exitCode = proc.terminationStatus
         errText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       } catch {
         errText = error.localizedDescription

@@ -194,6 +194,7 @@ final class WindowTilingEngine: ObservableObject {
     activeEntityId: String,
     activateTargetApp: Bool = true,
     backdropWindowNumber: Int? = nil,
+    stageQuartzBounds: CGRect? = nil,
     onComplete: ((_ windowIds: [Int], _ minWidthsChanged: Bool) -> Void)? = nil
   ) {
     guard AXIsProcessTrusted() else {
@@ -265,6 +266,7 @@ final class WindowTilingEngine: ObservableObject {
         mainScreenH: mainScreenH,
         activateTargetApp: shouldActivateOnWorker,
         backdropWindowNumber: backdropWindowNumber,
+        stageQuartzBounds: stageQuartzBounds,
         isStale: isStale
       )
       let outcomes = batch.outcomes
@@ -538,6 +540,7 @@ final class WindowTilingEngine: ObservableObject {
     mainScreenH: CGFloat,
     activateTargetApp: Bool,
     backdropWindowNumber: Int? = nil,
+    stageQuartzBounds: CGRect? = nil,
     isStale: @Sendable () -> Bool = { false }
   ) -> (outcomes: [TileJobOutcome], missing: [String]) {
     var results: [TileJobOutcome] = []
@@ -841,7 +844,11 @@ final class WindowTilingEngine: ObservableObject {
     // 仅当列窗口「干净」排在背景窗之上（上方无任何离开/外部窗口）时才跳过 openApplication，防止把离开窗口夹在背景窗之上
     let incomingWids = Set(prepared.compactMap { $0.job.windowId }.filter { $0 > 0 })
     let cleanTopWids: Set<Int> = backdropWindowNumber.map {
-      Self.windowIdsCleanlyAboveBackdropSync(backdropWindowNumber: $0, incomingWindowIds: incomingWids)
+      Self.windowIdsCleanlyAboveBackdropSync(
+        backdropWindowNumber: $0,
+        incomingWindowIds: incomingWids,
+        stageQuartzBounds: stageQuartzBounds
+      )
     } ?? []
     for (posIdx, p) in prepared.enumerated() {
       if isStale() { break }
@@ -896,7 +903,8 @@ final class WindowTilingEngine: ObservableObject {
 
   private nonisolated static func windowIdsCleanlyAboveBackdropSync(
     backdropWindowNumber: Int,
-    incomingWindowIds: Set<Int>
+    incomingWindowIds: Set<Int>,
+    stageQuartzBounds: CGRect? = nil
   ) -> Set<Int> {
     guard backdropWindowNumber > 0 else { return [] }
     let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
@@ -919,6 +927,13 @@ final class WindowTilingEngine: ObservableObject {
         let bw = (b["Width"] as? Double) ?? 0
         let bh = (b["Height"] as? Double) ?? 0
         if bw < 50 || bh < 50 { continue }
+        if !incomingWindowIds.contains(winNum), let sq = stageQuartzBounds {
+          let bx = (b["X"] as? Double) ?? 0
+          let by = (b["Y"] as? Double) ?? 0
+          let center = CGPoint(x: bx + bw * 0.5, y: by + bh * 0.5)
+          // 副屏普通窗口不影响舞台屏内窗口的 Z-order 判定
+          if !sq.contains(center) { continue }
+        }
       }
       if incomingWindowIds.contains(winNum) {
         clean.insert(winNum)

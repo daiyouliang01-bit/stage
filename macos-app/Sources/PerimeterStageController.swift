@@ -116,9 +116,34 @@ final class PerimeterStageController: ObservableObject {
   private var lastTiledColumnCount: Int? = nil
   private var lastRibbonFitNote: String = ""
   private var pinnedStageScreen: NSScreen?
+  private var pinnedStageDisplayID: CGDirectDisplayID?
   private var screenParamsObserver: NSObjectProtocol?
   private var handledOffScreenAXPopupKeys: Set<String> = []
   private var lastAXPopupScanAt: CFAbsoluteTime = 0
+  private var isRescuingAXPopups: Bool = false
+
+  private static func displayID(for screen: NSScreen?) -> CGDirectDisplayID? {
+    guard let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+      return nil
+    }
+    return CGDirectDisplayID(num.uint32Value)
+  }
+
+  private func resolvePinnedStageScreen(mainWin: NSWindow?) -> NSScreen? {
+    if let pinned = pinnedStageScreen,
+       NSScreen.screens.contains(where: { $0 === pinned }) {
+      return pinned
+    }
+    if let targetId = pinnedStageDisplayID,
+       let matchedById = NSScreen.screens.first(where: { Self.displayID(for: $0) == targetId }) {
+      pinnedStageScreen = matchedById
+      return matchedById
+    }
+    let chosen = mainWin?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    pinnedStageScreen = chosen
+    pinnedStageDisplayID = Self.displayID(for: chosen)
+    return chosen
+  }
 
   init(store: MissionStore) {
     self.store = store
@@ -132,7 +157,13 @@ final class PerimeterStageController: ObservableObject {
         guard let self, self.isActive else { return }
         if let pinned = self.pinnedStageScreen,
            !NSScreen.screens.contains(where: { $0 === pinned }) {
-          self.pinnedStageScreen = nil
+          if let targetId = self.pinnedStageDisplayID,
+             let matched = NSScreen.screens.first(where: { Self.displayID(for: $0) == targetId }) {
+            self.pinnedStageScreen = matched
+          } else {
+            self.pinnedStageScreen = nil
+            self.pinnedStageDisplayID = nil
+          }
         }
         self.lastLayoutSignature = ""
         self.store.tilingEngine.clearKnownMinWidths()
@@ -151,14 +182,7 @@ final class PerimeterStageController: ObservableObject {
     }
 
     let mainWin = store.tilingEngine.mainMacStageWindow()
-    if let pinned = pinnedStageScreen, !NSScreen.screens.contains(where: { $0 === pinned }) {
-      pinnedStageScreen = nil
-    }
-    if pinnedStageScreen == nil {
-      pinnedStageScreen = mainWin?.screen ?? NSScreen.main ?? NSScreen.screens.first
-    }
-    let screen = pinnedStageScreen ?? NSScreen.main ?? NSScreen.screens.first
-    guard let screen else { return }
+    guard let screen = resolvePinnedStageScreen(mainWin: mainWin) else { return }
 
     let visible = screen.visibleFrame
     guard visible.width > 640, visible.height > 440 else { return }
@@ -420,7 +444,9 @@ final class PerimeterStageController: ObservableObject {
       let needsMorphVeil = !entering && !targetSlots.isEmpty && (colCountChanged || slotWidthChanged) && oldMaxColW > 0
       let isWidening = newMaxColW > oldMaxColW + 60
 
-      if entering || !(backdropWindow?.isVisible ?? false) || !hasRetained || colCountChanged || store.ribbonEffectiveColumns == 1 {
+      let allPrevRetained = !lastTiledEntityIds.isEmpty && lastTiledEntityIds.isSubset(of: incomingSet)
+      let keepRetainedAboveBackdrop = !entering && (backdropWindow?.isVisible == true) && colCountChanged && allPrevRetained && store.ribbonEffectiveColumns > 1
+      if !keepRetainedAboveBackdrop && (entering || !(backdropWindow?.isVisible ?? false) || !hasRetained || colCountChanged || store.ribbonEffectiveColumns == 1) {
         backdropWindow?.orderFrontRegardless()
       }
       if !targetSlots.isEmpty {
@@ -480,19 +506,28 @@ final class PerimeterStageController: ObservableObject {
           }
         }
 
+        let primaryH = NSScreen.screens.first?.frame.height ?? 900
+        let stageQuartzBounds = CGRect(
+          x: screen.frame.minX,
+          y: primaryH - screen.frame.maxY,
+          width: screen.frame.width,
+          height: screen.frame.height
+        )
+
         let dispatchTile = { [weak self] in
           guard let self, self.isActive, self.lastLayoutSignature == sig else { return }
           self.store.tilingEngine.tileRealWindows(
             slots: targetSlots,
             activeEntityId: self.store.activeEntityId,
             activateTargetApp: !hasModal,
-            backdropWindowNumber: self.backdropWindow?.windowNumber
+            backdropWindowNumber: self.backdropWindow?.windowNumber,
+            stageQuartzBounds: stageQuartzBounds
           ) { [weak self] finalTiledIds, minWidthsChanged in
             guard let self else { return }
             self.pendingWellIds = []
             self.anchorBackdropBelowTiledWindows(finalTiledIds)
             if let veilGen = activeVeilGen {
-              self.dismissMorphVeil(generation: veilGen, delay: isWidening ? 0.24 : 0.10)
+              self.dismissMorphVeil(generation: veilGen, delay: isWidening ? 0.08 : 0.03)
             }
             // Electron 激活后会异步把自己的窗口重排到背景窗下方，完成时可能还没发生；再复查两次（不在下方则不动）
             for delay in [0.3, 0.8] {
@@ -508,16 +543,10 @@ final class PerimeterStageController: ObservableObject {
           }
         }
 
-        if needsMorphVeil {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-            dispatchTile()
-          }
-        } else {
-          if transitionVeilPanel?.isVisible == true {
-            dismissMorphVeil(generation: veilGeneration, delay: 0)
-          }
-          dispatchTile()
+        if !needsMorphVeil, transitionVeilPanel?.isVisible == true {
+          dismissMorphVeil(generation: veilGeneration, delay: 0)
         }
+        dispatchTile()
       } else if showCliFallback {
         centerCliPanel?.orderFrontRegardless()
       }
@@ -667,21 +696,55 @@ final class PerimeterStageController: ObservableObject {
   }
 
   private func rescueOffScreenAXPopupsIfNeeded(pid: pid_t, stageQuartz: CGRect, primaryH: CGFloat) {
-    guard AXIsProcessTrusted(), lastStageSlotRect.width > 300 else { return }
-    let appEl = AXUIElementCreateApplication(pid)
-    var winsRef: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
-          let wins = winsRef as? [AXUIElement], wins.count >= 2 else {
-      handledOffScreenAXPopupKeys.removeAll()
-      return
-    }
+    guard AXIsProcessTrusted(), lastStageSlotRect.width > 300, !isRescuingAXPopups else { return }
+    isRescuingAXPopups = true
     let slotTopY = primaryH - lastStageSlotRect.maxY
     let safeH = max(240, stageQuartz.maxY - slotTopY - 12)
     let mainQuartzRects: [CGRect] = store.tilingEngine.parkedWindowScreenRects.values.map { r in
       CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
     }
+    let knownHandled = handledOffScreenAXPopupKeys
+
+    Task { @MainActor [weak self] in
+      let seenKeys = await Task.detached(priority: .utility) {
+        Self.scanAndRescueOffScreenAXPopupsSync(
+          pid: pid,
+          stageQuartz: stageQuartz,
+          slotTopY: slotTopY,
+          safeH: safeH,
+          mainQuartzRects: mainQuartzRects,
+          alreadyHandled: knownHandled
+        )
+      }.value
+      guard let self else { return }
+      self.isRescuingAXPopups = false
+      if let seenKeys {
+        self.handledOffScreenAXPopupKeys.formUnion(seenKeys)
+        self.handledOffScreenAXPopupKeys.formIntersection(seenKeys)
+      } else {
+        self.handledOffScreenAXPopupKeys.removeAll()
+      }
+    }
+  }
+
+  private nonisolated static func scanAndRescueOffScreenAXPopupsSync(
+    pid: pid_t,
+    stageQuartz: CGRect,
+    slotTopY: CGFloat,
+    safeH: CGFloat,
+    mainQuartzRects: [CGRect],
+    alreadyHandled: Set<String>
+  ) -> Set<String>? {
+    let appEl = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.4)
+    var winsRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+          let wins = winsRef as? [AXUIElement], wins.count >= 2 else {
+      return nil
+    }
     var seenKeys = Set<String>()
     for w in wins {
+      AXWindowGateway.applyTimeout(w, seconds: 0.4)
       if AXWindowGateway.bool(of: w, attribute: kAXMinimizedAttribute as CFString) == true { continue }
       guard let pos = AXWindowGateway.position(of: w), let sz = AXWindowGateway.size(of: w),
             sz.width >= 180, sz.height >= 140 else { continue }
@@ -695,8 +758,7 @@ final class PerimeterStageController: ObservableObject {
       seenKeys.insert(key)
       let centerInStage = stageQuartz.contains(CGPoint(x: rect.midX, y: rect.midY))
       let topCovered = centerInStage && rect.minY < slotTopY - 4
-      if (!centerInStage || topCovered) && !handledOffScreenAXPopupKeys.contains(key) {
-        handledOffScreenAXPopupKeys.insert(key)
+      if (!centerInStage || topCovered) && !alreadyHandled.contains(key) {
         let targetW = min(sz.width, stageQuartz.width - 24)
         let targetH = min(sz.height, safeH)
         let newX = stageQuartz.minX + max(12, (stageQuartz.width - targetW) * 0.5)
@@ -706,13 +768,14 @@ final class PerimeterStageController: ObservableObject {
           pid: pid,
           position: CGPoint(x: newX, y: newY),
           size: CGSize(width: targetW, height: targetH),
-          retryDelayMicros: 20_000
+          retryDelayMicros: 20_000,
+          timeoutSeconds: 0.6
         )
         AXWindowGateway.setBool(w, attribute: kAXMainAttribute as CFString, value: true)
         _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
       }
     }
-    handledOffScreenAXPopupKeys.formIntersection(seenKeys)
+    return seenKeys
   }
 
   private func currentRelatedTiledPids() -> Set<pid_t> {
@@ -794,7 +857,7 @@ final class PerimeterStageController: ObservableObject {
     guard childWindowWatchTask == nil else { return }
     childWindowWatchTask = Task { [weak self] in
       while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 350_000_000)
+        try? await Task.sleep(nanoseconds: 600_000_000)
         guard let self, self.isActive else { break }
         self.keepFrontTiledAppAboveBackdrop()
       }
@@ -1085,13 +1148,13 @@ final class PerimeterStageController: ObservableObject {
         self.veilWellEntityIds = []
       }
       NSAnimationContext.runAnimationGroup({ ctx in
-        ctx.duration = 0.24
+        ctx.duration = 0.15
         ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         panel.animator().alphaValue = 0
       }, completionHandler: {
         MainActor.assumeIsolated { finishFade() }
       })
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { finishFade() }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { finishFade() }
     }
 
     if delay > 0.005 {

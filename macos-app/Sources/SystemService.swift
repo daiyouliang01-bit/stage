@@ -45,30 +45,18 @@ final class SystemService {
   }
 
   func listRunningApps() -> [RunningApp] {
-    let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
     let allWindowList = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
 
     var onScreenByPid: [Int32: [[String: Any]]] = [:]
-    var onScreenIds = Set<UInt32>()
-    for win in onScreenList {
-      let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
-      if layer != 0 { continue }
-      if let wid = win[kCGWindowNumber as String] as? UInt32 {
-        onScreenIds.insert(wid)
-      }
-      if let pid = win[kCGWindowOwnerPID as String] as? Int32 {
-        onScreenByPid[pid, default: []].append(win)
-      }
-    }
-
     var offScreenByPid: [Int32: [[String: Any]]] = [:]
     for win in allWindowList {
       let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
       if layer != 0 { continue }
-      if let wid = win[kCGWindowNumber as String] as? UInt32, onScreenIds.contains(wid) {
-        continue
-      }
-      if let pid = win[kCGWindowOwnerPID as String] as? Int32 {
+      guard let pid = win[kCGWindowOwnerPID as String] as? Int32 else { continue }
+      let isOnScreen = (win[kCGWindowIsOnscreen as String] as? Bool) ?? ((win[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false)
+      if isOnScreen {
+        onScreenByPid[pid, default: []].append(win)
+      } else {
         offScreenByPid[pid, default: []].append(win)
       }
     }
@@ -201,12 +189,11 @@ final class SystemService {
     return items
   }
 
-  private func loadAgentsConfig() -> AgentsConfigFileDTO {
-    guard let data = FileManager.default.contents(atPath: agentsConfigPath),
-          let decoded = try? JSONDecoder().decode(AgentsConfigFileDTO.self, from: data) else {
-      return AgentsConfigFileDTO(patterns: [], customAgents: [])
+  private func loadAgentsConfig(reportFailure: Bool = false) -> AgentsConfigFileDTO? {
+    guard let data = FileManager.default.contents(atPath: agentsConfigPath) else {
+      return FileManager.default.fileExists(atPath: agentsConfigPath) ? nil : AgentsConfigFileDTO(patterns: [], customAgents: [])
     }
-    return decoded
+    return try? JSONDecoder().decode(AgentsConfigFileDTO.self, from: data)
   }
 
   func registerCustomAgent(
@@ -217,7 +204,8 @@ final class SystemService {
     modeLabel: String,
     cwd: String
   ) {
-    var cfg = loadAgentsConfig()
+    // 若已有配置文件但解析失败，绝不以空 patterns 覆写覆盖掉内置识别规则
+    guard var cfg = loadAgentsConfig(reportFailure: true) else { return }
     let slug = name.lowercased()
       .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
       .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
@@ -236,6 +224,9 @@ final class SystemService {
     if let data = try? JSONEncoder().encode(cfg),
        let text = String(data: data, encoding: .utf8) {
       try? text.write(toFile: agentsConfigPath, atomically: true, encoding: .utf8)
+      cacheLock.lock()
+      agentsConfigCache = nil
+      cacheLock.unlock()
     }
   }
 
@@ -321,7 +312,7 @@ final class SystemService {
       return c.cfg
     }
     cacheLock.unlock()
-    let cfg = loadAgentsConfig()
+    let cfg = loadAgentsConfig() ?? AgentsConfigFileDTO(patterns: [], customAgents: [])
     cacheLock.lock()
     agentsConfigCache = (mtime, cfg)
     cacheLock.unlock()

@@ -150,6 +150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWin.alphaValue = 1
         mainWin.makeKeyAndOrderFront(nil)
       }
+      MainActor.assumeIsolated {
+        Self.sharedStore?.resumeAfterWindowReopen()
+      }
       NSApp.activate(ignoringOtherApps: true)
       return false
     }

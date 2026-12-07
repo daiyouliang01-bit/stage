@@ -153,7 +153,7 @@ extension MissionStore {
     switch viewMode {
     case .spatial:
       let effectiveRects = effectiveSpatialRects()
-      for ent in spatialVisibleEntities() where ent.windowCount > 0 {
+      for ent in spatialVisibleEntities() where ent.windowCount > 0 && !spatialCollapsedIds.contains(ent.id) {
         let roi = effectiveCropROI(for: ent)
         let rect = effectiveRects[ent.id] ?? SpatialRect(x: 24, y: 22, width: 452, height: 380)
         if isSpatialCardLive(ent.id) {
@@ -177,7 +177,8 @@ extension MissionStore {
 
     if viewMode == .spatial {
       for item in shortcuts where item.type == .appLiveCrop {
-        if let target = entities.first(where: { $0.id == item.entityId || ($0.bundleId == item.bundleId && item.bundleId != nil) }) {
+        if let target = entities.first(where: { $0.id == item.entityId || ($0.bundleId == item.bundleId && item.bundleId != nil) }),
+           specsById[target.id] == nil {
           upsertSpec(for: target, highPriority: false, pointSize: CGSize(width: 240, height: 60), useHW: false)
         }
       }
@@ -341,6 +342,7 @@ extension MissionStore {
       r.height = collapsing ? 30 : max(r.height, 360)
       spatialRects[entity.id] = r
     }
+    syncCaptureTargets()
     guard entity.pid > 0, collapsing ? entity.windowCount > 0 : true, isAccessibilityAuthorized else { return }
     let pid = pid_t(entity.pid)
     let title = entity.windowTitle
