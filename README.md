@@ -4,15 +4,18 @@
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%2014%2B-black?logo=apple)](macos-app)
 [![Windows](https://img.shields.io/badge/Windows-Planned%20(Rust)-blue)](docs/MULTIPLATFORM_ROADMAP.md)
+[![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-amber)](LICENSE)
 
 > **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit. Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views: a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows) with a `40pt` drag-to-reorder bottom rail, real-time local quota/token-speed marquee, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
+
+[核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台规划](#跨平台规划macos--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
 
 ---
 
 ## 演示视频 / Demo Video
 
-> 将 [macstage-intro.mp4](docs/promo/macstage-intro.mp4)（本地生成：`36s · 1080p @ 30fps`，已在 `.gitignore` 中排除以保持仓库轻量）直接拖入 GitHub README 网页编辑器或 Release 附件即可生成在线播放器。
+> 本项目内置纯本地离线演示视频渲染管线（`36s · 1080p @ 30fps`，基于 `100%` 脱敏演示数据），展示空间卡片墙、统一舞台 `1 / 2 / 3` 栏实时切换、顶栏实时额度双跑马灯及 `Dusk / Dawn` 双主题效果（生成的 `.mp4` 已在 `.gitignore` 排除以保持仓库轻量）：
 > - 伴随字幕：[macstage-intro.srt](docs/promo/macstage-intro.srt)
 > - 分镜与旁白脚本：[voiceover-script.md](docs/promo/voiceover-script.md)
 > - 离线重渲染脚本：[render_promo.swift](scripts/render_promo.swift) / [generate_promo_audio.py](scripts/generate_promo_audio.py)
@@ -66,7 +69,11 @@
 
 ### 首次构建与安装
 ```bash
-# 1. 跑纯逻辑单元测试（300+ 用例）
+# 0. 克隆仓库
+git clone https://github.com/daiyouliang01-bit/stage.git
+cd stage
+
+# 1. 跑纯逻辑单元测试（320+ 用例）
 ./scripts/test.sh
 
 # 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）
@@ -131,6 +138,15 @@ flowchart TD
 ## 跨平台规划（macOS + 独立 Windows 客户端）
 
 MacStage 规划为 **macOS 与 Windows 各自独立原生客户端 + Rust 共享纯逻辑核心**，不在 macOS 端牺牲原生体验去做强制 UI 统一。详见 [docs/MULTIPLATFORM_ROADMAP.md](docs/MULTIPLATFORM_ROADMAP.md)。
+
+---
+
+## 参与贡献 / Contributing
+
+欢迎通过 [GitHub Issues](https://github.com/daiyouliang01-bit/stage/issues) 反馈问题或通过 Pull Request 提交改进！提交前请先阅读：
+
+- **[CONTRIBUTING.md](CONTRIBUTING.md)**：本地构建、测试命令、ADR 架构红线与 PR 提交规范；
+- **[CLA.md](CLA.md)**：贡献者许可协议（由于本项目采用非商业 + 商业双重许可，合并 PR 前需在模板中勾选同意 CLA）。
 
 ---
 
