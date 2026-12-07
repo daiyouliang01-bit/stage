@@ -35,7 +35,7 @@ extension MissionStore {
       spatialPeekActivateObserver = nil
     }
     if restoreWindow {
-      tilingEngine.undockAndRestore(reactivateMacStage: false, restoreWindows: false)
+      tilingEngine.undockAndRestore(reactivateMacStage: false, restoreWindows: true)
     }
   }
 

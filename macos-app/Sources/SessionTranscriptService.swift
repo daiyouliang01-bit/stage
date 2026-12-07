@@ -32,6 +32,13 @@ struct EntitySessionSnapshot: Equatable {
   let availableSessions: [SessionDescriptor]
   let turns: [SessionTurn]
   let updatedAt: Date
+
+  static func == (lhs: EntitySessionSnapshot, rhs: EntitySessionSnapshot) -> Bool {
+    lhs.entityId == rhs.entityId
+      && lhs.activeSessionId == rhs.activeSessionId
+      && lhs.availableSessions == rhs.availableSessions
+      && lhs.turns == rhs.turns
+  }
 }
 
 /// 会话来源种类统一由 AppProfile 判定。
@@ -252,7 +259,7 @@ private actor TranscriptParserEngine {
         activeSessionId: chosen?.descriptor.id ?? "",
         availableSessions: descriptors,
         turns: Array(turns.suffix(80)),
-        updatedAt: chosen?.mtime ?? Date()
+        updatedAt: chosen?.mtime ?? .distantPast
       )
     }
 

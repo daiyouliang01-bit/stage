@@ -142,14 +142,31 @@ enum QuotaParser {
     return (nil, rawName)
   }
 
+  private static let dateLock = NSLock()
+  private static let isoFractionalFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+  private static let isoStandardFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+  }()
+  private static let hoursPeriodRegex = try? NSRegularExpression(pattern: "^(\\d+)\\s*hours?$", options: [.caseInsensitive])
+  private static let daysPeriodRegex = try? NSRegularExpression(pattern: "^(\\d+)\\s*days?$", options: [.caseInsensitive])
+  private static let microsecondFracRegex = try? NSRegularExpression(pattern: "\\.(\\d{3})\\d+")
+
   static func localizedPeriod(_ raw: String) -> String {
     let s = raw.trimmingCharacters(in: .whitespaces)
     let lower = s.lowercased()
-    if let m = lower.range(of: "^(\\d+)\\s*hours?$", options: .regularExpression) {
-      return lower[m].components(separatedBy: CharacterSet.decimalDigits.inverted).joined() + " 小时"
+    let ns = lower as NSString
+    let fullRange = NSRange(location: 0, length: ns.length)
+    if let m = hoursPeriodRegex?.firstMatch(in: lower, range: fullRange), m.numberOfRanges >= 2 {
+      return ns.substring(with: m.range(at: 1)) + " 小时"
     }
-    if let m = lower.range(of: "^(\\d+)\\s*days?$", options: .regularExpression) {
-      return lower[m].components(separatedBy: CharacterSet.decimalDigits.inverted).joined() + " 天"
+    if let m = daysPeriodRegex?.firstMatch(in: lower, range: fullRange), m.numberOfRanges >= 2 {
+      return ns.substring(with: m.range(at: 1)) + " 天"
     }
     switch lower {
     case "weekly", "week": return "每周"
@@ -171,18 +188,15 @@ enum QuotaParser {
   }
 
   static func parseDate(_ s: String) -> Date? {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = f.date(from: s) { return d }
-    f.formatOptions = [.withInternetDateTime]
-    if let d = f.date(from: s) { return d }
+    dateLock.lock()
+    defer { dateLock.unlock() }
+    if let d = isoFractionalFormatter.date(from: s) { return d }
+    if let d = isoStandardFormatter.date(from: s) { return d }
     // Magpie 的 at 字段是微秒精度（6 位小数），ISO8601DateFormatter 不认，截到毫秒再试
-    if let r = s.range(of: "\\.(\\d{3})\\d+", options: .regularExpression) {
-      var t = s
-      let ms = s[r].prefix(4)
-      t.replaceSubrange(r, with: ms)
-      f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-      return f.date(from: t)
+    let ns = s as NSString
+    if let m = microsecondFracRegex?.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) {
+      let truncated = ns.replacingCharacters(in: m.range, with: "." + ns.substring(with: m.range(at: 1)))
+      return isoFractionalFormatter.date(from: truncated)
     }
     return nil
   }
@@ -845,7 +859,7 @@ enum LocalQuotaParser {
           tokensPerSecond: tps,
           lastOutputTokens: outToks,
           durationSeconds: durSec,
-          sampledAt: updatedAt ?? Date(),
+          sampledAt: updatedAt ?? .distantPast,
           model: model
         ))
       }
@@ -994,10 +1008,16 @@ enum QuotaFormat {
   /// 圆环下的短周期名：「5 小时」→5h、「7 天」→7d、「本月」→月；有额度池时加池名首字母（G·5h）
   static func shortLabel(_ w: QuotaWindowInfo) -> String {
     var base = w.label
-    if let r = base.range(of: "^(\\d+) 小时$", options: .regularExpression) {
-      base = base[r].replacingOccurrences(of: " 小时", with: "h")
-    } else if let r = base.range(of: "^(\\d+) 天$", options: .regularExpression) {
-      base = base[r].replacingOccurrences(of: " 天", with: "d")
+    if base.hasSuffix(" 小时") {
+      let digits = base.dropLast(3)
+      if !digits.isEmpty && digits.allSatisfy(\.isNumber) {
+        base = "\(digits)h"
+      }
+    } else if base.hasSuffix(" 天") {
+      let digits = base.dropLast(2)
+      if !digits.isEmpty && digits.allSatisfy(\.isNumber) {
+        base = "\(digits)d"
+      }
     } else {
       let map = ["每周": "周", "本月": "月", "每日": "日", "积分合计": "合计", "附加积分": "附加", "每日赠送": "赠送"]
       base = map[base] ?? String(base.prefix(4))

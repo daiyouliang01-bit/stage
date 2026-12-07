@@ -84,6 +84,8 @@ struct AgentTickerView: View {
   @State private var animEpoch: Int = 0
   @State private var startedAt: Date = Date()
   @State private var isHovered: Bool = false
+  @State private var appActive: Bool = NSApp?.isActive ?? true
+  @State private var screenAsleep: Bool = false
 
   /// 滚动速度（pt/s），与额度跑马灯一致的匀速柔和滚动
   private let speed: CGFloat = 28
@@ -100,9 +102,10 @@ struct AgentTickerView: View {
     let viewW = max(140, fixedWidth)
     let gap: CGFloat = 64
     let cycle: CGFloat = max(1, contentWidth + gap)
-    let repeatCount: Int = contentWidth > 0 ? min(8, max(2, Int(ceil((viewW + cycle) / cycle)) + 1)) : 1
+    let repeatCount: Int = contentWidth > 0 ? min(4, max(2, Int(ceil((viewW + cycle) / cycle)) + 1)) : 1
     let duration: Double = max(2.0, Double(cycle / speed))
     let fadeFrac = min(0.16, max(0.06, 36.0 / viewW))
+    let pausedForBackground = screenAsleep || (store.viewMode == .spatial && !appActive)
 
     ZStack(alignment: .leading) {
       HStack(spacing: gap) {
@@ -111,9 +114,9 @@ struct AgentTickerView: View {
         }
       }
       .fixedSize(horizontal: true, vertical: false)
-      .offset(x: animating && contentWidth > 0 ? -cycle : 0)
+      .offset(x: animating && contentWidth > 0 && !pausedForBackground ? -cycle : 0)
       .animation(
-        animating && contentWidth > 0
+        animating && contentWidth > 0 && !pausedForBackground
           ? .linear(duration: duration).repeatForever(autoreverses: false)
           : nil,
         value: animating
@@ -151,7 +154,9 @@ struct AgentTickerView: View {
       }
     }
     .onPreferenceChange(TickerItemRangesKey.self) { ranges in
-      itemRanges = ranges
+      if itemRanges != ranges {
+        itemRanges = ranges
+      }
     }
     .onChange(of: fixedWidth) { oldW, newW in
       if abs(newW - oldW) > 24 && contentWidth > 0 {
@@ -166,6 +171,28 @@ struct AgentTickerView: View {
         restartAnimation()
       }
     }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      appActive = true
+      if store.viewMode == .spatial && contentWidth > 0 && !screenAsleep {
+        restartAnimation()
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+      appActive = false
+      if store.viewMode == .spatial {
+        pauseAnimation()
+      }
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+      screenAsleep = true
+      pauseAnimation()
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+      screenAsleep = false
+      if contentWidth > 0 {
+        restartAnimation()
+      }
+    }
     .help(
       items.isEmpty
         ? fallbackText
@@ -173,7 +200,19 @@ struct AgentTickerView: View {
     )
   }
 
+  private func pauseAnimation() {
+    var t = Transaction()
+    t.disablesAnimations = true
+    withTransaction(t) {
+      animating = false
+    }
+  }
+
   private func restartAnimation() {
+    guard !screenAsleep, !(store.viewMode == .spatial && !appActive) else {
+      pauseAnimation()
+      return
+    }
     var t = Transaction()
     t.disablesAnimations = true
     withTransaction(t) {
@@ -181,7 +220,9 @@ struct AgentTickerView: View {
       animEpoch &+= 1
       startedAt = Date()
     }
+    let epoch = animEpoch
     DispatchQueue.main.async {
+      guard animEpoch == epoch, !screenAsleep, !(store.viewMode == .spatial && !appActive) else { return }
       startedAt = Date()
       animating = true
     }

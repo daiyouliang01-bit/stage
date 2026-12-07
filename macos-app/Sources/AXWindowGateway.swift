@@ -7,10 +7,16 @@ import Cocoa
 /// - 坐标为 Quartz 坐标（原点在主屏左上角、y 向下），与 AppKit 坐标的换算见 docs/decisions/0005。
 /// - 调用前需要辅助功能授权（`AXIsProcessTrusted()`），否则读取返回 nil、写入静默失败。
 enum AXWindowGateway {
+  /// 为 AXUIElement 设置单次 Mach IPC 超时（默认 1.0s，防止无响应 App 拖死默认 6s×N 超时）。
+  static func applyTimeout(_ elem: AXUIElement, seconds: Float = 1.0) {
+    _ = AXUIElementSetMessagingTimeout(elem, seconds)
+  }
+
   /// 找到 pid 对应 App 的「真实」主窗口：过滤掉尺寸过小的辅助窗口，以及屏幕共享时系统注入的指示器窗口；
   /// 有标题时优先精确匹配标题。
   static func findWindow(pid: pid_t, windowTitle: String) -> AXUIElement? {
     let appElem = AXUIElementCreateApplication(pid)
+    applyTimeout(appElem, seconds: 1.0)
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &val) == .success,
           let wins = val as? [AXUIElement], !wins.isEmpty else {
@@ -46,7 +52,9 @@ enum AXWindowGateway {
   /// 诊断用：直接读 kAXWindowsAttribute 的错误码与窗口数（findWindow 返回 nil 时定位是权限、超时还是被过滤）。
   static func windowsDiagnostic(pid: pid_t) -> String {
     var val: CFTypeRef?
-    let err = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &val)
+    let appElem = AXUIElementCreateApplication(pid)
+    applyTimeout(appElem, seconds: 0.8)
+    let err = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &val)
     return "ax=\(err.rawValue) n=\((val as? [AXUIElement])?.count ?? -1)"
   }
 
@@ -103,6 +111,7 @@ enum AXWindowGateway {
   @discardableResult
   static func withEnhancedUIDisabled<T>(pid: pid_t, _ body: () -> T) -> T {
     let appElem = AXUIElementCreateApplication(pid)
+    applyTimeout(appElem, seconds: 1.0)
     let attr = "AXEnhancedUserInterface" as CFString
     let wasEnabled = bool(of: appElem, attribute: attr) == true
     if wasEnabled {
@@ -123,6 +132,7 @@ enum AXWindowGateway {
       return body()
     }
     let appElem = AXUIElementCreateApplication(pid)
+    applyTimeout(appElem, seconds: 1.0)
     let attr = "AXEnhancedUserInterface" as CFString
     let wasEnabled = bool(of: appElem, attribute: attr) == true
     if !wasEnabled {
@@ -154,9 +164,11 @@ enum AXWindowGateway {
     pid: pid_t,
     position targetPos: CGPoint,
     size targetSize: CGSize,
-    retryDelayMicros: useconds_t = 35_000
+    retryDelayMicros: useconds_t = 35_000,
+    timeoutSeconds: Float = 1.2
   ) -> FrameApplyResult {
-    withEnhancedUIDisabled(pid: pid) {
+    applyTimeout(win, seconds: timeoutSeconds)
+    return withEnhancedUIDisabled(pid: pid) {
       let curPos = position(of: win)
       let curSize = size(of: win)
       let settable = isSizeSettable(of: win)
@@ -209,17 +221,19 @@ enum AXWindowGateway {
   static func position(of win: AXUIElement) -> CGPoint? {
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &val) == .success,
-          let axVal = val else { return nil }
+          let axVal = val,
+          CFGetTypeID(axVal) == AXValueGetTypeID() else { return nil }
     var pt = CGPoint.zero
-    return AXValueGetValue(axVal as! AXValue, .cgPoint, &pt) ? pt : nil
+    return AXValueGetValue(unsafeBitCast(axVal, to: AXValue.self), .cgPoint, &pt) ? pt : nil
   }
 
   static func size(of win: AXUIElement) -> CGSize? {
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &val) == .success,
-          let axVal = val else { return nil }
+          let axVal = val,
+          CFGetTypeID(axVal) == AXValueGetTypeID() else { return nil }
     var sz = CGSize.zero
-    return AXValueGetValue(axVal as! AXValue, .cgSize, &sz) ? sz : nil
+    return AXValueGetValue(unsafeBitCast(axVal, to: AXValue.self), .cgSize, &sz) ? sz : nil
   }
 
   static func bool(of elem: AXUIElement, attribute: CFString) -> Bool? {

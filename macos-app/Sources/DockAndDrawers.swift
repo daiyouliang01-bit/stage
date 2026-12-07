@@ -1,4 +1,5 @@
 import Cocoa
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -544,15 +545,60 @@ struct WidgetChip: ViewModifier {
   }
 }
 
+private enum DownloadThumbnailCache {
+  private static let cache: NSCache<NSString, NSImage> = {
+    let c = NSCache<NSString, NSImage>()
+    c.countLimit = 64
+    return c
+  }()
+
+  @MainActor
+  static func cached(for path: String) -> NSImage? {
+    cache.object(forKey: path as NSString)
+  }
+
+  static func decodeThumbnail(path: String) async -> NSImage? {
+    await Task.detached(priority: .utility) {
+      let url = URL(fileURLWithPath: path) as CFURL
+      guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+      let opts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 160,
+        kCGImageSourceShouldCacheImmediately: true,
+      ]
+      guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+      return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }.value
+  }
+
+  @MainActor
+  static func store(_ image: NSImage, for path: String) {
+    cache.setObject(image, forKey: path as NSString)
+  }
+}
+
 private struct DownloadThumbnailView: View {
   let filePath: String
+  @State private var thumb: NSImage? = nil
+
   var body: some View {
-    if let img = NSImage(contentsOfFile: filePath) {
-      Image(nsImage: img)
-        .resizable()
-        .aspectRatio(contentMode: .fill)
-    } else {
-      Color.gray.opacity(0.3)
+    Group {
+      if let img = thumb ?? DownloadThumbnailCache.cached(for: filePath) {
+        Image(nsImage: img)
+          .resizable()
+          .aspectRatio(contentMode: .fill)
+      } else {
+        Color.gray.opacity(0.25)
+      }
+    }
+    .task(id: filePath) {
+      if let hit = DownloadThumbnailCache.cached(for: filePath) {
+        thumb = hit
+      } else if let decoded = await DownloadThumbnailCache.decodeThumbnail(path: filePath) {
+        DownloadThumbnailCache.store(decoded, for: filePath)
+        thumb = decoded
+      }
     }
   }
 }

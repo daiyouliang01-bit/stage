@@ -104,6 +104,9 @@ final class MissionStore: ObservableObject {
   /// 用户手动绑定的「App baseId → 订阅服务商 key」（持久化到 quota_provider_bindings）
   @Published var quotaProviderBindings: [String: String] = [:]
   var quotaFileMtimes: [String: Date] = [:]
+  var quotaRefreshInFlight: Bool = false
+  var quotaRefreshPending: Bool = false
+  var cachedRunningQuotaChips: (fingerprint: String, items: [LiveAppQuotaChipItem])? = nil
   /// 空间卡片自动排布（按窗口宽度瀑布流）；手动拖动/缩放后变为 false
   @Published var spatialAutoArrange: Bool = true
   /// 点了黄色按钮、只剩标题条的卡片
@@ -171,6 +174,8 @@ final class MissionStore: ObservableObject {
   var originalSystemDarkMode: Bool? = nil
   var didOverrideSystemAppearance: Bool = false
   var appearanceSyncGeneration: Int = 0
+  private var hasStarted = false
+  private var hasShutDown = false
 
   init() {
     seedInitialWorkbenches()
@@ -191,13 +196,18 @@ final class MissionStore: ObservableObject {
   }
 
   func start() {
+    guard !hasStarted else { return }
+    hasStarted = true
+    hasShutDown = false
     clockText = nowHHMM()
     captureService.start()
     digestService.start()
     transcriptService.start()
+    appCardService.isScanningAllowed = (viewMode == .spatial)
     appCardService.start()
     shelfService.start()
     loadInitialNativeState()
+    appCardService.isScanningAllowed = (viewMode == .spatial)
     #if MACSTAGE_DEBUG_HARNESS
     startDebugCommandWatcher()
     #endif
@@ -211,7 +221,7 @@ final class MissionStore: ObservableObject {
         object: nil,
         queue: .main
       ) { [weak self] _ in
-        Task { @MainActor in
+        MainActor.assumeIsolated {
           self?.shutdown()
         }
       }
@@ -224,8 +234,12 @@ final class MissionStore: ObservableObject {
   }
 
   func shutdown() {
+    guard !hasShutDown else { return }
+    hasShutDown = true
     pollTask?.cancel()
     pollTask = nil
+    monitorSleepTask?.cancel()
+    monitorSleepTask = nil
     ipcWatcherTask?.cancel()
     ipcWatcherTask = nil
     spatialPersistTask?.cancel()
@@ -248,11 +262,14 @@ final class MissionStore: ObservableObject {
       NotificationCenter.default.removeObserver(obs)
       deminiaturizeObserver = nil
     }
+    if let obs = spatialPeekActivateObserver {
+      NotificationCenter.default.removeObserver(obs)
+      spatialPeekActivateObserver = nil
+    }
     removeRibbonShortcutMonitors()
     removeSystemAppearanceObserver()
     restoreSystemAppearanceOnExitIfNeeded()
-    perimeterStage.shutdown()
-    tilingEngine.undockAndRestore(reactivateMacStage: false, restoreWindows: true)
+    perimeterStage.shutdown(waitTimeoutSeconds: 1.2)
     captureService.stop()
     digestService.stop()
     transcriptService.stop()
@@ -318,13 +335,14 @@ final class MissionStore: ObservableObject {
       storage.saveSetting(key: "spatial_v8_bento_two_rows", value: true)
     }
 
-    // Populate local Magpie / FlClash / SystemPulse immediately (zero latency before async HTTP 204 probe)
-    applyTelemetry(telemetryService.collectAllLocalOnly())
-    Task {
-      await refreshQuotaAccounts(force: true)
-    }
-    Task {
-      await refreshTelemetry(forcePing: true)
+    // 冷启动阶段不阻塞主线程做 TCP 探测，交由后台单次 refreshTelemetry(forcePing:forceQuota:) 完成初始化
+    Task { [weak self] in
+      guard let self else { return }
+      let localTel = await Task.detached(priority: .utility) { [telSvc = self.telemetryService] in
+        telSvc.collectAllLocalOnly()
+      }.value
+      self.applyTelemetry(localTel)
+      await self.refreshTelemetry(forcePing: true, forceQuota: true)
     }
   }
 
@@ -388,10 +406,19 @@ final class MissionStore: ObservableObject {
           return (apps, agents, dls)
         }.value
 
-        self.runningApps = snapshot.0
-        self.discoveredAgents = snapshot.1
-        self.downloads = snapshot.2
-        self.runningAgentIds = self.agentRunner.runningEntityIds
+        if self.runningApps != snapshot.0 {
+          self.runningApps = snapshot.0
+        }
+        if self.discoveredAgents != snapshot.1 {
+          self.discoveredAgents = snapshot.1
+        }
+        if self.downloads != snapshot.2 {
+          self.downloads = snapshot.2
+        }
+        let nextRunningIds = self.agentRunner.runningEntityIds
+        if self.runningAgentIds != nextRunningIds {
+          self.runningAgentIds = nextRunningIds
+        }
         self.recomputeEntities()
 
         // 聚焦左栏：按活动状态和常用分定期重排（用户刚点过左栏时不动，避免图标在鼠标下换位）
@@ -594,9 +621,14 @@ final class MissionStore: ObservableObject {
     ))
     lastActiveAtById = merged.lastActiveAtById
     let result = merged.entities
-    entities = result
+    if !entities.elementsEqual(result, by: { $0.isVisuallyEquivalent(to: $1) }) {
+      entities = result
+    }
     let aliveWindowIds = result.filter { $0.windowCount > 0 && $0.pid > 0 }.map(\.id)
-    ribbonBaseOrderIds = RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: aliveWindowIds)
+    let nextBaseOrder = RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: aliveWindowIds)
+    if ribbonBaseOrderIds != nextBaseOrder {
+      ribbonBaseOrderIds = nextBaseOrder
+    }
 
     if !entities.contains(where: { $0.id == activeEntityId }), let first = entities.first {
       activeEntityId = first.id
@@ -611,49 +643,53 @@ final class MissionStore: ObservableObject {
 
   private func updateTicker() {
     let activeCount = entities.filter { $0.isRunning }.count
+    let nextText: String
     if let live = entities.first(where: { $0.isStreaming }) {
-      latestTickerText = "\(live.name) 正在执行本地流式任务 · 当前在线 \(activeCount) 项"
+      nextText = "\(live.name) 正在执行本地流式任务 · 当前在线 \(activeCount) 项"
     } else if let dl = downloads.first {
-      latestTickerText = "最近下载：\(dl.name) · 当前 \(activeCount) 个在线会话/应用"
+      nextText = "最近下载：\(dl.name) · 当前 \(activeCount) 个在线会话/应用"
     } else {
-      latestTickerText = "\(activeCount) 个本机应用与 Agent 已就绪（纯原生单进程）"
+      nextText = "\(activeCount) 个本机应用与 Agent 已就绪（纯原生单进程）"
+    }
+    if latestTickerText != nextText {
+      latestTickerText = nextText
     }
   }
 
   func setAgentRegistryOpen(_ open: Bool) {
     if open {
-      commandPaletteOpen = false
-      settingsOpen = false
-      dockCustomizeOpen = false
+      if commandPaletteOpen { commandPaletteOpen = false }
+      if settingsOpen { settingsOpen = false }
+      if dockCustomizeOpen { dockCustomizeOpen = false }
     }
-    agentRegistryOpen = open
+    if agentRegistryOpen != open { agentRegistryOpen = open }
   }
 
   func setCommandPaletteOpen(_ open: Bool) {
     if open {
-      settingsOpen = false
-      agentRegistryOpen = false
-      dockCustomizeOpen = false
+      if settingsOpen { settingsOpen = false }
+      if agentRegistryOpen { agentRegistryOpen = false }
+      if dockCustomizeOpen { dockCustomizeOpen = false }
     }
-    commandPaletteOpen = open
+    if commandPaletteOpen != open { commandPaletteOpen = open }
   }
 
   func setSettingsOpen(_ open: Bool) {
     if open {
-      commandPaletteOpen = false
-      agentRegistryOpen = false
-      dockCustomizeOpen = false
+      if commandPaletteOpen { commandPaletteOpen = false }
+      if agentRegistryOpen { agentRegistryOpen = false }
+      if dockCustomizeOpen { dockCustomizeOpen = false }
     }
-    settingsOpen = open
+    if settingsOpen != open { settingsOpen = open }
   }
 
   func setDockCustomizeOpen(_ open: Bool) {
     if open {
-      commandPaletteOpen = false
-      agentRegistryOpen = false
-      settingsOpen = false
+      if commandPaletteOpen { commandPaletteOpen = false }
+      if agentRegistryOpen { agentRegistryOpen = false }
+      if settingsOpen { settingsOpen = false }
     }
-    dockCustomizeOpen = open
+    if dockCustomizeOpen != open { dockCustomizeOpen = open }
   }
 
   func setGlobalShortcutsEnabled(_ enabled: Bool) {
@@ -667,10 +703,14 @@ final class MissionStore: ObservableObject {
     setThemePreference(theme == .dusk ? .gallery : .dusk, userInitiated: true)
   }
 
-  func nowHHMM() -> String {
+  private static let hhmmFormatter: DateFormatter = {
     let df = DateFormatter()
     df.dateFormat = "HH:mm"
-    return df.string(from: Date())
+    return df
+  }()
+
+  func nowHHMM() -> String {
+    Self.hhmmFormatter.string(from: Date())
   }
 
   func requestScreenCaptureAuth() {

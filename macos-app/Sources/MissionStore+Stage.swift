@@ -102,12 +102,14 @@ extension MissionStore {
     activeEntityId = entityId
     ribbonAnchorEntityId = entityId
     bringToFront(entityId)
-    if ribbonMaxColumns != 1 {
+    let wasStage = (viewMode == .stage)
+    let changedCols = (ribbonMaxColumns != 1)
+    if changedCols {
       setRibbonMaxColumns(1)
     }
-    if viewMode != .stage {
+    if !wasStage {
       setViewMode(.stage)
-    } else {
+    } else if !changedCols {
       perimeterStage.syncStageLayout(forceRetile: true)
     }
   }
@@ -184,10 +186,12 @@ extension MissionStore {
   }
 
   func setViewMode(_ mode: ViewMode) {
+    guard viewMode != mode else { return }
     pendingDeminiaturizeMode = nil
     // 放大中的窗口交给环绕舞台接管（其借用日志保留，退出或主动归还时统一归还）
     if mode != .spatial { closeSpatialPeek(restoreWindow: false) }
     viewMode = mode
+    appCardService.isScanningAllowed = (mode == .spatial)
     syncCaptureTargets()
     perimeterStage.syncStageLayout(forceRetile: (mode == .stage))
     storage.saveSetting(key: "view_mode", value: mode.rawValue)
@@ -510,18 +514,20 @@ extension MissionStore {
   func closeStageWindow() {
     pendingDeminiaturizeMode = nil
     perimeterStage.deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true)
-    viewMode = .spatial
-    syncCaptureTargets()
-    storage.saveSetting(key: "view_mode", value: ViewMode.spatial.rawValue)
     tilingEngine.mainMacStageWindow()?.orderOut(nil)
+    appCardService.isScanningAllowed = false
+    captureService.stop()
+    viewMode = .spatial
+    storage.saveSetting(key: "view_mode", value: ViewMode.spatial.rawValue)
   }
 
   /// 舞台三点黄键：归还全部外部窗口并将主窗口最小化到 Dock（还原时自动恢复最小化前的模式）。
   func minimizeStageWindow() {
     let savedMode = viewMode
     perimeterStage.deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true)
+    appCardService.isScanningAllowed = false
+    captureService.stop()
     viewMode = .spatial
-    syncCaptureTargets()
     guard let mainWin = tilingEngine.mainMacStageWindow() else { return }
     if savedMode == .stage {
       pendingDeminiaturizeMode = savedMode

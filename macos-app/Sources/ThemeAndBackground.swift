@@ -95,32 +95,37 @@ struct AmbientNatureBackgroundView: View {
         endPoint: .bottomTrailing
       )
 
-      // Ambient atmospheric radial aura
-      RadialGradient(
-        colors: [
-          palette.accent.opacity(theme == .dusk ? 0.14 : 0.12),
-          .clear,
-        ],
-        center: UnitPoint(x: 0.78, y: 0.18),
-        startRadius: 20,
-        endRadius: 560
-      )
-
-      RadialGradient(
-        colors: [
-          (theme == .dusk ? Color(red: 0.30, green: 0.52, blue: 0.85) : Color(red: 0.56, green: 0.74, blue: 0.60))
-            .opacity(theme == .dusk ? 0.10 : 0.12),
-          .clear,
-        ],
-        center: UnitPoint(x: 0.18, y: 0.82),
-        startRadius: 20,
-        endRadius: 520
-      )
-
       if let videoURL {
-        // 硬件解码播放预渲染视频；前后台暂停由 NSView 自己监听。
-        LoopingVideoBackground(url: videoURL, playing: animated)
+        if animated {
+          // 硬件解码播放预渲染视频；前后台与窗口可见性暂停由 NSView 自己监听。
+          LoopingVideoBackground(url: videoURL)
+        } else {
+          // 静态背景窗（如统一舞台 backdrop）只取第 0 帧静态图，绝不创建第二套 AVQueuePlayer/AVPlayerLooper。
+          StaticVideoFrameView(url: videoURL)
+        }
       } else {
+        // Ambient atmospheric radial aura（仅无预渲染视频时作为回退）
+        RadialGradient(
+          colors: [
+            palette.accent.opacity(theme == .dusk ? 0.14 : 0.12),
+            .clear,
+          ],
+          center: UnitPoint(x: 0.78, y: 0.18),
+          startRadius: 20,
+          endRadius: 560
+        )
+
+        RadialGradient(
+          colors: [
+            (theme == .dusk ? Color(red: 0.30, green: 0.52, blue: 0.85) : Color(red: 0.56, green: 0.74, blue: 0.60))
+              .opacity(theme == .dusk ? 0.10 : 0.12),
+            .clear,
+          ],
+          center: UnitPoint(x: 0.18, y: 0.82),
+          startRadius: 20,
+          endRadius: 520
+        )
+
         TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !(animated && appActive))) { timeline in
           Canvas { ctx, size in
             let t = timeline.date.timeIntervalSinceReferenceDate
@@ -131,11 +136,15 @@ struct AmbientNatureBackgroundView: View {
             }
           }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+          if !appActive { appActive = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+          if appActive { appActive = false }
+        }
       }
     }
     .ignoresSafeArea()
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
   }
 
   private func drawNightMeteorsAndStars(ctx: inout GraphicsContext, size: CGSize, t: TimeInterval) {
@@ -242,22 +251,80 @@ struct AmbientNatureBackgroundView: View {
   }
 }
 
-// MARK: - 预渲染循环视频背景
+// MARK: - 预渲染循环视频背景 & 静态首帧缓存
+
+@MainActor
+private enum StaticVideoFrameCache {
+  private static var cache: [URL: NSImage] = [:]
+  private static var inFlight: Set<URL> = []
+
+  static func image(for url: URL) -> NSImage? {
+    cache[url]
+  }
+
+  static func loadIfNeeded(for url: URL, completion: @escaping @MainActor (NSImage?) -> Void) {
+    if let cached = cache[url] {
+      completion(cached)
+      return
+    }
+    guard !inFlight.contains(url) else { return }
+    inFlight.insert(url)
+    Task.detached(priority: .utility) {
+      let asset = AVURLAsset(url: url)
+      let generator = AVAssetImageGenerator(asset: asset)
+      generator.appliesPreferredTrackTransform = true
+      generator.maximumSize = CGSize(width: 2560, height: 1600)
+      let cgImg = try? generator.copyCGImage(at: .zero, actualTime: nil)
+      let nsImg = cgImg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+      await MainActor.run {
+        inFlight.remove(url)
+        if let nsImg {
+          cache[url] = nsImg
+        }
+        completion(nsImg)
+      }
+    }
+  }
+}
+
+private struct StaticVideoFrameView: View {
+  let url: URL
+  @State private var image: NSImage? = nil
+
+  var body: some View {
+    Group {
+      if let img = image ?? StaticVideoFrameCache.image(for: url) {
+        Image(nsImage: img)
+          .resizable()
+          .aspectRatio(contentMode: .fill)
+      } else {
+        Color.clear
+      }
+    }
+    .task(id: url) {
+      if let cached = StaticVideoFrameCache.image(for: url) {
+        image = cached
+      } else {
+        StaticVideoFrameCache.loadIfNeeded(for: url) { loaded in
+          if let loaded { image = loaded }
+        }
+      }
+    }
+  }
+}
 
 /// 用 AVPlayerLayer + AVQueuePlayer + AVPlayerLooper 循环播放背景视频（硬件 HEVC 解码，不占主线程绘制）。
 struct LoopingVideoBackground: NSViewRepresentable {
   let url: URL
-  /// false 时停在第 0 帧。
-  let playing: Bool
 
   func makeNSView(context: Context) -> LoopingVideoBackgroundNSView {
     let view = LoopingVideoBackgroundNSView(frame: .zero)
-    view.configure(url: url, playing: playing)
+    view.configure(url: url)
     return view
   }
 
   func updateNSView(_ nsView: LoopingVideoBackgroundNSView, context: Context) {
-    nsView.configure(url: url, playing: playing)
+    nsView.configure(url: url)
   }
 
   static func dismantleNSView(_ nsView: LoopingVideoBackgroundNSView, coordinator: ()) {
@@ -270,8 +337,8 @@ final class LoopingVideoBackgroundNSView: NSView {
   private let player = AVQueuePlayer()
   private var looper: AVPlayerLooper?
   private var currentURL: URL?
-  private var wantsPlaying = false
   private var appActive = NSApp?.isActive ?? true
+  private weak var observedWindow: NSWindow?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -293,6 +360,10 @@ final class LoopingVideoBackgroundNSView: NSView {
                        name: NSApplication.didResignActiveNotification, object: nil)
   }
 
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+  }
+
   @available(*, unavailable)
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
@@ -301,21 +372,19 @@ final class LoopingVideoBackgroundNSView: NSView {
   /// 背景层不接收任何鼠标事件。
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-  func configure(url: URL, playing: Bool) {
-    let urlChanged = url != currentURL
-    if urlChanged {
+  func configure(url: URL) {
+    if url != currentURL {
       currentURL = url
       looper?.disableLooping()
       player.removeAllItems()
       looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
     }
-    let changed = playing != wantsPlaying
-    wantsPlaying = playing
-    applyPlaybackState(seekToStartIfStill: changed || urlChanged)
+    applyPlaybackState()
   }
 
   func tearDown() {
     NotificationCenter.default.removeObserver(self)
+    observedWindow = nil
     player.pause()
     looper?.disableLooping()
     looper = nil
@@ -325,28 +394,40 @@ final class LoopingVideoBackgroundNSView: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    applyPlaybackState(seekToStartIfStill: false)
+    let center = NotificationCenter.default
+    if let oldWin = observedWindow, oldWin !== window {
+      center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+    }
+    if let newWin = window, newWin !== observedWindow {
+      center.addObserver(self, selector: #selector(windowOcclusionChanged),
+                         name: NSWindow.didChangeOcclusionStateNotification, object: newWin)
+      observedWindow = newWin
+    } else if window == nil {
+      observedWindow = nil
+    }
+    applyPlaybackState()
+  }
+
+  @objc private func windowOcclusionChanged() {
+    applyPlaybackState()
   }
 
   @objc private func appDidBecomeActive() {
     appActive = true
-    applyPlaybackState(seekToStartIfStill: false)
+    applyPlaybackState()
   }
 
   @objc private func appDidResignActive() {
     appActive = false
-    applyPlaybackState(seekToStartIfStill: false)
+    applyPlaybackState()
   }
 
-  private func applyPlaybackState(seekToStartIfStill: Bool) {
-    if wantsPlaying && appActive && window != nil {
+  private func applyPlaybackState() {
+    let winVisible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    if appActive && winVisible {
       if player.rate == 0 { player.play() }
     } else {
       player.pause()
-      // animated == false：静止在第 0 帧；仅是失去前台则停在当前帧。
-      if !wantsPlaying && seekToStartIfStill {
-        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-      }
     }
   }
 }

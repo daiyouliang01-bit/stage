@@ -214,6 +214,8 @@ final class PerimeterStageController: ObservableObject {
 
     // Position perimeter floating panels cleanly
     if let topPanel {
+      topPanel.ignoresMouseEvents = false
+      topPanel.alphaValue = 1
       if topPanel.frame != topFrame {
         topPanel.setFrame(topFrame, display: true)
       }
@@ -240,6 +242,8 @@ final class PerimeterStageController: ObservableObject {
 
     if let ribbonScrollPanel {
       if layout.showsRibbonScrollBar {
+        ribbonScrollPanel.ignoresMouseEvents = false
+        ribbonScrollPanel.alphaValue = 1
         if ribbonScrollPanel.frame != layout.ribbonScrollBar {
           ribbonScrollPanel.setFrame(layout.ribbonScrollBar, display: true)
         }
@@ -253,16 +257,18 @@ final class PerimeterStageController: ObservableObject {
     if let rightDrawerPanel {
       let drawerWasVisible = rightDrawerPanel.isVisible
       if hasRightDrawer {
+        rightDrawerPanel.ignoresMouseEvents = false
         if rightDrawerPanel.frame != rightFrame {
           rightDrawerPanel.setFrame(rightFrame, display: true)
         }
         if !drawerWasVisible {
           rightDrawerPanel.alphaValue = 1
-          rightDrawerPanel.ignoresMouseEvents = false
           rightDrawerPanel.orderFrontRegardless()
           if !entering {
             animateIn(rightDrawerPanel, offset: CGSize(width: 14, height: 0))
           }
+        } else if rightDrawerPanel.alphaValue < 0.99 {
+          rightDrawerPanel.alphaValue = 1
         }
       } else if drawerWasVisible {
         if entering {
@@ -490,8 +496,8 @@ final class PerimeterStageController: ObservableObject {
             }
             // Electron 激活后会异步把自己的窗口重排到背景窗下方，完成时可能还没发生；再复查两次（不在下方则不动）
             for delay in [0.3, 0.8] {
-              DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard self.lastLayoutSignature == sig else { return }
+              DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.lastLayoutSignature == sig else { return }
                 self.anchorBackdropBelowTiledWindows(finalTiledIds.isEmpty ? self.store.tilingEngine.tiledWindowIds : finalTiledIds)
               }
             }
@@ -507,6 +513,9 @@ final class PerimeterStageController: ObservableObject {
             dispatchTile()
           }
         } else {
+          if transitionVeilPanel?.isVisible == true {
+            dismissMorphVeil(generation: veilGeneration, delay: 0)
+          }
           dispatchTile()
         }
       } else if showCliFallback {
@@ -848,7 +857,7 @@ final class PerimeterStageController: ObservableObject {
     return img
   }
 
-  func deactivateIfNeeded(reactivateMainWindow: Bool, restoreWindows: Bool = false) {
+  func deactivateIfNeeded(reactivateMainWindow: Bool, restoreWindows: Bool = false, waitTimeoutSeconds: Double = 0) {
     guard isActive || backdropWindow?.isVisible == true || topPanel?.isVisible == true else {
       if restoreWindows {
         store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: true)
@@ -911,7 +920,11 @@ final class PerimeterStageController: ObservableObject {
     modalOverlayPanel?.orderOut(nil)
     backdropWindow.map(animateOut)
 
-    store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: restoreWindows)
+    store.tilingEngine.undockAndRestore(
+      reactivateMacStage: reactivateMainWindow,
+      restoreWindows: restoreWindows,
+      waitTimeoutSeconds: waitTimeoutSeconds
+    )
 
     if let mainWin = reactivateMainWin {
       NSApp.activate(ignoringOtherApps: true)
@@ -1088,8 +1101,8 @@ final class PerimeterStageController: ObservableObject {
     }
   }
 
-  func shutdown() {
-    deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true)
+  func shutdown(waitTimeoutSeconds: Double = 0) {
+    deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true, waitTimeoutSeconds: waitTimeoutSeconds)
     if let obs = screenParamsObserver {
       NotificationCenter.default.removeObserver(obs)
       screenParamsObserver = nil
@@ -1316,22 +1329,26 @@ private struct PerimeterTopBarHostView: View {
   @EnvironmentObject var store: MissionStore
 
   var body: some View {
-    let palette = StagePalette(theme: store.theme)
-    VStack(spacing: 4) {
-      AmbientHeaderView()
+    if store.viewMode != .stage {
+      Color.clear
+    } else {
+      let palette = StagePalette(theme: store.theme)
+      VStack(spacing: 4) {
+        AmbientHeaderView()
 
-      Divider().overlay(palette.rimBorder.opacity(0.65)).padding(.horizontal, 12)
+        Divider().overlay(palette.rimBorder.opacity(0.65)).padding(.horizontal, 12)
 
-      RibbonSelectorStripView()
+        RibbonSelectorStripView()
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+      .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .background(palette.panelBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+          .strokeBorder(palette.rimBorder, lineWidth: 1)
+      )
+      .preferredColorScheme(store.theme == .dusk ? .dark : .light)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    .background(palette.panelBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 18, style: .continuous)
-        .strokeBorder(palette.rimBorder, lineWidth: 1)
-    )
-    .preferredColorScheme(store.theme == .dusk ? .dark : .light)
   }
 }
 

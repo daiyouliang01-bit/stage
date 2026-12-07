@@ -323,6 +323,31 @@ struct StageEntity: Identifiable, Equatable {
     }
     return false
   }
+
+  /// 忽略高频跳变的 `lastActiveAt`，判断界面可见字段是否一致，避免每轮无意义 `@Published` 广播。
+  func isVisuallyEquivalent(to other: StageEntity) -> Bool {
+    id == other.id
+      && baseId == other.baseId
+      && pid == other.pid
+      && name == other.name
+      && kind == other.kind
+      && bundleId == other.bundleId
+      && appPath == other.appPath
+      && cliCommand == other.cliCommand
+      && cwd == other.cwd
+      && modeLabel == other.modeLabel
+      && windowId == other.windowId
+      && windowTitle == other.windowTitle
+      && windowBounds == other.windowBounds
+      && windowBadge == other.windowBadge
+      && windowCount == other.windowCount
+      && isActive == other.isActive
+      && isRunning == other.isRunning
+      && isStreaming == other.isStreaming
+      && unreadCount == other.unreadCount
+      && summary == other.summary
+      && activeSubId == other.activeSubId
+  }
 }
 
 struct DockShortcutItem: Codable, Identifiable, Equatable {
@@ -463,6 +488,11 @@ struct WidgetsTelemetry: Codable, Equatable {
     systemPulse: .empty,
     timestampMs: 0
   )
+
+  /// 忽略 `timestampMs`，判断遥测内容是否发生变化。
+  func hasSamePayload(as other: WidgetsTelemetry) -> Bool {
+    magpie == other.magpie && flclash == other.flclash && systemPulse == other.systemPulse
+  }
 }
 
 struct CompanionItem: Identifiable, Equatable {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SpatialStageView: View {
   @EnvironmentObject var store: MissionStore
@@ -795,7 +796,7 @@ struct EntityCardContentView: View {
         } else {
           ForEach(appSnap.files.prefix(16)) { f in
             HStack(spacing: 8) {
-              Image(nsImage: NSWorkspace.shared.icon(forFile: f.path))
+              Image(nsImage: FinderFileIconCache.icon(for: f.path, isDirectory: f.isDirectory))
                 .resizable()
                 .frame(width: 18, height: 18)
               Text(f.name)
@@ -1132,6 +1133,42 @@ struct EntityCardContentView: View {
   }
 }
 
+private enum FinderFileIconCache {
+  private static let cache: NSCache<NSString, NSImage> = {
+    let c = NSCache<NSString, NSImage>()
+    c.countLimit = 256
+    return c
+  }()
+
+  @MainActor
+  static func icon(for path: String, isDirectory: Bool) -> NSImage {
+    let ext = (path as NSString).pathExtension.lowercased()
+    let keyStr: String
+    if ext == "app" {
+      keyStr = "app:" + path
+    } else if isDirectory {
+      keyStr = "__dir__"
+    } else {
+      keyStr = ext.isEmpty ? "__file__" : "ext:" + ext
+    }
+    let key = keyStr as NSString
+    if let hit = cache.object(forKey: key) { return hit }
+    let img: NSImage
+    if ext == "app" {
+      img = NSWorkspace.shared.icon(forFile: path)
+    } else if isDirectory {
+      img = NSWorkspace.shared.icon(for: .folder)
+    } else if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+      img = NSWorkspace.shared.icon(for: utType)
+    } else {
+      img = NSWorkspace.shared.icon(forFile: path)
+    }
+    img.size = NSSize(width: 24, height: 24)
+    cache.setObject(img, forKey: key)
+    return img
+  }
+}
+
 private struct QuotaTrackWidthKey: PreferenceKey {
   static var defaultValue: CGFloat = 0
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -1155,16 +1192,17 @@ private struct LiveAppQuotaStripView: View {
   @State private var animating: Bool = false
   @State private var animEpoch: Int = 0
   @State private var isHovered: Bool = false
+  @State private var screenAsleep: Bool = false
 
   private let scrollSpeed: CGFloat = 28
 
   var body: some View {
     let overflow = contentWidth > availableWidth + 4 && !items.isEmpty
     let canMarquee = items.count >= 2 || overflow
-    let shouldScroll = canMarquee && contentWidth > 0 && !isHovered
+    let shouldScroll = canMarquee && contentWidth > 0 && !isHovered && !screenAsleep
     let gap: CGFloat = 24
     let cycle = max(1, contentWidth + gap)
-    let repeatCount = contentWidth > 0 ? min(8, max(2, Int(ceil((availableWidth + cycle) / cycle)) + 1)) : 1
+    let repeatCount = contentWidth > 0 ? min(4, max(2, Int(ceil((availableWidth + cycle) / cycle)) + 1)) : 1
     let duration = max(2.0, Double(cycle / scrollSpeed))
     let fadeFrac = min(0.16, max(0.06, 36.0 / max(1, availableWidth)))
     let structuralSig = "\(layoutMode.rawValue)|\(items.map(\.id).joined(separator: ";"))"
@@ -1284,6 +1322,18 @@ private struct LiveAppQuotaStripView: View {
       }
     }
     .onAppear {
+      if canMarquee && contentWidth > 0 && !isHovered && !screenAsleep {
+        restartScroll()
+      }
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+      screenAsleep = true
+      var t = Transaction()
+      t.disablesAnimations = true
+      withTransaction(t) { animating = false }
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+      screenAsleep = false
       if canMarquee && contentWidth > 0 && !isHovered {
         restartScroll()
       }
@@ -1297,8 +1347,9 @@ private struct LiveAppQuotaStripView: View {
       animating = false
       animEpoch &+= 1
     }
+    let epoch = animEpoch
     DispatchQueue.main.async {
-      guard !isHovered else { return }
+      guard !isHovered, !screenAsleep, animEpoch == epoch else { return }
       animating = true
     }
   }

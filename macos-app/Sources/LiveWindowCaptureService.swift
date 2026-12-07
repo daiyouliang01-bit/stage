@@ -21,6 +21,7 @@ final class LiveWindowCaptureService: ObservableObject {
   let streamPool = WindowStreamPool()
 
   private var iconCache: [String: NSImage] = [:]
+  private var missingIconKeys: Set<String> = []
   private var targetSpecs: [CaptureTargetSpec] = []
   private var loopTask: Task<Void, Never>?
   private var isCapturing = false
@@ -112,6 +113,7 @@ final class LiveWindowCaptureService: ObservableObject {
     let key = appPath ?? bundleId ?? ""
     if key.isEmpty { return nil }
     if let cached = iconCache[key] { return cached }
+    if missingIconKeys.contains(key) { return nil }
 
     if let path = appPath, FileManager.default.fileExists(atPath: path) {
       let img = NSWorkspace.shared.icon(forFile: path)
@@ -126,6 +128,9 @@ final class LiveWindowCaptureService: ObservableObject {
       img.size = NSSize(width: 64, height: 64)
       iconCache[key] = img
       return img
+    }
+    if missingIconKeys.count < 256 {
+      missingIconKeys.insert(key)
     }
     return nil
   }

@@ -1,5 +1,6 @@
 import Cocoa
 import Foundation
+import os
 import SwiftUI
 
 // 顶栏小组件：FlClash / Magpie / 系统脉搏遥测。
@@ -63,10 +64,31 @@ extension MissionStore {
     NSWorkspace.shared.open(dirURL)
   }
 
-  /// 仅返回「当前已打开（运行中或有窗）App」的实时订阅额度条目。
-  /// 默认严格仅直读（含 `quotas.d/*.json`，不含 Magpie）；开启 `quotaAllowAggregatorFallback` 时仅按已打开 App 补全。
+  /// 仅返回「当前已打开（运行中或有窗）App」的实时订阅额度条目（按输入状态与分钟桶记忆化缓存，避免每次 body 重算）。
   func runningDirectQuotaChips(now: Date = Date()) -> [LiveAppQuotaChipItem] {
     let runningApps = entities.filter { $0.id == $0.baseId && ($0.isRunning || $0.windowCount > 0) }
+    let minuteBucket = Int(now.timeIntervalSince1970 / 60)
+    var fpParts: [String] = ["m=\(minuteBucket)", "fb=\(quotaAllowAggregatorFallback ? 1 : 0)"]
+    for e in runningApps {
+      let b = quotaProviderBindings[e.baseId] ?? ""
+      fpParts.append("\(e.id):\(e.bundleId):\(e.windowBadge ?? ""):\(b)")
+    }
+    for a in directQuotaAccounts {
+      fpParts.append("d:\(a.id):\(Int(a.updatedAt?.timeIntervalSince1970 ?? 0)):\(a.isActiveAccount ? 1 : 0)")
+    }
+    if quotaAllowAggregatorFallback {
+      for a in quotaAccounts {
+        fpParts.append("m:\(a.id):\(Int(a.updatedAt?.timeIntervalSince1970 ?? 0))")
+      }
+    }
+    for (p, s) in tokenSpeedByProvider.sorted(by: { $0.key < $1.key }) {
+      fpParts.append("s:\(p):\(Int(s.tokensPerSecond)):\(Int(s.sampledAt.timeIntervalSince1970))")
+    }
+    let fingerprint = fpParts.joined(separator: "|")
+    if let cached = cachedRunningQuotaChips, cached.fingerprint == fingerprint {
+      return cached.items
+    }
+
     var chips: [LiveAppQuotaChipItem] = []
     for ent in runningApps {
       guard let acc = QuotaMatcher.selectRunningAppAccount(
@@ -138,14 +160,17 @@ extension MissionStore {
         ))
       }
     }
+    cachedRunningQuotaChips = (fingerprint: fingerprint, items: chips)
     return chips
   }
 
   func applyTelemetry(_ tel: WidgetsTelemetry) {
-    widgetsTelemetry = tel
+    if !widgetsTelemetry.hasSamePayload(as: tel) {
+      widgetsTelemetry = tel
+    }
     let effectivePort = configuredGatewayPort != 7890 ? configuredGatewayPort : tel.flclash.mixedPort
     let activeLatency = tel.flclash.proxyDelayMs ?? tel.flclash.tcpLatencyMs
-    gateway = GatewayStatus(
+    let nextGateway = GatewayStatus(
       port: effectivePort,
       online: tel.flclash.running || tel.flclash.tcpLatencyMs > 0,
       latencyMs: activeLatency,
@@ -153,17 +178,29 @@ extension MissionStore {
         ? "FlClash · \(tel.flclash.primaryNode)"
         : "Port \(effectivePort)"
     )
+    if gateway != nextGateway {
+      gateway = nextGateway
+    }
   }
 
-  func refreshTelemetry(forcePing: Bool) async {
+  func refreshTelemetry(forcePing: Bool, forceQuota: Bool = false) async {
     let tel = await telemetryService.collectAll(forcePing: forcePing)
     applyTelemetry(tel)
-    await refreshQuotaAccounts()
+    await refreshQuotaAccounts(force: forceQuota)
   }
 
+  private nonisolated static let quotaReadCache = QuotaLocalReadCache()
+
   /// 只读合并本机各 App 的订阅额度缓存（Antigravity / Claude / Codex）与 Magpie quotas.json（绝不调网关接口）；
-  /// 同时按 mtime 增量采样最近一轮真实输出 Token 速度；所有监听文件未变化时直接跳过解析。
+  /// 同时按文件级 (mtime, size) 增量缓存，活跃会话追加时不重复读静态 JSON，目录发现带 20s 缓存。
   func refreshQuotaAccounts(force: Bool = false) async {
+    if quotaRefreshInFlight {
+      quotaRefreshPending = true
+      return
+    }
+    quotaRefreshInFlight = true
+    defer { quotaRefreshInFlight = false }
+
     let home = NSHomeDirectory()
     let magpiePath = home + "/.config/magpie/quotas.json"
     let agySamplesPath = home + "/.gemini/antigravity/plugin_data/agy-powertools/quota-samples.json"
@@ -177,7 +214,6 @@ extension MissionStore {
     let codexSessionsDir = home + "/.codex/sessions"
     let customQuotasDir = AppPaths.customQuotasDir
 
-    let prevMtimes = quotaFileMtimes
     let result: (
       mtimes: [String: Date],
       accounts: [QuotaAccountInfo]?,
@@ -186,13 +222,26 @@ extension MissionStore {
       customDropCount: Int?
     ) = await Task.detached(priority: .utility) {
       let fm = FileManager.default
-      func mtime(_ path: String) -> Date? {
-        (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+      func stamp(_ path: String) -> QuotaFileStamp? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let mt = attrs[.modificationDate] as? Date else { return nil }
+        let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return QuotaFileStamp(mtime: mt, size: sz)
       }
-      // 仅扫描最新会话文件，避免全树遍历开销
-      let latestCodexPath = Self.findLatestCodexSessionPath(root: codexSessionsDir)
-      let latestAgyTranscriptPath = Self.findLatestAntigravityTranscriptPath(root: agyBrainDir)
-      let latestClaudeSessionPath = Self.findLatestClaudeSessionPath(root: claudeProjectsDir)
+
+      let cache = Self.quotaReadCache
+      let discovered = cache.discoveredPaths(force: force) {
+        (
+          codex: Self.findLatestCodexSessionPath(root: codexSessionsDir),
+          agy: Self.findLatestAntigravityTranscriptPath(root: agyBrainDir),
+          claude: Self.findLatestClaudeSessionPath(root: claudeProjectsDir)
+        )
+      }
+      let latestCodexPath = discovered.codex
+      let latestAgyTranscriptPath = discovered.agy
+      let latestClaudeSessionPath = discovered.claude
+
       let customDropFiles: [String] = {
         guard let names = try? fm.contentsOfDirectory(atPath: customQuotasDir) else { return [] }
         return names
@@ -203,93 +252,120 @@ extension MissionStore {
       }()
 
       var curMtimes: [String: Date] = [:]
-      for p in [magpiePath, agySamplesPath, agyTimelinePath, agyAccountsPath, googleAccountsPath, claudeHistoryPath, claudeMetaPath] {
-        if let d = mtime(p) { curMtimes[p] = d }
+      func trackStamp(_ path: String?) -> QuotaFileStamp? {
+        guard let path, let s = stamp(path) else { return nil }
+        curMtimes[path] = s.mtime
+        return s
       }
-      for p in [latestCodexPath, latestAgyTranscriptPath, latestClaudeSessionPath].compactMap({ $0 }) {
-        if let d = mtime(p) { curMtimes[p] = d }
-      }
+
+      let magpieStamp = trackStamp(magpiePath)
+      let agySamplesStamp = trackStamp(agySamplesPath)
+      let agyTimelineStamp = trackStamp(agyTimelinePath)
+      let agyAccountsStamp = trackStamp(agyAccountsPath)
+      let googleAcctStamp = trackStamp(googleAccountsPath)
+      let claudeHistStamp = trackStamp(claudeHistoryPath)
+      let claudeMetaStamp = trackStamp(claudeMetaPath)
+      let agyTransStamp = trackStamp(latestAgyTranscriptPath)
+      let claudeSessStamp = trackStamp(latestClaudeSessionPath)
+      let codexSessStamp = trackStamp(latestCodexPath)
+      var customDropStamps: [String: QuotaFileStamp] = [:]
       for p in customDropFiles {
-        if let d = mtime(p) { curMtimes[p] = d }
+        if let s = trackStamp(p), s.size > 0, s.size <= 512 * 1024 {
+          customDropStamps[p] = s
+        }
       }
-      if !force && curMtimes == prevMtimes {
+
+      if !cache.hasAnyDelta(
+        force: force,
+        magpie: magpieStamp,
+        agyBundle: [agySamplesStamp, agyTimelineStamp, agyAccountsStamp, googleAcctStamp],
+        agyTransPath: latestAgyTranscriptPath, agyTransStamp: agyTransStamp,
+        claudeMeta: claudeMetaStamp, claudeHist: claudeHistStamp,
+        claudeSessPath: latestClaudeSessionPath, claudeSessStamp: claudeSessStamp,
+        codexPath: latestCodexPath, codexStamp: codexSessStamp,
+        customDrops: customDropStamps
+      ) {
         return (curMtimes, nil, nil, nil, nil)
       }
 
-      let magpie = fm.contents(atPath: magpiePath).map(QuotaParser.parse) ?? []
-      var direct: [QuotaAccountInfo] = []
+      // 逐块增量更新，未变动的文件直接命中缓存，不再重复 FileRead/JSONSerialization
+      let magpie = cache.magpie(stamp: magpieStamp) {
+        fm.contents(atPath: magpiePath).map(QuotaParser.parse) ?? []
+      }
+
+      let agyStamps = [agySamplesStamp, agyTimelineStamp, agyAccountsStamp, googleAcctStamp]
+      let agyResult = cache.agyBundle(stamps: agyStamps) {
+        let agyTimelineData = fm.contents(atPath: agyTimelinePath)
+        let googleAcctData = fm.contents(atPath: googleAccountsPath)
+        let agyAcctData = fm.contents(atPath: agyAccountsPath)
+        let email = LocalQuotaParser.parseAntigravityActiveEmail(
+          timelineData: agyTimelineData,
+          googleAccountsData: googleAcctData,
+          accountsData: agyAcctData
+        )
+        let tiers = LocalQuotaParser.parseAntigravityTiers(accountsData: agyAcctData)
+        var accs: [QuotaAccountInfo] = []
+        if let acctData = agyAcctData {
+          accs.append(contentsOf: LocalQuotaParser.parseAntigravityAccountsSnapshot(acctData))
+        }
+        if let sampleData = fm.contents(atPath: agySamplesPath) {
+          accs.append(contentsOf: LocalQuotaParser.parseAntigravitySamples(sampleData, tiers: tiers))
+        }
+        return (email: email, accounts: accs)
+      }
+
+      let agySpeed = cache.agySpeed(path: latestAgyTranscriptPath, stamp: agyTransStamp) {
+        guard let ap = latestAgyTranscriptPath,
+              let tail = FileTailReader.readTailData(path: ap, maxBytes: 65_536)?.data else { return nil }
+        return LocalTokenSpeedParser.parseAntigravityTranscript(tail, fallbackEndAt: curMtimes[ap])
+      }
+
+      let claudeMeta = cache.claudeMeta(stamp: claudeMetaStamp) {
+        fm.contents(atPath: claudeMetaPath).map(LocalQuotaParser.parseClaudeAccountMeta) ?? (nil, nil)
+      }
+      let claudeHistAcc = cache.claudeHistory(stamps: [claudeHistStamp, claudeMetaStamp]) {
+        guard let histData = fm.contents(atPath: claudeHistoryPath) else { return nil }
+        return LocalQuotaParser.parseClaudeUsageHistory(histData, email: claudeMeta.email, plan: claudeMeta.plan)
+      }
+      let claudeSpeed = cache.claudeSpeed(path: latestClaudeSessionPath, stamp: claudeSessStamp) {
+        guard let clp = latestClaudeSessionPath,
+              let tail = FileTailReader.readTailData(path: clp, maxBytes: 65_536)?.data else { return nil }
+        return LocalTokenSpeedParser.parseClaudeSession(tail)
+      }
+
+      let codexParsed = cache.codex(path: latestCodexPath, stamp: codexSessStamp) {
+        guard let cp = latestCodexPath,
+              let tail = FileTailReader.readTailData(path: cp, maxBytes: 65_536)?.data else { return (nil, nil) }
+        return (
+          LocalQuotaParser.parseCodexSessionRateLimits(tail, fallbackUpdatedAt: curMtimes[cp]),
+          LocalTokenSpeedParser.parseCodexSession(tail)
+        )
+      }
+
+      var direct: [QuotaAccountInfo] = agyResult.accounts
       var activeUsers: [String: String] = [:]
+      if let email = agyResult.email { activeUsers["antigravity"] = email }
+      if let email = claudeMeta.email { activeUsers["claude"] = email }
+      if let acc = claudeHistAcc { direct.append(acc) }
+      if let acc = codexParsed.account { direct.append(acc) }
+
       var speeds: [String: TokenSpeedSample] = [:]
+      if let s = agySpeed { speeds["antigravity"] = s }
+      if let s = claudeSpeed { speeds["claude"] = s }
+      if let s = codexParsed.speed { speeds["codex"] = s }
 
-      // 1) Antigravity（优先 agy-powertools 实时采样，再补 accounts.json 快照）
-      let agyTimelineData = fm.contents(atPath: agyTimelinePath)
-      let googleAcctData = fm.contents(atPath: googleAccountsPath)
-      let agyAcctData = fm.contents(atPath: agyAccountsPath)
-      if let email = LocalQuotaParser.parseAntigravityActiveEmail(
-        timelineData: agyTimelineData,
-        googleAccountsData: googleAcctData,
-        accountsData: agyAcctData
-      ) {
-        activeUsers["antigravity"] = email
-      }
-      let tiers = LocalQuotaParser.parseAntigravityTiers(accountsData: agyAcctData)
-      if let acctData = agyAcctData {
-        direct.append(contentsOf: LocalQuotaParser.parseAntigravityAccountsSnapshot(acctData))
-      }
-      if let sampleData = fm.contents(atPath: agySamplesPath) {
-        direct.append(contentsOf: LocalQuotaParser.parseAntigravitySamples(sampleData, tiers: tiers))
-      }
-      if let ap = latestAgyTranscriptPath,
-         let tail = FileTailReader.readTailData(path: ap, maxBytes: 65_536)?.data,
-         let spd = LocalTokenSpeedParser.parseAntigravityTranscript(tail, fallbackEndAt: curMtimes[ap]) {
-        speeds["antigravity"] = spd
-      }
-
-      // 2) Claude Desktop 本地 plan-usage-history.json + ~/.claude.json + Claude 会话速度
-      let claudeMeta: (email: String?, plan: String?) = fm.contents(atPath: claudeMetaPath).map(LocalQuotaParser.parseClaudeAccountMeta) ?? (email: nil, plan: nil)
-      if let email = claudeMeta.email {
-        activeUsers["claude"] = email
-      }
-      if let histData = fm.contents(atPath: claudeHistoryPath),
-         let acc = LocalQuotaParser.parseClaudeUsageHistory(histData, email: claudeMeta.email, plan: claudeMeta.plan) {
-        direct.append(acc)
-      }
-      if let clp = latestClaudeSessionPath,
-         let tail = FileTailReader.readTailData(path: clp, maxBytes: 65_536)?.data,
-         let spd = LocalTokenSpeedParser.parseClaudeSession(tail) {
-        speeds["claude"] = spd
-      }
-
-      // 3) Codex 最新会话尾部 rate_limits + token_count 速度
-      if let cp = latestCodexPath, let tail = FileTailReader.readTailData(path: cp, maxBytes: 65_536)?.data {
-        if let acc = LocalQuotaParser.parseCodexSessionRateLimits(tail, fallbackUpdatedAt: curMtimes[cp]) {
-          direct.append(acc)
-        }
-        if let spd = LocalTokenSpeedParser.parseCodexSession(tail) {
-          speeds["codex"] = spd
-        }
-      }
-
-      // 4) 开放目录 ~/.config/macstage/quotas.d/*.json（让任意第三方 App/脚本按统一格式接入额度与速度）
-      var customDropCount = 0
-      for path in customDropFiles {
-        guard let attrs = try? fm.attributesOfItem(atPath: path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let size = (attrs[.size] as? NSNumber)?.intValue,
-              size > 0, size <= 512 * 1024,
-              let data = fm.contents(atPath: path) else { continue }
+      let dropParsed = cache.customDrops(stamps: customDropStamps) { path, st in
+        guard let data = fm.contents(atPath: path) else { return ([], []) }
         let fileName = (path as NSString).lastPathComponent
-        let parsed = LocalQuotaParser.parseCustomQuotaDropFile(data, fallbackUpdatedAt: curMtimes[path], fileName: fileName)
-        direct.append(contentsOf: parsed.accounts)
-        customDropCount += parsed.accounts.count
-        for spd in parsed.speeds {
-          if let existing = speeds[spd.provider] {
-            if spd.sampledAt > existing.sampledAt {
-              speeds[spd.provider] = spd
-            }
-          } else {
-            speeds[spd.provider] = spd
-          }
+        return LocalQuotaParser.parseCustomQuotaDropFile(data, fallbackUpdatedAt: st.mtime, fileName: fileName)
+      }
+      direct.append(contentsOf: dropParsed.accounts)
+      let customDropCount = dropParsed.accounts.count
+      for spd in dropParsed.speeds {
+        if let existing = speeds[spd.provider] {
+          if spd.sampledAt > existing.sampledAt { speeds[spd.provider] = spd }
+        } else {
+          speeds[spd.provider] = spd
         }
       }
 
@@ -310,6 +386,10 @@ extension MissionStore {
     }
     if let cCount = result.customDropCount, cCount != customQuotaDropCount {
       customQuotaDropCount = cCount
+    }
+    if quotaRefreshPending {
+      quotaRefreshPending = false
+      await refreshQuotaAccounts(force: false)
     }
   }
 
@@ -332,21 +412,27 @@ extension MissionStore {
 
   private nonisolated static func findLatestCodexSessionPath(root: String) -> String? {
     let fm = FileManager.default
-    func latestDir(in dir: String) -> String? {
-      guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return nil }
-      let numeric = items.filter { $0.allSatisfy(\.isNumber) }.sorted(by: >)
-      return numeric.first.map { dir + "/" + $0 }
+    func sortedNumericDirs(in dir: String) -> [String] {
+      guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
+      return items.filter { $0.allSatisfy(\.isNumber) }.sorted(by: >).map { dir + "/" + $0 }
     }
-    guard let y = latestDir(in: root), let m = latestDir(in: y), let d = latestDir(in: m),
-          let files = try? fm.contentsOfDirectory(atPath: d) else { return nil }
-    var best: (path: String, mtime: Date)? = nil
-    for f in files where f.hasSuffix(".jsonl") {
-      let full = d + "/" + f
-      if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
-        if best == nil || mt > best!.mtime { best = (full, mt) }
+    // 支持跨日空目录回退：按年/月/日倒序检索第一个含 .jsonl 的目录
+    for y in sortedNumericDirs(in: root) {
+      for m in sortedNumericDirs(in: y) {
+        for d in sortedNumericDirs(in: m) {
+          guard let files = try? fm.contentsOfDirectory(atPath: d) else { continue }
+          var best: (path: String, mtime: Date)? = nil
+          for f in files where f.hasSuffix(".jsonl") {
+            let full = d + "/" + f
+            if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
+              if best == nil || mt > best!.mtime { best = (full, mt) }
+            }
+          }
+          if let best { return best.path }
+        }
       }
     }
-    return best?.path
+    return nil
   }
 
   private nonisolated static func findLatestAntigravityTranscriptPath(root: String) -> String? {
@@ -365,12 +451,23 @@ extension MissionStore {
   private nonisolated static func findLatestClaudeSessionPath(root: String) -> String? {
     let fm = FileManager.default
     guard let projects = try? fm.contentsOfDirectory(atPath: root) else { return nil }
+    // 先按项目目录 mtime 降序排列，只扫最近活跃的 8 个项目目录，避免两层全量遍历
+    let sortedProjects: [(path: String, mtime: Date)] = projects
+      .filter { !$0.hasPrefix(".") }
+      .compactMap { proj in
+        let projDir = root + "/" + proj
+        let mt = ((try? fm.attributesOfItem(atPath: projDir)[.modificationDate]) as? Date) ?? .distantPast
+        return (projDir, mt)
+      }
+      .sorted { $0.mtime > $1.mtime }
+      .prefix(8)
+      .map { $0 }
+
     var best: (path: String, mtime: Date)? = nil
-    for proj in projects where !proj.hasPrefix(".") {
-      let projDir = root + "/" + proj
-      guard let files = try? fm.contentsOfDirectory(atPath: projDir) else { continue }
+    for proj in sortedProjects {
+      guard let files = try? fm.contentsOfDirectory(atPath: proj.path) else { continue }
       for f in files where f.hasSuffix(".jsonl") {
-        let full = projDir + "/" + f
+        let full = proj.path + "/" + f
         if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
           if best == nil || mt > best!.mtime { best = (full, mt) }
         }
@@ -415,5 +512,234 @@ extension MissionStore {
       await refreshTelemetry(forcePing: true)
       showToast("网关探测端口已切换为 \(port)")
     }
+  }
+}
+
+private struct QuotaFileStamp: Equatable {
+  let mtime: Date
+  let size: UInt64
+}
+
+private final class QuotaLocalReadCache: @unchecked Sendable {
+  private let lock = NSLock()
+  private var lastDiscoveryAt: Date = .distantPast
+  private var cachedDiscovery: (codex: String?, agy: String?, claude: String?) = (nil, nil, nil)
+
+  private var magpieStamp: QuotaFileStamp?
+  private var magpieAccounts: [QuotaAccountInfo] = []
+
+  private var agyBundleStamps: [QuotaFileStamp?] = []
+  private var agyBundleResult: (email: String?, accounts: [QuotaAccountInfo]) = (nil, [])
+
+  private var agySpeedKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
+  private var agySpeedSample: TokenSpeedSample?
+
+  private var claudeMetaStamp: QuotaFileStamp?
+  private var claudeMetaValue: (email: String?, plan: String?) = (nil, nil)
+
+  private var claudeHistoryStamps: [QuotaFileStamp?] = []
+  private var claudeHistoryAccount: QuotaAccountInfo?
+
+  private var claudeSpeedKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
+  private var claudeSpeedSample: TokenSpeedSample?
+
+  private var codexKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
+  private var codexResult: (account: QuotaAccountInfo?, speed: TokenSpeedSample?) = (nil, nil)
+
+  private var customDropsByPath: [String: (stamp: QuotaFileStamp, accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample])] = [:]
+  private var hasInitializedOnce = false
+
+  func discoveredPaths(force: Bool, compute: () -> (codex: String?, agy: String?, claude: String?)) -> (codex: String?, agy: String?, claude: String?) {
+    lock.lock()
+    let now = Date()
+    if !force && now.timeIntervalSince(lastDiscoveryAt) < 20.0 {
+      let cached = cachedDiscovery
+      lock.unlock()
+      return cached
+    }
+    lock.unlock()
+    let fresh = compute()
+    lock.lock()
+    cachedDiscovery = fresh
+    lastDiscoveryAt = now
+    lock.unlock()
+    return fresh
+  }
+
+  func hasAnyDelta(
+    force: Bool,
+    magpie: QuotaFileStamp?,
+    agyBundle: [QuotaFileStamp?],
+    agyTransPath: String?, agyTransStamp: QuotaFileStamp?,
+    claudeMeta: QuotaFileStamp?, claudeHist: QuotaFileStamp?,
+    claudeSessPath: String?, claudeSessStamp: QuotaFileStamp?,
+    codexPath: String?, codexStamp: QuotaFileStamp?,
+    customDrops: [String: QuotaFileStamp]
+  ) -> Bool {
+    lock.lock()
+    defer {
+      hasInitializedOnce = true
+      lock.unlock()
+    }
+    if force || !hasInitializedOnce { return true }
+    if magpie != magpieStamp { return true }
+    if agyBundle != agyBundleStamps { return true }
+    if agyTransPath != agySpeedKey.path || agyTransStamp != agySpeedKey.stamp { return true }
+    if claudeMeta != claudeMetaStamp { return true }
+    if [claudeHist, claudeMeta] != claudeHistoryStamps { return true }
+    if claudeSessPath != claudeSpeedKey.path || claudeSessStamp != claudeSpeedKey.stamp { return true }
+    if codexPath != codexKey.path || codexStamp != codexKey.stamp { return true }
+    if Set(customDrops.keys) != Set(customDropsByPath.keys) { return true }
+    for (p, s) in customDrops {
+      if customDropsByPath[p]?.stamp != s { return true }
+    }
+    return false
+  }
+
+  func magpie(stamp: QuotaFileStamp?, parse: () -> [QuotaAccountInfo]) -> [QuotaAccountInfo] {
+    lock.lock()
+    if stamp == magpieStamp && magpieStamp != nil {
+      let res = magpieAccounts
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = stamp == nil ? [] : parse()
+    lock.lock()
+    magpieStamp = stamp
+    magpieAccounts = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func agyBundle(stamps: [QuotaFileStamp?], parse: () -> (email: String?, accounts: [QuotaAccountInfo])) -> (email: String?, accounts: [QuotaAccountInfo]) {
+    lock.lock()
+    if stamps == agyBundleStamps {
+      let res = agyBundleResult
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = parse()
+    lock.lock()
+    agyBundleStamps = stamps
+    agyBundleResult = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func agySpeed(path: String?, stamp: QuotaFileStamp?, parse: () -> TokenSpeedSample?) -> TokenSpeedSample? {
+    lock.lock()
+    if path == agySpeedKey.path && stamp == agySpeedKey.stamp {
+      let res = agySpeedSample
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = (path != nil && stamp != nil) ? parse() : nil
+    lock.lock()
+    agySpeedKey = (path, stamp)
+    agySpeedSample = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func claudeMeta(stamp: QuotaFileStamp?, parse: () -> (email: String?, plan: String?)) -> (email: String?, plan: String?) {
+    lock.lock()
+    if stamp == claudeMetaStamp && claudeMetaStamp != nil {
+      let res = claudeMetaValue
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = stamp == nil ? (nil, nil) : parse()
+    lock.lock()
+    claudeMetaStamp = stamp
+    claudeMetaValue = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func claudeHistory(stamps: [QuotaFileStamp?], parse: () -> QuotaAccountInfo?) -> QuotaAccountInfo? {
+    lock.lock()
+    if stamps == claudeHistoryStamps {
+      let res = claudeHistoryAccount
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = parse()
+    lock.lock()
+    claudeHistoryStamps = stamps
+    claudeHistoryAccount = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func claudeSpeed(path: String?, stamp: QuotaFileStamp?, parse: () -> TokenSpeedSample?) -> TokenSpeedSample? {
+    lock.lock()
+    if path == claudeSpeedKey.path && stamp == claudeSpeedKey.stamp {
+      let res = claudeSpeedSample
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = (path != nil && stamp != nil) ? parse() : nil
+    lock.lock()
+    claudeSpeedKey = (path, stamp)
+    claudeSpeedSample = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func codex(path: String?, stamp: QuotaFileStamp?, parse: () -> (account: QuotaAccountInfo?, speed: TokenSpeedSample?)) -> (account: QuotaAccountInfo?, speed: TokenSpeedSample?) {
+    lock.lock()
+    if path == codexKey.path && stamp == codexKey.stamp {
+      let res = codexResult
+      lock.unlock()
+      return res
+    }
+    lock.unlock()
+    let fresh = (path != nil && stamp != nil) ? parse() : (nil, nil)
+    lock.lock()
+    codexKey = (path, stamp)
+    codexResult = fresh
+    lock.unlock()
+    return fresh
+  }
+
+  func customDrops(stamps: [String: QuotaFileStamp], parse: (String, QuotaFileStamp) -> (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample])) -> (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample]) {
+    lock.lock()
+    for existingPath in Array(customDropsByPath.keys) where stamps[existingPath] == nil {
+      customDropsByPath.removeValue(forKey: existingPath)
+    }
+    var toParse: [(String, QuotaFileStamp)] = []
+    for (p, s) in stamps.sorted(by: { $0.key < $1.key }) {
+      if customDropsByPath[p]?.stamp != s {
+        toParse.append((p, s))
+      }
+    }
+    lock.unlock()
+
+    var parsedUpdates: [(String, QuotaFileStamp, [QuotaAccountInfo], [TokenSpeedSample])] = []
+    for (p, s) in toParse {
+      let res = parse(p, s)
+      parsedUpdates.append((p, s, res.accounts, res.speeds))
+    }
+
+    lock.lock()
+    for (p, s, accs, spds) in parsedUpdates {
+      customDropsByPath[p] = (s, accs, spds)
+    }
+    var allAccounts: [QuotaAccountInfo] = []
+    var allSpeeds: [TokenSpeedSample] = []
+    for p in stamps.keys.sorted() {
+      if let entry = customDropsByPath[p] {
+        allAccounts.append(contentsOf: entry.accounts)
+        allSpeeds.append(contentsOf: entry.speeds)
+      }
+    }
+    lock.unlock()
+    return (allAccounts, allSpeeds)
   }
 }

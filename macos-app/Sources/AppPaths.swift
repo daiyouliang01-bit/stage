@@ -19,4 +19,13 @@ enum AppPaths {
     return FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".config/macstage/quotas.d").path
   }()
+
+  /// 窗口借还崩溃恢复日志（位于 Application Support 私有目录，替代共享 `/tmp`）。
+  static let recoveryJournalPath: String = {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+    let dir = base.appendingPathComponent("MacStage/Recovery", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.appendingPathComponent("viewport-journal.json").path
+  }()
 }

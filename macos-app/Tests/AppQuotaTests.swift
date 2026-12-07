@@ -346,5 +346,35 @@ enum AppQuotaTests {
       )
       check(dropWb?.source == "自定义本地" && Int(dropWb?.windows.first?.remainingPercent ?? 0) == 82, "quotas.d 直读即使关开关也直接生效")
     }
+
+    // 静态日期与短标签解析、模型视觉判重
+    do {
+      check(QuotaParser.parseDate("2026-12-07T16:10:00Z") != nil, "parseDate 标准 ISO8601")
+      check(QuotaParser.parseDate("2026-12-07T16:10:00.123Z") != nil, "parseDate 毫秒 ISO8601")
+      check(QuotaParser.parseDate("2026-12-07T16:10:00.123456Z") != nil, "parseDate 6位微秒 ISO8601")
+      check(QuotaParser.parseDate("not-a-date") == nil, "parseDate 非法字符串返回 nil")
+      check(QuotaParser.localizedPeriod("5 hours") == "5 小时", "localizedPeriod hours")
+      check(QuotaParser.localizedPeriod("7 days") == "7 天", "localizedPeriod days")
+      check(QuotaFormat.shortLabel(QuotaWindowInfo(id: "w1", label: "5 小时", pool: nil, usedPercent: 10, display: nil, resetsAt: nil)) == "5h", "shortLabel 5h")
+      check(QuotaFormat.shortLabel(QuotaWindowInfo(id: "w2", label: "7 天", pool: "Gemini", usedPercent: 20, display: nil, resetsAt: nil)) == "G·7d", "shortLabel G·7d")
+
+      let baseEnt = StageEntity(
+        id: "app-test", baseId: "app-test", pid: 100, name: "TestApp", kind: .desktopApp,
+        bundleId: "com.example.test", appPath: nil, cliCommand: nil, cwd: nil,
+        modeLabel: "App", windowId: 1, windowTitle: "Main", windowBounds: nil,
+        windowBadge: nil, windowCount: 1, isActive: true, lastActiveAt: 1000,
+        isRunning: true, isStreaming: false, unreadCount: 0, summary: "ready", activeSubId: ""
+      )
+      var sameExceptTs = baseEnt
+      sameExceptTs.lastActiveAt = 2000
+      check(baseEnt.isVisuallyEquivalent(to: sameExceptTs), "StageEntity.isVisuallyEquivalent 忽略 lastActiveAt")
+      var diffTitle = baseEnt
+      diffTitle.windowTitle = "Other"
+      check(!baseEnt.isVisuallyEquivalent(to: diffTitle), "StageEntity.isVisuallyEquivalent 识别标题变化")
+
+      let telA = WidgetsTelemetry(magpie: .empty, flclash: .empty, systemPulse: .empty, timestampMs: 100)
+      let telB = WidgetsTelemetry(magpie: .empty, flclash: .empty, systemPulse: .empty, timestampMs: 999)
+      check(telA.hasSamePayload(as: telB), "WidgetsTelemetry.hasSamePayload 忽略 timestampMs")
+    }
   }
 }

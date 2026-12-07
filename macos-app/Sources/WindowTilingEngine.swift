@@ -1,6 +1,7 @@
 @preconcurrency import ApplicationServices
 import Cocoa
 import CoreGraphics
+import os
 import SwiftUI
 
 @MainActor
@@ -8,6 +9,7 @@ final class WindowTilingEngine: ObservableObject {
   private struct JournalEntry: Codable {
     let entityId: String
     let pid: Int
+    let bundleId: String?
     let windowTitle: String
     let x: Double
     let y: Double
@@ -46,14 +48,26 @@ final class WindowTilingEngine: ObservableObject {
   private var positionReturnedIds: Set<String> = []
   static let slowResizeThresholdMs = 800
 
-  private let journalPath = "/tmp/macstage-viewport-journal.json"
+  private let journalPath = AppPaths.recoveryJournalPath
+  private let legacyJournalPath = "/tmp/macstage-viewport-journal.json"
   private var activeJournals: [String: JournalEntry] = [:]
   var activeJournalCount: Int { activeJournals.count }
   private let axTilerQueue = DispatchQueue(label: "macstage.ax.tiler", qos: .userInteractive)
   private var tilingGeneration: Int = 0
+  private nonisolated let generationLock = OSAllocatedUnfairLock(initialState: 0)
+  private nonisolated let pendingRestoreLock = OSAllocatedUnfairLock(initialState: 0)
+
+  @MainActor
+  @discardableResult
+  private func bumpGeneration() -> Int {
+    tilingGeneration &+= 1
+    let gen = tilingGeneration
+    generationLock.withLock { $0 = gen }
+    return gen
+  }
 
   init() {
-    restoreFromJournalBackupIfNeeded()
+    scheduleJournalBackupRestoreIfNeeded()
     // 清理旧版本可能持久化的污染值（例如把聚焦槽位宽 1536 / 满屏宽 1440 误存为最小宽度）
     UserDefaults.standard.removeObject(forKey: Self.legacyMinWidthDefaultsKey)
     if let saved = UserDefaults.standard.dictionary(forKey: Self.verifiedMinWidthDefaultsKey) as? [String: Double] {
@@ -188,8 +202,11 @@ final class WindowTilingEngine: ObservableObject {
     }
     let mainScreenH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900.0
 
-    tilingGeneration &+= 1
-    let gen = tilingGeneration
+    let gen = bumpGeneration()
+    let genLock = generationLock
+    let isStale: @Sendable () -> Bool = {
+      genLock.withLock { $0 } != gen
+    }
 
     var orderedSlots = slots
     if let actIdx = orderedSlots.firstIndex(where: { $0.entity.id == activeEntityId }), orderedSlots.count > 1 {
@@ -241,12 +258,14 @@ final class WindowTilingEngine: ObservableObject {
     lastUndockRestoredWindows = false
 
     axTilerQueue.async { [weak self] in
+      if isStale() { return }
       let queueWaitMs = Int((CFAbsoluteTimeGetCurrent() - requestedAt) * 1000)
       let batch = Self.performAXTilingBatch(
         jobs: jobs,
         mainScreenH: mainScreenH,
         activateTargetApp: shouldActivateOnWorker,
-        backdropWindowNumber: backdropWindowNumber
+        backdropWindowNumber: backdropWindowNumber,
+        isStale: isStale
       )
       let outcomes = batch.outcomes
       DispatchQueue.main.async {
@@ -343,7 +362,6 @@ final class WindowTilingEngine: ObservableObject {
         }
         guard self.tilingGeneration == gen, self.isBorrowingActive else {
           dispatchDepartingRestore()
-          if minWidthsChanged, self.isBorrowingActive { onComplete?([], true) }
           return
         }
         var finalIds: [Int] = []
@@ -519,15 +537,18 @@ final class WindowTilingEngine: ObservableObject {
     jobs: [TileJobSpec],
     mainScreenH: CGFloat,
     activateTargetApp: Bool,
-    backdropWindowNumber: Int? = nil
+    backdropWindowNumber: Int? = nil,
+    isStale: @Sendable () -> Bool = { false }
   ) -> (outcomes: [TileJobOutcome], missing: [String]) {
     var results: [TileJobOutcome] = []
     var missing: [String] = []
     func ms(_ since: CFAbsoluteTime) -> Int { Int((CFAbsoluteTimeGetCurrent() - since) * 1000) }
+    if isStale() { return (results, missing) }
 
     // 聚焦（单窗）直接单阶段到位激活
     if jobs.count <= 1 {
       for job in jobs {
+        if isStale() { break }
         let t0 = CFAbsoluteTimeGetCurrent()
         let pid = pid_t(job.pid)
         var reopenedAfterActivate = false
@@ -552,6 +573,7 @@ final class WindowTilingEngine: ObservableObject {
             newJournal = JournalEntry(
               entityId: job.entityId,
               pid: job.pid,
+              bundleId: job.bundleId,
               windowTitle: job.windowTitle,
               x: Double(origPos.x),
               y: Double(origPos.y),
@@ -660,6 +682,7 @@ final class WindowTilingEngine: ObservableObject {
 
     var prepared: [PreparedJob] = []
     for (idx, job) in jobs.enumerated() {
+      if isStale() { return (results, missing) }
       let t0 = CFAbsoluteTimeGetCurrent()
       let pid = pid_t(job.pid)
       var reopenedAfterActivate = false
@@ -684,6 +707,7 @@ final class WindowTilingEngine: ObservableObject {
           newJournal = JournalEntry(
             entityId: job.entityId,
             pid: job.pid,
+            bundleId: job.bundleId,
             windowTitle: job.windowTitle,
             x: Double(origPos.x),
             y: Double(origPos.y),
@@ -807,8 +831,11 @@ final class WindowTilingEngine: ObservableObject {
 
     let shrinkWave = prepared.indices.filter { prepared[$0].needsShrink }
     let growWave = prepared.indices.filter { !prepared[$0].needsShrink }
+    if isStale() { return (results, missing) }
     applyWave(shrinkWave)
+    if isStale() { return (results, missing) }
     applyWave(growWave)
+    if isStale() { return (results, missing) }
 
     // Phase 2：几何已全员调整后，按原序（激活窗口在最后）统一置顶并读回最终尺寸；
     // 仅当列窗口「干净」排在背景窗之上（上方无任何离开/外部窗口）时才跳过 openApplication，防止把离开窗口夹在背景窗之上
@@ -817,6 +844,7 @@ final class WindowTilingEngine: ObservableObject {
       Self.windowIdsCleanlyAboveBackdropSync(backdropWindowNumber: $0, incomingWindowIds: incomingWids)
     } ?? []
     for (posIdx, p) in prepared.enumerated() {
+      if isStale() { break }
       let tAct = CFAbsoluteTimeGetCurrent()
       let isLastActive = (posIdx == prepared.count - 1)
       let knownWid = p.job.windowId ?? 0
@@ -950,10 +978,7 @@ final class WindowTilingEngine: ObservableObject {
     forceActivate: Bool = false
   ) {
     let axApp = AXUIElementCreateApplication(pid)
-    // 仅对 Chromium/Electron 设置 AXManualAccessibility；微信(Qt) 等原生 App 不支持该属性（返回 -25205）
-    if AXWindowGateway.supportsChromiumAXFlags(pid: pid, bundleId: bundleId) {
-      _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    }
+    AXWindowGateway.applyTimeout(axApp, seconds: 1.0)
     // 已是前台 App：只需 AXRaise 置顶窗口，跳过 openApplication（每次约 150–350ms）
     if !forceActivate, let winEl, NSRunningApplication(processIdentifier: pid)?.isActive == true {
       AXWindowGateway.setBool(winEl, attribute: kAXMainAttribute as CFString, value: true)
@@ -975,12 +1000,13 @@ final class WindowTilingEngine: ObservableObject {
       cfg.activates = true
       cfg.addsToRecentItems = false
       let sem = DispatchSemaphore(value: 0)
-      var ok = false
+      let okState = OSAllocatedUnfairLock(initialState: false)
       NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, err in
-        ok = (err == nil)
+        okState.withLock { $0 = (err == nil) }
         sem.signal()
       }
       _ = sem.wait(timeout: .now() + .milliseconds(StageTiming.openApplicationTimeoutMillis))
+      let ok = okState.withLock { $0 }
       if !ok, let app = NSRunningApplication(processIdentifier: pid) {
         app.activate()
       }
@@ -1019,7 +1045,11 @@ final class WindowTilingEngine: ObservableObject {
     }
   }
 
-  func undockAndRestore(reactivateMacStage: Bool = true, restoreWindows: Bool = true) {
+  func undockAndRestore(
+    reactivateMacStage: Bool = true,
+    restoreWindows: Bool = true,
+    waitTimeoutSeconds: Double = 0
+  ) {
     if let mainWin = mainMacStageWindow() {
       mainWin.ignoresMouseEvents = false
       mainWin.level = .normal
@@ -1029,24 +1059,35 @@ final class WindowTilingEngine: ObservableObject {
     tiledWindowIds = []
     parkedWindowScreenRects.removeAll()
     // 作废进行中的平铺批次，避免它们的完成回调在退出后又改动状态
-    tilingGeneration &+= 1
+    _ = bumpGeneration()
     lastUndockRestoredWindows = restoreWindows
 
     if restoreWindows {
-      // 归还全部借用的窗口：放到后台队列。微信等 App 处理 AXSize 要 2–3 秒，在主线程做会卡住退出动画
+      // 归还全部借用的窗口：放到后台队列。微信等 App 处理 AXSize 要 2–3 秒，在主线程做会卡住退出动画；
+      // 只有后台归还全部执行完毕才删除恢复日志；若退出前超时未完，保留日志交由下次启动后台恢复。
       let toRestore = activeJournals.map { (entry: $0.value, ref: borrowedWindowRefs[$0.key]) }
       activeJournals.removeAll()
       borrowedWindowRefs.removeAll()
       positionReturnedIds.removeAll()
       if !toRestore.isEmpty {
         let path = journalPath
+        let restoreLock = pendingRestoreLock
+        restoreLock.withLock { $0 += 1 }
+        let doneSem: DispatchSemaphore? = waitTimeoutSeconds > 0 ? DispatchSemaphore(value: 0) : nil
         axTilerQueue.async {
+          defer {
+            restoreLock.withLock { $0 = max(0, $0 - 1) }
+            doneSem?.signal()
+          }
           for item in toRestore {
             Self.restoreWindow(item.entry, ref: item.ref)
           }
           try? FileManager.default.removeItem(atPath: path)
         }
-      } else {
+        if let doneSem {
+          _ = doneSem.wait(timeout: .now() + waitTimeoutSeconds)
+        }
+      } else if pendingRestoreLock.withLock({ $0 }) == 0 {
         try? FileManager.default.removeItem(atPath: journalPath)
       }
     }
@@ -1061,9 +1102,15 @@ final class WindowTilingEngine: ObservableObject {
   /// 把借用的窗口归还到日志记录的原位置与尺寸；优先用借用时的 AX 引用，失效再按标题查找。可在任意线程调用。
   private nonisolated static func restoreWindow(_ entry: JournalEntry, ref: AXUIElement?, positionOnly: Bool = false) {
     let pid = pid_t(entry.pid)
+    if let expectedBundleId = entry.bundleId, !expectedBundleId.isEmpty,
+       let runningBid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+       runningBid.caseInsensitiveCompare(expectedBundleId) != .orderedSame {
+      return
+    }
     let win = ref.flatMap { AXWindowGateway.size(of: $0) != nil ? $0 : nil }
       ?? AXWindowGateway.findWindow(pid: pid, windowTitle: entry.windowTitle)
     guard let axWin = win else { return }
+    AXWindowGateway.applyTimeout(axWin, seconds: 1.2)
     AXWindowGateway.withEnhancedUIDisabled(pid: pid) {
       if !positionOnly {
         AXWindowGateway.setSize(of: axWin, to: CGSize(width: entry.width, height: entry.height))
@@ -1072,26 +1119,32 @@ final class WindowTilingEngine: ObservableObject {
     }
   }
 
-  private func restoreFromJournalBackupIfNeeded() {
-    guard AXIsProcessTrusted(),
-          FileManager.default.fileExists(atPath: journalPath),
-          let data = try? Data(contentsOf: URL(fileURLWithPath: journalPath)) else {
+  private func scheduleJournalBackupRestoreIfNeeded() {
+    guard AXIsProcessTrusted() else { return }
+    let primary = journalPath
+    let legacy = legacyJournalPath
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: primary) || fm.fileExists(atPath: legacy) else { return }
+    axTilerQueue.async {
+      Self.restoreJournalFileIfExists(at: primary)
+      Self.restoreJournalFileIfExists(at: legacy)
+    }
+  }
+
+  private nonisolated static func restoreJournalFileIfExists(at path: String) {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: path),
+          let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
       return
     }
     if let dict = try? JSONDecoder().decode([String: JournalEntry].self, from: data) {
       for entry in dict.values {
-        if let axWin = AXWindowGateway.findWindow(pid: pid_t(entry.pid), windowTitle: entry.windowTitle) {
-          AXWindowGateway.setSize(of: axWin, to: CGSize(width: entry.width, height: entry.height))
-          AXWindowGateway.setPosition(of: axWin, to: CGPoint(x: entry.x, y: entry.y))
-        }
+        restoreWindow(entry, ref: nil)
       }
     } else if let entry = try? JSONDecoder().decode(JournalEntry.self, from: data) {
-      if let axWin = AXWindowGateway.findWindow(pid: pid_t(entry.pid), windowTitle: entry.windowTitle) {
-        AXWindowGateway.setSize(of: axWin, to: CGSize(width: entry.width, height: entry.height))
-        AXWindowGateway.setPosition(of: axWin, to: CGPoint(x: entry.x, y: entry.y))
-      }
+      restoreWindow(entry, ref: nil)
     }
-    try? FileManager.default.removeItem(atPath: journalPath)
+    try? fm.removeItem(atPath: path)
   }
 
   private func persistAllJournals() {
@@ -1100,7 +1153,7 @@ final class WindowTilingEngine: ObservableObject {
       return
     }
     if let data = try? JSONEncoder().encode(activeJournals) {
-      try? data.write(to: URL(fileURLWithPath: journalPath))
+      try? data.write(to: URL(fileURLWithPath: journalPath), options: .atomic)
     }
   }
 }
