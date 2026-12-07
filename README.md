@@ -15,7 +15,9 @@
 
 ## 演示视频 / Demo Video
 
-> 本项目内置纯本地离线演示视频渲染管线（`36s · 1080p @ 30fps`，基于 `100%` 脱敏演示数据），展示空间卡片墙、统一舞台 `1 / 2 / 3` 栏实时切换、顶栏实时额度双跑马灯及 `Dusk / Dawn` 双主题效果（生成的 `.mp4` 已在 `.gitignore` 排除以保持仓库轻量）：
+https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
+
+> 完整演示视频：`36s · 1080p @ 30fps`（含中文字幕与旁白，基于 `100%` 脱敏演示数据），展示空间卡片墙、统一舞台 `1 / 2 / 3` 栏实时切换、顶栏实时额度双跑马灯及 `Dusk / Dawn` 双主题效果。成品 `.mp4` 已在 `.gitignore` 中排除以保持仓库轻量，可随时离线重渲染：
 > - 伴随字幕：[macstage-intro.srt](docs/promo/macstage-intro.srt)
 > - 分镜与旁白脚本：[voiceover-script.md](docs/promo/voiceover-script.md)
 > - 离线重渲染脚本：[render_promo.swift](scripts/render_promo.swift) / [generate_promo_audio.py](scripts/generate_promo_audio.py)
