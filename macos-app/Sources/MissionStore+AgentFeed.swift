@@ -108,20 +108,23 @@ struct AgentTickerView: View {
     let pausedForBackground = screenAsleep || (store.viewMode == .spatial && !appActive)
 
     ZStack(alignment: .leading) {
-      HStack(spacing: gap) {
-        ForEach(0..<repeatCount, id: \.self) { copyIdx in
-          trackView(items: items, fallbackText: fallbackText, palette: palette, measure: copyIdx == 0)
+      if pausedForBackground || contentWidth <= 0 {
+        trackView(items: items, fallbackText: fallbackText, palette: palette, measure: true)
+          .fixedSize(horizontal: true, vertical: false)
+      } else {
+        HStack(spacing: gap) {
+          ForEach(0..<repeatCount, id: \.self) { copyIdx in
+            trackView(items: items, fallbackText: fallbackText, palette: palette, measure: copyIdx == 0)
+          }
         }
+        .fixedSize(horizontal: true, vertical: false)
+        .offset(x: animating ? -cycle : 0)
+        .animation(
+          animating ? .linear(duration: duration).repeatForever(autoreverses: false) : nil,
+          value: animating
+        )
+        .id(animEpoch)
       }
-      .fixedSize(horizontal: true, vertical: false)
-      .offset(x: animating && contentWidth > 0 && !pausedForBackground ? -cycle : 0)
-      .animation(
-        animating && contentWidth > 0 && !pausedForBackground
-          ? .linear(duration: duration).repeatForever(autoreverses: false)
-          : nil,
-        value: animating
-      )
-      .id(animEpoch)
     }
     .frame(width: viewW, height: height, alignment: .leading)
     .clipped()
@@ -167,7 +170,16 @@ struct AgentTickerView: View {
       restartAnimation()
     }
     .onAppear {
+      appActive = NSApp?.isActive ?? true
       if contentWidth > 0 {
+        restartAnimation()
+      }
+    }
+    .onChange(of: store.viewMode) { _, mode in
+      if mode == .spatial && !(NSApp?.isActive ?? appActive) {
+        appActive = false
+        pauseAnimation()
+      } else if contentWidth > 0 && !screenAsleep {
         restartAnimation()
       }
     }
@@ -205,11 +217,13 @@ struct AgentTickerView: View {
     t.disablesAnimations = true
     withTransaction(t) {
       animating = false
+      animEpoch &+= 1
     }
   }
 
   private func restartAnimation() {
-    guard !screenAsleep, !(store.viewMode == .spatial && !appActive) else {
+    let activeNow = NSApp?.isActive ?? appActive
+    guard !screenAsleep, !(store.viewMode == .spatial && !activeNow) else {
       pauseAnimation()
       return
     }
@@ -222,7 +236,8 @@ struct AgentTickerView: View {
     }
     let epoch = animEpoch
     DispatchQueue.main.async {
-      guard animEpoch == epoch, !screenAsleep, !(store.viewMode == .spatial && !appActive) else { return }
+      let currentActive = NSApp?.isActive ?? appActive
+      guard animEpoch == epoch, !screenAsleep, !(store.viewMode == .spatial && !currentActive) else { return }
       startedAt = Date()
       animating = true
     }

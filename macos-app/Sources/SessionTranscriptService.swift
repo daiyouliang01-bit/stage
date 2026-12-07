@@ -48,6 +48,16 @@ private struct CachedParsedSession {
   let filePath: String
   let fileSize: UInt64
   let mtime: Date
+  let inode: UInt64
+  let lastOffset: UInt64
+  let partialTail: Data
+  let sessionTitle: String
+  let projectSlug: String
+  let baseTurns: [SessionTurn]
+  let pendingToolCount: Int
+  let hasFinalReplyForTurn: Bool
+  let lastTurnTS: String
+  let lastTurnModel: String?
   let descriptor: SessionDescriptor
   let turns: [SessionTurn]
 }
@@ -61,6 +71,8 @@ final class SessionTranscriptService: ObservableObject {
   private var extraCliMessagesByEntityId: [String: [StoredMessage]] = [:]
   private var loopTask: Task<Void, Never>?
   private var isRefreshing = false
+  private var pendingRefresh = false
+  private var pendingForceRescan = false
 
   // Worker-side cache protected on background actor/queue via actor isolation
   private let parserEngine = TranscriptParserEngine()
@@ -126,26 +138,49 @@ final class SessionTranscriptService: ObservableObject {
   }
 
   private func refreshNow(forceCatalogRescan: Bool) async {
-    guard !isRefreshing else { return }
-    let entitiesCopy = targetEntities
-    guard !entitiesCopy.isEmpty else { return }
+    if isRefreshing {
+      pendingRefresh = true
+      if forceCatalogRescan { pendingForceRescan = true }
+      return
+    }
 
     isRefreshing = true
     defer { isRefreshing = false }
 
-    let selectedCopy = selectedSessionIds
-    let cliCopy = extraCliMessagesByEntityId
-    let engine = parserEngine
+    var currentForce = forceCatalogRescan
+    while !Task.isCancelled {
+      pendingRefresh = false
+      pendingForceRescan = false
 
-    let result = await engine.collectSnapshots(
-      entities: entitiesCopy,
-      selectedSessionIds: selectedCopy,
-      extraCliMessagesByEntityId: cliCopy,
-      forceCatalogRescan: forceCatalogRescan
-    )
+      let entitiesCopy = targetEntities
+      guard !entitiesCopy.isEmpty else {
+        if !snapshotsByEntityId.isEmpty {
+          snapshotsByEntityId = [:]
+        }
+        break
+      }
 
-    if result != snapshotsByEntityId {
-      snapshotsByEntityId = result
+      let selectedCopy = selectedSessionIds
+      let cliCopy = extraCliMessagesByEntityId
+      let frontmostBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+      let engine = parserEngine
+
+      let result = await engine.collectSnapshots(
+        entities: entitiesCopy,
+        selectedSessionIds: selectedCopy,
+        extraCliMessagesByEntityId: cliCopy,
+        forceCatalogRescan: currentForce,
+        frontmostBundleId: frontmostBundleId
+      )
+
+      if result != snapshotsByEntityId {
+        snapshotsByEntityId = result
+      }
+
+      if !pendingRefresh || Task.isCancelled {
+        break
+      }
+      currentForce = pendingForceRescan
     }
   }
 }
@@ -154,8 +189,16 @@ private actor TranscriptParserEngine {
   private var catalogLastScanAt: [SessionProviderKind: Date] = [:]
   private var catalogPathsByKind: [SessionProviderKind: [URL]] = [:]
   private var parsedCacheByPath: [String: CachedParsedSession] = [:]
-  /// Claude 网页标题的 AX 遍历较重，只在 Claude 处于前台时重新读，否则沿用上次结果
+  /// Claude 网页标题的 AX 遍历较重，只在 Claude 处于前台且冷却期到期时重新读，否则沿用上次结果
   private var lastClaudeHint: String?
+  private var lastClaudeHintProbeAt: Date = .distantPast
+  private var lastFrontmostWasClaude = false
+  private let shortDateFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateFormat = "MM-dd HH:mm"
+    return df
+  }()
+  private static let htmlTagRegex = try? NSRegularExpression(pattern: "<[^>]+>")
 
   private let homeDir = FileManager.default.homeDirectoryForCurrentUser
 
@@ -163,7 +206,8 @@ private actor TranscriptParserEngine {
     entities: [StageEntity],
     selectedSessionIds: [String: String],
     extraCliMessagesByEntityId: [String: [StoredMessage]],
-    forceCatalogRescan: Bool
+    forceCatalogRescan: Bool,
+    frontmostBundleId: String?
   ) -> [String: EntitySessionSnapshot] {
     var neededKinds = Set<SessionProviderKind>()
     var kindByEntityId: [String: SessionProviderKind] = [:]
@@ -199,9 +243,18 @@ private actor TranscriptParserEngine {
     var snapshots: [String: EntitySessionSnapshot] = [:]
     var claudeHint: String? = nil
     if entities.contains(where: { kindByEntityId[$0.id] == .claude }) {
-      if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == BundleID.claude || lastClaudeHint == nil {
-        lastClaudeHint = readFrontClaudeWebTitleHint() ?? lastClaudeHint
+      let isClaudeFront = (frontmostBundleId == BundleID.claude)
+      if isClaudeFront {
+        let now = Date()
+        let cooldown: TimeInterval = lastFrontmostWasClaude ? 15.0 : 3.0
+        if now.timeIntervalSince(lastClaudeHintProbeAt) >= cooldown {
+          lastClaudeHintProbeAt = now
+          if let hint = readFrontClaudeWebTitleHint() {
+            lastClaudeHint = hint
+          }
+        }
       }
+      lastFrontmostWasClaude = isClaudeFront
       claudeHint = lastClaudeHint
     }
 
@@ -310,25 +363,19 @@ private actor TranscriptParserEngine {
       let projectsDir = homeDir.appendingPathComponent(".claude/projects")
       if let projDirs = try? fm.contentsOfDirectory(
         at: projectsDir,
-        includingPropertiesForKeys: [.contentModificationDateKey],
+        includingPropertiesForKeys: nil,
         options: [.skipsHiddenFiles]
       ) {
-        let sortedProj = projDirs.sorted { a, b in
-          let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-          let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-          return da > db
-        }
+        let sortedProj = projDirs
+          .map { ($0, fileStat(path: $0.path)?.mtime ?? .distantPast) }
+          .sorted { $0.1 > $1.1 }
+          .map(\.0)
         for pdir in sortedProj.prefix(24) {
-          if let files = try? fm.contentsOfDirectory(
-            at: pdir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-          ) {
-            for f in files where f.pathExtension == "jsonl" {
-              if let rv = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                 let sz = rv.fileSize, sz > 400,
-                 let mt = rv.contentModificationDate {
-                found.append((f, mt))
+          if let names = try? fm.contentsOfDirectory(atPath: pdir.path) {
+            for name in names where name.hasSuffix(".jsonl") && !name.hasPrefix(".") {
+              let fullPath = pdir.path + "/" + name
+              if let st = fileStat(path: fullPath), st.size > 400 {
+                found.append((URL(fileURLWithPath: fullPath), st.mtime))
               }
             }
           }
@@ -339,25 +386,19 @@ private actor TranscriptParserEngine {
       let sessionsDir = homeDir.appendingPathComponent(".omp/agent/sessions")
       if let sDirs = try? fm.contentsOfDirectory(
         at: sessionsDir,
-        includingPropertiesForKeys: [.contentModificationDateKey],
+        includingPropertiesForKeys: nil,
         options: [.skipsHiddenFiles]
       ) {
-        let sortedDirs = sDirs.sorted { a, b in
-          let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-          let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-          return da > db
-        }
+        let sortedDirs = sDirs
+          .map { ($0, fileStat(path: $0.path)?.mtime ?? .distantPast) }
+          .sorted { $0.1 > $1.1 }
+          .map(\.0)
         for sdir in sortedDirs.prefix(24) {
-          if let files = try? fm.contentsOfDirectory(
-            at: sdir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-          ) {
-            for f in files where f.pathExtension == "jsonl" && !f.lastPathComponent.hasPrefix(".__") {
-              if let rv = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                 let sz = rv.fileSize, sz > 300,
-                 let mt = rv.contentModificationDate {
-                found.append((f, mt))
+          if let names = try? fm.contentsOfDirectory(atPath: sdir.path) {
+            for name in names where name.hasSuffix(".jsonl") && !name.hasPrefix(".__") && !name.hasPrefix(".") {
+              let fullPath = sdir.path + "/" + name
+              if let st = fileStat(path: fullPath), st.size > 300 {
+                found.append((URL(fileURLWithPath: fullPath), st.mtime))
               }
             }
           }
@@ -372,36 +413,76 @@ private actor TranscriptParserEngine {
     return topUrls
   }
 
+  private func fileStat(path: String) -> (size: UInt64, mtime: Date, inode: UInt64)? {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return nil }
+    let sec = TimeInterval(st.st_mtimespec.tv_sec)
+    let nsec = TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+    return (UInt64(max(0, st.st_size)), Date(timeIntervalSince1970: sec + nsec), UInt64(st.st_ino))
+  }
+
   private func sortByMtime(urls: [URL]) -> [URL] {
-    urls.sorted { a, b in
-      let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-      let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-      return da > db
-    }
+    urls
+      .map { ($0, fileStat(path: $0.path)?.mtime ?? .distantPast) }
+      .sorted { $0.1 > $1.1 }
+      .map(\.0)
   }
 
   private func loadOrReuseSession(url: URL, kind: SessionProviderKind) -> CachedParsedSession? {
-    guard let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-          let szInt = rv.fileSize,
-          let mt = rv.contentModificationDate else {
+    let path = url.path
+    guard let st = fileStat(path: path) else {
       return nil
     }
-    let sz = UInt64(max(0, szInt))
-    let path = url.path
+    let sz = st.size
+    let mt = st.mtime
+    let ino = st.inode
 
-    if let cached = parsedCacheByPath[path], cached.fileSize == sz, cached.mtime == mt {
+    if let cached = parsedCacheByPath[path],
+       cached.inode == ino,
+       cached.fileSize == sz,
+       cached.mtime == mt {
       return cached
     }
 
-    let (headLines, tailLines) = readHeadAndTailLines(url: url, fileSize: sz, headBytes: 16_384, tailBytes: 1_200_000)
     let parsed: CachedParsedSession
-    switch kind {
-    case .antigravity:
-      parsed = parseAntigravitySession(url: url, size: sz, mtime: mt, headLines: headLines, tailLines: tailLines)
-    case .claude:
-      parsed = parseClaudeSession(url: url, size: sz, mtime: mt, headLines: headLines, tailLines: tailLines)
-    case .omp:
-      parsed = parseOmpSession(url: url, size: sz, mtime: mt, headLines: headLines, tailLines: tailLines)
+    if let cached = parsedCacheByPath[path],
+       cached.inode == ino,
+       sz > cached.lastOffset,
+       (sz - cached.lastOffset) <= 1_200_000,
+       let fh = try? FileHandle(forReadingFrom: url) {
+      defer { try? fh.close() }
+      let deltaBytes = Int(sz - cached.lastOffset)
+      try? fh.seek(toOffset: cached.lastOffset)
+      let deltaData = (try? fh.read(upToCount: deltaBytes)) ?? Data()
+      let actualEndOffset = cached.lastOffset + UInt64(deltaData.count)
+      let (newLines, nextPartial) = TranscriptIncrementalHelper.splitCompleteJSONLLines(
+        previousPartial: cached.partialTail,
+        incoming: deltaData
+      )
+      parsed = applyIncrementalUpdate(
+        kind: kind,
+        url: url,
+        size: sz,
+        mtime: mt,
+        inode: ino,
+        lastOffset: actualEndOffset,
+        partialTail: nextPartial,
+        previous: cached,
+        newLines: newLines
+      )
+    } else {
+      let chunk = readHeadAndTailLines(url: url, fileSize: sz, headBytes: 16_384, tailBytes: 1_200_000)
+      parsed = parseFullSession(
+        kind: kind,
+        url: url,
+        size: sz,
+        mtime: mt,
+        inode: ino,
+        lastOffset: chunk.endOffset,
+        partialTail: chunk.partialTail,
+        headLines: chunk.headLines,
+        tailLines: chunk.tailLines
+      )
     }
 
     parsedCacheByPath[path] = parsed
@@ -426,105 +507,346 @@ private actor TranscriptParserEngine {
     }
   }
 
+  private struct HeadTailChunk {
+    let headLines: [String]
+    let tailLines: [String]
+    let partialTail: Data
+    let endOffset: UInt64
+  }
+
+  private struct SessionMutableState {
+    var sessionTitle: String
+    let projectSlug: String
+    var baseTurns: [SessionTurn]
+    var pendingToolCount: Int
+    var hasFinalReplyForTurn: Bool
+    var lastTurnTS: String
+    var lastTurnModel: String?
+  }
+
   private func readHeadAndTailLines(
     url: URL,
     fileSize: UInt64,
     headBytes: UInt64,
     tailBytes: UInt64
-  ) -> ([String], [String]) {
-    guard let fh = try? FileHandle(forReadingFrom: url) else { return ([], []) }
+  ) -> HeadTailChunk {
+    guard let fh = try? FileHandle(forReadingFrom: url) else {
+      return HeadTailChunk(headLines: [], tailLines: [], partialTail: Data(), endOffset: 0)
+    }
     defer { try? fh.close() }
 
     if fileSize <= headBytes + tailBytes {
-      let data = (try? fh.readToEnd()) ?? Data()
-      let str = String(decoding: data, as: UTF8.self)
-      let lines = str.components(separatedBy: .newlines).filter { !$0.isEmpty }
-      return (Array(lines.prefix(24)), lines)
+      let maxCount = max(1, Int(min(fileSize + 65_536, headBytes + tailBytes + 65_536)))
+      let data = (try? fh.read(upToCount: maxCount)) ?? Data()
+      let split = TranscriptIncrementalHelper.splitCompleteJSONLLines(
+        previousPartial: Data(),
+        incoming: data,
+        dropFirstPartialLine: false
+      )
+      return HeadTailChunk(
+        headLines: Array(split.lines.prefix(24)),
+        tailLines: split.lines,
+        partialTail: split.remainingPartial,
+        endOffset: UInt64(data.count)
+      )
     }
 
     let headData = (try? fh.read(upToCount: Int(headBytes))) ?? Data()
-    let headStr = String(decoding: headData, as: UTF8.self)
-    var headLines = headStr.components(separatedBy: .newlines)
-    if headLines.count > 1 { headLines.removeLast() }
+    let headSplit = TranscriptIncrementalHelper.splitCompleteJSONLLines(
+      previousPartial: Data(),
+      incoming: headData,
+      dropFirstPartialLine: false
+    )
 
     let offset = fileSize > tailBytes ? (fileSize - tailBytes) : 0
     try? fh.seek(toOffset: offset)
-    let tailData = (try? fh.readToEnd()) ?? Data()
-    let tailStr = String(decoding: tailData, as: UTF8.self)
-    var tailLines = tailStr.components(separatedBy: .newlines)
-    if offset > 0 && !tailLines.isEmpty {
-      // Drop potentially truncated partial first line (or invalid UTF-8 replacement prefix)
-      tailLines.removeFirst()
+    let readCap = Int(min(tailBytes + 65_536, fileSize > offset ? (fileSize - offset + 4096) : tailBytes))
+    let tailData = (try? fh.read(upToCount: max(1, readCap))) ?? Data()
+    let tailSplit = TranscriptIncrementalHelper.splitCompleteJSONLLines(
+      previousPartial: Data(),
+      incoming: tailData,
+      dropFirstPartialLine: offset > 0
+    )
+    return HeadTailChunk(
+      headLines: headSplit.lines,
+      tailLines: tailSplit.lines,
+      partialTail: tailSplit.remainingPartial,
+      endOffset: offset + UInt64(tailData.count)
+    )
+  }
+
+  private func parseFullSession(
+    kind: SessionProviderKind,
+    url: URL,
+    size: UInt64,
+    mtime: Date,
+    inode: UInt64,
+    lastOffset: UInt64,
+    partialTail: Data,
+    headLines: [String],
+    tailLines: [String]
+  ) -> CachedParsedSession {
+    var state: SessionMutableState
+    switch kind {
+    case .antigravity:
+      let convId = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+      var title = "会话 \(String(convId.prefix(8)))"
+      for line in headLines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .antigravity, isHead: true) {
+        guard let obj = decodeDict(line) else { continue }
+        if (obj["source"] as? String) == "USER_EXPLICIT", let raw = obj["content"] as? String {
+          let clean = cleanAntigravityUserText(raw)
+          if !clean.isEmpty {
+            title = String(clean.prefix(26))
+            break
+          }
+        }
+      }
+      state = SessionMutableState(
+        sessionTitle: title,
+        projectSlug: "",
+        baseTurns: [],
+        pendingToolCount: 0,
+        hasFinalReplyForTurn: false,
+        lastTurnTS: "",
+        lastTurnModel: nil
+      )
+
+    case .claude:
+      let projectSlug = url.deletingLastPathComponent().lastPathComponent
+      var title = prettyProjectSlug(projectSlug)
+      for line in headLines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .claude, isHead: true) {
+        guard let obj = decodeDict(line) else { continue }
+        if let custom = obj["customTitle"] as? String, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          title = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+          break
+        }
+      }
+      state = SessionMutableState(
+        sessionTitle: title,
+        projectSlug: projectSlug,
+        baseTurns: [],
+        pendingToolCount: 0,
+        hasFinalReplyForTurn: false,
+        lastTurnTS: "",
+        lastTurnModel: nil
+      )
+
+    case .omp:
+      let folderSlug = url.deletingLastPathComponent().lastPathComponent
+      var title = prettyProjectSlug(folderSlug)
+      for line in headLines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .omp, isHead: true) {
+        if let obj = decodeDict(line),
+           (obj["type"] as? String) == "title",
+           let t = obj["title"] as? String,
+           !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          title = t.trimmingCharacters(in: .whitespacesAndNewlines)
+          break
+        }
+      }
+      state = SessionMutableState(
+        sessionTitle: title,
+        projectSlug: folderSlug,
+        baseTurns: [],
+        pendingToolCount: 0,
+        hasFinalReplyForTurn: false,
+        lastTurnTS: "",
+        lastTurnModel: nil
+      )
     }
-    return (headLines.filter { !$0.isEmpty }, tailLines.filter { !$0.isEmpty })
+
+    consumeLines(tailLines, kind: kind, state: &state)
+    return finalizeSession(
+      kind: kind,
+      url: url,
+      size: size,
+      mtime: mtime,
+      inode: inode,
+      lastOffset: lastOffset,
+      partialTail: partialTail,
+      state: state
+    )
+  }
+
+  private func applyIncrementalUpdate(
+    kind: SessionProviderKind,
+    url: URL,
+    size: UInt64,
+    mtime: Date,
+    inode: UInt64,
+    lastOffset: UInt64,
+    partialTail: Data,
+    previous: CachedParsedSession,
+    newLines: [String]
+  ) -> CachedParsedSession {
+    var state = SessionMutableState(
+      sessionTitle: previous.sessionTitle,
+      projectSlug: previous.projectSlug,
+      baseTurns: previous.baseTurns,
+      pendingToolCount: previous.pendingToolCount,
+      hasFinalReplyForTurn: previous.hasFinalReplyForTurn,
+      lastTurnTS: previous.lastTurnTS,
+      lastTurnModel: previous.lastTurnModel
+    )
+    if !newLines.isEmpty {
+      consumeLines(newLines, kind: kind, state: &state)
+    }
+    return finalizeSession(
+      kind: kind,
+      url: url,
+      size: size,
+      mtime: mtime,
+      inode: inode,
+      lastOffset: lastOffset,
+      partialTail: partialTail,
+      state: state
+    )
+  }
+
+  private func consumeLines(_ lines: [String], kind: SessionProviderKind, state: inout SessionMutableState) {
+    switch kind {
+    case .antigravity:
+      consumeAntigravityLines(lines, state: &state)
+    case .claude:
+      consumeClaudeLines(lines, state: &state)
+    case .omp:
+      consumeOmpLines(lines, state: &state)
+    }
+    if state.baseTurns.count > 160 {
+      state.baseTurns = Array(state.baseTurns.suffix(160))
+    }
+  }
+
+  private func finalizeSession(
+    kind: SessionProviderKind,
+    url: URL,
+    size: UInt64,
+    mtime: Date,
+    inode: UInt64,
+    lastOffset: UInt64,
+    partialTail: Data,
+    state: SessionMutableState
+  ) -> CachedParsedSession {
+    var displayState = state
+    // 若最后一行尚未写完 `\n` 但已是合法完整 JSON，临时叠加到展示视图中而不污染持久 baseTurns
+    if !partialTail.isEmpty,
+       let maybeLine = String(data: partialTail, encoding: .utf8),
+       TranscriptIncrementalHelper.shouldDecodeLine(maybeLine, kind: kind, isHead: false),
+       decodeDict(maybeLine) != nil {
+      consumeLines([maybeLine], kind: kind, state: &displayState)
+    }
+
+    var displayTurns = displayState.baseTurns
+    if kind != .omp && displayState.pendingToolCount > 0 && !displayState.hasFinalReplyForTurn {
+      let anchor = displayTurns.last?.id ?? "start"
+      let prefix = (kind == .antigravity) ? "ag" : "cl"
+      let author = (kind == .antigravity) ? "Antigravity" : "Claude"
+      appendTurn(
+        SessionTurn(
+          id: "\(prefix)-sum-active-\(anchor)-\(displayState.pendingToolCount)",
+          role: .status,
+          author: author,
+          text: "执行中 · 已调用工具 ×\(displayState.pendingToolCount)",
+          timestampLabel: displayState.lastTurnTS,
+          toolCount: displayState.pendingToolCount,
+          modelLabel: displayState.lastTurnModel
+        ),
+        into: &displayTurns
+      )
+    }
+
+    let desc: SessionDescriptor
+    switch kind {
+    case .antigravity:
+      let convId = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+      desc = SessionDescriptor(
+        id: convId,
+        title: state.sessionTitle,
+        subtitle: "\(displayTurns.count) 条 · \(formatShortDate(mtime))",
+        filePath: url.path,
+        updatedAt: mtime
+      )
+    case .claude:
+      let sessionId = url.deletingPathExtension().lastPathComponent
+      desc = SessionDescriptor(
+        id: sessionId,
+        title: state.sessionTitle,
+        subtitle: "\(prettyProjectSlug(state.projectSlug)) · \(formatShortDate(mtime))",
+        filePath: url.path,
+        updatedAt: mtime
+      )
+    case .omp:
+      let sid = url.deletingPathExtension().lastPathComponent
+      desc = SessionDescriptor(
+        id: sid,
+        title: state.sessionTitle,
+        subtitle: "\(prettyProjectSlug(state.projectSlug)) · \(formatShortDate(mtime))",
+        filePath: url.path,
+        updatedAt: mtime
+      )
+    }
+
+    return CachedParsedSession(
+      filePath: url.path,
+      fileSize: size,
+      mtime: mtime,
+      inode: inode,
+      lastOffset: lastOffset,
+      partialTail: partialTail,
+      sessionTitle: state.sessionTitle,
+      projectSlug: state.projectSlug,
+      baseTurns: state.baseTurns,
+      pendingToolCount: state.pendingToolCount,
+      hasFinalReplyForTurn: state.hasFinalReplyForTurn,
+      lastTurnTS: state.lastTurnTS,
+      lastTurnModel: state.lastTurnModel,
+      descriptor: desc,
+      turns: displayTurns
+    )
+  }
+
+  private func flushCompletedPendingStatus(prefix: String, author: String, state: inout SessionMutableState) {
+    guard state.pendingToolCount > 0, !state.hasFinalReplyForTurn else { return }
+    let anchor = state.baseTurns.last?.id ?? "start"
+    appendTurn(
+      SessionTurn(
+        id: "\(prefix)-sum-\(anchor)",
+        role: .status,
+        author: author,
+        text: "已执行工具 ×\(state.pendingToolCount)",
+        timestampLabel: state.lastTurnTS,
+        toolCount: state.pendingToolCount,
+        modelLabel: state.lastTurnModel
+      ),
+      into: &state.baseTurns
+    )
+    state.pendingToolCount = 0
   }
 
   // MARK: - Antigravity Parser
 
-  private func parseAntigravitySession(
-    url: URL,
-    size: UInt64,
-    mtime: Date,
-    headLines: [String],
-    tailLines: [String]
-  ) -> CachedParsedSession {
-    let convId = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-    var sessionTitle = "会话 \(String(convId.prefix(8)))"
-
-    for line in headLines {
-      guard let obj = decodeDict(line) else { continue }
-      let source = obj["source"] as? String ?? ""
-      if source == "USER_EXPLICIT", let raw = obj["content"] as? String {
-        let clean = cleanAntigravityUserText(raw)
-        if !clean.isEmpty {
-          sessionTitle = String(clean.prefix(26))
-          break
-        }
-      }
-    }
-
-    var turns: [SessionTurn] = []
-    var pendingToolCount = 0
-    var hasFinalReplyForTurn = false
-    var lastTurnTS = ""
-    var lastTurnModel: String? = nil
-
-    func flushPendingTurnIfNeeded(isActiveEnd: Bool) {
-      guard pendingToolCount > 0, !hasFinalReplyForTurn else { return }
-      appendTurn(
-        SessionTurn(
-          id: "ag-sum-\(turns.count)-\(pendingToolCount)",
-          role: .status,
-          author: "Antigravity",
-          text: isActiveEnd ? "执行中 · 已调用工具 ×\(pendingToolCount)" : "已执行工具 ×\(pendingToolCount)",
-          timestampLabel: lastTurnTS,
-          toolCount: pendingToolCount,
-          modelLabel: lastTurnModel
-        ),
-        into: &turns
-      )
-      pendingToolCount = 0
-    }
-
-    for (idx, line) in tailLines.enumerated() {
+  private func consumeAntigravityLines(_ lines: [String], state: inout SessionMutableState) {
+    for line in lines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .antigravity, isHead: false) {
       guard let obj = decodeDict(line) else { continue }
       let source = obj["source"] as? String ?? ""
       let type = obj["type"] as? String ?? ""
-      let created = formatISOHHMM(obj["created_at"] as? String)
-      let stepIdx = obj["step_index"] as? Int ?? idx
+      let rawCreated = obj["created_at"] as? String ?? ""
+      let created = formatISOHHMM(rawCreated)
+      let stepIdx = obj["step_index"] as? Int
 
       if source == "USER_EXPLICIT" && type == "USER_INPUT" {
         let raw = obj["content"] as? String ?? ""
         let clean = cleanAntigravityUserText(raw)
         if !clean.isEmpty {
-          flushPendingTurnIfNeeded(isActiveEnd: false)
-          pendingToolCount = 0
-          hasFinalReplyForTurn = false
-          lastTurnTS = created
-          lastTurnModel = nil
+          flushCompletedPendingStatus(prefix: "ag", author: "Antigravity", state: &state)
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = false
+          state.lastTurnTS = created
+          state.lastTurnModel = nil
+          let sig = TranscriptIncrementalHelper.stableHashHex("\(rawCreated)|\(clean.prefix(96))")
+          let turnId = antigravityTurnId(roleKey: "u", stepIdx: stepIdx, obj: obj, sig: sig)
           appendTurn(
             SessionTurn(
-              id: "ag-\(stepIdx)-\(idx)",
+              id: turnId,
               role: .user,
               author: "我",
               text: clampTurnText(clean),
@@ -532,7 +854,7 @@ private actor TranscriptParserEngine {
               toolCount: 0,
               modelLabel: nil
             ),
-            into: &turns
+            into: &state.baseTurns
           )
         }
       } else if source == "MODEL" && type == "PLANNER_RESPONSE" {
@@ -540,39 +862,44 @@ private actor TranscriptParserEngine {
         let content = (obj["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let toolCount = (obj["tool_calls"] as? [[String: Any]])?.count ?? 0
         let model = (obj["model"] as? String).map { shortModelName($0) }
-        if !created.isEmpty { lastTurnTS = created }
-        if let model { lastTurnModel = model }
+        if !created.isEmpty { state.lastTurnTS = created }
+        if let model { state.lastTurnModel = model }
 
         if toolCount > 0 {
-          pendingToolCount += toolCount
+          state.pendingToolCount += toolCount
         } else if !content.isEmpty {
+          let sig = TranscriptIncrementalHelper.stableHashHex("\(rawCreated)|\(content.prefix(96))")
+          let turnId = antigravityTurnId(roleKey: "a", stepIdx: stepIdx, obj: obj, sig: sig)
           appendTurn(
             SessionTurn(
-              id: "ag-\(stepIdx)-\(idx)",
+              id: turnId,
               role: .assistant,
               author: "Antigravity",
               text: clampTurnText(content),
               timestampLabel: created,
-              toolCount: pendingToolCount,
+              toolCount: state.pendingToolCount,
               modelLabel: model
             ),
-            into: &turns
+            into: &state.baseTurns
           )
-          pendingToolCount = 0
-          hasFinalReplyForTurn = true
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = true
         }
       }
     }
-    flushPendingTurnIfNeeded(isActiveEnd: true)
+  }
 
-    let desc = SessionDescriptor(
-      id: convId,
-      title: sessionTitle,
-      subtitle: "\(turns.count) 条 · \(formatShortDate(mtime))",
-      filePath: url.path,
-      updatedAt: mtime
-    )
-    return CachedParsedSession(filePath: url.path, fileSize: size, mtime: mtime, descriptor: desc, turns: turns)
+  private func antigravityTurnId(roleKey: String, stepIdx: Int?, obj: [String: Any], sig: String) -> String {
+    if let stepIdx {
+      return "ag-\(roleKey)-\(stepIdx)-\(sig)"
+    }
+    if let idStr = obj["id"] as? String, !idStr.isEmpty {
+      return "ag-\(roleKey)-\(idStr)"
+    }
+    if let uuidStr = obj["uuid"] as? String, !uuidStr.isEmpty {
+      return "ag-\(roleKey)-\(uuidStr)"
+    }
+    return "ag-\(roleKey)-\(sig)"
   }
 
   private func cleanAntigravityUserText(_ raw: String) -> String {
@@ -584,7 +911,9 @@ private actor TranscriptParserEngine {
       txt = stripTagBlock(txt, openTag: "<SYSTEM_MESSAGE>", closeTag: "</SYSTEM_MESSAGE>")
       txt = stripTagBlock(txt, openTag: "<ADDITIONAL_METADATA>", closeTag: "</ADDITIONAL_METADATA>")
     }
-    txt = txt.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+    if let re = Self.htmlTagRegex {
+      txt = re.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt), withTemplate: " ")
+    }
     txt = txt.trimmingCharacters(in: .whitespacesAndNewlines)
     if txt.hasPrefix("Error: A response attempt was blocked") {
       return ""
@@ -594,72 +923,42 @@ private actor TranscriptParserEngine {
 
   // MARK: - Claude Parser
 
-  private func parseClaudeSession(
-    url: URL,
-    size: UInt64,
-    mtime: Date,
-    headLines: [String],
-    tailLines: [String]
-  ) -> CachedParsedSession {
-    let sessionId = url.deletingPathExtension().lastPathComponent
-    let projectSlug = url.deletingLastPathComponent().lastPathComponent
-    var sessionTitle = prettyProjectSlug(projectSlug)
-
-    for line in headLines {
+  private func consumeClaudeLines(_ lines: [String], state: inout SessionMutableState) {
+    let defaultSlugTitle = prettyProjectSlug(state.projectSlug)
+    for line in lines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .claude, isHead: false) {
       guard let obj = decodeDict(line) else { continue }
-      if let custom = obj["customTitle"] as? String, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        sessionTitle = custom.trimmingCharacters(in: .whitespacesAndNewlines)
-        break
+      if let custom = obj["customTitle"] as? String {
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          state.sessionTitle = trimmed
+        }
       }
-    }
-
-    var turns: [SessionTurn] = []
-    var pendingToolCount = 0
-    var hasFinalReplyForTurn = false
-    var lastTurnTS = ""
-    var lastTurnModel: String? = nil
-
-    func flushClaudePendingTurn(isActiveEnd: Bool) {
-      guard pendingToolCount > 0, !hasFinalReplyForTurn else { return }
-      appendTurn(
-        SessionTurn(
-          id: "cl-sum-\(turns.count)-\(pendingToolCount)",
-          role: .status,
-          author: "Claude",
-          text: isActiveEnd ? "执行中 · 已调用工具 ×\(pendingToolCount)" : "已执行工具 ×\(pendingToolCount)",
-          timestampLabel: lastTurnTS,
-          toolCount: pendingToolCount,
-          modelLabel: lastTurnModel
-        ),
-        into: &turns
-      )
-      pendingToolCount = 0
-    }
-
-    for (idx, line) in tailLines.enumerated() {
-      guard let obj = decodeDict(line) else { continue }
       if (obj["isSidechain"] as? Bool) == true { continue }
       let topType = obj["type"] as? String ?? ""
       guard topType == "user" || topType == "assistant" else { continue }
       guard let msg = obj["message"] as? [String: Any] else { continue }
 
-      let ts = formatISOHHMM(obj["timestamp"] as? String)
+      let rawTS = obj["timestamp"] as? String ?? ""
+      let ts = formatISOHHMM(rawTS)
       let model = (msg["model"] as? String).map { shortModelName($0) }
       let (text, toolUseCount) = extractClaudeMessageContent(msg["content"], isUser: topType == "user")
+      let uid = (obj["uuid"] as? String) ?? (msg["id"] as? String)
 
       if topType == "user" {
         if !text.isEmpty {
-          flushClaudePendingTurn(isActiveEnd: false)
-          pendingToolCount = 0
-          hasFinalReplyForTurn = false
-          lastTurnTS = ts
-          lastTurnModel = nil
-          if sessionTitle == prettyProjectSlug(projectSlug) {
-            sessionTitle = String(text.prefix(24))
+          flushCompletedPendingStatus(prefix: "cl", author: "Claude", state: &state)
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = false
+          state.lastTurnTS = ts
+          state.lastTurnModel = nil
+          if state.sessionTitle == defaultSlugTitle {
+            state.sessionTitle = String(text.prefix(24))
           }
+          let turnId = uid.map { "cl-user-\($0)" }
+            ?? "cl-user-\(TranscriptIncrementalHelper.stableHashHex("\(rawTS)|\(text.prefix(96))"))"
           appendTurn(
             SessionTurn(
-              id: "cl-\(idx)",
+              id: turnId,
               role: .user,
               author: "我",
               text: clampTurnText(text),
@@ -667,53 +966,35 @@ private actor TranscriptParserEngine {
               toolCount: 0,
               modelLabel: nil
             ),
-            into: &turns
+            into: &state.baseTurns
           )
         }
       } else {
-        if !ts.isEmpty { lastTurnTS = ts }
-        if let model { lastTurnModel = model }
+        if !ts.isEmpty { state.lastTurnTS = ts }
+        if let model { state.lastTurnModel = model }
         if toolUseCount > 0 {
           // Fold intermediate reasoning + tool calls into count badge
-          pendingToolCount += toolUseCount
+          state.pendingToolCount += toolUseCount
         } else if !text.isEmpty {
+          let turnId = uid.map { "cl-assistant-\($0)" }
+            ?? "cl-assistant-\(TranscriptIncrementalHelper.stableHashHex("\(rawTS)|\(text.prefix(96))"))"
           appendTurn(
             SessionTurn(
-              id: "cl-\(idx)",
+              id: turnId,
               role: .assistant,
               author: "Claude",
               text: clampTurnText(text),
               timestampLabel: ts,
-              toolCount: pendingToolCount,
+              toolCount: state.pendingToolCount,
               modelLabel: model
             ),
-            into: &turns
+            into: &state.baseTurns
           )
-          pendingToolCount = 0
-          hasFinalReplyForTurn = true
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = true
         }
       }
     }
-    flushClaudePendingTurn(isActiveEnd: true)
-
-    // Check customTitle in tail as well
-    for line in tailLines.reversed().prefix(20) {
-      if let obj = decodeDict(line),
-         let custom = obj["customTitle"] as? String,
-         !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        sessionTitle = custom.trimmingCharacters(in: .whitespacesAndNewlines)
-        break
-      }
-    }
-
-    let desc = SessionDescriptor(
-      id: sessionId,
-      title: sessionTitle,
-      subtitle: "\(prettyProjectSlug(projectSlug)) · \(formatShortDate(mtime))",
-      filePath: url.path,
-      updatedAt: mtime
-    )
-    return CachedParsedSession(filePath: url.path, fileSize: size, mtime: mtime, descriptor: desc, turns: turns)
   }
 
   private func extractClaudeMessageContent(_ raw: Any?, isUser: Bool) -> (String, Int) {
@@ -754,47 +1035,31 @@ private actor TranscriptParserEngine {
 
   // MARK: - OMP Parser
 
-  private func parseOmpSession(
-    url: URL,
-    size: UInt64,
-    mtime: Date,
-    headLines: [String],
-    tailLines: [String]
-  ) -> CachedParsedSession {
-    let sid = url.deletingPathExtension().lastPathComponent
-    let folderSlug = url.deletingLastPathComponent().lastPathComponent
-    var sessionTitle = prettyProjectSlug(folderSlug)
-
-    for line in headLines {
-      if let obj = decodeDict(line),
-         (obj["type"] as? String) == "title",
-         let t = obj["title"] as? String,
-         !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        sessionTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
-        break
-      }
-    }
-
-    var turns: [SessionTurn] = []
-    var pendingOmpTools = 0
-    for (idx, line) in tailLines.enumerated() {
+  private func consumeOmpLines(_ lines: [String], state: inout SessionMutableState) {
+    for line in lines where TranscriptIncrementalHelper.shouldDecodeLine(line, kind: .omp, isHead: false) {
       guard let obj = decodeDict(line),
             (obj["type"] as? String) == "message",
             let msg = obj["message"] as? [String: Any] else { continue }
       let role = msg["role"] as? String ?? ""
       guard role == "user" || role == "assistant" else { continue }
-      let ts = formatISOHHMM(obj["timestamp"] as? String)
+      let rawTS = obj["timestamp"] as? String ?? ""
+      let ts = formatISOHHMM(rawTS)
       let model = (msg["model"] as? String).map { shortModelName($0) }
       let (text, tools) = extractClaudeMessageContent(msg["content"], isUser: role == "user")
+      let uid = (obj["id"] as? String) ?? (obj["uuid"] as? String)
+
       if role == "user" {
         if text.contains("## How I work") || text.contains("SOUL.md") {
           continue
         }
         if !text.isEmpty {
-          pendingOmpTools = 0
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = false
+          let turnId = uid.map { "omp-user-\($0)" }
+            ?? "omp-user-\(TranscriptIncrementalHelper.stableHashHex("\(rawTS)|\(text.prefix(96))"))"
           appendTurn(
             SessionTurn(
-              id: "omp-\(idx)",
+              id: turnId,
               role: .user,
               author: "我",
               text: clampTurnText(text),
@@ -802,38 +1067,32 @@ private actor TranscriptParserEngine {
               toolCount: 0,
               modelLabel: nil
             ),
-            into: &turns
+            into: &state.baseTurns
           )
         }
       } else {
         if tools > 0 {
-          pendingOmpTools += tools
+          state.pendingToolCount += tools
         } else if !text.isEmpty {
+          let turnId = uid.map { "omp-assistant-\($0)" }
+            ?? "omp-assistant-\(TranscriptIncrementalHelper.stableHashHex("\(rawTS)|\(text.prefix(96))"))"
           appendTurn(
             SessionTurn(
-              id: "omp-\(idx)",
+              id: turnId,
               role: .assistant,
               author: "OMP",
               text: clampTurnText(text),
               timestampLabel: ts,
-              toolCount: pendingOmpTools,
+              toolCount: state.pendingToolCount,
               modelLabel: model
             ),
-            into: &turns
+            into: &state.baseTurns
           )
-          pendingOmpTools = 0
+          state.pendingToolCount = 0
+          state.hasFinalReplyForTurn = true
         }
       }
     }
-
-    let desc = SessionDescriptor(
-      id: sid,
-      title: sessionTitle,
-      subtitle: "\(prettyProjectSlug(folderSlug)) · \(formatShortDate(mtime))",
-      filePath: url.path,
-      updatedAt: mtime
-    )
-    return CachedParsedSession(filePath: url.path, fileSize: size, mtime: mtime, descriptor: desc, turns: turns)
   }
 
   // MARK: - Helpers
@@ -852,7 +1111,23 @@ private actor TranscriptParserEngine {
       turns[turns.count - 1] = merged
       return
     }
-    turns.append(turn)
+    var candidate = turn
+    if candidate.role != .status && turns.contains(where: { $0.id == candidate.id }) {
+      var suffix = 2
+      while turns.contains(where: { $0.id == "\(turn.id)-d\(suffix)" }) {
+        suffix += 1
+      }
+      candidate = SessionTurn(
+        id: "\(turn.id)-d\(suffix)",
+        role: turn.role,
+        author: turn.author,
+        text: turn.text,
+        timestampLabel: turn.timestampLabel,
+        toolCount: turn.toolCount,
+        modelLabel: turn.modelLabel
+      )
+    }
+    turns.append(candidate)
   }
 
   private func decodeDict(_ line: String) -> [String: Any]? {
@@ -878,21 +1153,26 @@ private actor TranscriptParserEngine {
       return nil
     }
     let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.3)
     var winsRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
           let wins = winsRef as? [AXUIElement] else {
       return nil
     }
     let realWin = wins.first { w in
+      AXWindowGateway.applyTimeout(w, seconds: 0.3)
       var szRef: CFTypeRef?
-      guard AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szRef) == .success, let av = szRef else { return false }
+      guard AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szRef) == .success,
+            let av = szRef,
+            CFGetTypeID(av) == AXValueGetTypeID() else { return false }
       var sz = CGSize.zero
       return AXValueGetValue(av as! AXValue, .cgSize, &sz) && sz.width >= 260 && sz.height >= 180
     }
     guard let win = realWin else { return nil }
 
-    func findWebAreaTitle(_ el: AXUIElement, depth: Int) -> String? {
-      if depth > 6 { return nil }
+    func findWebAreaTitle(_ el: AXUIElement, depth: Int, visited: inout Int) -> String? {
+      visited += 1
+      if depth > 5 || visited > 120 { return nil }
       var rRef: CFTypeRef?
       if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &rRef) == .success,
          let role = rRef as? String, role == "AXWebArea" {
@@ -905,8 +1185,8 @@ private actor TranscriptParserEngine {
       var chRef: CFTypeRef?
       if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &chRef) == .success,
          let kids = chRef as? [AXUIElement] {
-        for k in kids.prefix(12) {
-          if let found = findWebAreaTitle(k, depth: depth + 1) {
+        for k in kids.prefix(8) {
+          if let found = findWebAreaTitle(k, depth: depth + 1, visited: &visited) {
             return found
           }
         }
@@ -914,7 +1194,8 @@ private actor TranscriptParserEngine {
       return nil
     }
 
-    guard var rawTitle = findWebAreaTitle(win, depth: 0) else { return nil }
+    var visited = 0
+    guard var rawTitle = findWebAreaTitle(win, depth: 0, visited: &visited) else { return nil }
     if let r = rawTitle.range(of: " - Claude", options: .backwards) {
       rawTitle = String(rawTitle[..<r.lowerBound])
     }
@@ -938,9 +1219,7 @@ private actor TranscriptParserEngine {
   }
 
   private func formatShortDate(_ date: Date) -> String {
-    let df = DateFormatter()
-    df.dateFormat = "MM-dd HH:mm"
-    return df.string(from: date)
+    shortDateFormatter.string(from: date)
   }
 
   private func shortModelName(_ raw: String) -> String {

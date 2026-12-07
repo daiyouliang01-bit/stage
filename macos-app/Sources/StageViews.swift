@@ -398,12 +398,15 @@ private struct SpatialFloatingCard: View {
     }
     .frame(width: totalW, height: totalH)
     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    .background(palette.isDark ? Color(red: 0.06, green: 0.068, blue: 0.095) : Color(red: 0.94, green: 0.93, blue: 0.90), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    .background(
+      RoundedRectangle(cornerRadius: 18, style: .continuous)
+        .fill(palette.isDark ? Color(red: 0.06, green: 0.068, blue: 0.095) : Color(red: 0.94, green: 0.93, blue: 0.90))
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.40 : 0.10), radius: isSelected ? 22 : 12, y: 8)
+    )
     .overlay(
       RoundedRectangle(cornerRadius: 18, style: .continuous)
         .strokeBorder(isSelected ? palette.accent.opacity(0.78) : palette.rimBorder, lineWidth: isSelected ? 1.5 : 1)
     )
-    .shadow(color: Color.black.opacity(palette.isDark ? 0.40 : 0.10), radius: isSelected ? 22 : 12, y: 8)
     .scaleEffect(appeared ? 1 : 0.94)
     .opacity(appeared ? 1 : 0)
     .animation(.spring(response: 0.42, dampingFraction: 0.82).delay(min(0.3, appearOrder * 0.025)), value: appeared)
@@ -720,13 +723,13 @@ struct EntityCardContentView: View {
           }
           .padding(11)
         }
-        // 顶部渐隐：滚动到底时第一行半截切口不再生硬
-        .mask(
-          VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 14)
-            Color.black
-          }
-        )
+        // 顶部渐隐：滚动到底时第一行半截切口不再生硬（用顶部纯色渐变 overlay 替代整树 .mask 离屏渲染）
+        .overlay(alignment: .top) {
+          let bg = palette.isDark ? Color(red: 0.055, green: 0.062, blue: 0.088) : Color(red: 0.945, green: 0.938, blue: 0.915)
+          LinearGradient(colors: [bg, bg.opacity(0)], startPoint: .top, endPoint: .bottom)
+            .frame(height: 14)
+            .allowsHitTesting(false)
+        }
         .onAppear {
           if sessionSnap != nil || digest != nil {
             proxy.scrollTo("bottom-anchor", anchor: .bottom)
@@ -1193,13 +1196,15 @@ private struct LiveAppQuotaStripView: View {
   @State private var animEpoch: Int = 0
   @State private var isHovered: Bool = false
   @State private var screenAsleep: Bool = false
+  @State private var appActive: Bool = NSApp?.isActive ?? true
 
   private let scrollSpeed: CGFloat = 28
 
   var body: some View {
     let overflow = contentWidth > availableWidth + 4 && !items.isEmpty
     let canMarquee = items.count >= 2 || overflow
-    let shouldScroll = canMarquee && contentWidth > 0 && !isHovered && !screenAsleep
+    let pausedForBackground = screenAsleep || (store.viewMode == .spatial && !appActive)
+    let shouldScroll = canMarquee && contentWidth > 0 && !isHovered && !pausedForBackground
     let gap: CGFloat = 24
     let cycle = max(1, contentWidth + gap)
     let repeatCount = contentWidth > 0 ? min(4, max(2, Int(ceil((availableWidth + cycle) / cycle)) + 1)) : 1
@@ -1285,11 +1290,7 @@ private struct LiveAppQuotaStripView: View {
     .onHover { hovered in
       isHovered = hovered
       if hovered {
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-          animating = false
-        }
+        pauseScroll()
       } else if canMarquee && contentWidth > 0 {
         restartScroll()
       }
@@ -1322,15 +1323,34 @@ private struct LiveAppQuotaStripView: View {
       }
     }
     .onAppear {
+      appActive = NSApp?.isActive ?? true
       if canMarquee && contentWidth > 0 && !isHovered && !screenAsleep {
         restartScroll()
       }
     }
+    .onChange(of: store.viewMode) { _, mode in
+      if mode == .spatial && !(NSApp?.isActive ?? appActive) {
+        appActive = false
+        pauseScroll()
+      } else if canMarquee && contentWidth > 0 && !isHovered && !screenAsleep {
+        restartScroll()
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      appActive = true
+      if store.viewMode == .spatial && canMarquee && contentWidth > 0 && !isHovered && !screenAsleep {
+        restartScroll()
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+      appActive = false
+      if store.viewMode == .spatial {
+        pauseScroll()
+      }
+    }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
       screenAsleep = true
-      var t = Transaction()
-      t.disablesAnimations = true
-      withTransaction(t) { animating = false }
+      pauseScroll()
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
       screenAsleep = false
@@ -1340,7 +1360,21 @@ private struct LiveAppQuotaStripView: View {
     }
   }
 
+  private func pauseScroll() {
+    var t = Transaction()
+    t.disablesAnimations = true
+    withTransaction(t) {
+      animating = false
+      animEpoch &+= 1
+    }
+  }
+
   private func restartScroll() {
+    let activeNow = NSApp?.isActive ?? appActive
+    guard !isHovered, !screenAsleep, !(store.viewMode == .spatial && !activeNow) else {
+      pauseScroll()
+      return
+    }
     var t = Transaction()
     t.disablesAnimations = true
     withTransaction(t) {
@@ -1349,7 +1383,8 @@ private struct LiveAppQuotaStripView: View {
     }
     let epoch = animEpoch
     DispatchQueue.main.async {
-      guard !isHovered, !screenAsleep, animEpoch == epoch else { return }
+      let currentActive = NSApp?.isActive ?? appActive
+      guard !isHovered, !screenAsleep, !(store.viewMode == .spatial && !currentActive), animEpoch == epoch else { return }
       animating = true
     }
   }

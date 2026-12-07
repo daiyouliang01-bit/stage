@@ -33,6 +33,8 @@ enum TestMain {
     RibbonStripTests.run()
     print("FileTailReader")
     FileTailReaderTests.run()
+    print("TranscriptIncremental")
+    TranscriptIncrementalTests.run()
     print("\n\(passed) passed, \(failures.count) failed")
     for f in failures { print("  FAIL \(f)") }
     exit(failures.isEmpty ? 0 : 1)

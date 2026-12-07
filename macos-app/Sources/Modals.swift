@@ -316,8 +316,8 @@ struct CommandPaletteModalView: View {
     if trimmed.isEmpty {
       let quickIds: Set<String> = [
         "cmd-theme-system", "cmd-theme-light", "cmd-theme-dark",
-        "cmd-settings", "cmd-mode-spatial", "cmd-mode-focus",
-        "cmd-mode-ribbon", "cmd-quota-refresh"
+        "cmd-settings", "cmd-mode-spatial", "cmd-stage-1",
+        "cmd-stage-2", "cmd-stage-3", "cmd-quota-refresh"
       ]
       let quick = allCommands.filter { quickIds.contains($0.id) }
       return quick + entityEntries

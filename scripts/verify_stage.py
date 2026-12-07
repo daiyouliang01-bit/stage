@@ -82,7 +82,7 @@ def dump_until(label, shots_dir, owner, timeout=6.0, wait_geometry=True):
                 w0 = l0[0]
                 geo_ok = (abs(w0["width"] - slot[2]) <= 36 and abs(w0["height"] - slot[3]) <= 36
                           and abs(w0["x"] - slot[0]) <= 28 and abs(w0["y"] - slot[1]) <= 28)
-        if order_ok and geo_ok and not has_transition_veil(d):
+        if order_ok and geo_ok and not has_transition_veil(d) and not d.get("foreignWindowsAboveBackdrop"):
             break
         if time.time() - t0 > timeout:
             break

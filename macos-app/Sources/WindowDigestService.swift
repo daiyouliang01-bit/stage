@@ -39,7 +39,7 @@ final class WindowDigestService: ObservableObject {
         }
         self.wasActive = active
         let sleepNs: UInt64 = self.warmupCursor != nil ? 600_000_000 : 2_200_000_000
-        try? await Task.sleep(nanoseconds: sleepNs)
+        try? await Task.sleep(nanoseconds: StageActivity.sleepNanos(sleepNs))
       }
     }
   }
@@ -50,9 +50,25 @@ final class WindowDigestService: ObservableObject {
   }
 
   func updateSpecs(_ next: [(entity: StageEntity, roi: CropROI)]) {
-    let changed = next.map(\.entity.id) != specs.map(\.entity.id)
+    let oldRoiById = Dictionary(specs.map { ($0.entity.id, $0.roi) }, uniquingKeysWith: { a, _ in a })
+    let changed = next.count != specs.count
+      || zip(next, specs).contains { $0.entity.id != $1.entity.id || $0.roi != $1.roi }
+    let liveIds = Set(next.map(\.entity.id))
+
+    for item in next where oldRoiById[item.entity.id] != item.roi {
+      lastHashByEntityId.removeValue(forKey: item.entity.id)
+    }
+    lastHashByEntityId = lastHashByEntityId.filter { liveIds.contains($0.key) }
+    timeoutBackoffUntil = timeoutBackoffUntil.filter { liveIds.contains($0.key) }
+    let staleDigestKeys = digestsByEntityId.keys.filter { !liveIds.contains($0) }
+    if !staleDigestKeys.isEmpty {
+      for k in staleDigestKeys {
+        digestsByEntityId.removeValue(forKey: k)
+      }
+    }
+
     specs = next
-    if changed && !next.isEmpty {
+    if changed && !next.isEmpty && NSApp.isActive {
       Task {
         await refreshOnce(specs: next)
       }
@@ -103,9 +119,11 @@ final class WindowDigestService: ObservableObject {
           if let wid = ent.windowId, let exact = windows.first(where: { Int($0.windowID) == wid }) {
             return exact
           }
-          return windows
-            .filter { $0.owningApplication?.bundleIdentifier == ent.bundleId }
-            .max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }
+          let bundleWins = windows.filter { $0.owningApplication?.bundleIdentifier == ent.bundleId }
+          if ent.windowId != nil && bundleWins.count > 1 {
+            return nil
+          }
+          return bundleWins.max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }
         }()
         guard let win = matchedWin else {
           notes.append("\(ent.name):nomatch")
@@ -159,24 +177,23 @@ final class WindowDigestService: ObservableObject {
           continue
         }
 
-        let frameHash = Self.samplePixelHash(cgImg)
-        if lastHashByEntityId[ent.id] == frameHash && digestsByEntityId[ent.id] != nil {
-          notes.append("\(ent.name):cached")
-          continue
-        }
-        lastHashByEntityId[ent.id] = frameHash
-
         let entityId = ent.id
         let entityName = ent.name
         let entityBundle = ent.bundleId
         let entityKind = ent.kind
         let fallbackTitle = ent.windowTitle
+        let prevHash = lastHashByEntityId[entityId]
+        let hasExisting = digestsByEntityId[entityId] != nil
 
-        let extracted = await Task.detached(priority: .utility) {
+        let (frameHash, extracted) = await Task.detached(priority: .utility) { () -> (UInt64, WindowDigestSnapshot?) in
           // 协作线程池没有随 RunLoop 排空的自动释放池；Vision / CoreGraphics 的临时 ObjC 对象
           // 不显式排空会在连续识别多张卡片时叠加成内存峰值
           autoreleasepool {
-            Self.extractStructuredDigest(
+            let hash = Self.samplePixelHash(cgImg)
+            if prevHash == hash && hasExisting {
+              return (hash, nil)
+            }
+            let snap = Self.extractStructuredDigest(
               from: cgImg,
               entityId: entityId,
               name: entityName,
@@ -184,8 +201,23 @@ final class WindowDigestService: ObservableObject {
               kind: entityKind,
               fallbackTitle: fallbackTitle
             )
+            return (hash, snap)
           }
         }.value
+
+        lastHashByEntityId[entityId] = frameHash
+        guard let extracted else {
+          notes.append("\(ent.name):cached")
+          continue
+        }
+
+        if let prev = digestsByEntityId[entityId],
+           prev.headerTitle == extracted.headerTitle,
+           prev.hasVisualMediaHint == extracted.hasVisualMediaHint,
+           prev.items == extracted.items {
+          notes.append("\(ent.name):same")
+          continue
+        }
 
         notes.append("\(ent.name):items=\(extracted.items.count),img=\(cgImg.width)x\(cgImg.height)")
         digestsByEntityId[entityId] = extracted
@@ -196,39 +228,73 @@ final class WindowDigestService: ObservableObject {
     }
   }
 
+  private final class CaptureTimeoutRaceState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didResume = false
+    private var tasks: [Task<Void, Never>] = []
+    private let continuation: CheckedContinuation<CGImage, Error>
+
+    init(continuation: CheckedContinuation<CGImage, Error>) {
+      self.continuation = continuation
+    }
+
+    func register(_ task: Task<Void, Never>) {
+      var shouldCancel = false
+      lock.lock()
+      if didResume {
+        shouldCancel = true
+      } else {
+        tasks.append(task)
+      }
+      lock.unlock()
+      if shouldCancel {
+        task.cancel()
+      }
+    }
+
+    func finish(_ result: Result<CGImage, Error>) {
+      let tasksToCancel: [Task<Void, Never>]
+      lock.lock()
+      guard !didResume else {
+        lock.unlock()
+        return
+      }
+      didResume = true
+      tasksToCancel = tasks
+      tasks.removeAll()
+      lock.unlock()
+
+      for task in tasksToCancel {
+        task.cancel()
+      }
+      continuation.resume(with: result)
+    }
+  }
+
   private func captureWithTimeout(
     contentFilter: SCContentFilter,
     configuration: SCStreamConfiguration,
     timeoutNs: UInt64
   ) async throws -> CGImage {
     try await withCheckedThrowingContinuation { continuation in
-      let lock = NSLock()
-      var didResume = false
+      let state = CaptureTimeoutRaceState(continuation: continuation)
 
-      func finish(_ result: Result<CGImage, Error>) {
-        lock.lock()
-        guard !didResume else {
-          lock.unlock()
-          return
-        }
-        didResume = true
-        lock.unlock()
-        continuation.resume(with: result)
-      }
-
-      Task.detached(priority: .utility) {
+      let captureTask = Task.detached(priority: .utility) {
         do {
           let img = try await SCScreenshotManager.captureImage(contentFilter: contentFilter, configuration: configuration)
-          finish(.success(img))
+          state.finish(.success(img))
         } catch {
-          finish(.failure(error))
+          state.finish(.failure(error))
         }
       }
+      state.register(captureTask)
 
-      Task.detached(priority: .utility) {
+      let timeoutTask = Task.detached(priority: .utility) {
         try? await Task.sleep(nanoseconds: timeoutNs)
-        finish(.failure(NSError(domain: "MacStageDigest", code: -1001, userInfo: [NSLocalizedDescriptionKey: "capture timeout"])))
+        guard !Task.isCancelled else { return }
+        state.finish(.failure(NSError(domain: "MacStageDigest", code: -1001, userInfo: [NSLocalizedDescriptionKey: "capture timeout"])))
       }
+      state.register(timeoutTask)
     }
   }
 
@@ -393,6 +459,7 @@ final class WindowDigestService: ObservableObject {
     req.recognitionLevel = .accurate
     req.recognitionLanguages = ["zh-Hans", "en-US"]
     req.usesLanguageCorrection = false
+    req.minimumTextHeight = 0.015
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     do {
@@ -617,9 +684,26 @@ final class WindowDigestService: ObservableObject {
       }
     }
 
-    let thumbWidth = 480
+    let thumbWidth = min(480, max(1, cgImage.width))
     let thumbHeight = max(220, Int(Double(thumbWidth) * Double(cgImage.height) / Double(max(1, cgImage.width))))
-    let thumbImage = NSImage(cgImage: cgImage, size: NSSize(width: thumbWidth, height: thumbHeight))
+    let downsampledCG: CGImage = {
+      guard cgImage.width > 480,
+            let ctx = CGContext(
+              data: nil,
+              width: thumbWidth,
+              height: thumbHeight,
+              bitsPerComponent: 8,
+              bytesPerRow: thumbWidth * 4,
+              space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else {
+        return cgImage
+      }
+      ctx.interpolationQuality = .medium
+      ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: thumbWidth, height: thumbHeight))
+      return ctx.makeImage() ?? cgImage
+    }()
+    let thumbImage = NSImage(cgImage: downsampledCG, size: NSSize(width: thumbWidth, height: thumbHeight))
 
     return WindowDigestSnapshot(
       entityId: entityId,
