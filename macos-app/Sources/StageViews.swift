@@ -2041,9 +2041,22 @@ struct RibbonBottomScrollBarView: View {
                       .padding(.horizontal, 2)
                       .overlay {
                         Capsule()
-                          .strokeBorder(pinTint.opacity(0.96), lineWidth: 1.4)
+                          .strokeBorder(pinTint.opacity(0.32), lineWidth: 1.0)
                           .padding(.vertical, 2.5)
                           .padding(.horizontal, 2)
+                      }
+                      .overlay {
+                        PinShimmerBorderView(
+                          tint: pinTint,
+                          lineWidth: 1.8,
+                          cornerRadius: nil,
+                          isPrimary: true,
+                          isDark: palette.isDark,
+                          animated: true
+                        )
+                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 2)
+                        .allowsHitTesting(false)
                       }
                       .shadow(color: pinTint.opacity(0.24), radius: 4, y: 0)
                   } else if isPinned {
@@ -2062,9 +2075,24 @@ struct RibbonBottomScrollBarView: View {
                       .padding(.horizontal, 2)
                       .overlay {
                         Capsule()
-                          .strokeBorder(pinTint.opacity(isFrozen ? 0.72 : 0.48), lineWidth: isFrozen ? 1.05 : 0.85)
+                          .strokeBorder(pinTint.opacity(isFrozen ? 0.28 : 0.48), lineWidth: isFrozen ? 0.85 : 0.85)
                           .padding(.vertical, 2.5)
                           .padding(.horizontal, 2)
+                      }
+                      .overlay {
+                        if isFrozen {
+                          PinShimmerBorderView(
+                            tint: pinTint,
+                            lineWidth: 1.35,
+                            cornerRadius: nil,
+                            isPrimary: false,
+                            isDark: palette.isDark,
+                            animated: true
+                          )
+                          .padding(.vertical, 2.5)
+                          .padding(.horizontal, 2)
+                          .allowsHitTesting(false)
+                        }
                       }
                   } else if isPrimary {
                     Capsule()
@@ -2341,8 +2369,16 @@ struct RibbonBottomScrollBarView: View {
     }
     .padding(.horizontal, 12)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(.ultraThinMaterial, in: Capsule())
-    .background(palette.panelBg, in: Capsule())
+    .background {
+      if store.stageBarsDynamicBackground {
+        StageBarDynamicBackdropView(theme: store.theme, edge: .bottom)
+          .clipShape(Capsule())
+      } else {
+        Capsule()
+          .fill(.ultraThinMaterial)
+          .overlay(Capsule().fill(palette.panelBg))
+      }
+    }
     .overlay(
       Capsule().strokeBorder(
         LinearGradient(

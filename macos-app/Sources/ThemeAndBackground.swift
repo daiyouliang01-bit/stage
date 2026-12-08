@@ -300,13 +300,17 @@ private enum StaticVideoFrameCache {
 private struct StaticVideoFrameView: View {
   let url: URL
   @State private var image: NSImage? = nil
+  @State private var loadedURL: URL? = nil
 
   var body: some View {
-    Group {
-      if let img = image ?? StaticVideoFrameCache.image(for: url) {
+    GeometryReader { geo in
+      let activeImage = (loadedURL == url ? image : nil) ?? StaticVideoFrameCache.image(for: url)
+      if let img = activeImage {
         Image(nsImage: img)
           .resizable()
           .aspectRatio(contentMode: .fill)
+          .frame(width: geo.size.width, height: geo.size.height)
+          .clipped()
       } else {
         Color.clear
       }
@@ -314,9 +318,15 @@ private struct StaticVideoFrameView: View {
     .task(id: url) {
       if let cached = StaticVideoFrameCache.image(for: url) {
         image = cached
+        loadedURL = url
       } else {
+        image = nil
+        loadedURL = nil
         StaticVideoFrameCache.loadIfNeeded(for: url) { loaded in
-          if let loaded { image = loaded }
+          if let loaded {
+            image = loaded
+            loadedURL = url
+          }
         }
       }
     }
@@ -438,6 +448,433 @@ final class LoopingVideoBackgroundNSView: NSView {
       if player.rate == 0 { player.play() }
     } else {
       player.pause()
+    }
+  }
+}
+
+// MARK: - 舞台上下栏共享单播放器动态背景（中间 App 区保持静态）
+
+@MainActor
+private final class SharedStageBarVideoPlayer {
+  static let shared = SharedStageBarVideoPlayer()
+
+  private let player = AVQueuePlayer()
+  private var looper: AVPlayerLooper?
+  private var currentURL: URL?
+  private var holderVisibility: [ObjectIdentifier: Bool] = [:]
+  private var screenAsleep = false
+  private var sleepObservers: [NSObjectProtocol] = []
+
+  private init() {
+    player.isMuted = true
+    player.preventsDisplaySleepDuringVideoPlayback = false
+    player.allowsExternalPlayback = false
+    player.actionAtItemEnd = .advance
+
+    let wsCenter = NSWorkspace.shared.notificationCenter
+    let sObs = wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        self?.screenAsleep = true
+        self?.updatePlayback()
+      }
+    }
+    let wObs = wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        self?.screenAsleep = false
+        self?.updatePlayback()
+      }
+    }
+    sleepObservers = [sObs, wObs]
+  }
+
+  func attach(holderId: ObjectIdentifier, url: URL, visible: Bool) -> AVQueuePlayer {
+    holderVisibility[holderId] = visible
+    if url != currentURL {
+      currentURL = url
+      looper?.disableLooping()
+      player.removeAllItems()
+      looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+    }
+    updatePlayback()
+    return player
+  }
+
+  func updateVisibility(holderId: ObjectIdentifier, visible: Bool) {
+    holderVisibility[holderId] = visible
+    updatePlayback()
+  }
+
+  func detach(holderId: ObjectIdentifier) {
+    holderVisibility.removeValue(forKey: holderId)
+    if holderVisibility.isEmpty {
+      player.pause()
+      looper?.disableLooping()
+      looper = nil
+      player.removeAllItems()
+      currentURL = nil
+    } else {
+      updatePlayback()
+    }
+  }
+
+  private func updatePlayback() {
+    let anyVisible = holderVisibility.values.contains(true)
+    if !screenAsleep && anyVisible && currentURL != nil {
+      if player.rate == 0 {
+        player.play()
+      }
+    } else {
+      player.pause()
+    }
+  }
+}
+
+enum StageBarVideoEdge {
+  case top
+  case bottom
+}
+
+private struct StageBarVideoSliceView: NSViewRepresentable {
+  let url: URL
+  let edge: StageBarVideoEdge
+
+  func makeNSView(context: Context) -> StageBarVideoSliceNSView {
+    let view = StageBarVideoSliceNSView(frame: .zero)
+    view.configure(url: url, edge: edge)
+    return view
+  }
+
+  func updateNSView(_ nsView: StageBarVideoSliceNSView, context: Context) {
+    nsView.configure(url: url, edge: edge)
+  }
+
+  static func dismantleNSView(_ nsView: StageBarVideoSliceNSView, coordinator: ()) {
+    nsView.tearDown()
+  }
+}
+
+private final class StageBarVideoSliceNSView: NSView {
+  private let playerLayer = AVPlayerLayer()
+  private var edge: StageBarVideoEdge = .top
+  private var currentURL: URL?
+  private weak var observedWindow: NSWindow?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.masksToBounds = true
+    playerLayer.videoGravity = .resizeAspectFill
+    playerLayer.backgroundColor = NSColor.clear.cgColor
+    layer?.addSublayer(playerLayer)
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func configure(url: URL, edge: StageBarVideoEdge) {
+    let edgeChanged = (self.edge != edge)
+    self.edge = edge
+    let winVisible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    if url != currentURL || playerLayer.player == nil {
+      currentURL = url
+      let shared = SharedStageBarVideoPlayer.shared.attach(
+        holderId: ObjectIdentifier(self),
+        url: url,
+        visible: winVisible
+      )
+      playerLayer.player = shared
+    } else {
+      SharedStageBarVideoPlayer.shared.updateVisibility(holderId: ObjectIdentifier(self), visible: winVisible)
+    }
+    if edgeChanged {
+      needsLayout = true
+    }
+  }
+
+  func tearDown() {
+    NotificationCenter.default.removeObserver(self)
+    observedWindow = nil
+    currentURL = nil
+    playerLayer.player = nil
+    SharedStageBarVideoPlayer.shared.detach(holderId: ObjectIdentifier(self))
+  }
+
+  override func layout() {
+    super.layout()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    let w = max(1, bounds.width)
+    let h = max(1, bounds.height)
+    let fullH = max(h, w * (900.0 / 1440.0))
+    let y: CGFloat
+    switch edge {
+    case .top:
+      y = isFlipped ? 0 : (h - fullH)
+    case .bottom:
+      y = isFlipped ? (h - fullH) : 0
+    }
+    playerLayer.frame = CGRect(x: 0, y: y, width: w, height: fullH)
+    CATransaction.commit()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    let center = NotificationCenter.default
+    if let oldWin = observedWindow, oldWin !== window {
+      center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+    }
+    if let newWin = window, newWin !== observedWindow {
+      center.addObserver(
+        self,
+        selector: #selector(windowOcclusionChanged),
+        name: NSWindow.didChangeOcclusionStateNotification,
+        object: newWin
+      )
+      observedWindow = newWin
+    } else if window == nil {
+      observedWindow = nil
+    }
+    let winVisible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    SharedStageBarVideoPlayer.shared.updateVisibility(holderId: ObjectIdentifier(self), visible: winVisible)
+  }
+
+  @objc private func windowOcclusionChanged() {
+    let winVisible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    SharedStageBarVideoPlayer.shared.updateVisibility(holderId: ObjectIdentifier(self), visible: winVisible)
+  }
+}
+
+struct StageBarDynamicBackdropView: View {
+  let theme: ThemeTone
+  let edge: StageBarVideoEdge
+
+  private var videoURL: URL? {
+    Bundle.main.url(forResource: theme == .dusk ? "bg-dusk" : "bg-dawn", withExtension: "mp4")
+  }
+
+  var body: some View {
+    let palette = StagePalette(theme: theme)
+    ZStack {
+      LinearGradient(
+        colors: [palette.canvasTop, palette.canvasBottom],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
+      if let videoURL {
+        StageBarVideoSliceView(url: videoURL, edge: edge)
+      }
+      // 柔和半透明罩确保栏内文字与状态胶囊高可读，同时保留背景光影流动
+      (theme == .dusk
+        ? Color(red: 0.055, green: 0.065, blue: 0.10).opacity(0.46)
+        : Color(red: 0.985, green: 0.976, blue: 0.955).opacity(0.46))
+    }
+  }
+}
+
+// MARK: - 置顶 App 纯 GPU 流光慢转边框（零 SwiftUI 帧循环）
+
+struct PinShimmerBorderView: NSViewRepresentable {
+  let tint: Color
+  let lineWidth: CGFloat
+  let cornerRadius: CGFloat?
+  let isPrimary: Bool
+  let isDark: Bool
+  let animated: Bool
+
+  func makeNSView(context: Context) -> PinShimmerBorderNSView {
+    let view = PinShimmerBorderNSView(frame: .zero)
+    view.configure(
+      tint: NSColor(tint),
+      lineWidth: lineWidth,
+      cornerRadius: cornerRadius,
+      isPrimary: isPrimary,
+      isDark: isDark,
+      animated: animated
+    )
+    return view
+  }
+
+  func updateNSView(_ nsView: PinShimmerBorderNSView, context: Context) {
+    nsView.configure(
+      tint: NSColor(tint),
+      lineWidth: lineWidth,
+      cornerRadius: cornerRadius,
+      isPrimary: isPrimary,
+      isDark: isDark,
+      animated: animated
+    )
+  }
+
+  static func dismantleNSView(_ nsView: PinShimmerBorderNSView, coordinator: ()) {
+    nsView.tearDown()
+  }
+}
+
+final class PinShimmerBorderNSView: NSView {
+  private let conicLayer = CAGradientLayer()
+  private let maskLayer = CAShapeLayer()
+  private var lineWidth: CGFloat = 1.6
+  private var customCornerRadius: CGFloat? = nil
+  private var isPrimary: Bool = true
+  private var isDark: Bool = true
+  private var animated: Bool = true
+  private var lastAnimDuration: Double = 0
+  private var screenAsleep: Bool = false
+  private weak var observedWindow: NSWindow?
+  private var wsObservers: [NSObjectProtocol] = []
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.masksToBounds = false
+
+    conicLayer.type = .conic
+    conicLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+    conicLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+    conicLayer.locations = [0.0, 0.28, 0.42, 0.50, 0.58, 0.72, 1.0]
+    layer?.addSublayer(conicLayer)
+
+    maskLayer.fillColor = nil
+    maskLayer.strokeColor = NSColor.white.cgColor
+    layer?.mask = maskLayer
+
+    let wsCenter = NSWorkspace.shared.notificationCenter
+    let sObs = wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        self?.screenAsleep = true
+        self?.applyAnimationState()
+      }
+    }
+    let wObs = wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        self?.screenAsleep = false
+        self?.applyAnimationState()
+      }
+    }
+    wsObservers = [sObs, wObs]
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+    for obs in wsObservers {
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+    }
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func configure(
+    tint: NSColor,
+    lineWidth: CGFloat,
+    cornerRadius: CGFloat?,
+    isPrimary: Bool,
+    isDark: Bool,
+    animated: Bool
+  ) {
+    self.lineWidth = lineWidth
+    self.customCornerRadius = cornerRadius
+    self.isPrimary = isPrimary
+    self.isDark = isDark
+    self.animated = animated
+
+    let base = tint.usingColorSpace(.sRGB) ?? tint
+    let highlight = isDark
+      ? NSColor(srgbRed: 1.0, green: 0.96, blue: 0.84, alpha: isPrimary ? 1.0 : 0.88)
+      : NSColor(srgbRed: 1.0, green: 0.94, blue: 0.76, alpha: isPrimary ? 1.0 : 0.90)
+    let low = base.withAlphaComponent(isDark ? 0.18 : 0.24).cgColor
+    let mid = base.withAlphaComponent(isDark ? 0.42 : 0.50).cgColor
+    let bright = base.withAlphaComponent(isDark ? 0.88 : 0.90).cgColor
+    conicLayer.colors = [low, mid, bright, highlight.cgColor, bright, mid, low]
+
+    needsLayout = true
+    applyAnimationState()
+  }
+
+  func tearDown() {
+    conicLayer.removeAnimation(forKey: "pinShimmerSpin")
+    NotificationCenter.default.removeObserver(self)
+    for obs in wsObservers {
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+    }
+    wsObservers = []
+    observedWindow = nil
+  }
+
+  override func layout() {
+    super.layout()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    let inset = lineWidth * 0.5
+    let rect = bounds.insetBy(dx: inset, dy: inset)
+    if rect.width > 1 && rect.height > 1 {
+      let r = min(customCornerRadius ?? (rect.height * 0.5), min(rect.width, rect.height) * 0.5)
+      maskLayer.frame = bounds
+      maskLayer.lineWidth = lineWidth
+      maskLayer.path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+    } else {
+      maskLayer.path = nil
+    }
+    let side = ceil(hypot(bounds.width, bounds.height)) + 8
+    conicLayer.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+    conicLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+    CATransaction.commit()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    let center = NotificationCenter.default
+    if let oldWin = observedWindow, oldWin !== window {
+      center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+    }
+    if let newWin = window, newWin !== observedWindow {
+      center.addObserver(
+        self,
+        selector: #selector(windowOcclusionChanged),
+        name: NSWindow.didChangeOcclusionStateNotification,
+        object: newWin
+      )
+      observedWindow = newWin
+    } else if window == nil {
+      observedWindow = nil
+    }
+    applyAnimationState()
+  }
+
+  @objc private func windowOcclusionChanged() {
+    applyAnimationState()
+  }
+
+  private func applyAnimationState() {
+    let winVisible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    if animated && !screenAsleep && winVisible {
+      let dur: Double = isPrimary ? 4.8 : 6.4
+      if conicLayer.animation(forKey: "pinShimmerSpin") == nil || abs(lastAnimDuration - dur) > 0.01 {
+        lastAnimDuration = dur
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = 0.0
+        anim.toValue = (isFlipped ? 1.0 : -1.0) * Double.pi * 2.0
+        anim.duration = dur
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        conicLayer.add(anim, forKey: "pinShimmerSpin")
+      }
+    } else {
+      conicLayer.removeAnimation(forKey: "pinShimmerSpin")
+      lastAnimDuration = 0
     }
   }
 }

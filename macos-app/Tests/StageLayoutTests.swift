@@ -97,6 +97,11 @@ enum StageLayoutTests {
     test("槽位底板坐标翻转到背景窗左上角原点") {
       let r = StageLayout.backdropLocalRects([CGRect(x: 1452, y: 12, width: 100, height: 200)], in: visible)
       check(r == [CGRect(x: 12, y: 838, width: 100, height: 200)], "\(r)")
+
+      // 背景窗向下延伸覆盖底部 Dock 区域（minY=0, maxY=visible.maxY）时，槽位顶边相对坐标仍严格一致
+      let bdExtended = CGRect(x: visible.minX, y: 0, width: visible.width, height: visible.maxY)
+      let rExt = StageLayout.backdropLocalRects([CGRect(x: 1452, y: 12, width: 100, height: 200)], in: bdExtended)
+      check(rExt == r, "覆盖 Dock 区域后槽位顶边坐标应完全一致：\(rExt) vs \(r)")
     }
   }
 }

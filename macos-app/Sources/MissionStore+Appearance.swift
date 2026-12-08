@@ -132,6 +132,13 @@ extension MissionStore {
     storage.saveSetting(key: "restore_system_theme_on_exit", value: enabled)
   }
 
+  func setStageBarsDynamicBackground(_ enabled: Bool) {
+    guard stageBarsDynamicBackground != enabled else { return }
+    stageBarsDynamicBackground = enabled
+    storage.saveSetting(key: "stage_bars_dynamic_bg", value: enabled)
+    showToast(enabled ? "已开启舞台上下栏动态背景（中间区域保持静态）" : "已关闭舞台上下栏动态背景")
+  }
+
   /// 启动时同步外观：仅在用户曾显式保存过 theme_preference 时才同步 macOS 深浅色，避免升级后首次启动突兀改掉系统外观。
   func applyInitialAppearanceOnLaunch() {
     if themePreference == .system {

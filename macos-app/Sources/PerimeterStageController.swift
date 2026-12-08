@@ -121,6 +121,19 @@ final class PerimeterStageController: ObservableObject {
   private var handledOffScreenAXPopupKeys: Set<String> = []
   private var lastAXPopupScanAt: CFAbsoluteTime = 0
   private var isRescuingAXPopups: Bool = false
+  private var lastSandwichedHealAt: CFAbsoluteTime = 0
+
+  /// 背景窗向下延展覆盖系统 Dock 下方桌面壁纸，同时顶边对齐 `visible.maxY`（菜单栏之下）
+  private func backdropFrame(for screen: NSScreen, visible: NSRect) -> NSRect {
+    let bottomY = screen.frame.minY
+    let topY = visible.maxY
+    return NSRect(
+      x: screen.frame.minX,
+      y: bottomY,
+      width: screen.frame.width,
+      height: max(visible.height, topY - bottomY)
+    )
+  }
 
   private static func displayID(for screen: NSScreen?) -> CGDirectDisplayID? {
     guard let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -186,6 +199,7 @@ final class PerimeterStageController: ObservableObject {
 
     let visible = screen.visibleFrame
     guard visible.width > 640, visible.height > 440 else { return }
+    let bdFrame = backdropFrame(for: screen, visible: visible)
 
     let entering = !isActive
     isActive = true
@@ -198,8 +212,8 @@ final class PerimeterStageController: ObservableObject {
       backdropWindow.backgroundColor = store.theme == .dusk
         ? NSColor(red: 0.035, green: 0.042, blue: 0.062, alpha: 1.0)
         : NSColor(red: 0.968, green: 0.955, blue: 0.928, alpha: 1.0)
-      if backdropWindow.frame != visible {
-        backdropWindow.setFrame(visible, display: true)
+      if backdropWindow.frame != bdFrame {
+        backdropWindow.setFrame(bdFrame, display: true)
       }
       backdropWindow.alphaValue = 1
       if entering, let mainWin, mainWin.isVisible {
@@ -401,9 +415,9 @@ final class PerimeterStageController: ObservableObject {
       showCliFallback = false
     }
 
-    // 槽位底板：换算到背景窗内的 SwiftUI 坐标
+    // 槽位底板：换算到背景窗内的 SwiftUI 坐标（以 bdFrame 顶边为基准）
     let wellSourceRects = targetSlots.isEmpty ? [stageSlotRect] : targetSlots.map(\.appKitRect)
-    let swiftWells = StageLayout.backdropLocalRects(wellSourceRects, in: visible)
+    let swiftWells = StageLayout.backdropLocalRects(wellSourceRects, in: bdFrame)
     if swiftWells != activeWellRectsInBackdrop {
       activeWellRectsInBackdrop = swiftWells
     }
@@ -564,7 +578,7 @@ final class PerimeterStageController: ObservableObject {
     var seenBackdrop = false
     var lowestTargetWid: Int? = nil
     var anyTargetBelowBackdrop = false
-    var foreignBetweenTargetsAndBackdrop = false
+    var foreignBelowLowestTarget = false
     for info in list {
       guard let wid = info[kCGWindowNumber as String] as? Int else { continue }
       if wid == bdWid {
@@ -574,15 +588,15 @@ final class PerimeterStageController: ObservableObject {
       guard (info[kCGWindowLayer as String] as? Int) == 0 else { continue }
       if targetSet.contains(wid) {
         lowestTargetWid = wid
-        foreignBetweenTargetsAndBackdrop = false
+        foreignBelowLowestTarget = false
         if seenBackdrop {
           anyTargetBelowBackdrop = true
         }
       } else if lowestTargetWid != nil && !seenBackdrop {
-        foreignBetweenTargetsAndBackdrop = true
+        foreignBelowLowestTarget = true
       }
     }
-    if (anyTargetBelowBackdrop || foreignBetweenTargetsAndBackdrop), let anchorWid = lowestTargetWid {
+    if (anyTargetBelowBackdrop || foreignBelowLowestTarget), let anchorWid = lowestTargetWid {
       backdrop.order(.below, relativeTo: anchorWid)
     }
   }
@@ -623,7 +637,9 @@ final class PerimeterStageController: ObservableObject {
     var lowestMainWid: Int? = nil
     var frontPopupAnchorWid: Int? = nil
     var anyMainBelowBackdrop = false
-    var foreignBetweenMainAndBackdrop = false
+    var foreignBelowLowestMain = false
+    var foreignBetweenMainTargets = false
+    var sandwichedPids: [pid_t] = []
     var activePopupIds = Set<Int>()
     var newPopups: [(wid: Int, pid: pid_t, qRect: CGRect)] = []
 
@@ -644,8 +660,14 @@ final class PerimeterStageController: ObservableObject {
       let isPopupSize = (qRect?.width ?? 0) >= 220 && (qRect?.height ?? 0) >= 160
 
       if mainTiledSet.contains(wid) {
+        if foreignBelowLowestMain {
+          foreignBetweenMainTargets = true
+          if ownerPid > 0 && ownerPid != frontPid && !sandwichedPids.contains(ownerPid) {
+            sandwichedPids.append(ownerPid)
+          }
+        }
         lowestMainWid = wid
-        foreignBetweenMainAndBackdrop = false
+        foreignBelowLowestMain = false
         if seenBackdrop { anyMainBelowBackdrop = true }
         continue
       }
@@ -655,7 +677,7 @@ final class PerimeterStageController: ObservableObject {
         if !handledPopupWindowIds.contains(wid), let r = qRect {
           newPopups.append((wid, ownerPid, r))
         }
-        if frontIsStageRelated && ownerPid == frontPid && !seenBackdrop && !foreignBetweenMainAndBackdrop {
+        if frontIsStageRelated && ownerPid == frontPid && !seenBackdrop && !foreignBelowLowestMain {
           frontPopupAnchorWid = wid
         }
         continue
@@ -667,7 +689,7 @@ final class PerimeterStageController: ObservableObject {
       }
 
       if !isQuickLookHelper && isVisibleSize && lowestMainWid != nil && !seenBackdrop {
-        foreignBetweenMainAndBackdrop = true
+        foreignBelowLowestMain = true
       }
     }
 
@@ -676,9 +698,34 @@ final class PerimeterStageController: ObservableObject {
     // 仅在舞台或本应用自身处于前台时把背景窗锚定回舞台窗正下方，密封任何夹在中间的后台窗口；
     // 绝不再把背景窗向下拽到未上台的后台窗口之后。
     if (frontIsStageRelated || frontPid == ownPid),
-       (anyMainBelowBackdrop || foreignBetweenMainAndBackdrop),
+       (anyMainBelowBackdrop || foreignBelowLowestMain),
        let anchorWid = frontPopupAnchorWid ?? lowestMainWid {
       backdrop.order(.below, relativeTo: anchorWid)
+    }
+
+    // 若多栏中某个上台副窗落到未上台外部窗之后（夹心层），静默将其 AXRaise 抬回外部窗之上，再重锚背景窗
+    let nowHeal = CFAbsoluteTimeGetCurrent()
+    if foreignBetweenMainTargets,
+       frontIsStageRelated,
+       !sandwichedPids.isEmpty,
+       transitionVeilPanel?.isVisible != true,
+       AXIsProcessTrusted(),
+       nowHeal - lastSandwichedHealAt >= 1.2 {
+      lastSandwichedHealAt = nowHeal
+      let pidsToHeal = sandwichedPids
+      let frontToKeepTop = frontPid
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        for pid in pidsToHeal.reversed() {
+          Self.raisePrimaryWindowsSync(pid: pid)
+        }
+        if frontToKeepTop > 0 {
+          Self.raisePrimaryWindowsSync(pid: frontToKeepTop)
+        }
+        DispatchQueue.main.async {
+          guard let self, self.isActive else { return }
+          self.anchorBackdropBelowTiledWindows(self.store.tilingEngine.tiledWindowIds)
+        }
+      }
     }
 
     for pop in newPopups {
@@ -692,6 +739,23 @@ final class PerimeterStageController: ObservableObject {
     if frontIsStageRelated, let sq = stageQuartz, nowT - lastAXPopupScanAt >= 0.7 {
       lastAXPopupScanAt = nowT
       rescueOffScreenAXPopupsIfNeeded(pid: frontPid, stageQuartz: sq, primaryH: primaryH)
+    }
+  }
+
+  private nonisolated static func raisePrimaryWindowsSync(pid: pid_t) {
+    let appEl = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.3)
+    var winsRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+          let wins = winsRef as? [AXUIElement] else {
+      return
+    }
+    for w in wins.prefix(3) {
+      AXWindowGateway.applyTimeout(w, seconds: 0.3)
+      if AXWindowGateway.bool(of: w, attribute: kAXMinimizedAttribute as CFString) == true { continue }
+      guard let sz = AXWindowGateway.size(of: w), sz.width >= 200, sz.height >= 140 else { continue }
+      _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+      break
     }
   }
 
@@ -1313,9 +1377,13 @@ final class PerimeterStageController: ObservableObject {
 private struct PerimeterRibbonScrollBarHostView: View {
   @EnvironmentObject var store: MissionStore
   var body: some View {
-    RibbonBottomScrollBarView()
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .preferredColorScheme(store.theme == .dusk ? .dark : .light)
+    if store.viewMode != .stage {
+      Color.clear
+    } else {
+      RibbonBottomScrollBarView()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .preferredColorScheme(store.theme == .dusk ? .dark : .light)
+    }
   }
 }
 
@@ -1410,8 +1478,19 @@ private struct PerimeterTopBarHostView: View {
         RibbonSelectorStripView()
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-      .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-      .background(palette.panelBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .background {
+        if store.stageBarsDynamicBackground {
+          StageBarDynamicBackdropView(theme: store.theme, edge: .top)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        } else {
+          RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(.ultraThinMaterial)
+            .overlay(
+              RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(palette.panelBg)
+            )
+        }
+      }
       .overlay(
         RoundedRectangle(cornerRadius: 18, style: .continuous)
           .strokeBorder(palette.rimBorder, lineWidth: 1)

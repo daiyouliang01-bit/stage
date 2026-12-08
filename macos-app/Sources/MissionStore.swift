@@ -17,6 +17,8 @@ final class MissionStore: ObservableObject {
   @Published var syncAppsWithStageTheme: Bool = true
   /// 退出 MacStage 时恢复启动前的 macOS 原外观
   @Published var restoreSystemThemeOnExit: Bool = true
+  /// 舞台模式仅在顶部与底部控制栏播放动态背景视频（中间 App 区保持静态，节省 WindowServer 合成开销）
+  @Published var stageBarsDynamicBackground: Bool = false
   /// 全局快捷键开关（外部 App 获焦时仍可使用 ⌃⌥K / ⌃⌥, / ⌃⌥1~3 / ⌃⌥D / ⌃⌥S / ⌃⌥←→↑）
   @Published var globalShortcutsEnabled: Bool = true
   @Published var lastAppearanceSyncError: String? = nil
@@ -466,6 +468,9 @@ final class MissionStore: ObservableObject {
     }
     if case .bool(let restoreExit) = settings["restore_system_theme_on_exit"] {
       restoreSystemThemeOnExit = restoreExit
+    }
+    if case .bool(let dynBars) = settings["stage_bars_dynamic_bg"] {
+      stageBarsDynamicBackground = dynBars
     }
     if case .bool(let gs) = settings["global_shortcuts_enabled"] {
       globalShortcutsEnabled = gs

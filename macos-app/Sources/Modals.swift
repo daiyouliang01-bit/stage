@@ -169,6 +169,14 @@ struct CommandPaletteModalView: View {
       subtitle: store.syncAppsWithStageTheme ? "当前已开启" : "当前仅切换 MacStage"
     ) { store.setSyncAppsWithStageTheme(!store.syncAppsWithStageTheme) })
     allCommands.append(makeCommand(
+      "cmd-stage-bars-dynamic-bg",
+      title: store.stageBarsDynamicBackground ? "关闭：舞台上下栏动态背景" : "开启：舞台上下栏动态背景",
+      keywords: "dynamic video background stage bar animate 动态 背景 舞台 顶栏 底栏",
+      icon: store.stageBarsDynamicBackground ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
+      tint: palette.accent,
+      subtitle: "仅顶栏与底栏流动，中间 App 区保持静态"
+    ) { store.setStageBarsDynamicBackground(!store.stageBarsDynamicBackground) })
+    allCommands.append(makeCommand(
       "cmd-settings", title: "打开快捷设置",
       keywords: "settings preferences config 设置 偏好 快捷键 外观",
       icon: "gearshape.fill", tint: palette.textSecondary,
@@ -668,6 +676,22 @@ struct QuickSettingsModalView: View {
             .controlSize(.small)
             .disabled(!store.syncAppsWithStageTheme)
             .opacity(store.syncAppsWithStageTheme ? 1 : 0.5)
+
+            Toggle(isOn: Binding(
+              get: { store.stageBarsDynamicBackground },
+              set: { store.setStageBarsDynamicBackground($0) }
+            )) {
+              VStack(alignment: .leading, spacing: 1) {
+                Text("舞台上下栏动态背景")
+                  .font(.system(size: 12.5, weight: .medium))
+                  .foregroundColor(palette.textPrimary)
+                Text("仅在舞台顶部与底部控制栏播放与空间一致的动态背景，中间 App 区域保持静态")
+                  .font(.system(size: 10.5))
+                  .foregroundColor(palette.textSecondary)
+              }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
 
             if let err = store.lastAppearanceSyncError {
               HStack(spacing: 8) {
