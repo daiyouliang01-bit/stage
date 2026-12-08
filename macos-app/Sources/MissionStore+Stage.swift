@@ -611,4 +611,81 @@ extension MissionStore {
   func openApplicationsFolderInFinder() {
     NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
   }
+
+  // MARK: - 程序坞接管（方案 A：只读同步系统 Dock + 底栏启动坞）
+
+  func setDockLauncherEnabled(_ enabled: Bool) {
+    guard dockLauncherEnabled != enabled else { return }
+    dockLauncherEnabled = enabled
+    storage.saveSetting(key: "dock_launcher_enabled", value: enabled)
+    showToast(enabled ? "已在底栏启用程序坞启动区" : "已隐藏底栏程序坞启动区")
+  }
+
+  func setDockLauncherInlineCount(_ count: Int) {
+    let clamped = max(0, min(10, count))
+    guard dockLauncherInlineCount != clamped else { return }
+    dockLauncherInlineCount = clamped
+    storage.saveSetting(key: "dock_launcher_inline_count", value: clamped)
+  }
+
+  func refreshSystemDockStatus() {
+    systemDockAutoHidden = SystemDockReader.isSystemDockAutoHidden()
+  }
+
+  func importAppsFromSystemDock(showFeedback: Bool = true) {
+    Task.detached(priority: .utility) {
+      let items = SystemDockReader.loadInstalledSystemDockApps()
+      let autoHidden = SystemDockReader.isSystemDockAutoHidden()
+      await MainActor.run { [weak self] in
+        guard let self else { return }
+        self.dockLauncherApps = items
+        self.systemDockAutoHidden = autoHidden
+        self.storage.saveSetting(key: "dock_launcher_apps", value: items)
+        if showFeedback {
+          self.showToast("已从系统程序坞导入 \(items.count) 个常用 App")
+        }
+      }
+    }
+  }
+
+  func removeDockLauncherApp(id: String) {
+    let updated = dockLauncherApps.filter { $0.id != id }
+    guard updated.count != dockLauncherApps.count else { return }
+    dockLauncherApps = updated
+    storage.saveSetting(key: "dock_launcher_apps", value: updated)
+  }
+
+  func launchOrFocusDockApp(_ item: SystemDockAppItem) {
+    let lowerBid = item.bundleId.lowercased()
+    if let ent = entities.first(where: {
+      (!lowerBid.isEmpty && $0.bundleId.lowercased() == lowerBid) || $0.appPath == item.appPath
+    }), ent.windowCount > 0 {
+      if viewMode == .stage {
+        focusRibbonEntity(ent.id)
+      } else {
+        openSpatialPeek(ent.id)
+      }
+      return
+    }
+
+    let appURL = URL(fileURLWithPath: item.appPath)
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = true
+    cfg.addsToRecentItems = true
+    NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { [weak self] _, err in
+      if let err {
+        Task { @MainActor in
+          self?.showToast("无法打开「\(item.name)」：\(err.localizedDescription)")
+        }
+      }
+    }
+    showToast("正在打开「\(item.name)」")
+  }
+
+  func openSystemDockSettings() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Desktop-Settings.extension") {
+      NSWorkspace.shared.open(url)
+    }
+    showToast("请在「桌面与程序坞」中打开「自动隐藏和显示程序坞」")
+  }
 }

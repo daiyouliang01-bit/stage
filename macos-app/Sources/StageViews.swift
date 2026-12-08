@@ -1821,6 +1821,9 @@ struct RibbonBottomScrollBarView: View {
 
   // 悬停质感交互状态
   @State private var appsHovered: Bool = false
+  @State private var dockPopoverOpen: Bool = false
+  @State private var dockButtonHovered: Bool = false
+  @State private var hoveredDockAppId: String? = nil
   @State private var hoveredTrackIdx: Int? = nil
   @State private var leftArrowHovered: Bool = false
   @State private var rightArrowHovered: Bool = false
@@ -1884,6 +1887,115 @@ struct RibbonBottomScrollBarView: View {
         }
         Button("在访达中打开 /Applications") {
           store.openApplicationsFolderInFinder()
+        }
+      }
+
+      if store.dockLauncherEnabled {
+        let runningBundleIds = Set(ordered.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
+        let runningAppPaths = Set(ordered.compactMap(\.appPath).filter { !$0.isEmpty })
+        let activeAppBundleIds = Set(store.runningApps.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
+        let inlineDockApps = Array(
+          store.dockLauncherApps.filter { item in
+            let lowerBid = item.bundleId.lowercased()
+            let hasOpenWindow = (!lowerBid.isEmpty && runningBundleIds.contains(lowerBid)) || runningAppPaths.contains(item.appPath)
+            return !hasOpenWindow
+          }
+          .prefix(store.dockLauncherInlineCount)
+        )
+
+        HStack(spacing: 4) {
+          Button {
+            store.refreshSystemDockStatus()
+            if store.dockLauncherApps.isEmpty {
+              store.importAppsFromSystemDock(showFeedback: false)
+            }
+            dockPopoverOpen.toggle()
+          } label: {
+            Image(systemName: "dock.rectangle")
+              .font(.system(size: 13.5, weight: .semibold))
+              .foregroundColor((dockPopoverOpen || dockButtonHovered) ? palette.accent : palette.textSecondary)
+              .frame(width: 30, height: 30)
+              .background(
+                ((dockPopoverOpen || dockButtonHovered) ? palette.cardElevatedBg : palette.inputBg.opacity(0.72)),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                  .strokeBorder(
+                    dockPopoverOpen ? palette.accent.opacity(0.82) : palette.rimBorder.opacity(dockButtonHovered ? 0.95 : 0.65),
+                    lineWidth: dockPopoverOpen ? 1.0 : 0.75
+                  )
+              )
+              .scaleEffect(dockButtonHovered ? 1.05 : 1.0)
+              .animation(.easeOut(duration: 0.14), value: dockButtonHovered)
+          }
+          .buttonStyle(.plain)
+          .fixedSize()
+          .onHover { dockButtonHovered = $0 }
+          .help("程序坞常用 App（\(store.dockLauncherApps.count)）· 右键可同步或隐藏")
+          .contextMenu {
+            Button("从系统程序坞重新同步") {
+              store.importAppsFromSystemDock(showFeedback: true)
+            }
+            Button("打开系统「桌面与程序坞」设置…") {
+              store.openSystemDockSettings()
+            }
+            Divider()
+            Button("隐藏底栏程序坞启动区") {
+              store.setDockLauncherEnabled(false)
+            }
+          }
+          .popover(isPresented: $dockPopoverOpen, arrowEdge: .top) {
+            dockLauncherPopover(palette: palette, activeAppBundleIds: activeAppBundleIds, runningAppPaths: runningAppPaths)
+          }
+
+          ForEach(inlineDockApps) { item in
+            let isHovered = hoveredDockAppId == item.id
+            let isRunningNoWin = (!item.bundleId.isEmpty && activeAppBundleIds.contains(item.bundleId.lowercased()))
+            Button {
+              store.launchOrFocusDockApp(item)
+            } label: {
+              ZStack(alignment: .bottom) {
+                RealAppIconView(
+                  appPath: item.appPath,
+                  bundleId: item.bundleId.isEmpty ? nil : item.bundleId,
+                  fallbackName: item.name,
+                  size: 20,
+                  cornerRadius: 5
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                  isHovered ? palette.cardElevatedBg : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .scaleEffect(isHovered ? 1.12 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+
+                if isRunningNoWin {
+                  Circle()
+                    .fill(palette.liveGreen)
+                    .frame(width: 3.5, height: 3.5)
+                    .offset(y: 1.5)
+                }
+              }
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .onHover { hoveredDockAppId = $0 ? item.id : (hoveredDockAppId == item.id ? nil : hoveredDockAppId) }
+            .help("启动 \(item.name)")
+            .contextMenu {
+              Button("打开「\(item.name)」") {
+                store.launchOrFocusDockApp(item)
+              }
+              Button("从底栏移除") {
+                store.removeDockLauncherApp(id: item.id)
+              }
+              Divider()
+              Button("从系统程序坞重新同步") {
+                store.importAppsFromSystemDock(showFeedback: true)
+              }
+            }
+          }
         }
       }
 
@@ -2406,6 +2518,137 @@ struct RibbonBottomScrollBarView: View {
         store.setRibbonOffset(targetIdx, focusEdge: targetIdx - store.ribbonOffset)
       }
     }
+  }
+
+  @ViewBuilder
+  private func dockLauncherPopover(
+    palette: StagePalette,
+    activeAppBundleIds: Set<String>,
+    runningAppPaths: Set<String>
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        Image(systemName: "dock.rectangle")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundColor(palette.accent)
+        Text("程序坞（\(store.dockLauncherApps.count)）")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundColor(palette.textPrimary)
+        Spacer()
+        Button {
+          store.importAppsFromSystemDock(showFeedback: true)
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 10.5, weight: .semibold))
+            Text("同步")
+              .font(.system(size: 11, weight: .medium))
+          }
+          .foregroundColor(palette.textSecondary)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 4)
+          .background(palette.inputBg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("只读刷新 ~/Library/Preferences/com.apple.dock.plist")
+      }
+
+      if !store.systemDockAutoHidden {
+        HStack(spacing: 8) {
+          Circle()
+            .fill(palette.urgentAmber)
+            .frame(width: 6, height: 6)
+          Text("开启系统「自动隐藏程序坞」可释放底部空间")
+            .font(.system(size: 11))
+            .foregroundColor(palette.textSecondary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Button("去设置") {
+            dockPopoverOpen = false
+            store.openSystemDockSettings()
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundColor(palette.accent)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3.5)
+          .background(palette.accentSoft, in: Capsule())
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(palette.urgentAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
+
+      if store.dockLauncherApps.isEmpty {
+        HStack {
+          Spacer()
+          VStack(spacing: 6) {
+            Text("暂未读取到系统程序坞应用")
+              .font(.system(size: 11.5))
+              .foregroundColor(palette.textMuted)
+            Button("立即导入") {
+              store.importAppsFromSystemDock(showFeedback: true)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+          Spacer()
+        }
+        .padding(.vertical, 18)
+      } else {
+        ScrollView {
+          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 8) {
+            ForEach(store.dockLauncherApps) { item in
+              let lowerBid = item.bundleId.lowercased()
+              let isRunning = (!lowerBid.isEmpty && activeAppBundleIds.contains(lowerBid))
+                || runningAppPaths.contains(item.appPath)
+              Button {
+                dockPopoverOpen = false
+                store.launchOrFocusDockApp(item)
+              } label: {
+                VStack(spacing: 4) {
+                  RealAppIconView(
+                    appPath: item.appPath,
+                    bundleId: item.bundleId.isEmpty ? nil : item.bundleId,
+                    fallbackName: item.name,
+                    size: 32,
+                    cornerRadius: 7.5
+                  )
+                  Text(item.name)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(palette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                  Circle()
+                    .fill(isRunning ? palette.liveGreen : Color.clear)
+                    .frame(width: 4.5, height: 4.5)
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity)
+                .background(palette.inputBg.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+              }
+              .buttonStyle(.plain)
+              .contextMenu {
+                Button("打开「\(item.name)」") {
+                  dockPopoverOpen = false
+                  store.launchOrFocusDockApp(item)
+                }
+                Button("从常用列表移除") {
+                  store.removeDockLauncherApp(id: item.id)
+                }
+              }
+            }
+          }
+          .padding(.vertical, 2)
+        }
+        .frame(maxHeight: 280)
+      }
+    }
+    .padding(12)
+    .frame(width: 396)
+    .background(palette.panelBg)
+    .preferredColorScheme(store.theme == .dusk ? .dark : .light)
   }
 }
 

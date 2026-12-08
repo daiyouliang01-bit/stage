@@ -90,6 +90,16 @@ final class PerimeterStageController: ObservableObject {
   private var tiledOwnerNames: Set<String> = []
   /// 已调整过位置的弹出子窗口 ID（只在新出现时调整一次，不抢用户手动拖拽）
   private var handledPopupWindowIds: Set<Int> = []
+  private struct PopupClampRecord {
+    var firstSeenAt: CFAbsoluteTime
+    var lastSize: CGSize
+    var attempts: Int
+    var lastAttemptAt: CFAbsoluteTime
+  }
+  private var popupClampRecords: [Int: PopupClampRecord] = [:]
+  private var inFlightPopupWids: Set<Int> = []
+  private var topBarYieldedForPopup: Bool = false
+  private var bottomBarYieldedForPopup: Bool = false
   private var childWindowWatchTask: Task<Void, Never>?
   private var lastStageSlotRect: NSRect = .zero
   private var lastTiledWellRects: [NSRect] = []
@@ -633,6 +643,9 @@ final class PerimeterStageController: ObservableObject {
 
     let bdWid = backdrop.windowNumber
     let mainTiledSet = Set(store.tilingEngine.tiledWindowIds)
+    let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+    let safePopupQuartz = stageQuartz.map { popupSafeQuartzRect(stageQuartz: $0, primaryH: primaryH) }
+    let nowPopup = CFAbsoluteTimeGetCurrent()
     var seenBackdrop = false
     var lowestMainWid: Int? = nil
     var frontPopupAnchorWid: Int? = nil
@@ -641,7 +654,10 @@ final class PerimeterStageController: ObservableObject {
     var foreignBetweenMainTargets = false
     var sandwichedPids: [pid_t] = []
     var activePopupIds = Set<Int>()
-    var newPopups: [(wid: Int, pid: pid_t, qRect: CGRect)] = []
+    var newPopups: [(wid: Int, pid: pid_t, qRect: CGRect, shouldRaise: Bool)] = []
+    var yieldTop = false
+    var yieldBottom = false
+    var yieldWid: Int? = nil
 
     for info in list {
       guard let wid = info[kCGWindowNumber as String] as? Int else { continue }
@@ -651,6 +667,7 @@ final class PerimeterStageController: ObservableObject {
       let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
       let belongs = relatedPids.contains(ownerPid) || (!ownerName.isEmpty && tiledOwnerNames.contains(ownerName))
       let isQuickLookHelper = ownerName.localizedCaseInsensitiveContains("QuickLook")
+      let isStandaloneViewer = (ownerPid == frontPid) && (isQuickLookHelper || frontBundleId == "com.apple.Preview")
       let b = info[kCGWindowBounds as String] as? [String: Double]
       let qRect: CGRect? = b.flatMap { dict in
         guard let x = dict["X"], let y = dict["Y"], let w = dict["Width"], let h = dict["Height"] else { return nil }
@@ -672,11 +689,54 @@ final class PerimeterStageController: ObservableObject {
         continue
       }
 
-      if belongs && isPopupSize {
+      if (belongs || isStandaloneViewer) && isPopupSize, let r = qRect {
         activePopupIds.insert(wid)
-        if !handledPopupWindowIds.contains(wid), let r = qRect {
-          newPopups.append((wid, ownerPid, r))
+        let outOfBounds: Bool = {
+          guard let sq = stageQuartz, let safe = safePopupQuartz else { return false }
+          let centerInStage = sq.contains(CGPoint(x: r.midX, y: r.midY))
+          return !centerInStage || r.minY < safe.minY - 3 || r.maxY > safe.maxY + 3
+        }()
+
+        if isQuickLookHelper {
+          if outOfBounds, let safe = safePopupQuartz {
+            if r.minY < safe.minY - 3 { yieldTop = true }
+            if r.maxY > safe.maxY + 3 { yieldBottom = true }
+            if yieldWid == nil { yieldWid = wid }
+          }
+        } else if let existing = popupClampRecords[wid] {
+          if outOfBounds {
+            let sizeChanged = abs(r.width - existing.lastSize.width) > 8 || abs(r.height - existing.lastSize.height) > 8
+            if sizeChanged {
+              popupClampRecords[wid] = PopupClampRecord(
+                firstSeenAt: nowPopup,
+                lastSize: r.size,
+                attempts: 1,
+                lastAttemptAt: nowPopup
+              )
+              newPopups.append((wid, ownerPid, r, false))
+            } else if nowPopup - existing.firstSeenAt <= 3.5 && existing.attempts < 3 && nowPopup - existing.lastAttemptAt >= 0.45 {
+              popupClampRecords[wid]?.attempts += 1
+              popupClampRecords[wid]?.lastAttemptAt = nowPopup
+              popupClampRecords[wid]?.lastSize = r.size
+              newPopups.append((wid, ownerPid, r, false))
+            } else if existing.attempts >= 2 && ownerPid == frontPid, let safe = safePopupQuartz {
+              if r.minY < safe.minY - 3 { yieldTop = true }
+              if r.maxY > safe.maxY + 3 { yieldBottom = true }
+              if yieldWid == nil { yieldWid = wid }
+            }
+          } else {
+            popupClampRecords[wid]?.lastSize = r.size
+          }
+        } else {
+          popupClampRecords[wid] = PopupClampRecord(
+            firstSeenAt: nowPopup,
+            lastSize: r.size,
+            attempts: 1,
+            lastAttemptAt: nowPopup
+          )
+          newPopups.append((wid, ownerPid, r, !handledPopupWindowIds.contains(wid)))
         }
+
         if frontIsStageRelated && ownerPid == frontPid && !seenBackdrop && !foreignBelowLowestMain {
           frontPopupAnchorWid = wid
         }
@@ -694,6 +754,8 @@ final class PerimeterStageController: ObservableObject {
     }
 
     handledPopupWindowIds.formIntersection(activePopupIds)
+    popupClampRecords = popupClampRecords.filter { activePopupIds.contains($0.key) }
+    updateBarLevelsForUnresizablePopup(yieldTop: yieldTop, yieldBottom: yieldBottom, belowWid: yieldWid)
 
     // 仅在舞台或本应用自身处于前台时把背景窗锚定回舞台窗正下方，密封任何夹在中间的后台窗口；
     // 绝不再把背景窗向下拽到未上台的后台窗口之后。
@@ -730,7 +792,12 @@ final class PerimeterStageController: ObservableObject {
 
     for pop in newPopups {
       handledPopupWindowIds.insert(pop.wid)
-      relocateStagePopupIfObscuredOrOffScreen(pid: pop.pid, quartzRect: pop.qRect)
+      relocateStagePopupIfObscuredOrOffScreen(
+        wid: pop.wid,
+        pid: pop.pid,
+        quartzRect: pop.qRect,
+        shouldRaise: pop.shouldRaise
+      )
     }
 
     // 补充救援「完全落在离屏坐标」的子弹窗（例如外接屏断开后微信 4.2.0 池化看图窗 wid=32554 留在旧屏坐标，
@@ -759,11 +826,53 @@ final class PerimeterStageController: ObservableObject {
     }
   }
 
+  private func popupSafeQuartzRect(stageQuartz: CGRect, primaryH: CGFloat) -> CGRect {
+    let slotTopY = primaryH - lastStageSlotRect.maxY
+    let slotBottomY = primaryH - lastStageSlotRect.minY
+    // 纵向严格卡在顶栏下沿与底栏上沿之间（各留 2pt 呼吸边距），横向使用整屏舞台宽减左右 12pt 边距
+    let topY = slotTopY + 2
+    let bottomY = max(topY + 200, slotBottomY - 2)
+    return CGRect(
+      x: stageQuartz.minX + 12,
+      y: topY,
+      width: max(240, stageQuartz.width - 24),
+      height: bottomY - topY
+    )
+  }
+
+  private func updateBarLevelsForUnresizablePopup(yieldTop: Bool, yieldBottom: Bool, belowWid: Int?) {
+    if let top = topPanel {
+      if yieldTop, let wid = belowWid {
+        if !topBarYieldedForPopup {
+          top.level = .normal
+          topBarYieldedForPopup = true
+        }
+        top.order(.below, relativeTo: wid)
+      } else if topBarYieldedForPopup {
+        top.level = .floating
+        top.orderFrontRegardless()
+        topBarYieldedForPopup = false
+      }
+    }
+    if let bot = ribbonScrollPanel {
+      if yieldBottom, let wid = belowWid {
+        if !bottomBarYieldedForPopup {
+          bot.level = .normal
+          bottomBarYieldedForPopup = true
+        }
+        bot.order(.below, relativeTo: wid)
+      } else if bottomBarYieldedForPopup {
+        bot.level = .floating
+        bot.orderFrontRegardless()
+        bottomBarYieldedForPopup = false
+      }
+    }
+  }
+
   private func rescueOffScreenAXPopupsIfNeeded(pid: pid_t, stageQuartz: CGRect, primaryH: CGFloat) {
     guard AXIsProcessTrusted(), lastStageSlotRect.width > 300, !isRescuingAXPopups else { return }
     isRescuingAXPopups = true
-    let slotTopY = primaryH - lastStageSlotRect.maxY
-    let safeH = max(240, stageQuartz.maxY - slotTopY - 12)
+    let safeRect = popupSafeQuartzRect(stageQuartz: stageQuartz, primaryH: primaryH)
     let mainQuartzRects: [CGRect] = store.tilingEngine.parkedWindowScreenRects.values.map { r in
       CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
     }
@@ -774,8 +883,7 @@ final class PerimeterStageController: ObservableObject {
         Self.scanAndRescueOffScreenAXPopupsSync(
           pid: pid,
           stageQuartz: stageQuartz,
-          slotTopY: slotTopY,
-          safeH: safeH,
+          safeRect: safeRect,
           mainQuartzRects: mainQuartzRects,
           alreadyHandled: knownHandled
         )
@@ -794,8 +902,7 @@ final class PerimeterStageController: ObservableObject {
   private nonisolated static func scanAndRescueOffScreenAXPopupsSync(
     pid: pid_t,
     stageQuartz: CGRect,
-    slotTopY: CGFloat,
-    safeH: CGFloat,
+    safeRect: CGRect,
     mainQuartzRects: [CGRect],
     alreadyHandled: Set<String>
   ) -> Set<String>? {
@@ -821,18 +928,19 @@ final class PerimeterStageController: ObservableObject {
       let key = "\(pid):\(Int(sz.width))x\(Int(sz.height))"
       seenKeys.insert(key)
       let centerInStage = stageQuartz.contains(CGPoint(x: rect.midX, y: rect.midY))
-      let topCovered = centerInStage && rect.minY < slotTopY - 4
-      if (!centerInStage || topCovered) && !alreadyHandled.contains(key) {
-        let targetW = min(sz.width, stageQuartz.width - 24)
-        let targetH = min(sz.height, safeH)
-        let newX = stageQuartz.minX + max(12, (stageQuartz.width - targetW) * 0.5)
-        let newY = slotTopY + max(0, (safeH - targetH) * 0.5)
+      let topCovered = centerInStage && rect.minY < safeRect.minY - 3
+      let bottomCovered = centerInStage && rect.maxY > safeRect.maxY + 3
+      if (!centerInStage || topCovered || bottomCovered) && !alreadyHandled.contains(key) {
+        let target = StageLayout.clampPopupRect(rect, into: safeRect, stageBounds: stageQuartz)
+        if rect.height > target.height + 2 || rect.width > target.width + 2 {
+          _ = AXWindowGateway.setSize(of: w, to: target.size)
+        }
         _ = AXWindowGateway.applyFrame(
           of: w,
           pid: pid,
-          position: CGPoint(x: newX, y: newY),
-          size: CGSize(width: targetW, height: targetH),
-          retryDelayMicros: 20_000,
+          position: target.origin,
+          size: target.size,
+          retryDelayMicros: 25_000,
           timeoutSeconds: 0.6
         )
         AXWindowGateway.setBool(w, attribute: kAXMainAttribute as CFString, value: true)
@@ -854,9 +962,15 @@ final class PerimeterStageController: ObservableObject {
     return pids
   }
 
-  /// 新弹出的看图窗/子窗口如果落在另一块屏幕，或者顶部标题栏被 topPanel（L3 浮动顶栏）盖住，移到舞台安全区并置顶
-  private func relocateStagePopupIfObscuredOrOffScreen(pid: pid_t, quartzRect: CGRect) {
+  /// 新弹出的看图窗/子窗口如果落在另一块屏幕，或顶部/底部被上下两栏（L3）盖住，异步先缩尺寸再移入安全区
+  private func relocateStagePopupIfObscuredOrOffScreen(
+    wid: Int,
+    pid: pid_t,
+    quartzRect: CGRect,
+    shouldRaise: Bool
+  ) {
     guard AXIsProcessTrusted(), lastStageSlotRect.width > 300,
+          !inFlightPopupWids.contains(wid),
           let primaryH = NSScreen.screens.first?.frame.height else { return }
     let slotQuartz = CGRect(
       x: lastStageSlotRect.minX,
@@ -869,18 +983,52 @@ final class PerimeterStageController: ObservableObject {
       CGRect(x: $0.frame.minX, y: primaryH - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
     } ?? slotQuartz
 
+    let safeRect = popupSafeQuartzRect(stageQuartz: stageQuartz, primaryH: primaryH)
     let centerInStage = stageQuartz.contains(CGPoint(x: quartzRect.midX, y: quartzRect.midY))
-    let topCoveredByBar = centerInStage && quartzRect.minY < slotQuartz.minY - 4
+    let topCovered = centerInStage && quartzRect.minY < safeRect.minY - 3
+    let bottomCovered = centerInStage && quartzRect.maxY > safeRect.maxY + 3
+    let needsClamp = !centerInStage || topCovered || bottomCovered
+    guard needsClamp || shouldRaise else { return }
 
+    let mainQuartzRects: [CGRect] = store.tilingEngine.parkedWindowScreenRects.values.map { r in
+      CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
+    }
+    inFlightPopupWids.insert(wid)
+
+    Task.detached(priority: .userInitiated) { [weak self] in
+      defer {
+        Task { @MainActor [weak self] in
+          self?.inFlightPopupWids.remove(wid)
+        }
+      }
+      Self.relocateStagePopupSync(
+        pid: pid,
+        quartzRect: quartzRect,
+        safeRect: safeRect,
+        stageQuartz: stageQuartz,
+        mainQuartzRects: mainQuartzRects,
+        needsClamp: needsClamp,
+        shouldRaise: shouldRaise
+      )
+    }
+  }
+
+  private nonisolated static func relocateStagePopupSync(
+    pid: pid_t,
+    quartzRect: CGRect,
+    safeRect: CGRect,
+    stageQuartz: CGRect,
+    mainQuartzRects: [CGRect],
+    needsClamp: Bool,
+    shouldRaise: Bool
+  ) {
     let appEl = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appEl, seconds: 0.4)
     var winsRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
           let wins = winsRef as? [AXUIElement] else { return }
 
     // 排除主槽位窗口，绝不在弹窗刚打开时误把主聊天窗 AXRaise 盖住弹窗
-    let mainQuartzRects: [CGRect] = store.tilingEngine.parkedWindowScreenRects.values.map { r in
-      CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
-    }
     let isMainSlotWindow: (AXUIElement) -> Bool = { w in
       guard let pos = AXWindowGateway.position(of: w), let sz = AXWindowGateway.size(of: w) else { return false }
       return mainQuartzRects.contains { mr in
@@ -889,8 +1037,8 @@ final class PerimeterStageController: ObservableObject {
       }
     }
     let popupCandidates = wins.filter { !isMainSlotWindow($0) }
-    // 找到与该 CGWindow 几何匹配的 AXWindow（放宽到 28pt 兼容窗口阴影/Qt 边框；找不到则跳过，不误触主窗）
     let matchedWin = popupCandidates.first(where: { w in
+      AXWindowGateway.applyTimeout(w, seconds: 0.4)
       guard let pos = AXWindowGateway.position(of: w), let sz = AXWindowGateway.size(of: w) else { return false }
       return abs(pos.x - quartzRect.minX) < 28 && abs(pos.y - quartzRect.minY) < 28 && abs(sz.width - quartzRect.width) < 28
     }) ?? popupCandidates.first(where: { w in
@@ -899,22 +1047,25 @@ final class PerimeterStageController: ObservableObject {
     })
     guard let axWin = matchedWin else { return }
 
-    if !centerInStage || topCoveredByBar {
-      let safeH = max(240, stageQuartz.maxY - slotQuartz.minY - 12)
-      let targetW = min(quartzRect.width, stageQuartz.width - 24)
-      let targetH = min(quartzRect.height, safeH)
-      let newX = stageQuartz.minX + max(12, (stageQuartz.width - targetW) * 0.5)
-      let newY = slotQuartz.minY + max(0, (safeH - targetH) * 0.5)
+    if needsClamp {
+      let target = StageLayout.clampPopupRect(quartzRect, into: safeRect, stageBounds: stageQuartz)
+      // 先缩尺寸再移位，防止窗口过高被 WindowServer 顶回菜单栏/顶栏之下
+      if quartzRect.height > target.height + 2 || quartzRect.width > target.width + 2 {
+        _ = AXWindowGateway.setSize(of: axWin, to: target.size)
+      }
       _ = AXWindowGateway.applyFrame(
         of: axWin,
         pid: pid,
-        position: CGPoint(x: newX, y: newY),
-        size: CGSize(width: targetW, height: targetH),
-        retryDelayMicros: 20_000
+        position: target.origin,
+        size: target.size,
+        retryDelayMicros: 25_000,
+        timeoutSeconds: 0.6
       )
     }
-    AXWindowGateway.setBool(axWin, attribute: kAXMainAttribute as CFString, value: true)
-    _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    if shouldRaise {
+      AXWindowGateway.setBool(axWin, attribute: kAXMainAttribute as CFString, value: true)
+      _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    }
   }
 
   private func startChildWindowWatcherIfNeeded() {
@@ -1014,6 +1165,9 @@ final class PerimeterStageController: ObservableObject {
     tiledAppPathPrefixes = []
     tiledOwnerNames = []
     handledPopupWindowIds = []
+    popupClampRecords.removeAll()
+    inFlightPopupWids.removeAll()
+    updateBarLevelsForUnresizablePopup(yieldTop: false, yieldBottom: false, belowWid: nil)
     handledOffScreenAXPopupKeys = []
     childWindowWatchTask?.cancel()
     childWindowWatchTask = nil

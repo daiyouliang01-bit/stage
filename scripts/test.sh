@@ -14,7 +14,7 @@ PURE_SOURCES=(
   "$SRC/AppIdentity.swift"
   "$SRC/EntityMerger.swift"
 )
-for extra in StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift; do
+for extra in StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift SystemDockReader.swift; do
   [[ -f "$SRC/$extra" ]] && PURE_SOURCES+=("$SRC/$extra")
 done
 mkdir -p "$ROOT/build"

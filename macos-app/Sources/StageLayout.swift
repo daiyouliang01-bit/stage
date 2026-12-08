@@ -139,4 +139,30 @@ struct StageLayout: Equatable {
       CGRect(x: r.minX - visible.minX, y: visible.maxY - r.maxY, width: r.width, height: r.height)
     }
   }
+
+  /// 将看图/子弹窗矩形（Quartz 坐标，原点左上、y 向下）安全收敛到上下两栏之间的 `safeRect` 内。
+  static func clampPopupRect(
+    _ rect: CGRect,
+    into safeRect: CGRect,
+    stageBounds: CGRect
+  ) -> CGRect {
+    guard safeRect.width > 120, safeRect.height > 120 else { return rect }
+    let targetW = min(rect.width, safeRect.width)
+    let targetH = min(rect.height, safeRect.height)
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    if !stageBounds.contains(center) {
+      let x = safeRect.minX + floor(max(0, (safeRect.width - targetW) * 0.5))
+      let y = safeRect.minY + floor(max(0, (safeRect.height - targetH) * 0.5))
+      return CGRect(x: x, y: y, width: targetW, height: targetH)
+    }
+    let minX = safeRect.minX
+    let maxX = max(minX, safeRect.maxX - targetW)
+    let minY = safeRect.minY
+    let maxY = max(minY, safeRect.maxY - targetH)
+    let x = max(minX, min(maxX, rect.minX))
+    let y: CGFloat = (rect.height > safeRect.height)
+      ? safeRect.minY
+      : max(minY, min(maxY, rect.minY))
+    return CGRect(x: x, y: y, width: targetW, height: targetH)
+  }
 }

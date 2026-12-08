@@ -35,6 +35,8 @@ enum TestMain {
     FileTailReaderTests.run()
     print("TranscriptIncremental")
     TranscriptIncrementalTests.run()
+    print("SystemDockReader")
+    SystemDockReaderTests.run()
     print("\n\(passed) passed, \(failures.count) failed")
     for f in failures { print("  FAIL \(f)") }
     exit(failures.isEmpty ? 0 : 1)

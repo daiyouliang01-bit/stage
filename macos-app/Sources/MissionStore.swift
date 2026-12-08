@@ -78,6 +78,11 @@ final class MissionStore: ObservableObject {
   /// 当前屏幕实际并排出来的实体 ID（视图投影，与用户意图/滚动偏移分离；屏幕过窄放不下时可能少于 cap）
   @Published var ribbonDisplayedIds: [String] = []
   @Published var finderSelectedPaths: [String] = []
+  /// 程序坞接管（方案 A：底栏只读挂载系统 Dock 常用 App，绝不修改或重启系统 Dock）
+  @Published var dockLauncherEnabled: Bool = true
+  @Published var dockLauncherInlineCount: Int = 4
+  @Published var dockLauncherApps: [SystemDockAppItem] = []
+  @Published var systemDockAutoHidden: Bool = false
   @Published var agentRegistryOpen: Bool = false {
     didSet { DispatchQueue.main.async { [weak self] in self?.syncPerimeterIfActive() } }
   }
@@ -517,6 +522,19 @@ final class MissionStore: ObservableObject {
        let decoded = decodeValue([String].self, from: rawPinned) {
       ribbonPinnedIds = decoded
     }
+    if case .bool(let dockOn) = settings["dock_launcher_enabled"] {
+      dockLauncherEnabled = dockOn
+    }
+    if case .number(let inlineCount) = settings["dock_launcher_inline_count"] {
+      dockLauncherInlineCount = max(0, min(10, Int(inlineCount)))
+    }
+    if let rawDockApps = settings["dock_launcher_apps"],
+       let decoded = decodeValue([SystemDockAppItem].self, from: rawDockApps), !decoded.isEmpty {
+      dockLauncherApps = decoded.filter { FileManager.default.fileExists(atPath: $0.appPath) }
+    } else {
+      importAppsFromSystemDock(showFeedback: false)
+    }
+    systemDockAutoHidden = SystemDockReader.isSystemDockAutoHidden()
     if case .number(let cols) = settings["ribbon_max_columns"] {
       let clamped = max(1, min(3, Int(cols)))
       ribbonMaxColumns = clamped

@@ -305,6 +305,18 @@ struct CommandPaletteModalView: View {
       store.setSpatialAutoArrange(true)
       store.resetSpatialLayout()
     })
+    allCommands.append(makeCommand(
+      "cmd-dock-sync", title: "程序坞：从系统程序坞同步常用 App",
+      keywords: "dock launcher import sync 程序坞 同步 导入",
+      icon: "dock.rectangle", tint: palette.accent,
+      subtitle: "当前已导入 \(store.dockLauncherApps.count) 个（只读方案 A）"
+    ) { store.importAppsFromSystemDock(showFeedback: true) })
+    allCommands.append(makeCommand(
+      "cmd-dock-sys-settings", title: "系统设置：开启自动隐藏程序坞",
+      keywords: "dock autohide system settings 程序坞 自动隐藏 系统设置",
+      icon: "gearshape.2", tint: palette.textSecondary,
+      subtitle: store.systemDockAutoHidden ? "系统已开启自动隐藏" : "建议开启以释放舞台底部空间"
+    ) { store.openSystemDockSettings() })
 
     let sortedEntities = store.entities.sorted { a, b in
       if a.isRunning != b.isRunning { return a.isRunning }
@@ -774,6 +786,93 @@ struct QuickSettingsModalView: View {
             .controlSize(.small)
           }
 
+          // 2.5 程序坞接管（方案 A）
+          settingsCard(title: "程序坞接管（方案 A）", icon: "dock.rectangle", palette: palette) {
+            Toggle(isOn: Binding(
+              get: { store.dockLauncherEnabled },
+              set: { store.setDockLauncherEnabled($0) }
+            )) {
+              Text("底栏显示程序坞启动区")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(palette.textPrimary)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            HStack(spacing: 8) {
+              Circle()
+                .fill(store.systemDockAutoHidden ? palette.liveGreen : palette.urgentAmber)
+                .frame(width: 6.5, height: 6.5)
+              Text(store.systemDockAutoHidden ? "系统程序坞已自动隐藏" : "系统程序坞当前常驻（建议开启自动隐藏）")
+                .font(.system(size: 11))
+                .foregroundColor(palette.textSecondary)
+                .lineLimit(1)
+              Spacer(minLength: 4)
+              Button("去系统设置开启自动隐藏") {
+                store.openSystemDockSettings()
+              }
+              .buttonStyle(.plain)
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundColor(palette.accent)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 4)
+              .background(palette.accentSoft, in: Capsule())
+
+              Button {
+                store.refreshSystemDockStatus()
+              } label: {
+                Image(systemName: "arrow.clockwise")
+                  .font(.system(size: 10.5, weight: .semibold))
+                  .foregroundColor(palette.textSecondary)
+                  .padding(5)
+                  .background(palette.inputBg, in: Circle())
+              }
+              .buttonStyle(.plain)
+              .help("刷新系统程序坞自动隐藏状态")
+            }
+
+            HStack {
+              Text("底栏常驻未打开 App 图标")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(palette.textPrimary)
+              Spacer()
+              HStack(spacing: 4) {
+                ForEach([(0, "仅弹出"), (4, "4 个"), (6, "6 个"), (8, "8 个")], id: \.0) { opt in
+                  let active = store.dockLauncherInlineCount == opt.0
+                  Button(opt.1) { store.setDockLauncherInlineCount(opt.0) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .foregroundColor(active ? (palette.isDark ? Color.black : Color.white) : palette.textSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(active ? palette.accent : palette.inputBg))
+                }
+              }
+            }
+            .disabled(!store.dockLauncherEnabled)
+            .opacity(store.dockLauncherEnabled ? 1 : 0.5)
+
+            HStack {
+              Button {
+                store.importAppsFromSystemDock(showFeedback: true)
+              } label: {
+                Label("从系统程序坞重新导入（当前 \(store.dockLauncherApps.count) 个）", systemImage: "arrow.triangle.2.circlepath")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundColor(palette.textPrimary)
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 5)
+                  .background(palette.inputBg, in: Capsule())
+                  .overlay(Capsule().strokeBorder(palette.rimBorder, lineWidth: 0.8))
+              }
+              .buttonStyle(.plain)
+              Spacer()
+            }
+
+            Text("仅只读读取 ~/Library/Preferences/com.apple.dock.plist，不会改动或重启系统 Dock，退出零副作用。")
+              .font(.system(size: 10))
+              .foregroundColor(palette.textMuted)
+          }
+
           // 3. 订阅额度
           settingsCard(title: "订阅额度", icon: "chart.pie.fill", palette: palette) {
             HStack {
@@ -904,6 +1003,9 @@ struct QuickSettingsModalView: View {
     }
     .padding(16)
     .frame(width: 500, height: 470)
+    .onAppear {
+      store.refreshSystemDockStatus()
+    }
     .onKeyPress(.escape) {
       store.setSettingsOpen(false)
       return .handled

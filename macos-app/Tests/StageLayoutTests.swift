@@ -103,5 +103,34 @@ enum StageLayoutTests {
       let rExt = StageLayout.backdropLocalRects([CGRect(x: 1452, y: 12, width: 100, height: 200)], in: bdExtended)
       check(rExt == r, "覆盖 Dock 区域后槽位顶边坐标应完全一致：\(rExt) vs \(r)")
     }
+
+    test("看图弹窗安全区收敛：顶/底/离屏/超高均不遮挡上下两栏") {
+      let stage = CGRect(x: 0, y: 30, width: 1440, height: 870)
+      let safe = CGRect(x: 12, y: 156, width: 1416, height: 621) // y: 156..777
+
+      // 1) 已在安全区内：保持原样
+      let inside = CGRect(x: 320, y: 210, width: 700, height: 480)
+      check(StageLayout.clampPopupRect(inside, into: safe, stageBounds: stage) == inside, "安全区内不挪动")
+
+      // 2) 顶边被顶栏遮挡（y=38）：下推到 safe.minY(156)
+      let topHit = CGRect(x: 300, y: 38, width: 700, height: 500)
+      let rTop = StageLayout.clampPopupRect(topHit, into: safe, stageBounds: stage)
+      check(rTop == CGRect(x: 300, y: 156, width: 700, height: 500), "顶边越界下推：\(rTop)")
+
+      // 3) 底边被底栏遮挡（maxY=860 > 777）：上推使底边对齐 safe.maxY
+      let botHit = CGRect(x: 300, y: 360, width: 700, height: 500)
+      let rBot = StageLayout.clampPopupRect(botHit, into: safe, stageBounds: stage)
+      check(rBot == CGRect(x: 300, y: 277, width: 700, height: 500), "底边越界上推：\(rBot)")
+
+      // 4) 超高图窗（height=840 > 621）：压缩高度至 621 并卡在 156..777
+      let tall = CGRect(x: 200, y: 30, width: 900, height: 840)
+      let rTall = StageLayout.clampPopupRect(tall, into: safe, stageBounds: stage)
+      check(rTall.minY >= safe.minY && rTall.maxY <= safe.maxY && rTall.height == safe.height, "超高窗压缩不盖上下栏：\(rTall)")
+
+      // 5) 离屏窗口（在另一显示器 x=1600）：拉回当前屏安全区居中
+      let offscreen = CGRect(x: 1600, y: 100, width: 800, height: 500)
+      let rOff = StageLayout.clampPopupRect(offscreen, into: safe, stageBounds: stage)
+      check(safe.contains(rOff), "离屏窗拉回安全区：\(rOff)")
+    }
   }
 }
