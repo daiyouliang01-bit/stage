@@ -150,7 +150,10 @@ def ribbon_settled(d, min_cols=1, expect_max_cols=None, require_effective=True):
         has_term = any(c["owner"] == "终端" for c in cols)
         w_tol = 16 if has_term else 4
         h_tol = 24 if has_term else 4
-        if max(abs(a["width"] - b["width"]) for a, b in zip(cols, cols[1:])) > w_tol:
+        resizable = [c for c in cols if c["owner"] not in ("系统设置",)]
+        if len(resizable) >= 2 and max(abs(a["width"] - b["width"]) for a, b in zip(resizable, resizable[1:])) > w_tol:
+            return False
+        if slot_w > 0 and any(c["width"] > (slot_w // bd) + w_tol for c in cols if c["owner"] in ("系统设置",)):
             return False
         if max(abs(a["height"] - b["height"]) for a, b in zip(cols, cols[1:])) > h_tol:
             return False
@@ -201,8 +204,14 @@ def check_ribbon(label, d, min_above):
         has_term = any(c["owner"] == "终端" for c in cols)
         w_tol = 16 if has_term else 4
         h_tol = 24 if has_term else 10
-        for a, b in zip(cols, cols[1:]):
+        resizable = [c for c in cols if c["owner"] not in ("系统设置",)]
+        for a, b in zip(resizable, resizable[1:]):
             assert abs(a["width"] - b["width"]) <= w_tol, f"连排各栏宽度不一致: {a['owner']}({a['width']}) vs {b['owner']}({b['width']})"
+        if slot_w > 0:
+            for c in cols:
+                if c["owner"] in ("系统设置",):
+                    assert c["width"] <= (slot_w // bd) + w_tol, f"固定宽窗口超出槽位等宽上限: {c['owner']}({c['width']}) > {slot_w // bd}"
+        for a, b in zip(cols, cols[1:]):
             assert abs(a["height"] - b["height"]) <= h_tol, f"连排各栏高度不一致: {a['owner']}({a['height']}) vs {b['owner']}({b['height']})"
     foreign = d.get("foreignWindowsAboveBackdrop") or []
     assert not foreign, f"背景窗之上露出外部窗口: {foreign}"

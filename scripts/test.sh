@@ -1,22 +1,169 @@
 #!/usr/bin/env bash
-# 纯逻辑单测：只编译不依赖 AppKit 窗口/系统状态的源文件 + macos-app/Tests。
-# 新增可测的纯逻辑文件时，把它加到 PURE_SOURCES。
+# Stage (MacStage) Test & Property-Based Testing Suite
+# Runs:
+#   1. Pure Core Target (build/macstage-tests): 387+ legacy unit tests + PROP-BUG-001..016 (+ Prover invariants)
+#   2. Full-Module System PBT Target (build/macstage-system-tests): PROP-BUG-017..050 (+ Prover invariants)
+#
+# Flags:
+#   --pure-only     Run only the fast pure-Swift suite (legacy + PROP-BUG-001..016)
+#   --system-only   Run only the full-module system PBT suite (PROP-BUG-017..050)
+#   --legacy-only   Pass through to macstage-tests to run only legacy unit assertions
+#
+# Environment:
+#   MACSTAGE_SDK    Override macOS SDK path
+#   PBT_SEED        Deterministic PRNG seed (decimal or 0x hex)
+#   PBT_ITERATIONS  Randomized cases per property (default: 300)
+#   PBT_VERBOSE     Set to 1 to print per-property derived seeds
 set -euo pipefail
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEFAULT_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-if [[ ! -d "$DEFAULT_SDK" ]]; then
-  DEFAULT_SDK="$(xcrun --show-sdk-path 2>/dev/null || echo "$DEFAULT_SDK")"
-fi
-SDK="${MACSTAGE_SDK:-$DEFAULT_SDK}"
 SRC="$ROOT/macos-app/Sources"
-PURE_SOURCES=(
-  "$SRC/Models.swift"
-  "$SRC/AppIdentity.swift"
-  "$SRC/EntityMerger.swift"
-)
-for extra in StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift SystemDockReader.swift; do
-  [[ -f "$SRC/$extra" ]] && PURE_SOURCES+=("$SRC/$extra")
+TESTS="$ROOT/macos-app/Tests"
+ARCH="$(uname -m)"
+TARGET="${MACSTAGE_TARGET:-${ARCH}-apple-macosx14.0}"
+
+RUN_PURE=1
+RUN_SYSTEM=1
+LEGACY_FLAG=""
+for arg in "$@"; do
+  case "$arg" in
+    --pure-only) RUN_SYSTEM=0 ;;
+    --system-only) RUN_PURE=0 ;;
+    --legacy-only) LEGACY_FLAG="--legacy-only"; RUN_SYSTEM=0 ;;
+    *) echo "Unknown flag: $arg" >&2; exit 2 ;;
+  esac
 done
+
+# Portable macOS SDK selection:
+# Prefer MACSTAGE_SDK / SDKROOT when explicitly provided; otherwise check default SDK,
+# automatically avoiding broken beta SDKs (e.g. MacOSX27.0.sdk missing CLT SwiftUIMacros)
+# when a stable SDK such as MacOSX26.5.sdk is available, with automatic fallback retry.
+collect_candidate_sdks() {
+  local seen=""
+  add_sdk() {
+    local p="$1"
+    [[ -n "$p" && -d "$p" ]] || return 0
+    local rp
+    rp="$(cd "$p" && pwd -P)"
+    case ":$seen:" in
+      *":$rp:"*) return 0 ;;
+    esac
+    seen="${seen}:${rp}"
+    echo "$rp"
+  }
+
+  if [[ -n "${MACSTAGE_SDK:-}" ]]; then
+    add_sdk "$MACSTAGE_SDK"
+    return 0
+  fi
+  if [[ -n "${SDKROOT:-}" ]]; then
+    add_sdk "$SDKROOT"
+  fi
+
+  local default_sdk=""
+  default_sdk="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || xcrun --show-sdk-path 2>/dev/null || true)"
+  local default_real=""
+  if [[ -n "$default_sdk" && -d "$default_sdk" ]]; then
+    default_real="$(cd "$default_sdk" && pwd -P)"
+  fi
+
+  # If the active symlink points to a known macOS 27 beta SDK lacking CLT SwiftUIMacros,
+  # prefer stable 26.x / 15.x / 14.x SDKs first while keeping the default as fallback.
+  if [[ "$default_real" == *"MacOSX27."* ]]; then
+    add_sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    for cand in /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk \
+                /Library/Developer/CommandLineTools/SDKs/MacOSX15.*.sdk \
+                /Library/Developer/CommandLineTools/SDKs/MacOSX14.*.sdk; do
+      [[ -d "$cand" ]] && add_sdk "$cand"
+    done
+    add_sdk "$default_real"
+  else
+    add_sdk "$default_real"
+    add_sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    for cand in /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk; do
+      [[ -d "$cand" && ! -L "$cand" ]] && add_sdk "$cand"
+    done
+  fi
+}
+
+CANDIDATE_SDKS=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && CANDIDATE_SDKS+=("$line")
+done < <(collect_candidate_sdks)
+
+if [[ ${#CANDIDATE_SDKS[@]} -eq 0 ]]; then
+  echo "ERROR: No valid macOS SDK found." >&2
+  exit 1
+fi
+
+SELECTED_SDK="${CANDIDATE_SDKS[0]}"
+
+compile_with_sdk_fallback() {
+  local out_bin="$1"
+  shift
+  local last_err=""
+  local jobs
+  jobs="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  for sdk in "${CANDIDATE_SDKS[@]}"; do
+    if err_out="$(swiftc -j "$jobs" -sdk "$sdk" -target "$TARGET" "$@" -o "$out_bin" 2>&1)"; then
+      SELECTED_SDK="$sdk"
+      if [[ -n "$err_out" ]]; then
+        echo "$err_out"
+      fi
+      return 0
+    else
+      last_err="$err_out"
+      # Retry with next SDK only when the failure looks like an SDK/macro toolchain mismatch
+      if [[ "$err_out" == *"SwiftUIMacros"* || "$err_out" == *"external macro implementation"* || "$err_out" == *"failed to build module"* || "$err_out" == *"SDK"* ]]; then
+        echo "[test.sh] SDK $sdk incompatible with swiftc, trying fallback..." >&2
+        continue
+      fi
+      echo "$err_out" >&2
+      return 1
+    fi
+  done
+  echo "$last_err" >&2
+  return 1
+}
+
 mkdir -p "$ROOT/build"
-swiftc -sdk "$SDK" -target arm64-apple-macosx14.0 "${PURE_SOURCES[@]}" "$ROOT"/macos-app/Tests/*.swift -o "$ROOT/build/macstage-tests"
-"$ROOT/build/macstage-tests"
+
+# 1. Pure Core Suite (Legacy 387+ unit tests + PROP-BUG-001..016)
+if [[ "$RUN_PURE" -eq 1 ]]; then
+  PURE_SOURCES=(
+    "$SRC/Models.swift"
+    "$SRC/AppIdentity.swift"
+    "$SRC/EntityMerger.swift"
+  )
+  for extra in StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift SystemDockReader.swift StorageService.swift MarkdownLite.swift AppPaths.swift StageTiming.swift StageActivity.swift; do
+    [[ -f "$SRC/$extra" ]] && PURE_SOURCES+=("$SRC/$extra")
+  done
+
+  echo "=== [1/2] Building Pure Core + PBT Suite (SDK: $SELECTED_SDK) ==="
+  compile_with_sdk_fallback "$ROOT/build/macstage-tests" -lsqlite3 "${PURE_SOURCES[@]}" "$TESTS"/*.swift
+  if [[ -n "$LEGACY_FLAG" ]]; then
+    "$ROOT/build/macstage-tests" "$LEGACY_FLAG"
+  else
+    "$ROOT/build/macstage-tests"
+  fi
+fi
+
+# 2. Full-Module System PBT Suite (PROP-BUG-017..050)
+if [[ "$RUN_SYSTEM" -eq 1 && -d "$TESTS/System" ]]; then
+  SYSTEM_SOURCES=()
+  for f in "$SRC"/*.swift; do
+    base="$(basename "$f")"
+    [[ "$base" == "MacStageApp.swift" ]] && continue
+    SYSTEM_SOURCES+=("$f")
+  done
+
+  echo ""
+  echo "=== [2/2] Building Full-Module System PBT Suite (SDK: $SELECTED_SDK) ==="
+  compile_with_sdk_fallback "$ROOT/build/macstage-system-tests" \
+    -D MACSTAGE_DEBUG_HARNESS \
+    -lsqlite3 \
+    "${SYSTEM_SOURCES[@]}" \
+    "$TESTS/PropertyTestEngine.swift" \
+    "$TESTS"/System/*.swift
+  "$ROOT/build/macstage-system-tests"
+fi

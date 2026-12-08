@@ -12,3 +12,8 @@ __pycache__/
 data/macstage.db
 .env.local
 docs/promo/*.mp4
+target/
+formal/.venv/
+formal/__pycache__/
+*.pyc
+*.res

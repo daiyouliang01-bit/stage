@@ -1,0 +1,1177 @@
+{
+  "z3_version": "5.5.0",
+  "elapsed_seconds": 5.6426,
+  "total_obligations": 53,
+  "total_proved": 53,
+  "proved_baseline": 31,
+  "proved_fixed_and_verified": 22,
+  "unresolved_counterexamples": 0,
+  "results": [
+    {
+      "inv_id": "INV-001a",
+      "title": "StageLayout perimeter disjointness & containment (W >= 660, H >= 424)",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all real visible frames (W >= 660, H >= 424) with/without right drawer: positive sizes, strict containment inside visible, exact 12pt outer margins and 10pt/8pt inner gaps, zero overlap.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:35-69",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-001b",
+      "title": "StageLayout slot/rightDrawer non-overlap under controller guard (W > 640, H > 440)",
+      "module": "StageLayout.swift + PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LRA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "PerimeterStageController.syncStageLayout admits visible.width > 640, but StageLayout.compute forces stageSlot.width >= 360 and rightDrawer.width == 266. For visible.width in (640, 650), stageSlot OVERLAPS rightDrawer; for (640, 660), the 10pt gap invariant is violated.",
+      "counterexample": {
+        "visible_width": 649.0,
+        "visible_height": 441.0,
+        "hasRightDrawer": true,
+        "stageSlot_maxX": 372.0,
+        "rightDrawer_minX": 371.0,
+        "overlap_pt": 1.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:300 & StageLayout.swift:53-57",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-001b",
+        "passed": true,
+        "detail": "StageLayout.compute clamps slotW <= rightDrawer.minX - gap; PerimeterStageController guards visible.width >= 660; core/layout.rs guarded"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-001c",
+      "title": "Fixed StageLayout.compute universal pairwise disjointness for ALL W >= 0, H >= 0",
+      "module": "StageLayout.swift + core/src/layout.rs",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved unconditionally for ALL non-negative screen dimensions (even tiny screens < 660x424): topBar, ribbonScrollBar, stageSlot, and rightDrawer have non-negative sizes and NEVER overlap.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:21-49 & core/src/layout.rs:117-155",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-002a",
+      "title": "Strict equal-width, zero-overlap, min-width & containment for ribbonColumns(minWidths:)",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT for n=1..5)",
+      "status": "PROVED",
+      "summary": "Proved for all n in 1..5 over all real slot bounds, non-negative gaps, and non-negative minWidths: returned columns have identical integer width >= max(1, minColW, ceil(minWidths)), exact gap spacing, zero overlap, and stay within slot.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:83-97",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-002b",
+      "title": "fitRibbonColumnsZeroOverlap 3-tier (10/4/0pt) zero-overlap & right-edge pinning",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT for n=2..4 x 3 tiers)",
+      "status": "PROVED",
+      "summary": "Proved for all n in 2..4 across standard (10pt) and tight (4pt, 0pt) tiers: strict equal widths, zero pairwise overlap (including final right-pinned column), full containment in slot, and exact min-width compliance.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:103-134",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-002c",
+      "title": "Auto-degradation completeness: fitRibbonColumnsZeroOverlap returns nil iff floor(W/n) < requiredW",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT for n=2..4)",
+      "status": "PROVED",
+      "summary": "Proved necessity & sufficiency: multi-column fit succeeds iff zero-gap equal division floor(slot.width / n) >= max(240, max_i ceil(minWidths[i])). No spurious premature degradation is possible.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:103-134",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-002d",
+      "title": "Positive column width & NaN-safe permutation invariance in ribbonColumns",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LIRA + QF_FP IEEE-754, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "1) ribbonColumns(in: slot, count: 3) has no positive-width guard: for slot.width in (0, 20), colW <= 0 produces zero/negative-width CGRects. 2) ribbonColumns(in: slot, minWidths: [NaN, 400]) computes Swift Sequence.max() = NaN, then max(240, NaN) = 240 < 400, silently ignoring the 400pt constraint and violating permutation invariance.",
+      "counterexample": {
+        "negative_width_case": {
+          "slot_width": 20.0,
+          "count": 3,
+          "computed_colW": 0.0
+        },
+        "nan_case": {
+          "minWidths": [
+            "NaN",
+            400.0
+          ],
+          "swift_array_max": "NaN",
+          "computed_requiredW": 240.0,
+          "violates_minWidth_1": 400.0
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:72-97",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-002d",
+        "passed": true,
+        "detail": "StageLayout.ribbonColumns guards finite minWidths + colW > 0 + validColumns"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-003a",
+      "title": "AppKit <-> Quartz coordinate bijection & vertical order reversal (ADR-0005)",
+      "module": "WindowTilingEngine.swift + PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved exact involution toAppKit(toQuartz(r)) == r and toQuartz(toAppKit(q)) == q over all real coordinates (including secondary screens with negative x or y), preserving dimensions and exactly reversing vertical order.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "docs/decisions/0005-multi-display-coordinates.md & WindowTilingEngine.swift:421,490",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-003b",
+      "title": "backdropLocalRects Dock-extension invariance",
+      "module": "StageLayout.swift + PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved extending the backdrop downward over the Dock area (lowering minY while keeping maxY == visible.maxY) produces bit-identical SwiftUI local slot coordinates.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:137-141 & PerimeterStageController.swift:137-144",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-003c",
+      "title": "isForeignWindowInStage 12pt inter-display shadow immunity",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved any window overlapping the stage display boundary by <= 12pt horizontally or vertically (drop shadow / bezel bleed) is never misclassified as a foreign window on the stage display.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:236-240",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-004a",
+      "title": "clampPopupRect containment, size-capping, fixed-point & idempotence (finite reals)",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all finite real rects (w >= 0, h >= 0) with safeRect subset of stageBounds and safeRect > 120x120: result lies strictly inside safeRect, preserves/caps size, leaves already-safe rects unchanged, and is idempotent.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:144-167",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-004b",
+      "title": "clampPopupRect IEEE-754 NaN safety",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_FP IEEE-754, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Swift min(rect.width, safeRect.width) evaluates (safeRect.width < rect.width ? safeRect.width : rect.width). When rect.width is NaN (first argument), comparison is false and NaN propagates into returned CGRect.width.",
+      "counterexample": {
+        "rect": {
+          "x": 0.0,
+          "y": 0.0,
+          "width": "NaN",
+          "height": 500.0
+        },
+        "safeRect": {
+          "x": 12.0,
+          "y": 156.0,
+          "width": 1416.0,
+          "height": 621.0
+        },
+        "returned_targetW": "NaN"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:150-151",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-004b",
+        "passed": true,
+        "detail": "StageLayout.clampPopupRect sanitizes non-finite rect/safeRect/stageBounds via isFiniteRect"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-005",
+      "title": "CropROI.clamped() unit-square containment, idempotence & IEEE-754 NaN/Inf immunity",
+      "module": "Models.swift",
+      "method": "Z3 SMT (QF_LRA + QF_FP IEEE-754, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all real inputs AND all IEEE-754 Float64 inputs (including NaN and +/-Inf): clamped() always stays within [0,1]^2 with w,h in [0.18, 1.0], x+w <= 1, y+h <= 1, and is strictly idempotent.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/Models.swift:150-156",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-006a",
+      "title": "resolveStageDisplayID strict priority lattice, totality & duplicate-name ambiguity safety",
+      "module": "StageLayout.swift",
+      "method": "Exhaustive BMC (1834 state combinations)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 1834 multi-display states: strict priority preferred > pinned > mainWindow > activeMain > first, returns nil iff available is empty, and never mis-routes when multiple displays share rawName.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:173-223",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-006b",
+      "title": "nextStageDisplayID Hamiltonian k-cycle (k >= 2) and nil on single display",
+      "module": "StageLayout.swift",
+      "method": "Z3 SMT (QF_NIA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved for all k >= 2: nextStageDisplayID is a fixed-point-free cyclic permutation of period k over available displays, and returns nil for k <= 1.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift:226-233",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-007a",
+      "title": "Windows DWM shadow-border compensation inverse & visible zero-overlap",
+      "module": "core/layout (Windows DWM)",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved for all non-negative per-window DWM shadow insets (L,T,R,B): visibleFromOuter(compensate(target, insets), insets) == target, and adjacent tiled windows achieve exact zero visible overlap even when outer Win32 shadow rects overlap.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "docs/MULTIPLATFORM_ROADMAP.md & core/src/layout.rs (DwmBorderInsets)",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-007b",
+      "title": "Windows Per-Monitor V2 DPI scaling monotonicity & <= 0.5/scale round-trip error bound",
+      "module": "core/layout + windows-app/platform/dpi.rs",
+      "method": "Z3 SMT (QF_LIRA, UNSAT across all 8 Windows DPI scales)",
+      "status": "PROVED",
+      "summary": "Proved across all standard Windows DPI scale factors {100%..300%}: logical->physical rounding is monotonic and round-trip error is strictly bounded by 0.5/scale logical pixels.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "docs/MULTIPLATFORM_ROADMAP.md & core/src/layout.rs",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-035",
+      "title": "IEEE-754 Float64 CGRect.standardized / Rect bounds overflow safety (minX/maxX finite check)",
+      "module": "StageLayout.swift + core/src/model.rs",
+      "method": "Z3 SMT (QF_FP IEEE-754 Float64, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Checking only (x, y, width, height).isFinite allows finite inputs such as CGRect(x: -3047, y: -1e308, width: 3044, height: -1e308) whose standardized y + height overflows to -Inf. Z3 proved that additionally requiring minX/minY/maxX/maxY.isFinite eliminates all Float64 bound overflows.",
+      "counterexample": {
+        "rect": {
+          "x": -3047.0,
+          "y": -1e+308,
+          "width": 3044.0,
+          "height": -1e+308
+        },
+        "y_plus_height_float64": "-Inf"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:15-19 & core/src/model.rs:114-164",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-035",
+        "passed": true,
+        "detail": "Both Swift StageLayout.isFiniteRect and Rust Rect::is_finite check derived min/max bounds against Float64 overflow"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-008",
+      "title": "RibbonStrip.reconcileBaseOrder stability, deduplication, newcomer-append & idempotence",
+      "module": "RibbonSelection.swift",
+      "method": "Exhaustive BMC (2592 permutation/duplicate states)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 2592 states: output is duplicate-free, equals set(aliveIds), preserves relative order of surviving existing items, appends newcomers in order, and is idempotent.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:47-62",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-009",
+      "title": "RibbonStrip.viewport partition, freeze-prefix, scroll non-starvation & full reachability",
+      "module": "RibbonSelection.swift",
+      "method": "Z3 SMT (QF_LIA, UNSAT) + Exhaustive BMC (750 states)",
+      "status": "PROVED",
+      "summary": "Proved unconditionally over all N, P, cap, offset in Z3 and verified across 750 concrete states: frozen+scrollable partitions orderedIds, frozenIds never scroll off, N > cap always reserves >= 1 free scrollable slot, and every window is reachable.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:64-124",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-010",
+      "title": "RibbonStrip.offsetToInclude target inclusion, bounds & L1 minimal scroll optimality",
+      "module": "RibbonSelection.swift",
+      "method": "Z3 SMT (QF_LIA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all integers total >= 1, cap, currentOffset, target index: result is within [0, maxOffset], always includes target in [next, next+cap), does not move if already visible, and achieves minimum |next - cur| among all valid offsets.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:136-149",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-011a",
+      "title": "RibbonStrip.reorder permutation, placement & no-snap-back (viewport-aligned inputs)",
+      "module": "RibbonSelection.swift",
+      "method": "Exhaustive BMC (490 drag transitions across caps 1..3)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 490 drag-reorder transitions on aligned inputs: output is an exact permutation, places fromId at clamped toIndex, preserves offline pins, and never snaps back under viewport(cap=1|2|3).",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:204-253",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-011b",
+      "title": "RibbonStrip.reorder order-alignment with viewport() for arbitrary (orderedIds, pinnedIds)",
+      "module": "RibbonSelection.swift",
+      "method": "Exhaustive BMC (counterexample + fixed spec proved over 25866 unaligned states)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "RibbonStrip.reorder computes alivePinned by filtering uniqueOrder instead of uniquePinned (line 223), diverging from RibbonStrip.viewport() (line 79). When pinnedIds orders live pins differently from orderedIds, dragging a pin to index 0 hits the clampedTarget==fromIndex early return and SNAPS BACK in viewport().",
+      "counterexample": {
+        "orderedIds": [
+          "A",
+          "B",
+          "C"
+        ],
+        "pinnedIds": [
+          "B",
+          "A"
+        ],
+        "fromId": "A",
+        "toIndex": 0,
+        "returned_baseOrderIds": [
+          "A",
+          "B",
+          "C"
+        ],
+        "returned_pinnedIds": [
+          "B",
+          "A"
+        ],
+        "subsequent_viewport_orderedIds": [
+          "B",
+          "A",
+          "C"
+        ],
+        "expected_index_0": "A",
+        "actual_viewport_index_0": "B"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:223-234",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-011b",
+        "passed": true,
+        "detail": "RibbonStrip.reorder aligns alivePinned to uniquePinned order matching viewport()"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-012",
+      "title": "RibbonStrip.fitViewport convergence, zero-overlap, rect-count match & anchor preservation",
+      "module": "RibbonSelection.swift",
+      "method": "Exhaustive BMC (438912 configurations across slot widths, minWidths, caps & anchors)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 438912 configurations: rects.count == visibleIds.count, 1 <= cap <= min(desiredCap, N), anchorId is ALWAYS retained in visibleIds even across 3->2->1 degradation, and all multi-column outcomes are strictly equal-width & zero-overlap.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:270-342",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-013a",
+      "title": "RibbonStrip.offsetForFraction monotonicity & endpoint clamping (finite reals)",
+      "module": "RibbonSelection.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all finite reals f1 <= f2 and maxOffset >= 1: offsetForFraction is monotonic, bounded in [0, maxOffset], maps <= 0 to 0 and >= 1 to maxOffset.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:157-161",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-013b",
+      "title": "RibbonStrip.offsetForFraction NaN & Int.max safety",
+      "module": "RibbonSelection.swift",
+      "method": "Z3 SMT (QF_FP IEEE-754, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "1) Swift max(0.0, min(1.0, Double.nan)) evaluates to 1.0 (jumps scrollbar to maxOffset instead of 0). 2) For maxOffset == Int.max, Double(Int.max) rounds up to 2^63, trapping Int(...) conversion at runtime.",
+      "counterexample": {
+        "nan_case": {
+          "fraction": "NaN",
+          "maxOffset": 5,
+          "returned": 5,
+          "expected": 0
+        },
+        "overflow_case": {
+          "fraction": 1.0,
+          "maxOffset": 9223372036854775807,
+          "Double_maxOffset": "2^63 (traps Int())"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/RibbonSelection.swift:157-161",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-013b",
+        "passed": true,
+        "detail": "RibbonStrip.offsetForFraction guards NaN/Inf and Int.max Double conversion trap"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-014",
+      "title": "FocusRailOrder.order Strict Weak Ordering (transitivity / cycle-freedom)",
+      "module": "FocusRailOrder.swift",
+      "method": "Z3 SMT (QF_LRA, SAT 3-cycle witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "FocusRailOrder.order uses an intransitive epsilon band `abs(sa - sb) > 0.001` before falling through to lastActiveAt. Z3 synthesized a direct 3-cycle A < B < C < A violating Swift's Strict Weak Ordering requirement for Sequence.sorted(by:) (causes permutation-dependent sorting / stdlib traps). Quantizing scores to integer milli-buckets (or removing epsilon) + id tie-breaker is proved Strict Weak Order.",
+      "counterexample": {
+        "item_A": {
+          "group": 1,
+          "decayedScore": 0.00125,
+          "lastActiveAt": 0.0
+        },
+        "item_B": {
+          "group": 1,
+          "decayedScore": 0.0,
+          "lastActiveAt": 0.0005
+        },
+        "item_C": {
+          "group": 1,
+          "decayedScore": 0.001,
+          "lastActiveAt": 0.00025
+        },
+        "cycle": "cmp(A,B)=True AND cmp(B,C)=True AND cmp(C,A)=True",
+        "additional_defects": [
+          "No tie-breaker on candidate.id when group/score/lastActiveAt/name match",
+          "FocusRailOrder.pruned(limit < 0) traps Swift Array.prefix(limit) with fatalError",
+          "FocusRailOrder.pruned breaks score ties via randomized Dictionary iteration order"
+        ]
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/FocusRailOrder.swift:44-60",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-014",
+        "passed": true,
+        "detail": "FocusRailOrder uses quantized Int64 scoreBucket, deterministic id/key tie-breakers, and limit > 0 guard"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-015",
+      "title": "FocusRailOrder frecency decay bounds, time monotonicity, half-life & bump gain",
+      "module": "FocusRailOrder.swift",
+      "method": "Z3 SMT (QF_NRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved for all non-negative scores and dt2 >= dt1 >= 0: 0 <= decayed(t2) <= decayed(t1) <= score, exact halving at halfLifeSeconds (259200s), and bump(stat, now).score == decayed + 1 >= 1.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/FocusRailOrder.swift:26-35",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-016",
+      "title": "EntityMerger MacStage self-exclusion & Agent-priority single-bundle partition",
+      "module": "EntityMerger.swift",
+      "method": "Exhaustive BMC (256 agent/app combinations)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 256 combinations: local.macstage.desktop never appears in output, and each live bundleId maps to exclusively Agent (if matched) or DesktopApp.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/EntityMerger.swift:38-44,130-134",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-017",
+      "title": "EntityMerger global StageEntity.id uniqueness",
+      "module": "EntityMerger.swift",
+      "method": "Bounded Model Check (counterexample witness + fixed spec verified)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Agent multi-window branch (lines 66-72) lacks the `if seenIds.contains(winEntityId) { continue }` guard present in the desktop-app branch (line 142). Duplicate windowIds or an agent ID matching `<other>#win-<id>` emit duplicate StageEntity.id values, corrupting SwiftUI ForEach & Dictionary lookups.",
+      "counterexample": {
+        "case_1_dup_windowId": {
+          "emitted_ids": [
+            "agent-a",
+            "agent-a#win-5",
+            "agent-a#win-5"
+          ]
+        },
+        "case_2_cross_agent_id": {
+          "emitted_ids": [
+            "agent-a#win-10",
+            "agent-a",
+            "agent-a#win-10"
+          ]
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/EntityMerger.swift:66-72",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-017",
+        "passed": true,
+        "detail": "EntityMerger deduplicates windowId and guards emittedIds.insert(eid).inserted in unified emitGroup"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-018",
+      "title": "EntityMerger multi-window lastActiveAt updated iff window entity isActive",
+      "module": "EntityMerger.swift",
+      "method": "Bounded Model Check (counterexample witness + fixed spec verified)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Line 59 unconditionally executes `if isAct { lastActive[agent.id] = nowSec }` BEFORE checking multi-window frontness. When windowId 20 is front and windowId 10 holds base ID `agent.id`, the INACTIVE window 10 erroneously receives lastActiveAt == nowSec (inconsistent with desktop-app branch line 144).",
+      "counterexample": {
+        "windows_front_to_back": [
+          20,
+          10
+        ],
+        "base_entity": {
+          "id": "agent-claude",
+          "windowId": 10,
+          "isActive": false,
+          "lastActiveAt": 1000.0
+        },
+        "expected_lastActiveAt": 0.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/EntityMerger.swift:58-69",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-018",
+        "passed": true,
+        "detail": "EntityMerger stamps lastActiveAt only when the specific window entity isActive"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-019",
+      "title": "EntityMerger desktop app entityId injectivity across distinct bundleIds",
+      "module": "EntityMerger.swift",
+      "method": "Bounded Model Check (counterexample witness + fixed spec verified)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "entityId(forAppBundleId:name:) collides distinct bundleIds via lossy slugification ('com.foo.bar' vs 'com.foo_bar' -> 'app-com-foo-bar') and substring name matching (any app containing '微信' such as '微信开发者工具' -> 'app-wechat'), causing line 176 to SILENTLY DROP the second running app.",
+      "counterexample": {
+        "input_distinct_bundles": [
+          "com.foo.bar",
+          "com.foo_bar",
+          "com.tencent.xinWeChat",
+          "com.tencent.webplusdevtools"
+        ],
+        "emitted_count": 2,
+        "dropped_bundles": [
+          "com.foo_bar",
+          "com.tencent.webplusdevtools"
+        ]
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/EntityMerger.swift:176,217-222",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-019",
+        "passed": true,
+        "detail": "EntityMerger avoids '微信' substring collision and hash-disambiguates non-RDNS/colliding bundleIds"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-020a",
+      "title": "UTF-8 byte-level 0x0A delimiter disjointness (RFC 3629)",
+      "module": "TranscriptIncrementalHelper.swift",
+      "method": "Z3 SMT (QF_BV 8-bit, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all 8-bit bitvectors: byte 0x0A (\\n) can NEVER occur as a lead or continuation byte in any valid 2-, 3-, or 4-byte UTF-8 sequence. Splitting raw bytes on 0x0A before UTF-8 decoding cannot split any multi-byte character.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/TranscriptIncrementalHelper.swift:39-59",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-020b",
+      "title": "Incremental JSONL split equivalence under arbitrary byte/UTF-8/CRLF chunk splits (normal path)",
+      "module": "TranscriptIncrementalHelper.swift",
+      "method": "Exhaustive byte-cut BMC (390 chunk partitions)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 390 byte-level chunk partitions (including mid-UTF-8 emoji and mid-CRLF splits): when dropFirstPartialLine=false and line length <= maxPartialBytes, incremental streaming produces bit-identical lines and remainingPartial to one-shot parsing.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/TranscriptIncrementalHelper.swift:15-75",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-021a",
+      "title": "Incremental JSONL equivalence under dropFirstPartialLine & maxPartialBytes overflow",
+      "module": "TranscriptIncrementalHelper.swift + SessionTranscriptService.swift",
+      "method": "Bounded Model Check (2 counterexamples + fixed stateful splitter proved)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "splitCompleteJSONLLines does not return a `discardUntilNewline` boolean state. 1) When dropFirstPartialLine=true sees no \\n in chunk 1, chunk 2 emits the trailing half of the dropped partial line as a valid line. 2) When a line exceeds maxPartialBytes across chunks, dropping remainingPartial causes chunk 2 to emit the corrupted tail fragment as a complete line.",
+      "counterexample": {
+        "drop_first_partial_split": {
+          "stream": "partial_head_tail\n{\"ok\":1}\n",
+          "split_at": 12,
+          "one_shot_lines": [
+            "{\"ok\":1}"
+          ],
+          "incremental_lines": [
+            "_tail",
+            "{\"ok\":1}"
+          ]
+        },
+        "max_partial_overflow": {
+          "maxPartialBytes": 64,
+          "chunk1_len": 100,
+          "emitted_corrupted_fragment": "BBBBBBBBBBBBBBBBBBBB"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/TranscriptIncrementalHelper.swift:61-73 & SessionTranscriptService.swift:458,565",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-021a",
+        "passed": true,
+        "detail": "TranscriptIncrementalHelper returns discardingOversizedLine state and SessionTranscriptService threads it across chunks"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-021b",
+      "title": "FileTailReader exact-boundary line preservation & CRLF parity with TranscriptIncrementalHelper",
+      "module": "FileTailReader.swift",
+      "method": "Bounded Model Check (counterexample witness + fixed spec verified)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "1) When maxBytes lands immediately after a \\n (e.g. 'line1\\nline2\\n' with maxBytes=6), startOffset > 0 forces dropPartialFirstLine=true and discards the COMPLETE line 'line2'. 2) FileTailReader.readTailLines does not strip \\r, leaving trailing '\\r' and keeping blank CRLF lines.",
+      "counterexample": {
+        "exact_boundary": {
+          "file": "line1\\nline2\\n",
+          "maxBytes": 6,
+          "returned": [],
+          "expected": [
+            "line2"
+          ]
+        },
+        "crlf_lines": {
+          "file": "a\\r\\n\\r\\nb\\r\\n",
+          "returned": [
+            "a\r",
+            "\r",
+            "b\r"
+          ],
+          "expected": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/FileTailReader.swift:11-31",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-021b",
+        "passed": true,
+        "detail": "FileTailReader peeks preceding byte for exact-boundary preservation and splits raw bytes on 0x0A/0x0D"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-022",
+      "title": "TranscriptIncrementalHelper.stableHashHex FNV-1a-64 standard vector & cross-platform determinism",
+      "module": "TranscriptIncrementalHelper.swift",
+      "method": "Exact specification vector verification",
+      "status": "PROVED",
+      "summary": "Verified exact conformance to 64-bit FNV-1a (offset=0xcbf29ce484222325, prime=0x100000001b3) over official IETF test vectors and UTF-8 byte streams; deterministic across Swift and Rust.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/TranscriptIncrementalHelper.swift:5-12",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-023a",
+      "title": "Quota used/remaining [0,100] bounds, complementarity & health/tok-s rate monotonicity",
+      "module": "AppQuota.swift",
+      "method": "Z3 SMT (QF_LRA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all finite real inputs: clamped usedPercent and remainingPercent lie in [0, 100] with exact sum 100; remainingFraction*100 == remainingPercent; QuotaHealthLevel and TokenSpeedLevel are monotonic total partitions.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/AppQuota.swift:38,117,526,1081-1102",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-023b",
+      "title": "QuotaFormat.shortReset exact-hour accuracy & consistency with resetText",
+      "module": "AppQuota.swift",
+      "method": "Z3 SMT (QF_LIA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "QuotaFormat.shortReset computes `m = max(1, (secs % 3600) / 60)` unconditionally before checking `if h > 0`. At any exact whole hour (e.g. secs=3600), it renders '1h1m' instead of '1h' (inconsistent with resetText='1 小时后重置').",
+      "counterexample": {
+        "secs_remaining": 3600,
+        "shortReset_output": "1h1m",
+        "resetText_output": "1 小时后重置",
+        "expected_shortReset": "1h"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AppQuota.swift:998-1006",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-023b",
+        "passed": true,
+        "detail": "QuotaFormat.shortReset omits zero minutes for whole hours (shortReset(3600) == '1h')"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-024",
+      "title": "LocalQuotaParser & LocalTokenSpeedParser panic-freedom on extreme JSON numbers",
+      "module": "AppQuota.swift",
+      "method": "Z3 SMT (QF_FP + QF_LIA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Three unchecked `Int(Double)` conversions and one unchecked `mins * 60` multiplication trap with fatalError on valid JSON numbers (e.g. `1e20` or `Int64.max / 60 + 1`) in untrusted `~/.config/macstage/quotas.d/*.json` or session JSONL files.",
+      "counterexample": {
+        "codex_window_minutes_float_trap": {
+          "json": "{\"window_minutes\": 1e20}",
+          "line": 685,
+          "result": "Swift fatalError: Double cannot convert to Int"
+        },
+        "codex_mins_mul_60_overflow": {
+          "window_minutes": 308576324644783173,
+          "line": 701,
+          "result": "Swift fatalError: Int64 overflow in mins * 60"
+        },
+        "custom_drop_tokens_trap": {
+          "json": "{\"tokensPerSecond\": 50, \"lastOutputTokens\": 1e20}",
+          "line": 853,
+          "result": "Swift fatalError"
+        },
+        "token_speed_intVal_trap": {
+          "json": "{\"output_tokens\": 1e20}",
+          "line": 1142,
+          "result": "Swift fatalError"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AppQuota.swift:685,701,853,1142",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-024",
+        "passed": true,
+        "detail": "AppQuota uses clampInt/jsonSafeInt and TimeInterval(mins) * 60.0 with bounded window_minutes"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-025",
+      "title": "QuotaMerger crash-freedom, balance preservation, selectRunningAppAccount freshness monotonicity & normalizedToken idempotence",
+      "module": "AppQuota.swift",
+      "method": "Z3 SMT (QF_LRA) + BMC (4 counterexamples + fixed specs proved)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Four verified defects in QuotaMerger / QuotaMatcher: 1) QuotaMerger.merge crashes on case-colliding keys in activeUsersByProvider (Dictionary(uniqueKeysWithValues:), line 934). 2) soleCodexUser normalization (lines 885-895) drops `acc.balance`. 3) selectRunningAppAccount (line 328) upgrades from an ACTIVE direct account to an EXPIRED Magpie account whenever mDate - dDate > 60. 4) normalizedToken is non-idempotent: normalizedToken('acme-pass-app') == 'acmepass' != 'acme' == normalizedToken('acmepass'). 5) Ties in updatedAt sort non-deterministically from randomized Dictionary iteration.",
+      "counterexample": {
+        "activeUsers_case_crash": {
+          "activeUsersByProvider": {
+            "Claude": "a@example.com",
+            "claude": "b@example.com"
+          },
+          "line": 934
+        },
+        "soleCodexUser_drops_balance": {
+          "input_balance": "$20.00",
+          "output_balance": null,
+          "lines": "885-895"
+        },
+        "expired_override": {
+          "now": 1000.0,
+          "direct": {
+            "updatedAt": 900.0,
+            "resetsAt": 1001.0,
+            "expired": false
+          },
+          "magpie": {
+            "updatedAt": 961.0,
+            "resetsAt": 0.0,
+            "expired": true
+          },
+          "selected": "magpie (EXPIRED)"
+        },
+        "normalizedToken_non_idempotent": {
+          "input": "acme-pass-app",
+          "f(x)": "acmepass",
+          "f(f(x))": "acme"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AppQuota.swift:240-249,328,885-895,934,964",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-025",
+        "passed": true,
+        "detail": "QuotaMerger/QuotaMatcher fix activeUsers crash, soleCodexUser balance, mAct freshness gate, normalizedToken idempotence & id tie-break"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-026a",
+      "title": "AgentActivityFeed baseline silence, maxEvents(12) cap & eventTTL(900s) expiration",
+      "module": "AgentActivityFeed.swift",
+      "method": "Bounded Model Check (state trace verification)",
+      "status": "PROVED",
+      "summary": "Verified baseline round emits 0 events, events.count never exceeds 12 across arbitrary burst ingestions, and all events older than 900s are purged on ingest.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/AgentActivityFeed.swift:35-68",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-026b",
+      "title": "AgentActivityFeed event ID uniqueness, NaN/negative-limit safety & started-event suppression precision",
+      "module": "AgentActivityFeed.swift",
+      "method": "Bounded Model Check (counterexample witnesses + fixed monotonic seq spec)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "1) item() uses `Int(now)` in event ID (line 89): two events within the same second (e.g. t=100.2 and t=100.8) produce identical Identifiable IDs ('claude-replied-100'). 2) Non-finite `now` (NaN/Inf) traps `Int(now)`. 3) `tickerItems(..., limit: <0)` traps `.prefix(limit)`. 4) Line 84 filters `.started` using `liveIds` (which includes `.unread`/`.thinking`) rather than `workingIds`.",
+      "counterexample": {
+        "duplicate_event_ids": {
+          "timestamps": [
+            100.2,
+            100.8
+          ],
+          "emitted_ids": [
+            "claude-replied-100",
+            "claude-replied-100"
+          ]
+        },
+        "nan_crash": {
+          "now": "NaN",
+          "expr": "Int(now)",
+          "result": "Swift fatalError"
+        },
+        "negative_limit_crash": {
+          "limit": -1,
+          "expr": ".prefix(limit)",
+          "result": "Swift fatalError"
+        },
+        "started_over_suppression": {
+          "isStreaming": false,
+          "unreadCount": 1,
+          "started_event_hidden": true
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AgentActivityFeed.swift:71-90",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-026b",
+        "passed": true,
+        "detail": "AgentActivityFeed uses monotonic nextSeq, finite safeNow, limit > 0, workingIds-scoped suppression & thinking clock guard"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-027a",
+      "title": "Atomic journal-before-move borrow-and-return bijection, first-borrow immutability & idempotence",
+      "module": "core/journal + WindowTilingEngine.swift (spec)",
+      "method": "Exhaustive BFS Model Check (9 reachable states, 45 transitions)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across all 9 reachable states (45 transitions): recording & persisting journal BEFORE moving guarantees first-borrow immutability, exact bijection back to original desktop geometry, and idempotent restore.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "docs/decisions/0006-borrow-and-return-windows.md & core/src/journal.rs",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-027b",
+      "title": "WindowTilingEngine concurrent borrow-return journal atomicity & cross-display restore fidelity",
+      "module": "WindowTilingEngine.swift",
+      "method": "Concurrent State-Machine Model Check (3 counterexample traces + fixed spec proved in INV-027a)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Three real counterexamples violating ADR-0006 borrow-and-return bijection: 1) CRITICAL (lines 838-841): In multi-window Phase 1, if tilingGeneration bumps after applyWave(shrinkWave) physically moves W1, `if isStale() { return (results, missing) }` discards W1's `newJournal` (results is still empty!). Original desktop geometry is permanently lost; next batch records the stage slot as 'original'. 2) Stale MainActor callback after undock(restore:true) + quick re-enter skips restoring W1 because line 259 resets `lastUndockRestoredWindows = false`. 3) restoreWindow (lines 1130-1133) calls setSize BEFORE setPosition, getting clamped by macOS when returning from a smaller display to a larger display.",
+      "counterexample": {
+        "trace_1_stale_abort_journal_loss": {
+          "initial_W1": "ORIG(100,100,800,600)",
+          "after_shrinkWave_then_gen2_abort": {
+            "desktop_W1": "SLOT1(12,60,465,670)",
+            "activeJournals": {}
+          },
+          "after_gen2_prepare": {
+            "corrupted_journal_W1": "SLOT1(12,60,465,670)"
+          },
+          "lines": "WindowTilingEngine.swift:838-841"
+        },
+        "trace_2_undock_reenter_orphan": {
+          "steps": [
+            "1. gen=1 moves W1 on axTilerQueue and posts MainActor callback with outcome(W1, createdJournal=ORIG1)",
+            "2. MainActor runs undockAndRestore(restoreWindows: true): clears activeJournals, sets lastUndockRestoredWindows=true, bumps gen=2",
+            "3. MainActor quickly re-enters stage with [W2]: sets isPerimeterModeActive=true, tileRealWindows sets lastUndockRestoredWindows=false (line 259), bumps gen=3",
+            "4. Stale gen=1 MainActor callback executes (lines 303-368): sees isBorrowingActive==true -> does NOT restore W1 -> W1 stays orphaned in stage slot until app quit"
+          ]
+        },
+        "trace_3_cross_display_size_clamp": {
+          "original_external_size": [
+            2000,
+            1200
+          ],
+          "stage_screen_size": [
+            1440,
+            900
+          ],
+          "restored_size_when_setSize_first": [
+            1440,
+            900
+          ],
+          "lines": "WindowTilingEngine.swift:1130-1133"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowTilingEngine.swift:259,303-368,838-841,1130-1133",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-027b",
+        "passed": true,
+        "detail": "WindowTilingEngine uses BorrowJournalStateMachine with epoch-guarded unlink, preserves moved journals on stale abort, and restores via applyFrame"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-028a",
+      "title": "anchorBackdropBelowTiledWindows Z-order guarantee across all window permutations",
+      "module": "PerimeterStageController.swift",
+      "method": "Exhaustive Permutation Model Check (24 permutations of {M1,M2,F,BD})",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across all 24 Z-order permutations: after anchorBackdropBelowTiledWindows, every tiled window sits strictly above BD and every non-sandwiched lower foreign window sits strictly below BD.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:671-713",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-028b",
+      "title": "keepFrontTiledAppAboveBackdrop popup/main Z-order anchoring (ADR-0003)",
+      "module": "PerimeterStageController.swift",
+      "method": "Exhaustive Permutation Model Check (32/120 failing permutations; fixed spec 0/120 violations)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "CRITICAL Z-ORDER BUG: In 32 of 120 Z-order permutations, `let anchorWid = frontPopupAnchorWid ?? lowestMainWid` (line 866) prioritizes a popup P sitting ABOVE the main tiled windows over `lowestMainWid`, calling `backdrop.order(.below, relativeTo: P)` and COVERING THE MAIN TILED WINDOWS WITH THE OPAQUE BACKDROP! Fixed rule (anchor below the lowest Z-order window in mainTiled ∪ frontPopups) proved 0/120 violations.",
+      "counterexample": {
+        "failing_permutations_count": 32,
+        "total_permutations": 120,
+        "minimal_witness": {
+          "input_z_order": [
+            "P",
+            "M1",
+            "BD",
+            "M2",
+            "F"
+          ],
+          "after_keepFront": [
+            "P",
+            "BD",
+            "M1",
+            "M2",
+            "F"
+          ],
+          "covered_main_windows": [
+            "M1",
+            "M2"
+          ]
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:841-868",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-028b",
+        "passed": true,
+        "detail": "PerimeterStageController.backdropAnchorWindowID anchors below lowest Z-index in mainTiled U frontPopups"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-029",
+      "title": "Non-activating panel focus-isolation & unresizable-popup bar-level bi-stable restoration (ADR-0004)",
+      "module": "PerimeterStageController.swift",
+      "method": "Exhaustive FSM Model Check (4 reachable states, 32 transitions)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across all 4 bar-level states (32 transitions): bar level == .normal iff yielded == true, no stuck .normal panel is reachable, and reset/deactivate unconditionally restores .floating.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:5-72,945-972,1276",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-030",
+      "title": "AppProfile.cardSource total determinism & priority hierarchy (Agent > ChatOCR > Structured)",
+      "module": "AppProfile.swift",
+      "method": "Exhaustive BMC (216 input triples)",
+      "status": "PROVED",
+      "summary": "Exhaustively verified across 216 (bundleId, baseId, name) combinations: total, deterministic, and strictly enforces agentTranscript > chatOCR > structuredAppCard priority.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/AppProfile.swift:21-55",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-031",
+      "title": "SystemDockReader case-insensitive bundleId exclusion & trailing-slash path normalization",
+      "module": "SystemDockReader.swift",
+      "method": "Bounded Model Check (counterexample witnesses + fixed spec verified)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "1) Line 60 checks `excludingBundleIds.contains(lowerBundleId)` without lowercasing `excludingBundleIds`, so any mixed-case bundle ID passed by callers fails to exclude matching Dock apps. 2) Line 51 strips at most one trailing '/', leaving trailing '/' on paths ending with '//'.",
+      "counterexample": {
+        "case_sensitive_exclusion": {
+          "excludingBundleIds": [
+            "com.Apple.Safari"
+          ],
+          "entry_bundleId": "com.Apple.Safari",
+          "swift_excluded": false,
+          "expected_excluded": true
+        },
+        "double_slash_path": {
+          "rawPath": "/Applications/Foo.app//",
+          "swift_normalized": "/Applications/Foo.app/",
+          "expected_normalized": "/Applications/Foo.app"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/SystemDockReader.swift:51-61",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-031",
+        "passed": true,
+        "detail": "SystemDockReader lowercases excludingBundleIds, strips repeated trailing '/', and handles file://localhost/"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-032",
+      "title": "WindowDigestService OCR TextBlock.sort Strict Weak Ordering (cycle-freedom, BUG-035)",
+      "module": "WindowDigestService.swift",
+      "method": "Z3 SMT (QF_LRA, SAT 3-cycle witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "blocks.sort uses `abs(a.midYTop - b.midYTop) > 0.017` before comparing `a.minX < b.minX`. Z3 synthesized a direct 3-cycle A < C < B < A violating Strict Weak Ordering in Swift Array.sort. Sorting by exact (midYTop, minX) or quantized row-bucket is proved Strict Weak Order.",
+      "counterexample": {
+        "A": {
+          "midYTop": 0.02125,
+          "minX": 0.0
+        },
+        "B": {
+          "midYTop": 0.0,
+          "minX": 0.0085
+        },
+        "C": {
+          "midYTop": 0.00425,
+          "minX": 0.00425
+        },
+        "cycle": "cmp(A,C)=True AND cmp(C,B)=True AND cmp(B,A)=True"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowDigestService.swift:500-503",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-032",
+        "passed": true,
+        "detail": "WindowDigestService.sortOCRBlocks sorts by strict total order then clusters contiguous bands"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-033",
+      "title": "StageAppColors.color DJB2 hash abs(Int.min) crash-freedom (BUG-038)",
+      "module": "MissionStore+AgentFeed.swift",
+      "method": "Z3 SMT (QF_BV 64-bit, SAT concrete ASCII crash string + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Line 387 executes `abs(key) % fallbackDark.count` on signed 64-bit DJB2 `key`. Z3 synthesized a concrete 14-char printable ASCII string whose 64-bit DJB2 hash equals Int64.min (-2^63), causing `abs(key)` to trap with Swift fatalError. Using `UInt(bitPattern: key) % 8` is proved total in [0, 7].",
+      "counterexample": {
+        "entityId_crash_witness": "pW6tCeke}d17\\m",
+        "djb2_u64_hex": "0x8000000000000000",
+        "djb2_signed_i64": -9223372036854775808,
+        "swift_abs_result": "Fatal error: Negative value is not representable"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore+AgentFeed.swift:386-388",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-033",
+        "passed": true,
+        "detail": "StageAppColors.colorIndex uses unsigned UInt64 DJB2 hash modulo bucketCount"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-034",
+      "title": "AXWindowGateway.applyFrame cross-display shrink ordering (size-first prevents destination edge push, BUG-018)",
+      "module": "AXWindowGateway.swift",
+      "method": "Z3 SMT (QF_LRA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Line 203 gates size-first ordering on `if shrinking && !crossDisplay`. When shrinking a large window from a 2560pt external screen into a right-column slot on a 1440pt screen, pos-first places the unshrunk 2000pt window at x=725, causing WindowServer to push x left to 0 (missing the target slot until retry). Shrinking BEFORE moving (`if shrinking`) is proved push-free whenever target slot fits inside destination screen.",
+      "counterexample": {
+        "cur_width": 2000.0,
+        "target_slot": {
+          "x": 725.0,
+          "width": 703.0
+        },
+        "dest_screen_width": 1440.0,
+        "pos_first_clamped_x": 0.0,
+        "size_first_x": 725.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AXWindowGateway.swift:203-209",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-034",
+        "passed": true,
+        "detail": "AXWindowGateway.frameWriteOrder always returns .sizeFirst when shrinking (same- & cross-display)"
+      },
+      "final_status": "PROVED_FIXED"
+    }
+  ]
+}

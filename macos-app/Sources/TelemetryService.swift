@@ -5,818 +5,330 @@ import Foundation
 import SQLite3
 
 final class TelemetryService {
-  private let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-  private var lastProxyDelayMs: Int? = nil
-  private var lastProxyPingDate: Date = .distantPast
-  private var lastCpuTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)? = nil
-
-  // 遥测缓存：Magpie 按文件签名、FlClash 按 15s TTL，避免每 3s 重解析 JSON / YAML / SQLite 和遍历菜单栏 AX
-  private let cacheLock = NSLock()
-  private var magpieCache: (signature: String, value: MagpieTelemetry)?
-  private var flclashCache: (at: Date, value: FlClashTelemetry)?
+  private let homeDir = FileManager.default.homeDirectoryForCurrentUser.path, cacheLock = NSLock()
+  private var lastProxyDelayMs: Int?, lastProxyPingDate: Date = .distantPast
+  private var lastCpuTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
+  private var magpieCache: (signature: String, value: MagpieTelemetry)?, flclashCache: (at: Date, value: FlClashTelemetry)?
   private static let flclashCacheTTL: TimeInterval = 15
 
-  /// 切换 FlClash 模式 / 节点后调用，下一次采集读最新状态
-  func invalidateFlClashCache() {
-    cacheLock.lock()
-    flclashCache = nil
-    cacheLock.unlock()
+  /// Cached single Mach host port send-right — zero port leaks (`BUG-027`).
+  private static let cachedHostPort: mach_port_t = mach_host_self()
+  private static let fmtLock = NSLock()
+  private static let dayFormatter: DateFormatter = { let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"; return df }()
+  private static let isoFormatter = ISO8601DateFormatter()
+  private static let pathSegmentAllowed: CharacterSet = { var cs = CharacterSet.urlPathAllowed; cs.remove(charactersIn: "/?#%[]"); return cs }()
+
+  static func cpuUsagePercent(prev: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32),
+                              curr: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)) -> Double {
+    let du = UInt64(curr.user &- prev.user), ds = UInt64(curr.system &- prev.system)
+    let di = UInt64(curr.idle &- prev.idle), dn = UInt64(curr.nice &- prev.nice)
+    let total = du + ds + di + dn
+    return total > 0 ? min(100.0, max(0.0, Double(du + ds + dn) / Double(total) * 100.0)) : 0.0
   }
 
+  static func encodePathSegment(_ segment: String) -> String { segment.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? segment }
+
+  static func isRateLimited(untilISO: String?, now: Date = Date()) -> Bool {
+    guard let untilISO, let untilDate = QuotaParser.parseDate(untilISO) else { return false }
+    return untilDate > now
+  }
+
+  static func stableHashHex(_ input: String) -> String { TranscriptIncrementalHelper.stableHashHex(input) }
+  func invalidateFlClashCache() { cacheLock.withLock { flclashCache = nil } }
+
   func collectAllLocalOnly(forceFresh: Bool = false) -> WidgetsTelemetry {
-    let magpie = collectMagpieTelemetry()
-    let flclash = collectFlClashTelemetry(forceFresh: forceFresh)
-    let systemPulse = collectSystemPulse()
-    return WidgetsTelemetry(
-      magpie: magpie,
-      flclash: flclash,
-      systemPulse: systemPulse,
-      timestampMs: Date().timeIntervalSince1970 * 1000.0
-    )
+    WidgetsTelemetry(magpie: collectMagpieTelemetry(), flclash: collectFlClashTelemetry(forceFresh: forceFresh),
+                     systemPulse: collectSystemPulse(), timestampMs: Date().timeIntervalSince1970 * 1000.0)
   }
 
   func collectAll(forcePing: Bool = false) async -> WidgetsTelemetry {
     let base = collectAllLocalOnly(forceFresh: forcePing)
-    var flclash = base.flclash
-    let now = Date()
-    let lastPing = cacheLock.withLock { lastProxyPingDate }
-    if flclash.running && (forcePing || now.timeIntervalSince(lastPing) >= 12.0) {
-      let measured = await measureProxyDelay(port: flclash.mixedPort)
-      cacheLock.withLock {
-        lastProxyDelayMs = measured
-        lastProxyPingDate = Date()
-      }
-      flclash = FlClashTelemetry(
-        running: flclash.running,
-        mode: flclash.mode,
-        mixedPort: flclash.mixedPort,
-        tcpLatencyMs: flclash.tcpLatencyMs,
-        proxyDelayMs: measured,
-        systemProxy: flclash.systemProxy,
-        tunEnabled: flclash.tunEnabled,
-        profileLabel: flclash.profileLabel,
-        primaryGroup: flclash.primaryGroup,
-        primaryNode: flclash.primaryNode,
-        externalController: flclash.externalController,
-        groups: flclash.groups
-      )
+    var fc = base.flclash
+    if fc.running && (forcePing || Date().timeIntervalSince(cacheLock.withLock { lastProxyPingDate }) >= 12.0) {
+      let measured = await measureProxyDelay(port: fc.mixedPort)
+      cacheLock.withLock { lastProxyDelayMs = measured; lastProxyPingDate = Date() }
+      fc = FlClashTelemetry(running: fc.running, mode: fc.mode, mixedPort: fc.mixedPort, tcpLatencyMs: fc.tcpLatencyMs, proxyDelayMs: measured,
+                            systemProxy: fc.systemProxy, tunEnabled: fc.tunEnabled, profileLabel: fc.profileLabel, primaryGroup: fc.primaryGroup,
+                            primaryNode: fc.primaryNode, externalController: fc.externalController, groups: fc.groups)
     }
-
-    return WidgetsTelemetry(
-      magpie: base.magpie,
-      flclash: flclash,
-      systemPulse: base.systemPulse,
-      timestampMs: Date().timeIntervalSince1970 * 1000.0
-    )
+    return WidgetsTelemetry(magpie: base.magpie, flclash: fc, systemPulse: base.systemPulse, timestampMs: Date().timeIntervalSince1970 * 1000.0)
   }
 
-  // MARK: - Magpie Read-Only Telemetry (Never calls 127.0.0.1:3425, never reads secrets/prompts)
   func collectMagpieTelemetry() -> MagpieTelemetry {
-    let sig = magpieSignature()
-    cacheLock.lock()
-    if let c = magpieCache, c.signature == sig {
-      cacheLock.unlock()
-      return c.value
-    }
-    cacheLock.unlock()
-    let value = collectMagpieTelemetryUncached()
-    cacheLock.lock()
-    magpieCache = (sig, value)
-    cacheLock.unlock()
+    let mpDir = "\(homeDir)/.config/magpie"
+    let sig = ([String(Int(Date().timeIntervalSince1970 / 20))] + ["gateway.json", "rests.json", "quotas.json", "credits-daily.json", "usage.jsonl"].map {
+      let a = try? FileManager.default.attributesOfItem(atPath: "\(mpDir)/\($0)")
+      return "\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0):\((a?[.size] as? NSNumber)?.int64Value ?? 0)"
+    }).joined(separator: "|")
+    if let c = cacheLock.withLock({ magpieCache }), c.signature == sig { return c.value }
+    let value = collectMagpieTelemetryUncached(mpDir: mpDir)
+    cacheLock.withLock { magpieCache = (sig, value) }
     return value
   }
 
-  /// 关键文件的修改时间 + 大小，外加 20s 时间桶（覆盖 routing 日志、跨日、网关在线状态）
-  private func magpieSignature() -> String {
-    let mpDir = "\(homeDir)/.config/magpie"
-    var parts = [String(Int(Date().timeIntervalSince1970 / 20))]
-    for name in ["gateway.json", "rests.json", "quotas.json", "credits-daily.json", "usage.jsonl"] {
-      let attrs = try? FileManager.default.attributesOfItem(atPath: "\(mpDir)/\(name)")
-      let m = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-      let s = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-      parts.append("\(m):\(s)")
-    }
-    return parts.joined(separator: "|")
+  private func readJSON(_ path: String) -> [String: Any]? {
+    FileManager.default.contents(atPath: path).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
   }
 
-  private func collectMagpieTelemetryUncached() -> MagpieTelemetry {
-    let mpDir = "\(homeDir)/.config/magpie"
-    guard FileManager.default.fileExists(atPath: mpDir) else {
-      return .empty
+  private func collectMagpieTelemetryUncached(mpDir: String) -> MagpieTelemetry {
+    let fm = FileManager.default; guard fm.fileExists(atPath: mpDir) else { return .empty }
+    var online = false, version = ""
+    if let gw = readJSON("\(mpDir)/gateway.json") {
+      version = (gw["version"] as? String) ?? ""
+      if let pid = gw["pid"] as? Int32, pid > 0 { online = (kill(pid, 0) == 0) }
+    }
+    if !online { online = !NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.magpie).isEmpty }
+
+    let now = Date()
+    var rateLimited = Set<String>()
+    for (k, v) in readJSON("\(mpDir)/rests.json") ?? [:] {
+      if let d = v as? [String: Any], Self.isRateLimited(untilISO: d["until"] as? String, now: now) { rateLimited.insert(k.lowercased()) }
     }
 
-    var online = false
-    var version = ""
-    if let gwData = FileManager.default.contents(atPath: "\(mpDir)/gateway.json"),
-       let gwObj = try? JSONSerialization.jsonObject(with: gwData) as? [String: Any] {
-      version = (gwObj["version"] as? String) ?? ""
-      if let pidNum = gwObj["pid"] as? Int32, pidNum > 0 {
-        online = (kill(pidNum, 0) == 0)
-      }
-    }
-    if !online {
-      online = !NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.magpie).isEmpty
-    }
-
-    // 1. Parse rests.json for active rate-limited keys
-    var rateLimitedProviders = Set<String>()
-    let nowISO = ISO8601DateFormatter().string(from: Date())
-    if let restsData = FileManager.default.contents(atPath: "\(mpDir)/rests.json"),
-       let restsObj = try? JSONSerialization.jsonObject(with: restsData) as? [String: Any] {
-      for (key, val) in restsObj {
-        if let dict = val as? [String: Any],
-           let until = dict["until"] as? String,
-           until > nowISO {
-          rateLimitedProviders.insert(key.lowercased())
-        }
-      }
-    }
-
-    // 2. Parse quotas.json (sorted by most recent `at`)
     var quotas: [MagpieQuotaItem] = []
-    if let qData = FileManager.default.contents(atPath: "\(mpDir)/quotas.json"),
-       let qObj = try? JSONSerialization.jsonObject(with: qData) as? [String: Any] {
-      var entries: [(key: String, at: String, quota: [String: Any])] = []
-      for (k, v) in qObj {
-        if let d = v as? [String: Any], let q = d["quota"] as? [String: Any] {
-          entries.append((k, (d["at"] as? String) ?? "", q))
-        }
-      }
-      entries.sort { $0.at > $1.at }
-
-      for item in entries.prefix(12) {
-        let provider = (item.quota["provider"] as? String) ?? item.key
-        let rawName = ((item.quota["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = rawName.isEmpty ? provider.capitalized : rawName
-        let user = (item.quota["user"] as? String) ?? ""
-        let windows = ((item.quota["windows"] as? [[String: Any]]) ?? []).filter { ($0["text"] as? Bool) != true }
-        // Prefer primary meaningful numeric window
-        if let win = windows.first(where: {
-          let amt = $0["amount"] as? Double
-          let lim = $0["limit"] as? Double
-          let u = ($0["used"] as? Double) ?? 0
-          return (amt != nil && lim != nil) || u > 0
-        }) ?? windows.first {
-          let winLabel = (win["name"] as? String) ?? "额度"
-          let rawUsed = (win["used"] as? Double) ?? Double((win["used"] as? Int) ?? 0)
-          let amount = win["amount"] as? Double
-          let limit = win["limit"] as? Double
-          var usedPct = rawUsed
-          if let amount, let limit, limit > 0, usedPct == 0 {
-            usedPct = (amount / limit) * 100.0
-          }
-          usedPct = min(100.0, max(0.0, usedPct))
-          let display: String = {
-            if let disp = win["display"] as? String, !disp.isEmpty { return disp }
-            if let amount, let limit, limit > 0 {
-              return String(format: "%.0f / %.0f (%.0f%%)", amount, limit, usedPct)
-            }
-            return String(format: "已用 %.0f%% · 余 %.0f%%", usedPct, max(0.0, 100.0 - usedPct))
-          }()
-          let resetsAt = win["resetsAt"] as? String
-          let isLimited = usedPct >= 99.5 || rateLimitedProviders.contains(provider.lowercased())
-          quotas.append(
-            MagpieQuotaItem(
-              id: item.key,
-              provider: provider,
-              name: name,
-              user: user,
-              windowLabel: winLabel,
-              usedPercent: usedPct,
-              displayText: display,
-              resetsAt: resetsAt,
-              isRateLimited: isLimited
-            )
-          )
-        }
+    if let qData = fm.contents(atPath: "\(mpDir)/quotas.json") {
+      for acc in QuotaParser.parse(qData).prefix(12) {
+        guard let win = acc.windows.first(where: { $0.usedPercent > 0 }) ?? acc.windows.first else { continue }
+        let resetsISO = win.resetsAt.map { d in Self.fmtLock.withLock { Self.isoFormatter.string(from: d) } }
+        let disp = win.display ?? String(format: "已用 %.0f%% · 余 %.0f%%", win.usedPercent, max(0.0, 100.0 - win.usedPercent))
+        quotas.append(MagpieQuotaItem(id: acc.id, provider: acc.provider, name: acc.name, user: acc.user, windowLabel: win.label, usedPercent: win.usedPercent,
+                                      displayText: disp, resetsAt: resetsISO, isRateLimited: win.usedPercent >= 99.5 || rateLimited.contains(acc.provider.lowercased())))
       }
     }
-
-    // 3. Parse credits-daily.json (autoclaw-cn / kiro / qoder active cycle)
-    if let cData = FileManager.default.contents(atPath: "\(mpDir)/credits-daily.json"),
-       let cObj = try? JSONSerialization.jsonObject(with: cData) as? [String: Any] {
-      var creditEntries: [(key: String, at: String, used: Double, total: Double)] = []
-      for (k, v) in cObj {
-        if let d = v as? [String: Any],
-           let last = d["last"] as? [String: Any],
-           let used = last["used"] as? Double,
-           let total = last["total"] as? Double,
-           total > 0 {
-          creditEntries.append((k, (last["at"] as? String) ?? "", used, total))
-        }
-      }
-      creditEntries.sort { $0.at > $1.at }
-      for ce in creditEntries.prefix(4) {
-        let parts = ce.key.split(separator: "|").map(String.init)
-        let prov = parts.first ?? ce.key
-        let usr = parts.count > 1 ? parts[1] : ""
+    if let cObj = readJSON("\(mpDir)/credits-daily.json") {
+      let credits = cObj.compactMap { (k, v) -> (key: String, at: Date, used: Double, total: Double)? in
+        guard let d = v as? [String: Any], let l = d["last"] as? [String: Any], let u = l["used"] as? Double, let t = l["total"] as? Double, u.isFinite, t.isFinite, t > 0 else { return nil }
+        return (k, (l["at"] as? String).flatMap(QuotaParser.parseDate) ?? .distantPast, u, t)
+      }.sorted { $0.at != $1.at ? $0.at > $1.at : $0.key < $1.key }
+      for ce in credits.prefix(4) {
+        let p = ce.key.split(separator: "|").map(String.init), prov = p.first ?? ce.key, usr = p.count > 1 ? p[1] : ""
         let pct = min(100.0, max(0.0, (ce.used / ce.total) * 100.0))
         if !quotas.contains(where: { $0.provider == prov && $0.user == usr }) {
-          quotas.append(
-            MagpieQuotaItem(
-              id: "credit-\(ce.key)",
-              provider: prov,
-              name: prov,
-              user: usr,
-              windowLabel: parts.count > 2 ? parts[2] : "本轮额度",
-              usedPercent: pct,
-              displayText: String(format: "%.0f / %.0f (%.0f%%)", ce.used, ce.total, pct),
-              resetsAt: nil,
-              isRateLimited: pct >= 99.5
-            )
-          )
+          quotas.append(MagpieQuotaItem(id: "credit-\(ce.key)", provider: prov, name: prov, user: usr, windowLabel: p.count > 2 ? p[2] : "本轮额度",
+                                        usedPercent: pct, displayText: String(format: "%.0f / %.0f (%.0f%%)", ce.used, ce.total, pct), resetsAt: nil, isRateLimited: pct >= 99.5))
         }
       }
     }
 
-    // 4. Tail-read usage.jsonl (last 192KB only, <3ms)
-    let dfDay = DateFormatter()
-    dfDay.dateFormat = "yyyy-MM-dd"
-    let todayPrefix = dfDay.string(from: Date())
+    let today = Self.fmtLock.withLock { Self.dayFormatter.string(from: now) }
+    var todayReqs = 0, rlCount = 0, inTok = 0, outTok = 0, cacheTok = 0, latSum = 0, latCnt = 0, routes: [MagpieRouteEvent] = []
+    func strId(_ v: Any?) -> String? { (v as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (v as? NSNumber)?.stringValue }
+    func hhmm(_ iso: String) -> String { iso.firstIndex(of: "T").map { String(iso[iso.index(after: $0)...].prefix(5)) } ?? "--:--" }
 
-    var todayReqs = 0
-    var rateLimitedCount = 0
-    var inTokens = 0
-    var outTokens = 0
-    var cacheReadTokens = 0
-    var latencySum = 0
-    var latencyCount = 0
-    var recentRoutes: [MagpieRouteEvent] = []
-
-    let usageLines = readTailLines(path: "\(mpDir)/usage.jsonl", maxBytes: 196_608)
-    for line in usageLines {
-      guard let d = line.data(using: .utf8),
-            let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
-      let t = (obj["t"] as? String) ?? ""
-      let status = (obj["status"] as? Int) ?? 0
-      let ms = (obj["ms"] as? Int) ?? 0
-      let tokIn = (obj["in"] as? Int) ?? 0
-      let tokOut = (obj["out"] as? Int) ?? 0
-      let tokCache = (obj["cache_read"] as? Int) ?? 0
-
-      if t.hasPrefix(todayPrefix) {
-        todayReqs += 1
-        inTokens += tokIn
-        outTokens += tokOut
-        cacheReadTokens += tokCache
-        if status == 429 || status == 402 { rateLimitedCount += 1 }
-        if ms > 0 {
-          latencySum += ms
-          latencyCount += 1
-        }
-      }
-
-      let hhmm: String = {
-        if let tIdx = t.firstIndex(of: "T") {
-          let afterT = t[t.index(after: tIdx)...]
-          return String(afterT.prefix(5))
-        }
-        return "--:--"
-      }()
-      let model = ((obj["req"] as? String) ?? (obj["model"] as? String) ?? "unknown")
-        .replacingOccurrences(of: "group/", with: "")
-      let provider = (obj["provider"] as? String) ?? "-"
-      let agent = (obj["agent"] as? String) ?? "client"
-      let routeId = "\(obj["route_id"] ?? line.hashValue)-\(t)"
-      recentRoutes.append(
-        MagpieRouteEvent(
-          id: routeId,
-          timeLabel: hhmm,
-          agent: agent,
-          model: model,
-          provider: provider,
-          status: status,
-          latencyMs: ms,
-          totalTokens: tokIn + tokOut + tokCache
-        )
-      )
+    for line in FileTailReader.readTailLines(path: "\(mpDir)/usage.jsonl", maxBytes: 196_608) {
+      guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+      let t = (obj["t"] as? String) ?? "", st = (obj["status"] as? Int) ?? 0, ms = (obj["ms"] as? Int) ?? 0
+      let i = (obj["in"] as? Int) ?? 0, o = (obj["out"] as? Int) ?? 0, c = (obj["cache_read"] as? Int) ?? 0
+      if t.hasPrefix(today) { todayReqs += 1; inTok += i; outTok += o; cacheTok += c; if st == 429 || st == 402 { rlCount += 1 }; if ms > 0 { latSum += ms; latCnt += 1 } }
+      let model = ((obj["req"] as? String) ?? (obj["model"] as? String) ?? "unknown").replacingOccurrences(of: "group/", with: "")
+      routes.append(MagpieRouteEvent(id: "\(strId(obj["route_id"]) ?? Self.stableHashHex(line))-\(t)", timeLabel: hhmm(t), agent: (obj["agent"] as? String) ?? "client",
+                                     model: model, provider: (obj["provider"] as? String) ?? "-", status: st, latencyMs: ms, totalTokens: i + o + c))
     }
-
-    // Fallback/supplement with routing/YYYY-MM-DD.jsonl if usage.jsonl has fewer recent lines (strictly omit `prompt`)
-    let routingPath = "\(mpDir)/routing/\(todayPrefix).jsonl"
-    if FileManager.default.fileExists(atPath: routingPath) && recentRoutes.count < 8 {
-      let rtLines = readTailLines(path: routingPath, maxBytes: 65_536)
-      for line in rtLines {
-        guard let d = line.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
-        let t = (obj["time"] as? String) ?? ""
-        let hhmm = t.contains("T") ? String(t.split(separator: "T").last?.prefix(5) ?? "--:--") : "--:--"
-        let model = ((obj["model"] as? String) ?? "model").replacingOccurrences(of: "group/", with: "")
-        let provider = (obj["provider"] as? String) ?? "-"
-        let agent = (obj["agent"] as? String) ?? "agent"
-        let status = (obj["status"] as? Int) ?? 0
-        let ms = (obj["ms"] as? Int) ?? 0
-        let rid = "rt-\(obj["id"] ?? line.hashValue)"
-        if !recentRoutes.contains(where: { $0.timeLabel == hhmm && $0.model == model }) {
-          recentRoutes.append(
-            MagpieRouteEvent(
-              id: rid,
-              timeLabel: hhmm,
-              agent: agent,
-              model: model,
-              provider: provider,
-              status: status,
-              latencyMs: ms,
-              totalTokens: 0
-            )
-          )
-        }
+    let rtPath = "\(mpDir)/routing/\(today).jsonl"
+    if fm.fileExists(atPath: rtPath) && routes.count < 8 {
+      for line in FileTailReader.readTailLines(path: rtPath, maxBytes: 65_536) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+        let hm = hhmm((obj["time"] as? String) ?? ""), model = ((obj["model"] as? String) ?? "model").replacingOccurrences(of: "group/", with: "")
+        guard !routes.contains(where: { $0.timeLabel == hm && $0.model == model }) else { continue }
+        routes.append(MagpieRouteEvent(id: "rt-\(strId(obj["id"]) ?? Self.stableHashHex(line))", timeLabel: hm, agent: (obj["agent"] as? String) ?? "agent",
+                                       model: model, provider: (obj["provider"] as? String) ?? "-", status: (obj["status"] as? Int) ?? 0, latencyMs: (obj["ms"] as? Int) ?? 0, totalTokens: 0))
       }
     }
-
-    let orderedRoutes = Array(recentRoutes.suffix(14).reversed())
-    let avgMs = latencyCount > 0 ? latencySum / latencyCount : 0
-
-    return MagpieTelemetry(
-      online: online,
-      version: version,
-      todayRequests: todayReqs,
-      rateLimitedCount: rateLimitedCount,
-      inTokens: inTokens,
-      outTokens: outTokens,
-      cacheReadTokens: cacheReadTokens,
-      avgLatencyMs: avgMs,
-      quotas: Array(quotas.prefix(8)),
-      routes: orderedRoutes
-    )
+    return MagpieTelemetry(online: online, version: version, todayRequests: todayReqs, rateLimitedCount: rlCount, inTokens: inTok, outTokens: outTok,
+                           cacheReadTokens: cacheTok, avgLatencyMs: latCnt > 0 ? latSum / latCnt : 0, quotas: Array(quotas.prefix(8)), routes: Array(routes.suffix(14).reversed()))
   }
 
-  private func readTailLines(path: String, maxBytes: UInt64) -> [String] {
-    FileTailReader.readTailLines(path: path, maxBytes: maxBytes)
-  }
-
-  // MARK: - FlClash Read-Only Config + Live Menu Inspection + Direct Switcher
   func collectFlClashTelemetry(forceFresh: Bool = false) -> FlClashTelemetry {
     let running = !NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).isEmpty
-    cacheLock.lock()
-    if !forceFresh, let c = flclashCache, c.value.running == running,
-       Date().timeIntervalSince(c.at) < Self.flclashCacheTTL {
-      cacheLock.unlock()
-      return c.value
-    }
-    cacheLock.unlock()
+    if !forceFresh, let c = cacheLock.withLock({ flclashCache }), c.value.running == running, Date().timeIntervalSince(c.at) < Self.flclashCacheTTL { return c.value }
     let value = collectFlClashTelemetryUncached()
-    cacheLock.lock()
-    flclashCache = (Date(), value)
-    cacheLock.unlock()
+    cacheLock.withLock { flclashCache = (Date(), value) }
     return value
   }
 
   private func collectFlClashTelemetryUncached() -> FlClashTelemetry {
-    let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash)
-    let running = !runningApps.isEmpty
+    let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash), running = !runningApps.isEmpty
+    var mixedPort = 7890, mode = "rule", systemProxy = false, tunEnabled = false, extCtrl = "", currentProfileId: Int64?
 
-    var mixedPort = 7890
-    var mode = "rule"
-    var systemProxy = false
-    var tunEnabled = false
-    var currentProfileId: Int64? = nil
-    var externalController = ""
-
-    let plistPath = "\(homeDir)/Library/Preferences/com.follow.clash.plist"
-    if let pData = FileManager.default.contents(atPath: plistPath),
+    if let pData = FileManager.default.contents(atPath: "\(homeDir)/Library/Preferences/com.follow.clash.plist"),
        let plist = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any],
-       let rawCfgStr = plist["flutter.config"] as? String,
-       let rawCfgData = rawCfgStr.data(using: .utf8),
-       let fcfg = try? JSONSerialization.jsonObject(with: rawCfgData) as? [String: Any] {
-      if let pidVal = fcfg["currentProfileId"] as? Int64 {
-        currentProfileId = pidVal
-      } else if let pidNum = fcfg["currentProfileId"] as? NSNumber {
-        currentProfileId = pidNum.int64Value
+       let rawStr = plist["flutter.config"] as? String,
+       let fcfg = (try? JSONSerialization.jsonObject(with: Data(rawStr.utf8))) as? [String: Any] {
+      currentProfileId = (fcfg["currentProfileId"] as? Int64) ?? (fcfg["currentProfileId"] as? NSNumber)?.int64Value
+      if let p = fcfg["patchClashConfig"] as? [String: Any] {
+        if let mp = p["mixed-port"] as? Int, mp > 0 { mixedPort = mp }
+        if let m = p["mode"] as? String, !m.isEmpty { mode = m }
+        if let ec = p["external-controller"] as? String { extCtrl = ec }
       }
-      if let patch = fcfg["patchClashConfig"] as? [String: Any] {
-        if let mp = patch["mixed-port"] as? Int, mp > 0 { mixedPort = mp }
-        if let m = patch["mode"] as? String, !m.isEmpty { mode = m }
-        if let ec = patch["external-controller"] as? String { externalController = ec }
-      }
-      if let vpn = fcfg["vpnProps"] as? [String: Any] {
-        systemProxy = (vpn["systemProxy"] as? Bool) ?? systemProxy
-        tunEnabled = (vpn["enable"] as? Bool) ?? tunEnabled
+      if let v = fcfg["vpnProps"] as? [String: Any] {
+        systemProxy = (v["systemProxy"] as? Bool) ?? systemProxy; tunEnabled = (v["enable"] as? Bool) ?? tunEnabled
       }
     }
 
     let fcDir = "\(homeDir)/Library/Application Support/com.follow.clash"
-    var profileLabel = "FlClash"
-    var selectedMap: [String: String] = [:]
-
-    let dbPath = "\(fcDir)/database.sqlite"
-    if FileManager.default.fileExists(atPath: dbPath) {
-      var db: OpaquePointer?
-      if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db {
-        var stmt: OpaquePointer?
-        let sql = "SELECT id, label, selected_map FROM profiles LIMIT 5;"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-          while sqlite3_step(stmt) == SQLITE_ROW {
-            let pid = sqlite3_column_int64(stmt, 0)
-            let lbl = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "FlClash"
-            let selStr = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "{}"
-            if currentProfileId == nil || currentProfileId == pid {
-              profileLabel = lbl
-              if let sData = selStr.data(using: .utf8),
-                 let map = try? JSONSerialization.jsonObject(with: sData) as? [String: String] {
-                selectedMap = map
-              }
-              if currentProfileId == pid { break }
-            }
-          }
-          sqlite3_finalize(stmt)
+    var profileLabel = "FlClash", selectedMap: [String: String] = [:], db: OpaquePointer?
+    if FileManager.default.fileExists(atPath: "\(fcDir)/database.sqlite"),
+       sqlite3_open_v2("\(fcDir)/database.sqlite", &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db {
+      defer { sqlite3_close(db) }
+      var stmt: OpaquePointer?
+      if sqlite3_prepare_v2(db, "SELECT id, label, selected_map FROM profiles LIMIT 5;", -1, &stmt, nil) == SQLITE_OK {
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+          let pid = sqlite3_column_int64(stmt, 0); guard currentProfileId == nil || currentProfileId == pid else { continue }
+          profileLabel = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "FlClash"
+          if let sel = sqlite3_column_text(stmt, 2).map({ String(cString: $0) }),
+             let map = (try? JSONSerialization.jsonObject(with: Data(sel.utf8))) as? [String: String] { selectedMap = map }
+          if currentProfileId == pid { break }
         }
-        sqlite3_close(db)
       }
     }
 
-    // Parse proxy-groups from profile yaml (fallback to config.yaml)
-    var yamlPath = "\(fcDir)/config.yaml"
-    if let pid = currentProfileId {
-      let profYaml = "\(fcDir)/profiles/\(pid).yaml"
-      if FileManager.default.fileExists(atPath: profYaml) {
-        yamlPath = profYaml
-      }
-    }
+    let profYaml = currentProfileId.map { "\(fcDir)/profiles/\($0).yaml" }
+    let yamlPath = profYaml.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? "\(fcDir)/config.yaml"
     var groups = parseClashProxyGroups(yamlPath: yamlPath, selectedMap: selectedMap)
-
-    // Refine live selection directly from FlClash AXExtrasMenuBar checkmarks when AX is authorized
     if let pid = runningApps.first?.processIdentifier, AXIsProcessTrusted() {
-      let live = readFlClashLiveMenuMarks(pid: pid, knownGroups: groups.map(\.name))
+      let live = readFlClashLiveMenuMarks(pid: pid, knownGroups: Set(groups.map(\.name)))
       if let m = live.mode { mode = m }
       if !live.selectedByGroup.isEmpty {
-        groups = groups.map { grp in
-          if let liveSel = live.selectedByGroup[grp.name], !liveSel.isEmpty {
-            return FlClashGroup(name: grp.name, type: grp.type, proxies: grp.proxies, selected: liveSel)
-          }
-          return grp
-        }
+        groups = groups.map { g in live.selectedByGroup[g.name].flatMap { $0.isEmpty ? nil : FlClashGroup(name: g.name, type: g.type, proxies: g.proxies, selected: $0) } ?? g }
       }
     }
-
-    let tcpProbe = probeTcpSync(port: mixedPort)
-    let preferredGroup = groups.first(where: { $0.type.lowercased() == "select" }) ?? groups.first
-    let primaryGroup = preferredGroup?.name ?? "节点选择"
-    let primaryNode = preferredGroup?.selected ?? selectedMap[primaryGroup] ?? (running ? "直连/默认" : "离线")
-
-    return FlClashTelemetry(
-      running: running,
-      mode: mode,
-      mixedPort: mixedPort,
-      tcpLatencyMs: tcpProbe.online ? tcpProbe.latencyMs : 0,
-      proxyDelayMs: cacheLock.withLock { lastProxyDelayMs },
-      systemProxy: systemProxy,
-      tunEnabled: tunEnabled,
-      profileLabel: profileLabel,
-      primaryGroup: primaryGroup,
-      primaryNode: primaryNode,
-      externalController: externalController,
-      groups: groups
-    )
+    let tcp = probeTcpSync(port: mixedPort), pref = groups.first(where: { $0.type.lowercased() == "select" }) ?? groups.first
+    let pGroup = pref?.name ?? "节点选择", pNode = pref?.selected ?? selectedMap[pGroup] ?? (running ? "直连/默认" : "离线")
+    return FlClashTelemetry(running: running, mode: mode, mixedPort: mixedPort, tcpLatencyMs: tcp.online ? tcp.latencyMs : 0,
+                            proxyDelayMs: cacheLock.withLock { lastProxyDelayMs }, systemProxy: systemProxy, tunEnabled: tunEnabled,
+                            profileLabel: profileLabel, primaryGroup: pGroup, primaryNode: pNode, externalController: extCtrl, groups: groups)
   }
 
   private func parseClashProxyGroups(yamlPath: String, selectedMap: [String: String]) -> [FlClashGroup] {
     guard let content = try? String(contentsOfFile: yamlPath, encoding: .utf8) else { return [] }
-    let lines = content.components(separatedBy: .newlines)
-    var inGroupsSection = false
-    var groups: [FlClashGroup] = []
-
-    var curName: String? = nil
-    var curType = "select"
-    var curProxies: [String] = []
-    var inProxiesList = false
-
-    func flushGroup() {
-      guard let name = curName, !name.isEmpty else { return }
-      let sel = selectedMap[name] ?? curProxies.first ?? "DIRECT"
-      groups.append(FlClashGroup(name: name, type: curType, proxies: curProxies, selected: sel))
-      curName = nil
-      curType = "select"
-      curProxies = []
-      inProxiesList = false
+    var inGroups = false, inProxies = false, groups: [FlClashGroup] = [], curName: String?, curType = "select", curProxies: [String] = []
+    let q = CharacterSet(charactersIn: " \"'")
+    func flush() {
+      guard let n = curName, !n.isEmpty else { return }
+      groups.append(FlClashGroup(name: n, type: curType, proxies: curProxies, selected: selectedMap[n] ?? curProxies.first ?? "DIRECT"))
+      curName = nil; curType = "select"; curProxies = []; inProxies = false
     }
-
-    for raw in lines {
-      let trimmed = raw.trimmingCharacters(in: .whitespaces)
-      if !inGroupsSection {
-        if trimmed == "proxy-groups:" {
-          inGroupsSection = true
-        }
-        continue
-      }
-
-      // Leave proxy-groups when hitting next top-level YAML key (indent 0 and ends with ':')
-      if !raw.hasPrefix(" ") && !raw.hasPrefix("-") && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
-        flushGroup()
-        break
-      }
-
-      if trimmed.hasPrefix("- name:") {
-        flushGroup()
-        curName = trimmed.replacingOccurrences(of: "- name:", with: "")
-          .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-        continue
-      }
-      if trimmed.hasPrefix("name:") && curName == nil {
-        curName = trimmed.replacingOccurrences(of: "name:", with: "")
-          .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-        continue
-      }
-      if curName == nil { continue }
-
-      if trimmed.hasPrefix("type:") {
-        inProxiesList = false
-        curType = trimmed.replacingOccurrences(of: "type:", with: "")
-          .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-      } else if trimmed == "proxies:" {
-        inProxiesList = true
-      } else if inProxiesList && trimmed.hasPrefix("- ") {
-        let p = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-        if !p.isEmpty { curProxies.append(p) }
-      } else if trimmed.contains(":") {
-        inProxiesList = false
+    for raw in content.components(separatedBy: .newlines) {
+      let t = raw.trimmingCharacters(in: .whitespaces)
+      if !inGroups { if t == "proxy-groups:" { inGroups = true }; continue }
+      if !raw.hasPrefix(" ") && !raw.hasPrefix("-") && !t.isEmpty && !t.hasPrefix("#") { flush(); break }
+      if t.hasPrefix("- name:") { flush(); curName = String(t.dropFirst(7)).trimmingCharacters(in: q) }
+      else if t.hasPrefix("name:") && curName == nil { curName = String(t.dropFirst(5)).trimmingCharacters(in: q) }
+      else if curName != nil {
+        if t.hasPrefix("type:") { inProxies = false; curType = String(t.dropFirst(5)).trimmingCharacters(in: q) }
+        else if t == "proxies:" { inProxies = true }
+        else if inProxies && t.hasPrefix("- ") { let p = String(t.dropFirst(2)).trimmingCharacters(in: q); if !p.isEmpty { curProxies.append(p) } }
+        else if t.contains(":") { inProxies = false }
       }
     }
-    flushGroup()
-    return groups
+    flush(); return groups
   }
 
-  private func readFlClashLiveMenuMarks(pid: pid_t, knownGroups: [String]) -> (mode: String?, selectedByGroup: [String: String]) {
-    let appEl = AXUIElementCreateApplication(pid)
-    var extrasObj: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasObj) == .success,
-          let extrasBar = extrasObj else {
-      return (nil, [:])
-    }
+  private func extrasMenuBar(pid: pid_t) -> AXUIElement? {
+    let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: 0.6)
+    var ref: CFTypeRef?
+    return AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &ref) == .success ? AXWindowGateway.asAXElement(ref) : nil
+  }
 
-    var foundMode: String? = nil
-    var selectedMap: [String: String] = [:]
-
-    func walk(el: AXUIElement, parentTitle: String?, depth: Int) {
-      if depth > 4 { return }
-      var childrenRef: CFTypeRef?
-      guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-            let children = childrenRef as? [AXUIElement] else { return }
-
-      for child in children {
-        var titleRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleRef)
-        let title = (titleRef as? String) ?? ""
-
-        var markRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(child, kAXMenuItemMarkCharAttribute as CFString, &markRef)
-        let marked = !((markRef as? String) ?? "").isEmpty
-
-        if marked && !title.isEmpty {
-          let lower = title.lowercased()
-          if lower.contains("rule") || lower.contains("规则") { foundMode = "rule" }
-          else if lower.contains("global") || lower.contains("全局") { foundMode = "global" }
-          else if lower.contains("direct") || lower.contains("直连") { foundMode = "direct" }
-          else if let pt = parentTitle, knownGroups.contains(pt) {
-            selectedMap[pt] = title
-          }
+  private func readFlClashLiveMenuMarks(pid: pid_t, knownGroups: Set<String>) -> (mode: String?, selectedByGroup: [String: String]) {
+    guard let bar = extrasMenuBar(pid: pid) else { return (nil, [:]) }
+    var foundMode: String?, selected: [String: String] = [:]
+    func walk(_ el: AXUIElement, parent: String?, depth: Int) {
+      guard depth <= 4 else { return }
+      var ref: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success, let kids = ref as? [AXUIElement] else { return }
+      for child in kids {
+        let title = AXWindowGateway.title(of: child) ?? ""
+        if !(AXWindowGateway.string(of: child, attribute: kAXMenuItemMarkCharAttribute as CFString) ?? "").isEmpty, !title.isEmpty {
+          let l = title.lowercased()
+          if l.contains("rule") || l.contains("规则") { foundMode = "rule" }
+          else if l.contains("global") || l.contains("全局") { foundMode = "global" }
+          else if l.contains("direct") || l.contains("直连") { foundMode = "direct" }
+          else if let pt = parent, knownGroups.contains(pt) { selected[pt] = title }
         }
-        walk(el: child, parentTitle: title.isEmpty ? parentTitle : title, depth: depth + 1)
+        walk(child, parent: title.isEmpty ? parent : title, depth: depth + 1)
       }
     }
-
-    walk(el: extrasBar as! AXUIElement, parentTitle: nil, depth: 0)
-    return (foundMode, selectedMap)
+    walk(bar, parent: nil, depth: 0); return (foundMode, selected)
   }
 
   func selectFlClashProxy(groupName: String, proxyName: String, telemetry: FlClashTelemetry) async -> (Bool, String) {
-    // 1. If Mihomo external-controller is active, call REST API directly
     if !telemetry.externalController.isEmpty {
-      let host = telemetry.externalController.hasPrefix("http")
-        ? telemetry.externalController
-        : "http://\(telemetry.externalController)"
-      let encodedGroup = groupName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? groupName
-      if let url = URL(string: "\(host)/proxies/\(encodedGroup)"),
-         let body = try? JSONSerialization.data(withJSONObject: ["name": proxyName]) {
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
-        if let (_, resp) = try? await URLSession.shared.data(for: req),
-           (resp as? HTTPURLResponse)?.statusCode ?? 500 < 300 {
+      let host = telemetry.externalController.hasPrefix("http") ? telemetry.externalController : "http://\(telemetry.externalController)"
+      if let url = URL(string: "\(host)/proxies/\(Self.encodePathSegment(groupName))"), let body = try? JSONSerialization.data(withJSONObject: ["name": proxyName]) {
+        var req = URLRequest(url: url); req.httpMethod = "PUT"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = body
+        if let (_, resp) = try? await URLSession.shared.data(for: req), ((resp as? HTTPURLResponse)?.statusCode ?? 500) < 300 {
           return (true, "已通过核心控制接口切换「\(groupName)」→ \(proxyName)")
         }
       }
     }
-
-    // 2. Native silent Accessibility AXExtrasMenuBar switch (zero flash!)
-    guard AXIsProcessTrusted() else {
-      return (false, "请先授权「辅助功能」以启用底座一键静默切换节点")
-    }
-    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).first else {
-      return (false, "FlClash 当前未运行")
-    }
-    let appEl = AXUIElementCreateApplication(app.processIdentifier)
-    var extrasObj: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasObj) == .success,
-          let extrasBar = extrasObj else {
-      return (false, "FlClash 状态栏未开启，请先点击图标或在 FlClash 面板内切换")
-    }
-
-    if let targetItem = findMenuItem(root: extrasBar as! AXUIElement, groupHint: groupName, targetTitle: proxyName, depth: 0) {
-      let err = AXUIElementPerformAction(targetItem, kAXPressAction as CFString)
-      if err == .success {
-        return (true, "已将「\(groupName)」切换至 \(proxyName)")
-      }
-    }
-
-    // Fallback: open FlClash dashboard gently
-    app.activate(options: [])
-    return (false, "状态栏未暴露该子菜单，已为您前置 FlClash 面板")
+    guard AXIsProcessTrusted() else { return (false, "请先授权「辅助功能」以启用底座一键静默切换节点") }
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).first else { return (false, "FlClash 当前未运行") }
+    guard let bar = extrasMenuBar(pid: app.processIdentifier) else { return (false, "FlClash 状态栏未开启，请先点击图标或在 FlClash 面板内切换") }
+    let root = groupName.isEmpty ? bar : (AXWindowGateway.findMenuItem(root: bar, maxDepth: 4) { AXWindowGateway.title(of: $0) == groupName } ?? bar)
+    if let target = AXWindowGateway.findMenuItem(root: root, maxDepth: 4, predicate: { AXWindowGateway.title(of: $0) == proxyName }),
+       AXUIElementPerformAction(target, kAXPressAction as CFString) == .success { return (true, "已将「\(groupName)」切换至 \(proxyName)") }
+    app.activate(options: []); return (false, "状态栏未暴露该子菜单，已为您前置 FlClash 面板")
   }
 
   func selectFlClashMode(_ mode: String) async -> (Bool, String) {
-    guard AXIsProcessTrusted(),
-          let app = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).first else {
-      return (false, "需开启「辅助功能」权限以静默切换模式")
-    }
-    let candidates: [String] = {
-      switch mode.lowercased() {
-      case "global": return ["global", "全局"]
-      case "direct": return ["direct", "直连"]
-      default: return ["rule", "规则"]
-      }
-    }()
-    let appEl = AXUIElementCreateApplication(app.processIdentifier)
-    var extrasObj: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasObj) == .success,
-          let extrasBar = extrasObj else {
-      return (false, "未能访问 FlClash 状态栏菜单")
-    }
-
-    for kw in candidates {
-      if let item = findMenuItemContaining(root: extrasBar as! AXUIElement, keyword: kw, depth: 0) {
-        if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
-          return (true, "已切换出站模式：\(mode.uppercased())")
-        }
-      }
+    guard AXIsProcessTrusted(), let app = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).first else { return (false, "需开启「辅助功能」权限以静默切换模式") }
+    guard let bar = extrasMenuBar(pid: app.processIdentifier) else { return (false, "未能访问 FlClash 状态栏菜单") }
+    let kws = mode.lowercased() == "global" ? ["global", "全局"] : (mode.lowercased() == "direct" ? ["direct", "直连"] : ["rule", "规则"])
+    for kw in kws {
+      if let item = AXWindowGateway.findMenuItem(root: bar, maxDepth: 4, predicate: { let t = (AXWindowGateway.title(of: $0) ?? "").lowercased(); return t == kw || t.hasPrefix(kw) }),
+         AXUIElementPerformAction(item, kAXPressAction as CFString) == .success { return (true, "已切换出站模式：\(mode.uppercased())") }
     }
     return (false, "状态栏菜单未提供模式快捷项，请在 FlClash 主窗切换")
   }
 
-  private func findMenuItem(root: AXUIElement, groupHint: String, targetTitle: String, depth: Int, inGroup: Bool = false) -> AXUIElement? {
-    if depth > 4 { return nil }
-    var childrenRef: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-          let children = childrenRef as? [AXUIElement] else { return nil }
-
-    let canMatchHere = groupHint.isEmpty || inGroup
-    for child in children {
-      var titleRef: CFTypeRef?
-      AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleRef)
-      let title = (titleRef as? String) ?? ""
-
-      if canMatchHere && title == targetTitle {
-        return child
-      }
-      let nextInGroup = inGroup || (!groupHint.isEmpty && title == groupHint)
-      if let hit = findMenuItem(root: child, groupHint: groupHint, targetTitle: targetTitle, depth: depth + 1, inGroup: nextInGroup) {
-        return hit
-      }
-    }
-    return nil
-  }
-
-  private func findMenuItemContaining(root: AXUIElement, keyword: String, depth: Int) -> AXUIElement? {
-    if depth > 4 { return nil }
-    var childrenRef: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-          let children = childrenRef as? [AXUIElement] else { return nil }
-    for child in children {
-      var titleRef: CFTypeRef?
-      AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleRef)
-      let title = ((titleRef as? String) ?? "").lowercased()
-      if title == keyword || title.hasPrefix(keyword) {
-        return child
-      }
-      if let hit = findMenuItemContaining(root: child, keyword: keyword, depth: depth + 1) {
-        return hit
-      }
-    }
-    return nil
-  }
-
   private func probeTcpSync(port: Int) -> (online: Bool, latencyMs: Int) {
     guard port > 0 && port < 65536 else { return (false, 0) }
-    let start = DispatchTime.now().uptimeNanoseconds
-    let sock = socket(AF_INET, SOCK_STREAM, 0)
-    guard sock >= 0 else { return (false, 0) }
+    let start = DispatchTime.now().uptimeNanoseconds, sock = socket(AF_INET, SOCK_STREAM, 0); guard sock >= 0 else { return (false, 0) }
     defer { close(sock) }
-
     var tv = timeval(tv_sec: 0, tv_usec: 250_000)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = in_port_t(UInt16(port).bigEndian)
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-
-    let res = withUnsafePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-      }
-    }
-    let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
-    return (res == 0, elapsedMs)
+    var addr = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+                           sin_port: in_port_t(UInt16(port).bigEndian), sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0,0,0,0,0,0,0,0))
+    let res = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    return (res == 0, max(1, Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)))
   }
 
   func measureProxyDelay(port: Int) async -> Int? {
-    guard port > 0 && port < 65536,
-          let url = URL(string: "https://www.gstatic.com/generate_204") else { return nil }
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 2.0
-    cfg.timeoutIntervalForResource = 2.5
+    guard port > 0 && port < 65536, let url = URL(string: "https://www.gstatic.com/generate_204") else { return nil }
+    let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 2.0; cfg.timeoutIntervalForResource = 2.5
     cfg.connectionProxyDictionary = [
-      kCFNetworkProxiesHTTPEnable as String: 1,
-      kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-      kCFNetworkProxiesHTTPPort as String: port,
-      kCFNetworkProxiesHTTPSEnable as String: 1,
-      kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-      kCFNetworkProxiesHTTPSPort as String: port,
+      kCFNetworkProxiesHTTPEnable as String: 1, kCFNetworkProxiesHTTPProxy as String: "127.0.0.1", kCFNetworkProxiesHTTPPort as String: port,
+      kCFNetworkProxiesHTTPSEnable as String: 1, kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1", kCFNetworkProxiesHTTPSPort as String: port,
     ]
-    let session = URLSession(configuration: cfg)
-    defer { session.invalidateAndCancel() }
+    let session = URLSession(configuration: cfg); defer { session.invalidateAndCancel() }
     let start = Date()
-    do {
-      let (_, resp) = try await session.data(from: url)
-      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-      guard code >= 200 && code < 400 else { return nil }
-      return max(1, Int(Date().timeIntervalSince(start) * 1000.0))
-    } catch {
-      return nil
-    }
+    guard let (_, resp) = try? await session.data(from: url), let code = (resp as? HTTPURLResponse)?.statusCode, (200..<400).contains(code) else { return nil }
+    return max(1, Int(Date().timeIntervalSince(start) * 1000.0))
   }
 
-  // MARK: - Mach System Pulse (CPU + 16G Memory)
   func collectSystemPulse() -> SystemPulse {
-    // CPU delta from host_processor_info / host_statistics HOST_CPU_LOAD_INFO
-    var cpuLoad = host_cpu_load_info()
-    var cpuCount = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
-    let cpuRes = withUnsafeMutablePointer(to: &cpuLoad) {
-      $0.withMemoryRebound(to: integer_t.self, capacity: Int(cpuCount)) {
-        host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &cpuCount)
-      }
-    }
-
+    var cpuLoad = host_cpu_load_info(), cpuCount = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let cpuRes = withUnsafeMutablePointer(to: &cpuLoad) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(cpuCount)) { host_statistics(Self.cachedHostPort, HOST_CPU_LOAD_INFO, $0, &cpuCount) } }
     var cpuPercent = 12.0
     if cpuRes == KERN_SUCCESS {
-      let u = UInt64(cpuLoad.cpu_ticks.0)
-      let s = UInt64(cpuLoad.cpu_ticks.1)
-      let i = UInt64(cpuLoad.cpu_ticks.2)
-      let n = UInt64(cpuLoad.cpu_ticks.3)
-      cacheLock.lock()
-      let prev = lastCpuTicks
-      lastCpuTicks = (u, s, i, n)
-      cacheLock.unlock()
-      if let prev {
-        let du = u &- prev.user
-        let ds = s &- prev.system
-        let di = i &- prev.idle
-        let dn = n &- prev.nice
-        let total = du + ds + di + dn
-        if total > 0 {
-          cpuPercent = min(100.0, max(0.5, Double(du + ds + dn) / Double(total) * 100.0))
-        }
-      } else {
-        var avg: [Double] = [0, 0, 0]
-        if getloadavg(&avg, 3) > 0 {
-          let cores = Double(max(1, ProcessInfo.processInfo.activeProcessorCount))
-          cpuPercent = min(88.0, max(3.0, (avg[0] / cores) * 28.0))
-        }
-      }
+      let curr = (user: UInt32(cpuLoad.cpu_ticks.0), system: UInt32(cpuLoad.cpu_ticks.1), idle: UInt32(cpuLoad.cpu_ticks.2), nice: UInt32(cpuLoad.cpu_ticks.3))
+      let prev = cacheLock.withLock { () -> (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)? in let o = lastCpuTicks; lastCpuTicks = curr; return o }
+      if let prev { let pct = Self.cpuUsagePercent(prev: prev, curr: curr); if pct > 0 { cpuPercent = max(0.5, pct) } }
+      else { var avg: [Double] = [0, 0, 0]; if getloadavg(&avg, 3) > 0 { cpuPercent = min(88.0, max(3.0, (avg[0] / Double(max(1, ProcessInfo.processInfo.activeProcessorCount))) * 28.0)) } }
     }
-
-    // Memory via host_statistics64
-    let totalBytes = Double(ProcessInfo.processInfo.physicalMemory)
-    let totalGB = totalBytes / 1_073_741_824.0
-    var vmStats = vm_statistics64()
-    var vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
-    let vmRes = withUnsafeMutablePointer(to: &vmStats) {
-      $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &vmCount)
-      }
-    }
-
+    let totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+    var vmStats = vm_statistics64(), vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let vmRes = withUnsafeMutablePointer(to: &vmStats) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) { host_statistics64(Self.cachedHostPort, HOST_VM_INFO64, $0, &vmCount) } }
     var usedGB = totalGB * 0.5
     if vmRes == KERN_SUCCESS {
-      let pageSize = Double(vm_kernel_page_size)
-      let active = Double(vmStats.active_count) * pageSize
-      let wired = Double(vmStats.wire_count) * pageSize
-      let compressed = Double(vmStats.compressor_page_count) * pageSize
-      usedGB = min(totalGB, max(0.5, (active + wired + compressed) / 1_073_741_824.0))
+      let bytes = (Double(vmStats.active_count) + Double(vmStats.wire_count) + Double(vmStats.compressor_page_count)) * Double(vm_kernel_page_size)
+      usedGB = min(totalGB, max(0.5, bytes / 1_073_741_824.0))
     }
-
     let memPct = min(100.0, max(0.0, (usedGB / max(1.0, totalGB)) * 100.0))
-    let pressure = memPct >= 86.0 ? "高压" : (memPct >= 70.0 ? "偏高" : "充裕")
-
-    return SystemPulse(
-      cpuPercent: cpuPercent,
-      usedMemoryGB: usedGB,
-      totalMemoryGB: totalGB,
-      memoryPercent: memPct,
-      pressureLabel: pressure
-    )
+    return SystemPulse(cpuPercent: cpuPercent, usedMemoryGB: usedGB, totalMemoryGB: totalGB, memoryPercent: memPct,
+                       pressureLabel: memPct >= 86.0 ? "高压" : (memPct >= 70.0 ? "偏高" : "充裕"))
   }
 }

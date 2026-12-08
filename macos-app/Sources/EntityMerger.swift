@@ -1,243 +1,133 @@
 import Foundation
 
-/// 把「已发现的 Agent」与「正在运行的桌面 App」合并成舞台实体列表。
-///
-/// 纯函数：不读写任何全局状态，输入相同则输出相同，便于单测（见 macos-app/Tests/EntityMergerTests.swift）。
-/// 实体 ID 规则见 `EntityID` 的文档注释。
+/// Pure O(N + M) merger combining discovered Agents and running desktop Apps into unique StageEntities.
 enum EntityMerger {
   struct Input {
-    var agents: [DiscoveredAgent]
-    var runningApps: [RunningApp]
-    var messages: [StoredMessage]
-    var runningAgentIds: Set<String>
-    var windowAliases: [String: String]
-    /// 上一轮记录的「最后活跃时间」，用于聚焦左栏排序
-    var lastActiveAtById: [String: Double]
-    var projectRoot: String
-    var now: Double
+    var agents: [DiscoveredAgent]; var runningApps: [RunningApp]; var messages: [StoredMessage]
+    var runningAgentIds: Set<String>; var windowAliases: [String: String]
+    var lastActiveAtById: [String: Double]; var projectRoot: String; var now: Double
   }
 
-  struct Output {
-    var entities: [StageEntity]
-    var lastActiveAtById: [String: Double]
-  }
+  struct Output { var entities: [StageEntity]; var lastActiveAtById: [String: Double] }
 
   static func merge(_ input: Input) -> Output {
-    var result: [StageEntity] = []
-    var seenBundleIds = Set<String>()
-    var seenIds = Set<String>()
-    var lastActive = input.lastActiveAtById
+    var result: [StageEntity] = [], seenBundles = Set<String>(), emittedIds = Set<String>(), lastActive = input.lastActiveAtById
     let nowSec = input.now
 
-    let runningByBundle = Dictionary(
-      input.runningApps.map { ($0.bundleId, $0) },
-      uniquingKeysWith: { a, _ in a }
-    )
+    var msgByEntity: [String: (lastText: String, hasStreaming: Bool)] = [:]
+    msgByEntity.reserveCapacity(min(input.messages.count, 64))
+    for m in input.messages {
+      msgByEntity[m.entityId] = (m.text, (msgByEntity[m.entityId]?.hasStreaming ?? false) || m.status == "streaming")
+    }
+    let runningByBundle = Dictionary(input.runningApps.map { ($0.bundleId, $0) }, uniquingKeysWith: { a, _ in a })
 
-    // 1) Agent：优先于普通 App，同一 bundle 只出现一次
-    for agent in input.agents {
-      if agent.bundleId == BundleID.macStage { continue }
-      if seenIds.contains(agent.id) || seenBundleIds.contains(agent.bundleId) { continue }
-      seenIds.insert(agent.id)
-      seenBundleIds.insert(agent.bundleId)
+    func dedupWindows(_ raw: [AppWindowInfo]?) -> [AppWindowInfo] {
+      guard let raw, !raw.isEmpty else { return [] }
+      var seen = Set<Int>(minimumCapacity: raw.count)
+      return raw.filter { seen.insert($0.windowId).inserted }
+    }
 
-      let runningMatch = runningByBundle[agent.bundleId]
-      let entityMsgs = input.messages.filter { $0.entityId == agent.id }
-      let isStream = input.runningAgentIds.contains(agent.id) || entityMsgs.contains(where: { $0.status == "streaming" })
-      let lastMsg = entityMsgs.last?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-
-      let summaryText: String
-      if let lastMsg, !lastMsg.isEmpty {
-        summaryText = String(lastMsg.prefix(46))
-      } else if let title = runningMatch?.windowTitle, !title.isEmpty {
-        summaryText = title
-      } else {
-        summaryText = "\(agent.modeLabel) · 待命中"
-      }
-
-      let isAct = runningMatch?.isActive ?? false
-      if isAct { lastActive[agent.id] = nowSec }
-      let appWindows = runningMatch?.windows ?? []
-
-      if appWindows.count >= 2 {
-        // 编号按窗口 ID 升序分配（最早打开的主窗口拿基础 ID），而不是按前后顺序：
-        // 否则切换窗口或弹出看图窗时 ID 会互换，连排/聚焦选中的对象就会跳到别的窗口。前台状态仍跟随最前面的窗口。
-        let frontWinId = appWindows.first?.windowId
-        for (idx, w) in appWindows.sorted(by: { $0.windowId < $1.windowId }).enumerated() {
-          let isFront = (w.windowId == frontWinId)
-          let winEntityId = idx == 0 ? agent.id : "\(agent.id)#win-\(w.windowId)"
-          if isAct && isFront { lastActive[winEntityId] = nowSec }
-          let badge = windowBadge(title: w.title, fallbackIndex: idx, alias: input.windowAliases[winEntityId], totalWindows: appWindows.count)
-          seenIds.insert(winEntityId)
-          result.append(
-            StageEntity(
-              id: winEntityId,
-              baseId: agent.id,
-              pid: runningMatch?.pid ?? 0,
-              name: agent.name,
-              kind: .agent,
-              bundleId: agent.bundleId,
-              appPath: runningMatch?.appPath ?? agent.appPath,
-              cliCommand: agent.cliCommand,
-              cwd: agent.cwd ?? input.projectRoot,
-              modeLabel: agent.modeLabel,
-              windowId: w.windowId,
-              windowTitle: w.title.isEmpty ? agent.modeLabel : w.title,
-              windowBounds: w.bounds,
-              windowBadge: badge,
-              windowCount: appWindows.count,
-              isActive: isAct && isFront,
-              lastActiveAt: lastActive[winEntityId] ?? 0,
-              isRunning: true,
-              isStreaming: isStream && isFront,
-              unreadCount: 0,
-              summary: w.title.isEmpty ? summaryText : String(w.title.prefix(46)),
-              activeSubId: ""
-            )
-          )
+    func emitGroup(
+      baseId: String, pid: Int, name: String, kind: StageEntity.Kind, bundleId: String, appPath: String?,
+      cliCommand: String?, cwd: String?, modeLabel: String, windows: [AppWindowInfo],
+      fbWinId: Int?, fbTitle: String, fbBounds: WindowBounds?, fbCount: Int,
+      isActive: Bool, isRunning: Bool, isStreaming: Bool, fbSummary: String
+    ) {
+      if windows.count >= 2 {
+        let frontId = windows.first?.windowId
+        for (idx, w) in windows.sorted(by: { $0.windowId < $1.windowId }).enumerated() {
+          let isFront = (w.windowId == frontId), eid = idx == 0 ? baseId : "\(baseId)#win-\(w.windowId)"
+          guard emittedIds.insert(eid).inserted else { continue }
+          if isActive && isFront { lastActive[eid] = nowSec }
+          let badge = windowBadge(title: w.title, fallbackIndex: idx, alias: input.windowAliases[eid], totalWindows: windows.count)
+          let title = w.title.isEmpty ? (kind == .agent ? modeLabel : name) : w.title
+          let summary = kind == .agent ? (w.title.isEmpty ? fbSummary : String(w.title.prefix(46))) : String(title.prefix(46))
+          result.append(StageEntity(
+            id: eid, baseId: baseId, pid: pid, name: name, kind: kind, bundleId: bundleId, appPath: appPath,
+            cliCommand: cliCommand, cwd: cwd, modeLabel: kind == .agent ? modeLabel : (badge ?? "多窗口"),
+            windowId: w.windowId, windowTitle: title, windowBounds: w.bounds, windowBadge: badge, windowCount: windows.count,
+            isActive: isActive && isFront, lastActiveAt: lastActive[eid] ?? 0, isRunning: true,
+            isStreaming: isStreaming && isFront, unreadCount: 0, summary: summary, activeSubId: ""
+          ))
         }
       } else {
-        result.append(
-          StageEntity(
-            id: agent.id,
-            baseId: agent.id,
-            pid: runningMatch?.pid ?? 0,
-            name: agent.name,
-            kind: .agent,
-            bundleId: agent.bundleId,
-            appPath: runningMatch?.appPath ?? agent.appPath,
-            cliCommand: agent.cliCommand,
-            cwd: agent.cwd ?? input.projectRoot,
-            modeLabel: agent.modeLabel,
-            windowId: appWindows.first?.windowId ?? runningMatch?.primaryWindowId,
-            windowTitle: appWindows.first?.title ?? runningMatch?.windowTitle ?? agent.modeLabel,
-            windowBounds: appWindows.first?.bounds ?? runningMatch?.bounds,
-            windowBadge: input.windowAliases[agent.id],
-            windowCount: runningMatch?.windowCount ?? 0,
-            isActive: isAct,
-            lastActiveAt: lastActive[agent.id] ?? 0,
-            isRunning: agent.running || runningMatch != nil || isStream,
-            isStreaming: isStream,
-            unreadCount: 0,
-            summary: summaryText,
-            activeSubId: ""
-          )
-        )
+        guard emittedIds.insert(baseId).inserted else { return }
+        if isActive { lastActive[baseId] = nowSec }
+        result.append(StageEntity(
+          id: baseId, baseId: baseId, pid: pid, name: name, kind: kind, bundleId: bundleId, appPath: appPath,
+          cliCommand: cliCommand, cwd: cwd, modeLabel: modeLabel,
+          windowId: windows.first?.windowId ?? fbWinId, windowTitle: windows.first?.title ?? fbTitle,
+          windowBounds: windows.first?.bounds ?? fbBounds, windowBadge: input.windowAliases[baseId],
+          windowCount: windows.isEmpty ? fbCount : windows.count, isActive: isActive, lastActiveAt: lastActive[baseId] ?? 0,
+          isRunning: isRunning, isStreaming: isStreaming, unreadCount: 0, summary: String(fbSummary.prefix(46)), activeSubId: ""
+        ))
       }
     }
 
-    // 2) 其余运行中的桌面 App
+    for a in input.agents {
+      guard a.bundleId != BundleID.macStage, !emittedIds.contains(a.id), seenBundles.insert(a.bundleId).inserted else { continue }
+      let run = runningByBundle[a.bundleId], msg = msgByEntity[a.id]
+      let stream = input.runningAgentIds.contains(a.id) || (msg?.hasStreaming ?? false)
+      let trimmedMsg = msg?.lastText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let summary = !trimmedMsg.isEmpty ? trimmedMsg : (!(run?.windowTitle.isEmpty ?? true) ? run!.windowTitle : "\(a.modeLabel) · 待命中")
+      emitGroup(baseId: a.id, pid: run?.pid ?? 0, name: a.name, kind: .agent, bundleId: a.bundleId,
+                appPath: run?.appPath ?? a.appPath, cliCommand: a.cliCommand, cwd: a.cwd ?? input.projectRoot,
+                modeLabel: a.modeLabel, windows: dedupWindows(run?.windows), fbWinId: run?.primaryWindowId,
+                fbTitle: run?.windowTitle ?? a.modeLabel, fbBounds: run?.bounds, fbCount: run?.windowCount ?? 0,
+                isActive: run?.isActive ?? false, isRunning: a.running || run != nil || stream, isStreaming: stream, fbSummary: summary)
+    }
+
     for app in input.runningApps {
-      if app.bundleId == BundleID.macStage { continue }
-      if seenBundleIds.contains(app.bundleId) { continue }
-      seenBundleIds.insert(app.bundleId)
-
-      let baseEntityId = entityId(forAppBundleId: app.bundleId, name: app.name)
-      let appWindows = app.windows ?? []
-      if appWindows.count >= 2 {
-        let frontWinId = appWindows.first?.windowId
-        for (idx, w) in appWindows.sorted(by: { $0.windowId < $1.windowId }).enumerated() {
-          let isFront = (w.windowId == frontWinId)
-          let winEntityId = idx == 0 ? baseEntityId : "\(baseEntityId)#win-\(w.windowId)"
-          if seenIds.contains(winEntityId) { continue }
-          seenIds.insert(winEntityId)
-          if app.isActive && isFront { lastActive[winEntityId] = nowSec }
-          let badge = windowBadge(title: w.title, fallbackIndex: idx, alias: input.windowAliases[winEntityId], totalWindows: appWindows.count)
-          let titleTxt = w.title.isEmpty ? app.name : w.title
-
-          result.append(
-            StageEntity(
-              id: winEntityId,
-              baseId: baseEntityId,
-              pid: app.pid,
-              name: app.name,
-              kind: .desktopApp,
-              bundleId: app.bundleId,
-              appPath: app.appPath,
-              cliCommand: nil,
-              cwd: nil,
-              modeLabel: badge ?? "多窗口",
-              windowId: w.windowId,
-              windowTitle: titleTxt,
-              windowBounds: w.bounds,
-              windowBadge: badge,
-              windowCount: appWindows.count,
-              isActive: app.isActive && isFront,
-              lastActiveAt: lastActive[winEntityId] ?? 0,
-              isRunning: true,
-              isStreaming: false,
-              unreadCount: 0,
-              summary: String(titleTxt.prefix(46)),
-              activeSubId: ""
-            )
-          )
-        }
-      } else {
-        if seenIds.contains(baseEntityId) { continue }
-        seenIds.insert(baseEntityId)
-        if app.isActive { lastActive[baseEntityId] = nowSec }
-
-        let entityMsgs = input.messages.filter { $0.entityId == baseEntityId }
-        let lastMsg = entityMsgs.last?.text
-        let summaryText = !app.windowTitle.isEmpty ? app.windowTitle : (lastMsg ?? "\(app.windowCount) 个活动窗口")
-
-        result.append(
-          StageEntity(
-            id: baseEntityId,
-            baseId: baseEntityId,
-            pid: app.pid,
-            name: app.name,
-            kind: .desktopApp,
-            bundleId: app.bundleId,
-            appPath: app.appPath,
-            cliCommand: nil,
-            cwd: nil,
-            modeLabel: "桌面应用",
-            windowId: appWindows.first?.windowId ?? app.primaryWindowId,
-            windowTitle: appWindows.first?.title ?? (app.windowTitle.isEmpty ? app.name : app.windowTitle),
-            windowBounds: appWindows.first?.bounds ?? app.bounds,
-            windowBadge: input.windowAliases[baseEntityId],
-            windowCount: app.windowCount,
-            isActive: app.isActive,
-            lastActiveAt: lastActive[baseEntityId] ?? 0,
-            isRunning: true,
-            isStreaming: false,
-            unreadCount: 0,
-            summary: String(summaryText.prefix(46)),
-            activeSubId: ""
-          )
-        )
-      }
+      guard app.bundleId != BundleID.macStage, seenBundles.insert(app.bundleId).inserted else { continue }
+      var baseId = entityId(forAppBundleId: app.bundleId, name: app.name)
+      if emittedIds.contains(baseId) { baseId += "-\(TranscriptIncrementalHelper.stableHashHex(app.bundleId + "|" + app.name).prefix(6))" }
+      let summary = !app.windowTitle.isEmpty ? app.windowTitle : (msgByEntity[baseId]?.lastText ?? "\(app.windowCount) 个活动窗口")
+      emitGroup(baseId: baseId, pid: app.pid, name: app.name, kind: .desktopApp, bundleId: app.bundleId, appPath: app.appPath,
+                cliCommand: nil, cwd: nil, modeLabel: "桌面应用", windows: dedupWindows(app.windows), fbWinId: app.primaryWindowId,
+                fbTitle: app.windowTitle.isEmpty ? app.name : app.windowTitle, fbBounds: app.bounds, fbCount: app.windowCount,
+                isActive: app.isActive, isRunning: true, isStreaming: false, fbSummary: summary)
     }
-
     return Output(entities: result, lastActiveAtById: lastActive)
   }
 
-  /// 普通桌面 App 的实体 ID：微信、Chrome 用固定 ID，其余按 bundleId 生成 slug。
-  static func entityId(forAppBundleId bundleId: String, name: String) -> String {
-    if bundleId == BundleID.wechat || name.contains("微信") { return EntityID.wechat }
-    if bundleId == BundleID.chrome { return EntityID.chrome }
-    let slug = bundleId.replacingOccurrences(of: "[^a-zA-Z0-9]+", with: "-", options: .regularExpression).lowercased()
-    return "app-\(slug)"
+  private static func asciiEquals(_ a: String, _ b: String) -> Bool {
+    guard a.utf8.count == b.utf8.count else { return false }
+    for (x, y) in zip(a.utf8, b.utf8) where ((x >= 65 && x <= 90) ? x + 32 : x) != ((y >= 65 && y <= 90) ? y + 32 : y) { return false }
+    return true
   }
 
-  /// 多窗口时用于区分窗口的短标签：用户备注优先，其次取标题中最有辨识度的一段。
+  static func entityId(forAppBundleId bundleId: String, name: String) -> String {
+    if bundleId == BundleID.wechat || asciiEquals(bundleId, BundleID.wechat) { return EntityID.wechat }
+    if bundleId == BundleID.chrome || asciiEquals(bundleId, BundleID.chrome) { return EntityID.chrome }
+    if bundleId.isEmpty {
+      let tn = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      return (tn == "微信" || asciiEquals(tn, "wechat")) ? EntityID.wechat : "app-\(TranscriptIncrementalHelper.stableHashHex("name:\(tn)").prefix(8))"
+    }
+    var bytes: [UInt8] = [], prevDash = true, cleanRDNS = true, prevDot = true
+    bytes.reserveCapacity(bundleId.utf8.count)
+    for b in bundleId.utf8 {
+      if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+        bytes.append((b >= 65 && b <= 90) ? b + 32 : b); prevDash = false; prevDot = false
+      } else {
+        if b != 46 || prevDot { cleanRDNS = false }; prevDot = (b == 46)
+        if !prevDash { bytes.append(45); prevDash = true }
+      }
+    }
+    if prevDot { cleanRDNS = false }; if bytes.last == 45 { bytes.removeLast() }
+    let slug = String(decoding: bytes, as: UTF8.self)
+    if cleanRDNS && !slug.isEmpty { return "app-\(slug)" }
+    let suffix = String(TranscriptIncrementalHelper.stableHashHex(bundleId.lowercased()).prefix(8))
+    return slug.isEmpty ? "app-\(suffix)" : "app-\(slug)-\(suffix)"
+  }
+
   static func windowBadge(title: String, fallbackIndex: Int, alias: String?, totalWindows: Int) -> String? {
-    if let custom = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-      return custom
-    }
+    if let custom = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty { return custom }
     let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    if clean.isEmpty {
-      return totalWindows > 1 ? "窗 \(fallbackIndex + 1)" : nil
-    }
+    if clean.isEmpty { return totalWindows > 1 ? "窗 \(fallbackIndex + 1)" : nil }
     if clean.contains(" - ") {
       let parts = clean.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-      if parts.count >= 2, let last = parts.last, last != "Google Chrome", last.count <= 14 {
-        return last
-      }
-      if let first = parts.first {
-        return String(first.prefix(10))
-      }
+      if parts.count >= 2, let last = parts.last, last != "Google Chrome", last.count <= 14 { return last }
+      if let first = parts.first { return String(first.prefix(10)) }
     }
     return String(clean.prefix(9))
   }

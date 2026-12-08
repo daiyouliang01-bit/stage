@@ -132,5 +132,120 @@ enum StageLayoutTests {
       let rOff = StageLayout.clampPopupRect(offscreen, into: safe, stageBounds: stage)
       check(safe.contains(rOff), "离屏窗拉回安全区：\(rOff)")
     }
+
+    test("多屏舞台解析：随主窗切换、激活锁定与硬件偏好回退") {
+      let primary = StageDisplayDescriptor(
+        id: 1, name: "Built-in Retina Display", rawName: "Built-in Retina Display",
+        hardwareKey: "1552:41000:101", widthPt: 1440, heightPt: 900, isPrimary: true
+      )
+      let external = StageDisplayDescriptor(
+        id: 2, name: "Studio Display", rawName: "Studio Display",
+        hardwareKey: "1552:44000:202", widthPt: 2560, heightPt: 1440, isPrimary: false
+      )
+      let available = [primary, external]
+
+      // 1) 自动模式 + 退出清除了 pinnedDisplayID：主窗拖到副屏后再次进舞台应落在副屏
+      let followExt = StageLayout.resolveStageDisplayID(
+        available: available, preferredKey: "", pinnedDisplayID: nil,
+        mainWindowDisplayID: 2, activeMainDisplayID: 1
+      )
+      check(followExt == 2, "退出清 pinned 后拖到副屏应选副屏 2，实得 \(String(describing: followExt))")
+
+      // 2) 舞台激活中 pinnedDisplayID 已锁在副屏 2：即使切回主屏活跃 App 仍保持在副屏
+      let lockedActive = StageLayout.resolveStageDisplayID(
+        available: available, preferredKey: "", pinnedDisplayID: 2,
+        mainWindowDisplayID: 1, activeMainDisplayID: 1
+      )
+      check(lockedActive == 2, "激活期应锁在 pinned 2，实得 \(String(describing: lockedActive))")
+
+      // 3) 硬件序列号偏好在 CGDirectDisplayID 漂移后仍精准命中
+      let renumberedExt = StageDisplayDescriptor(
+        id: 99, name: "Studio Display", rawName: "Studio Display",
+        hardwareKey: "1552:44000:202", widthPt: 2560, heightPt: 1440, isPrimary: false
+      )
+      let byHw = StageLayout.resolveStageDisplayID(
+        available: [primary, renumberedExt],
+        preferredKey: external.persistenceKey,
+        preferredNameFallback: external.rawName,
+        pinnedDisplayID: 1,
+        mainWindowDisplayID: 1,
+        activeMainDisplayID: 1
+      )
+      check(byHw == 99, "硬件序列号应匹配重编号后的 99，实得 \(String(describing: byHw))")
+
+      // 4) 无序列号时仅在名称唯一时回退；两台同款屏幕重名时绝不串屏
+      let noSerialExt = StageDisplayDescriptor(
+        id: 55, name: "DELL U2723QE", rawName: "DELL U2723QE",
+        hardwareKey: "", widthPt: 2560, heightPt: 1440, isPrimary: false
+      )
+      let byUniqueName = StageLayout.resolveStageDisplayID(
+        available: [primary, noSerialExt],
+        preferredKey: "id:2",
+        preferredNameFallback: "DELL U2723QE",
+        pinnedDisplayID: nil, mainWindowDisplayID: 1, activeMainDisplayID: 1
+      )
+      check(byUniqueName == 55, "唯一名称应匹配 55，实得 \(String(describing: byUniqueName))")
+
+      let dupA = StageDisplayDescriptor(
+        id: 60, name: "DELL U2723QE #1", rawName: "DELL U2723QE",
+        hardwareKey: "", widthPt: 2560, heightPt: 1440, isPrimary: false
+      )
+      let dupB = StageDisplayDescriptor(
+        id: 61, name: "DELL U2723QE #2", rawName: "DELL U2723QE",
+        hardwareKey: "", widthPt: 2560, heightPt: 1440, isPrimary: false
+      )
+      let dupNoMatch = StageLayout.matchPreferredDisplay(
+        available: [primary, dupA, dupB],
+        preferredKey: "id:2",
+        preferredNameFallback: "DELL U2723QE"
+      )
+      check(dupNoMatch == nil, "同名多屏无序号时不应盲目回退匹配")
+
+      // 5) 偏好外接屏断开时优雅回退主窗/首屏，matchPreferredDisplay 返回 nil（UI 显示未连接）
+      let disconnectedMatch = StageLayout.matchPreferredDisplay(
+        available: [primary],
+        preferredKey: external.persistenceKey,
+        preferredNameFallback: external.rawName
+      )
+      check(disconnectedMatch == nil, "外接屏断开时 matchPreferredDisplay 应返回 nil")
+      let fallbackPrimary = StageLayout.resolveStageDisplayID(
+        available: [primary],
+        preferredKey: external.persistenceKey,
+        preferredNameFallback: external.rawName,
+        pinnedDisplayID: nil, mainWindowDisplayID: 1, activeMainDisplayID: 1
+      )
+      check(fallbackPrimary == 1, "断开时应优雅回退到主屏 1，实得 \(String(describing: fallbackPrimary))")
+
+      // 6) 外接屏重连后即使传入 pinnedDisplayID=1 也自动恢复到偏好屏
+      let reconnected = StageLayout.resolveStageDisplayID(
+        available: [primary, external],
+        preferredKey: external.persistenceKey,
+        preferredNameFallback: external.rawName,
+        pinnedDisplayID: 1, mainWindowDisplayID: nil, activeMainDisplayID: nil
+      )
+      check(reconnected == 2, "外接屏重连应切回偏好屏 2，实得 \(String(describing: reconnected))")
+    }
+
+    test("多屏循环切换、跨屏窗口过滤与跨屏移动判定") {
+      let s1 = StageDisplayDescriptor(id: 10, name: "主屏", rawName: "主屏", hardwareKey: "", widthPt: 1440, heightPt: 900, isPrimary: true)
+      let s2 = StageDisplayDescriptor(id: 20, name: "副屏", rawName: "副屏", hardwareKey: "", widthPt: 2560, heightPt: 1440, isPrimary: false)
+      let s3 = StageDisplayDescriptor(id: 30, name: "竖屏", rawName: "竖屏", hardwareKey: "", widthPt: 1080, heightPt: 1920, isPrimary: false)
+      check(StageLayout.nextStageDisplayID(available: [s1], currentDisplayID: 10) == nil, "单屏无下一屏")
+      check(StageLayout.nextStageDisplayID(available: [s1, s2, s3], currentDisplayID: 10) == 20, "10 -> 20")
+      check(StageLayout.nextStageDisplayID(available: [s1, s2, s3], currentDisplayID: 30) == 10, "30 -> 10 循环")
+
+      let stage = CGRect(x: 1440, y: 0, width: 2560, height: 1440)
+      let onOtherScreen = CGRect(x: 100, y: 80, width: 900, height: 700)
+      let edgeShadow = CGRect(x: 440, y: 80, width: 1002, height: 700) // 与舞台仅 2pt 阴影搭边
+      let insideStage = CGRect(x: 1600, y: 120, width: 800, height: 600)
+      check(!StageLayout.isForeignWindowInStage(windowRect: onOtherScreen, stageBounds: stage), "主屏普通窗口不应干扰副屏舞台")
+      check(!StageLayout.isForeignWindowInStage(windowRect: edgeShadow, stageBounds: stage), "2pt 边缘阴影不应干扰舞台")
+      check(StageLayout.isForeignWindowInStage(windowRect: insideStage, stageBounds: stage), "舞台内窗口正常判定")
+      check(StageLayout.isForeignWindowInStage(windowRect: nil, stageBounds: stage), "缺失几何信息保守保留")
+
+      check(StageLayout.isCrossDisplayMove(fromDisplayID: 1, toDisplayID: 2, fromCenter: CGPoint(x: 1435, y: 400), toCenter: CGPoint(x: 1445, y: 400)), "不同 displayID 相距 10pt 也应判定跨屏")
+      check(!StageLayout.isCrossDisplayMove(fromDisplayID: 1, toDisplayID: 1, fromCenter: CGPoint(x: 100, y: 400), toCenter: CGPoint(x: 1300, y: 400)), "同屏超宽移动不算跨屏")
+      check(StageLayout.isCrossDisplayMove(fromDisplayID: nil, toDisplayID: nil, fromCenter: CGPoint(x: 500, y: -300), toCenter: CGPoint(x: 500, y: 400)), "上下双屏离屏回退判定跨屏")
+    }
   }
 }

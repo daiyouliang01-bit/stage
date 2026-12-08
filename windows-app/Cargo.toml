@@ -1,0 +1,44 @@
+[package]
+name = "stage-win"
+version = "0.1.0"
+edition = "2021"
+description = "Stage (MacStage) Native Windows 10/11 Client — Rust + Win32 / DWM"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "stage_win"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Stage"
+path = "src/main.rs"
+
+[dependencies]
+macstage-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

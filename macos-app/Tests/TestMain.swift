@@ -37,8 +37,21 @@ enum TestMain {
     TranscriptIncrementalTests.run()
     print("SystemDockReader")
     SystemDockReaderTests.run()
-    print("\n\(passed) passed, \(failures.count) failed")
+
+    let legacyPassed = passed
+    let legacyFailed = failures.count
+    print("\nLegacy Unit Tests: \(legacyPassed) passed, \(legacyFailed) failed")
+
+    if !CommandLine.arguments.contains("--legacy-only") {
+      print("")
+      CorePropertyTests.run()
+      print("\nCore PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
+      for f in PBT.failures { print("  FAIL \(f)") }
+    }
+
+    let totalFailures = failures.count + PBT.failures.count
+    print("\nSummary: \(legacyPassed) unit checks + \(PBT.totalCasesRun) PBT checks (\(PBT.passedProperties)/\(PBT.totalProperties) properties), \(totalFailures) failed")
     for f in failures { print("  FAIL \(f)") }
-    exit(failures.isEmpty ? 0 : 1)
+    exit(totalFailures == 0 ? 0 : 1)
   }
 }

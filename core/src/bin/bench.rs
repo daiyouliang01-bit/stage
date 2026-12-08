@@ -1,0 +1,423 @@
+//! Release-mode microbenchmark harness matching `@verifier`'s Swift `-O` baseline workloads
+//! (`baseline_metrics.md`) so exact ops/sec, ns/op, and Rust-vs-Swift speedups are directly comparable.
+
+use std::collections::{HashMap, HashSet};
+use std::hint::black_box;
+use std::time::Instant;
+
+use macstage_core::feed::{AgentActivityFeed, AgentSignal};
+use macstage_core::journal::{JournalEntry, WindowJournal};
+use macstage_core::layout::{DwmBorderInsets, StageLayout};
+use macstage_core::merger::{EntityMerger, MergeInput};
+use macstage_core::model::{
+    AppWindowInfo, DiscoveredAgent, Rect, RunningApp, StoredMessage,
+};
+use macstage_core::quota::QuotaParser;
+use macstage_core::ribbon::{FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip};
+use macstage_core::tail::TranscriptIncremental;
+
+struct BenchResult {
+    name: &'static str,
+    iters: u64,
+    ns_per_op: f64,
+    ops_per_sec: f64,
+    swift_baseline_ns: Option<f64>,
+}
+
+fn run_bench<F: FnMut()>(
+    name: &'static str,
+    iters: u64,
+    swift_baseline_ns: Option<f64>,
+    mut f: F,
+) -> BenchResult {
+    // Warmup
+    for _ in 0..(iters / 20).clamp(10, 5_000) {
+        f();
+    }
+    let start = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    let elapsed_ns = start.elapsed().as_nanos() as f64;
+    let ns_per_op = elapsed_ns / (iters as f64);
+    let ops_per_sec = 1e9 / ns_per_op;
+    BenchResult {
+        name,
+        iters,
+        ns_per_op,
+        ops_per_sec,
+        swift_baseline_ns,
+    }
+}
+
+fn main() {
+    let mut results: Vec<BenchResult> = Vec::new();
+
+    // 1. EntityMerger.merge (20 agents / 60 running apps / 500 messages)
+    {
+        let agents: Vec<DiscoveredAgent> = (0..20)
+            .map(|i| DiscoveredAgent {
+                id: format!("agent-a{}", i),
+                name: format!("Agent {}", i),
+                bundle_id: format!("com.agent.a{}", i),
+                app_path: Some(format!("/Applications/Agent{}.app", i)),
+                mode_label: "Workspace Agent".to_string(),
+                cwd: None,
+                cli_command: None,
+                source: "config".to_string(),
+                running: true,
+            })
+            .collect();
+        let running_apps: Vec<RunningApp> = (0..60)
+            .map(|i| {
+                let bid = if i < 20 {
+                    format!("com.agent.a{}", i)
+                } else {
+                    format!("com.vendor.App.Number.{}", i)
+                };
+                let wins = if i % 5 == 0 {
+                    vec![
+                        AppWindowInfo {
+                            window_id: (i * 10 + 1) as u64,
+                            title: format!("Main Window {} - Workspace", i),
+                            bounds: Rect::new(0.0, 0.0, 900.0, 700.0),
+                        },
+                        AppWindowInfo {
+                            window_id: (i * 10 + 2) as u64,
+                            title: format!("Secondary {} - Docs", i),
+                            bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
+                        },
+                    ]
+                } else {
+                    vec![AppWindowInfo {
+                        window_id: (i * 10 + 1) as u64,
+                        title: format!("Window {}", i),
+                        bounds: Rect::new(0.0, 0.0, 900.0, 700.0),
+                    }]
+                };
+                RunningApp {
+                    pid: (1000 + i) as u32,
+                    name: format!("App {}", i),
+                    bundle_id: bid,
+                    app_path: format!("/Applications/App{}.app", i),
+                    is_active: i == 0,
+                    window_count: wins.len(),
+                    primary_window_id: wins.first().map(|w| w.window_id),
+                    window_title: wins[0].title.clone(),
+                    bounds: Some(wins[0].bounds),
+                    windows: Some(wins),
+                }
+            })
+            .collect();
+        let messages: Vec<StoredMessage> = (0..500)
+            .map(|i| StoredMessage {
+                id: format!("msg-{}", i),
+                entity_id: format!("agent-a{}", i % 20),
+                sub_id: String::new(),
+                role: "assistant".to_string(),
+                author: "Agent".to_string(),
+                text: format!("Completed step {} successfully with zero regressions", i),
+                time_label: "12:00".to_string(),
+                status: if i == 499 { "streaming".to_string() } else { "final".to_string() },
+                progress: None,
+                attachments: None,
+                created_at: 1_700_000_000.0 + (i as f64),
+            })
+            .collect();
+        let input = MergeInput {
+            agents,
+            running_apps,
+            messages,
+            running_agent_ids: HashSet::new(),
+            window_aliases: HashMap::new(),
+            last_active_at_by_id: HashMap::new(),
+            project_root: "/workspace".to_string(),
+            now: 1_700_000_500.0,
+        };
+        results.push(run_bench(
+            "EntityMerger.merge (20a/60app/500msg)",
+            5_000,
+            Some(562_806.2),
+            || {
+                let out = EntityMerger::merge(black_box(&input));
+                black_box(out.entities.len());
+            },
+        ));
+    }
+
+    // 2. StageLayout.fitRibbonColumnsZeroOverlap (+ zero-alloc buffer reuse variant)
+    {
+        let slot = Rect::new(12.0, 46.0, 1416.0, 670.0);
+        let mins = [468.0, 468.0, 468.0];
+        results.push(run_bench(
+            "StageLayout.fitRibbonColumnsZeroOverlap",
+            500_000,
+            Some(182.7),
+            || {
+                let cols = StageLayout::fit_ribbon_columns_zero_overlap(
+                    black_box(slot),
+                    black_box(&mins),
+                    StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+                );
+                black_box(cols);
+            },
+        ));
+        let mut scratch = Vec::with_capacity(4);
+        results.push(run_bench(
+            "StageLayout.fitRibbonColumnsInto (0-alloc)",
+            2_000_000,
+            Some(182.7),
+            || {
+                let ok = StageLayout::fit_ribbon_columns_into(
+                    black_box(slot),
+                    black_box(&mins),
+                    StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+                    &mut scratch,
+                );
+                black_box((ok, scratch.len()));
+            },
+        ));
+    }
+
+    // 3. StageLayout.clampPopupRect
+    {
+        let stage = Rect::new(0.0, 30.0, 1440.0, 870.0);
+        let safe = Rect::new(12.0, 156.0, 1416.0, 621.0);
+        let popup = Rect::new(300.0, 38.0, 700.0, 500.0);
+        results.push(run_bench(
+            "StageLayout.clampPopupRect",
+            2_000_000,
+            Some(31.7),
+            || {
+                let r = StageLayout::clamp_popup_rect(black_box(popup), black_box(safe), black_box(stage));
+                black_box(r);
+            },
+        ));
+    }
+
+    // 4. RibbonStrip.fitViewport (30 items)
+    {
+        let all: Vec<String> = (0..30).map(|i| format!("ent-{}", i)).collect();
+        let pinned: Vec<String> = vec!["ent-0".to_string(), "ent-1".to_string()];
+        let slot = Rect::new(12.0, 46.0, 1416.0, 639.0);
+        results.push(run_bench(
+            "RibbonStrip.fitViewport (30 items)",
+            100_000,
+            Some(29_454.5),
+            || {
+                let fitted = RibbonStrip::fit_viewport(
+                    black_box(&all),
+                    black_box(&pinned),
+                    3,
+                    Some(3),
+                    5,
+                    Some("ent-10"),
+                    slot,
+                    |id| if id == "ent-0" { 600.0 } else { 420.0 },
+                );
+                black_box(fitted.viewport.cap);
+            },
+        ));
+    }
+
+    // 5. FocusRailOrder.order (100 candidates)
+    {
+        let now = 1_700_000_000.0;
+        let items: Vec<FocusRailCandidate> = (0..100)
+            .map(|i| FocusRailCandidate {
+                id: format!("app-{}", i),
+                name: format!("Workspace App {}", i),
+                is_active: i == 3,
+                is_streaming: i % 19 == 0,
+                unread_count: if i % 11 == 0 { 2 } else { 0 },
+                is_running: i < 80,
+                has_window: i < 65,
+                last_active_at: now - (i as f64) * 37.0,
+            })
+            .collect();
+        let mut usage = HashMap::new();
+        for i in 0..100 {
+            usage.insert(
+                format!("app-{}", i),
+                FocusUsageStat {
+                    score: ((i * 7) % 25) as f64,
+                    last: now - (i as f64) * 3600.0,
+                },
+            );
+        }
+        results.push(run_bench(
+            "FocusRailOrder.order (100 candidates)",
+            50_000,
+            Some(80_161.6),
+            || {
+                let ordered = FocusRailOrder::order(black_box(&items), black_box(&usage), now);
+                black_box(ordered.len());
+            },
+        ));
+    }
+
+    // 6. TranscriptIncremental.split64KB (2 chunks)
+    {
+        let mut payload = Vec::with_capacity(66_000);
+        let mut i = 0;
+        while payload.len() < 65_536 {
+            let line = format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"id\":\"turn-{}\",\"content\":\"处理中文与性能基准测试数据 🚀 step {}\"}}\n",
+                i, i
+            );
+            payload.extend_from_slice(line.as_bytes());
+            i += 1;
+        }
+        let split_at = payload.len() / 2 + 3;
+        let c1 = &payload[..split_at];
+        let c2 = &payload[split_at..];
+        results.push(run_bench(
+            "TranscriptIncremental.split64KB (2ch)",
+            20_000,
+            Some(339_185.7),
+            || {
+                let (l1, rem) = TranscriptIncremental::split_complete_jsonl_lines(&[], black_box(c1), false, 2_000_000);
+                let (l2, rem2) = TranscriptIncremental::split_complete_jsonl_lines(&rem, black_box(c2), false, 2_000_000);
+                black_box(l1.len() + l2.len() + rem2.len());
+            },
+        ));
+    }
+
+    // 7. QuotaParser.parse (4 accounts JSON)
+    {
+        let json = r#"{
+          "codex/a@b.com": {"at": "2026-12-06T06:31:10.123456+08:00",
+            "quota": {"provider": "codex", "name": "Codex", "user": "alice1234@example.com", "plan": "plus",
+              "windows": [{"name": "5 hours", "used": 12.5, "resetsAt": "2026-12-06T02:00:00Z"},
+                          {"name": "7 days", "used": 7, "resetsAt": "2026-12-10T00:00:00Z"}]}},
+          "antigravity/x": {"at": "2026-11-15T21:39:19.399032+08:00",
+            "quota": {"provider": "antigravity", "name": "Antigravity", "user": "x@y.com",
+              "windows": [{"name": "Gemini 3 Flash", "used": 0, "family": "Gemini", "pool": "Gemini"},
+                          {"name": "7 days", "used": 5.7, "pool": "Gemini"},
+                          {"name": "5 hours", "used": 0, "pool": "Claude & GPT"}]}},
+          "bridge/k": {"at": "2026-11-14T23:16:28+08:00",
+            "quota": {"provider": "antigravity-bridge", "windows": [{"name": "Claude & GPT · 7 days", "used": 44.6}]}},
+          "empty/z": {"at": "2026-11-01T00:00:00Z", "quota": {"provider": "deepseek", "windows": []}}
+        }"#
+        .as_bytes();
+        results.push(run_bench(
+            "QuotaParser.parse (4 accounts JSON)",
+            50_000,
+            Some(888_255.9),
+            || {
+                let parsed = QuotaParser::parse_magpie_quotas(black_box(json));
+                black_box(parsed.len());
+            },
+        ));
+    }
+
+    // 8. AgentActivityFeed.ingest + ticker (50 signals)
+    {
+        let sigs_a: Vec<AgentSignal> = (0..50)
+            .map(|i| AgentSignal {
+                id: format!("agent-{}", i),
+                name: format!("Agent {}", i),
+                is_streaming: i % 7 == 0,
+                unread_count: i % 4,
+                last_turn_id: Some(format!("t-{}", i)),
+                last_turn_role: Some(if i % 3 == 0 { "user" } else { "assistant" }.to_string()),
+                last_assistant_preview: "done".to_string(),
+                session_updated_at: 1_700_000_000.0,
+            })
+            .collect();
+        let mut sigs_b = sigs_a.clone();
+        sigs_b[1].is_streaming = true;
+        sigs_b[2].last_turn_id = Some("t-new".to_string());
+        sigs_b[3].unread_count += 1;
+        let mut feed = AgentActivityFeed::new();
+        feed.ingest(&sigs_a, 1_700_000_010.0);
+        let mut toggle = false;
+        let mut ts = 1_700_000_020.0;
+        results.push(run_bench(
+            "AgentActivityFeed.ingest+ticker (50)",
+            50_000,
+            Some(25_359.3),
+            || {
+                toggle = !toggle;
+                ts += 1.0;
+                let s = if toggle { &sigs_b } else { &sigs_a };
+                feed.ingest(black_box(s), ts);
+                let items = feed.ticker_items(black_box(s), ts, 8);
+                black_box(items.len());
+            },
+        ));
+    }
+
+    // 9. Cross-platform Windows DWM compensation + WindowJournal in-memory ops
+    {
+        let vis = Rect::new(100.0, 100.0, 703.0, 866.0);
+        let insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
+        results.push(run_bench(
+            "DwmBorderInsets.compensate+visible",
+            2_000_000,
+            None,
+            || {
+                let outer = insets.compensate_target(black_box(vis));
+                let back = insets.visible_from_outer(outer);
+                black_box(back);
+            },
+        ));
+
+        let entry = JournalEntry {
+            entity_id: "app-chrome".to_string(),
+            pid: 4242,
+            bundle_id: Some("chrome.exe".to_string()),
+            window_handle: Some(0xBEEF),
+            window_title: "Chrome".to_string(),
+            x: 100.0,
+            y: 100.0,
+            width: 1200.0,
+            height: 800.0,
+            dpi_scale: Some(1.5),
+            was_maximized: Some(false),
+        };
+        let mut j = WindowJournal::new();
+        results.push(run_bench(
+            "WindowJournal.borrow+return cycle",
+            200_000,
+            None,
+            || {
+                let g = j.bump_generation();
+                j.record_borrow(black_box(entry.clone()));
+                black_box(j.mark_returned_if_generation("app-chrome", g));
+            },
+        ));
+    }
+
+    println!("====================================================================================================");
+    println!("macstage-core Release Benchmarks (vs Swift -O Baseline from baseline_metrics.md)");
+    println!("====================================================================================================");
+    println!(
+        "{:<42} {:>9} {:>12} {:>14} {:>10} {:>9}",
+        "Benchmark", "Iters", "Rust Latency", "Throughput", "Swift -O", "Speedup"
+    );
+    println!("----------------------------------------------------------------------------------------------------");
+    for r in &results {
+        let rust_lat = if r.ns_per_op >= 1000.0 {
+            format!("{:.2} µs", r.ns_per_op / 1000.0)
+        } else {
+            format!("{:.1} ns", r.ns_per_op)
+        };
+        let (sw_str, sp_str) = match r.swift_baseline_ns {
+            Some(sw) => {
+                let sw_fmt = if sw >= 1000.0 {
+                    format!("{:.1} µs", sw / 1000.0)
+                } else {
+                    format!("{:.1} ns", sw)
+                };
+                (sw_fmt, format!("{:.1}x", sw / r.ns_per_op))
+            }
+            None => ("—".to_string(), "—".to_string()),
+        };
+        println!(
+            "{:<42} {:>9} {:>12} {:>11.0} op/s {:>10} {:>9}",
+            r.name, r.iters, rust_lat, r.ops_per_sec, sw_str, sp_str
+        );
+    }
+    println!("====================================================================================================");
+}

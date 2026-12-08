@@ -1,0 +1,120 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'core/**'
+      - 'windows-app/**'
+      - 'config/**'
+      - 'scripts/build-windows.sh'
+      - '.github/workflows/windows.yml'
+      - 'Cargo.toml'
+  pull_request:
+    paths:
+      - 'core/**'
+      - 'windows-app/**'
+      - 'config/**'
+      - 'scripts/build-windows.sh'
+      - '.github/workflows/windows.yml'
+      - 'Cargo.toml'
+  workflow_dispatch:
+
+jobs:
+  windows-build-and-test:
+    name: Windows x64 Build, Tests, Self-Test & Portable/MSIX Package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            windows-app/target
+          key: ${{ runner.os }}-stage-win-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-stage-win-
+
+      - name: Run macstage-core tests
+        working-directory: core
+        run: cargo test --release
+
+      - name: Run stage-win unit & property tests
+        working-directory: windows-app
+        run: cargo test --release
+
+      - name: Build Stage.exe (x86_64-pc-windows-msvc)
+        working-directory: windows-app
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin Stage
+
+      - name: Verify Stage.exe --self-test on Windows
+        shell: pwsh
+        run: |
+          $exe = if (Test-Path "target/x86_64-pc-windows-msvc/release/Stage.exe") {
+            "target/x86_64-pc-windows-msvc/release/Stage.exe"
+          } else {
+            "windows-app/target/x86_64-pc-windows-msvc/release/Stage.exe"
+          }
+          & $exe --version
+          & $exe --self-test
+
+      - name: Assemble Portable ZIP & MSIX Staging Layout
+        shell: pwsh
+        run: |
+          $exe = if (Test-Path "target/x86_64-pc-windows-msvc/release/Stage.exe") {
+            "target/x86_64-pc-windows-msvc/release/Stage.exe"
+          } else {
+            "windows-app/target/x86_64-pc-windows-msvc/release/Stage.exe"
+          }
+          New-Item -ItemType Directory -Force -Path build/windows/portable/config | Out-Null
+          New-Item -ItemType Directory -Force -Path build/windows/msix/Assets | Out-Null
+          Copy-Item $exe build/windows/Stage.exe -Force
+          Copy-Item $exe build/windows/portable/Stage.exe -Force
+          Copy-Item config/agents.json build/windows/portable/config/agents.json -Force
+          Copy-Item $exe build/windows/msix/Stage.exe -Force
+          Copy-Item windows-app/packaging/AppxManifest.xml build/windows/msix/AppxManifest.xml -Force
+          Copy-Item config/agents.json build/windows/msix/agents.json -Force
+          Compress-Archive -Path build/windows/portable/* -DestinationPath build/windows/Stage-windows-x64.zip -Force
+          Get-FileHash build/windows/Stage.exe, build/windows/Stage-windows-x64.zip -Algorithm SHA256 |
+            Format-Table -AutoSize | Out-File build/windows/SHA256SUMS.txt -Encoding utf8
+
+      - name: Upload Stage Windows Portable & MSIX Staging Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-windows-x64
+          path: |
+            build/windows/Stage.exe
+            build/windows/Stage-windows-x64.zip
+            build/windows/SHA256SUMS.txt
+            build/windows/msix/
+          retention-days: 30
+
+  macos-cross-compile-check:
+    name: macOS -> Windows (x86_64-pc-windows-gnu) Cross-Compile Verification
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install mingw-w64
+        run: brew install mingw-w64
+
+      - name: Setup Rust stable + x86_64-pc-windows-gnu
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cross-compile Stage.exe via scripts/build-windows.sh
+        run: bash scripts/build-windows.sh --release

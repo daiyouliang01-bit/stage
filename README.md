@@ -3,13 +3,14 @@
 **纯原生 macOS（SwiftUI + AppKit）桌面与 AI Agent 统一工作台**
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%2014%2B-black?logo=apple)](macos-app)
-[![Windows](https://img.shields.io/badge/Windows-Planned%20(Rust)-blue)](docs/MULTIPLATFORM_ROADMAP.md)
+[![Windows](https://img.shields.io/badge/Windows-Rust%20%2F%20Win32-blue)](windows-app)
 [![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
+[![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-amber)](LICENSE)
 
 > **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit. Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views: a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows) with a `40pt` drag-to-reorder bottom rail, real-time local quota/token-speed marquee, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
 
-[界面与功能图览](#界面与功能图览) · [核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [性能优化实测](#性能优化实测) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台规划](#跨平台规划macos--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
+[界面与功能图览](#界面与功能图览) · [核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [性能优化实测](#性能优化实测) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台架构](#跨平台架构macos--共享-rust-核心--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
 
 ---
 
@@ -101,7 +102,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 | **后台闲置 CPU** | `top 72.9%` / `ps ~107%` | **静默段 `top 0.1%–1.7%` / `ps 0.0%`** \* | **-98%**：失焦停 `SCStream`、后台动画/跑马灯卸载（`0` 帧空转）、Claude AX 探针仅前台 + 15s 限流 |
 | **物理内存（RSS）** | `214 MB` | **`75.7 MB`** | **-64%**：消除第 2 套 HEVC 解码器、OCR 缩略图真降采样与 `autoreleasepool` 及时释放 |
 | **上下文切换（CSW）** | `~4,600 / s` | **`~37–165 / s`**（静默段） | **-96%–99%**：会话 `inode + offset` 增量追加读尾（免全量重复解析）、OCR 帧像素与语义双判重 |
-| **工程质量门禁** | — | **`369 passed, 0 failed`** | `swift build` **0 源码警告**、`verify_stage.py` 全量端到端验证通过 |
+| **工程质量门禁** | — | **`387` 单元测试 + `60/60` 属性测试 + `53/53` Z3 形式化证明** | `swift build` **0 源码警告**、`core/`（23 套件）与 `windows-app/`（13 套件）全绿 |
 
 > \* 注：切至其他应用进入后台闲置时，静默期 `top %CPU` 为 `0.1%–1.7%`，每隔 ~8–10 秒有一次短暂周期巡检脉冲（`28.9%–35.3%`）后立即回落至 `0.1%`。
 
@@ -158,7 +159,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 1. 跑纯逻辑单元测试（369 个用例）
+# 1. 跑纯逻辑与全模块系统测试（387 单元用例 + 60 属性测试）
 ./scripts/test.sh
 
 # 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）
@@ -216,13 +217,16 @@ flowchart TD
   Store --> Inj["DirectInputInjector<br/>向外部 App 输入框投递文字"]
 ```
 
-延伸文档：[`docs/GLOSSARY.md`](docs/GLOSSARY.md) · [`docs/decisions/`](docs/decisions/)
+延伸文档：[`docs/GLOSSARY.md`](docs/GLOSSARY.md) · [`docs/INVARIANTS_AND_PROOFS.md`](docs/INVARIANTS_AND_PROOFS.md) · [`docs/BUG_TO_PROPERTY_LEDGER.md`](docs/BUG_TO_PROPERTY_LEDGER.md) · [`docs/decisions/`](docs/decisions/)
 
 ---
 
-## 跨平台规划（macOS + 独立 Windows 客户端）
+## 跨平台架构（macOS + 共享 Rust 核心 + 独立 Windows 客户端）
 
-MacStage 规划为 **macOS 与 Windows 各自独立原生客户端 + Rust 共享纯逻辑核心**，不在 macOS 端牺牲原生体验去做强制 UI 统一。详见 [docs/MULTIPLATFORM_ROADMAP.md](docs/MULTIPLATFORM_ROADMAP.md)。
+MacStage 采用 **macOS 与 Windows 各自独立原生客户端 + Rust 共享纯逻辑核心** 架构，不在 macOS 端牺牲原生体验去做强制 UI 统一：
+- **[`core/`](core/)**（`macstage-core`）：跨平台共享 Rust 核心与 C-ABI，含 23 组等价性与属性测试套件；
+- **[`windows-app/`](windows-app/)**：原生 Rust + Win32 / DWM Windows 10/11 客户端（`Stage.exe`），支持通过 [`scripts/build-windows.sh`](scripts/build-windows.sh) 交叉编译与 [Windows CI](.github/workflows/windows.yml) 自动构建；
+- 详细架构映射与演进路线见 [docs/MULTIPLATFORM_ROADMAP.md](docs/MULTIPLATFORM_ROADMAP.md)。
 
 ---
 

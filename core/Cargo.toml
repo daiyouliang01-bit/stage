@@ -1,0 +1,19 @@
+[package]
+name = "macstage-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared cross-platform domain core for Stage (MacStage) — macOS & Windows"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "macstage_core"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

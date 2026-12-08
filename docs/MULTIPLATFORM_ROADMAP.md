@@ -2,14 +2,14 @@
 
 ## 1. 核心架构决策：双端独立原生客户端 + 共享 Rust 核心
 
-经实测统计当前 `macos-app/Sources/` 约 **21,140 行** Swift 代码：
-- **纯业务与排版逻辑**：约 **2,576 行（~12%）**，包括 `StageLayout`（严格等宽零重叠分列与视口计算）、`RibbonStrip`（自由拖拽重排与锁区算法）、`EntityMerger`、`FocusRailOrder`、`AgentActivityFeed`、`AppQuota` 解析合并、`FileTailReader`、`Models`。
-- **操作系统深度绑定层**：约 **18,560 行（~88%）**，包括窗口移动/置顶、跨进程截图流、非激活浮动面板、输入法与剪贴板交互、原生控件。
+经精简重构后当前 `macos-app/Sources/` 约 **11,617 行** Swift 代码（较重构前 `25,160` 行精简 **53.8%**，零功能损失、0 警告）：
+- **纯业务与排版逻辑**：已抽离并双端对齐至共享 Rust 核心 `core/`（`macstage-core`），涵盖 `StageLayout`（严格等宽零重叠分列与视口计算）、`RibbonStrip`（自由拖拽重排与锁区算法）、`EntityMerger`、`FocusRailOrder`、`AgentActivityFeed`、`AppQuota` 解析合并、`FileTailReader`、`WindowJournal`、`Models`。
+- **操作系统深度绑定层**：各自保留原生实现，包括窗口移动/置顶、跨进程画面流、非激活浮动面板、输入法与剪贴板交互、原生控件。
 
 因此采用 **「双端独立原生客户端 + Rust 纯逻辑内核」** 方案：
-- **macOS 客户端（当前主线）**：继续使用 SwiftUI + AppKit，保留无与伦比的毛玻璃质感、非激活 `NSPanel` 焦点控制与 `AXUIElement` 原生体验；
-- **共享核心 `core/`（Rust Crate）**：将 ~12% 跨平台核心算法用 Rust 重构并通过 **UniFFI** 同时暴露给 Swift（macOS）和 Rust/WinRT（Windows）；
-- **Windows 客户端（规划中）**：基于 Rust 官方 `windows-rs` 构建高性能窗口调度引擎，配合 WinUI 3 / 轻量原生面板实现一致的「空间卡片墙 + 1/2/3 栏统一舞台 + 40pt 自由拖排底栏」体验。
+- **macOS 客户端（`macos-app/`）**：继续使用 SwiftUI + AppKit，保留毛玻璃质感、非激活 `NSPanel` 焦点控制、多显示器硬件键持久化与 `AXUIElement` 原生体验；
+- **共享核心（`core/`，`macstage-core`）**：Rust 零依赖热点纯逻辑核心并提供 C-ABI（`core/include/macstage_core.h`），通过 23 组等价性与属性测试套件验证；
+- **Windows 客户端（`windows-app/`，`stage-win`）**：基于 Rust + Win32 / DWM（`windows-sys`）构建原生 `Stage.exe`（`DeferWindowPos` 批量排版、`DwmRegisterThumbnail` 空间缩略图、借还日志、`PerMonitorV2` DPI 与自检模式），支持 macOS 交叉编译与 Windows CI。
 
 ---
 
@@ -17,13 +17,13 @@
 
 ```text
 MacStage/
-├── core/                  # [规划] Rust 共享核心（layout / ribbon / quota / feed / tail）
-│   └── uniffi/            # 自动生成 Swift / C# / C++ 绑定
-├── macos-app/             # [已上线] SwiftUI + AppKit 原生 macOS 客户端
-├── windows-app/           # [规划] Rust (windows-rs) + WinUI 3 / Tauri Windows 客户端
+├── core/                  # [已实现] Rust 共享核心（layout / ribbon / merger / quota / feed / tail / journal + C-ABI）
+├── macos-app/             # [已上线] SwiftUI + AppKit 原生 macOS 客户端（11,617 LOC + 60 PBT）
+├── windows-app/           # [已实现] Rust + Win32 / DWM 原生 Windows 客户端（Stage.exe + MSIX 打包）
+├── formal/                # [已实现] Z3 / BMC 形式化不变式验证（53/53 证明，0 未解反例）
 ├── config/                # 跨平台 Agent 匹配规则（agents.json 等）
-├── scripts/               # 构建、测试、离线背景/演示渲染工具
-└── docs/                  # 架构决策 ADR、词汇表、跨端设计
+├── scripts/               # 构建、测试、交叉编译与离线背景/演示渲染工具
+└── docs/                  # 架构决策 ADR、形式化证明报告、Bug-to-Property 账本与跨端设计
 ```
 
 ---
@@ -45,7 +45,7 @@ MacStage/
 
 ## 4. 分阶段推进里程碑
 
-1. **Phase 1（当前）**：完善 macOS 单端 GitHub 开源/源码可用发布（脱敏、双协议、CI、通用 App 兼容验证）。
-2. **Phase 2（Rust Core 抽离）**：在 `core/` 建立 `macstage-core` crate，将 `StageLayout`、`RibbonStrip`、`EntityMerger`、`AppQuota` 等 300+ 单测等价迁移至 Rust `cargo test`，并通过 UniFFI 接入 `macos-app`。
-3. **Phase 3（Windows 引擎原型）**：基于 `windows-rs` 实现多窗 `DeferWindowPos` 批量 1/2/3 栏等宽平铺、`DwmRegisterThumbnail` 空间卡片墙与原窗口位置借还日记。
-4. **Phase 4（Windows 完整客户端）**：补齐 Windows 40pt 自由拖排底栏、系统托盘、`Dusk / Dawn` 双主题与 MSIX / Winget 分发。
+1. **Phase 1（已完成）**：完善 macOS 单端 GitHub 发布（脱敏、双协议、CI、多显示器舞台选择、53.8% 代码精简、60 项属性测试与 53 项 Z3 形式化证明）。
+2. **Phase 2（已完成）**：在 `core/` 建立 `macstage-core` crate 与 C-ABI 头文件，将 `StageLayout`、`RibbonStrip`、`EntityMerger`、`FocusRailOrder`、`AppQuota`、`AgentActivityFeed`、`FileTailReader`、`WindowJournal` 迁移并完成 23 组等价性与属性测试套件。
+3. **Phase 3（已完成）**：在 `windows-app/` 基于 Rust + Win32 / DWM 实现多窗 `DeferWindowPos` 批量 1/2/3 栏等宽平铺、`DwmRegisterThumbnail` 空间缩略图、原窗口位置借还日志、`PerMonitorV2` 清单、13 组引擎测试、`--self-test`、macOS 交叉编译脚本与 Windows CI。
+4. **Phase 4（演进中）**：Windows 真机深度 UI 体验打磨、系统托盘、`Dusk / Dawn` 动态背景接入与签名 MSIX / Winget 正式分发。

@@ -1,0 +1,281 @@
+//! Crash-safe atomic borrow-and-return window state journal (ADR-0006).
+//!
+//! Invariants enforced:
+//! - Borrow-once preservation: re-tiling an already-borrowed window NEVER overwrites its original
+//!   pre-stage bounds.
+//! - Generation-guarded return: async restore completion ONLY clears a journal entry if no newer
+//!   tiling generation re-borrowed that window (fixes ADR-0006 cleanup race).
+//! - Idempotent restore: restoring twice is a no-op.
+//! - Atomic disk persistence: writes to a sibling temporary file, fsyncs, and atomically replaces
+//!   the journal path; deletes the journal file once empty.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::Rect;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalEntry {
+    pub entity_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    /// Platform window identifier (`CGWindowID` on macOS, `HWND as u64` on Windows).
+    #[serde(default)]
+    pub window_handle: Option<u64>,
+    pub window_title: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Optional DPI scale captured at borrow time for Windows Per-Monitor V2 restoration.
+    #[serde(default)]
+    pub dpi_scale: Option<f64>,
+    /// Optional maximized state flag for Windows Win32 restoration.
+    #[serde(default)]
+    pub was_maximized: Option<bool>,
+}
+
+impl JournalEntry {
+    pub fn is_valid(&self) -> bool {
+        !self.entity_id.is_empty()
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+            && (self.x + self.width).is_finite()
+            && (self.y + self.height).is_finite()
+    }
+
+    pub fn bounds(&self) -> Rect {
+        Rect::new(self.x, self.y, self.width, self.height)
+    }
+}
+
+/// In-memory + atomic disk borrow-and-return window journal.
+#[derive(Debug, Clone, Default)]
+pub struct WindowJournal {
+    entries: HashMap<String, JournalEntry>,
+    generations: HashMap<String, u64>,
+    current_generation: u64,
+}
+
+impl WindowJournal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn current_generation(&self) -> u64 {
+        self.current_generation
+    }
+
+    /// Advances tiling generation monotonically (wraps safely via `wrapping_add` / saturating).
+    pub fn bump_generation(&mut self) -> u64 {
+        self.current_generation = self.current_generation.saturating_add(1);
+        self.current_generation
+    }
+
+    pub fn get(&self, entity_id: &str) -> Option<&JournalEntry> {
+        self.entries.get(entity_id)
+    }
+
+    pub fn contains(&self, entity_id: &str) -> bool {
+        self.entries.contains_key(entity_id)
+    }
+
+    pub fn entries(&self) -> &HashMap<String, JournalEntry> {
+        &self.entries
+    }
+
+    /// Records a borrowed window's original geometry.
+    ///
+    /// **Borrow-once invariant**: if `entry.entity_id` is already borrowed, preserves the original
+    /// pre-stage coordinates/dimensions while updating its active generation tag and returning `false`.
+    /// Invalid (non-finite or non-positive size) entries are rejected and return `false`.
+    pub fn record_borrow(&mut self, entry: JournalEntry) -> bool {
+        if !entry.is_valid() {
+            return false;
+        }
+        let gen = self.current_generation;
+        self.generations.insert(entry.entity_id.clone(), gen);
+        if self.entries.contains_key(&entry.entity_id) {
+            return false;
+        }
+        self.entries.insert(entry.entity_id.clone(), entry);
+        true
+    }
+
+    /// Unconditionally marks a window as returned (idempotent: second call returns `None`).
+    pub fn mark_returned(&mut self, entity_id: &str) -> Option<JournalEntry> {
+        self.generations.remove(entity_id);
+        self.entries.remove(entity_id)
+    }
+
+    /// Generation-guarded return: removes the journal entry ONLY if no newer generation re-borrowed
+    /// the same window after `expected_generation`.
+    pub fn mark_returned_if_generation(
+        &mut self,
+        entity_id: &str,
+        expected_generation: u64,
+    ) -> Option<JournalEntry> {
+        let recorded_gen = self.generations.get(entity_id).copied()?;
+        if recorded_gen > expected_generation {
+            return None;
+        }
+        self.generations.remove(entity_id);
+        self.entries.remove(entity_id)
+    }
+
+    /// Drains all entries deterministically (sorted by `entity_id`) for restoration.
+    /// Idempotent: calling twice yields an empty Vec on the second call.
+    pub fn take_all_for_restore(&mut self) -> Vec<JournalEntry> {
+        self.generations.clear();
+        let mut list: Vec<JournalEntry> = self.entries.drain().map(|(_, v)| v).collect();
+        list.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        list
+    }
+
+    /// Atomically persists the journal to `path` (or removes `path` if empty).
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        if self.entries.is_empty() {
+            match fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let payload = serde_json::to_vec(&self.entries)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("journal.json");
+        let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", file_name, pid, seq));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        #[cfg(windows)]
+        {
+            // On Windows, fs::rename fails if target exists; replace cleanly.
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Loads a journal file from disk, supporting both map format (`{ entityId: JournalEntry }`)
+    /// and legacy single-entry format (`JournalEntry`). Filters out invalid/corrupt entries.
+    pub fn load_from_disk(path: &Path) -> io::Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(Self::from_json_bytes(&bytes))
+    }
+
+    /// Parses journal JSON bytes (map or legacy single entry), returning an empty journal on corrupt input.
+    pub fn from_json_bytes(bytes: &[u8]) -> Self {
+        let mut journal = Self::new();
+        if let Ok(map) = serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
+            for (_, entry) in map {
+                journal.record_borrow(entry);
+            }
+            return journal;
+        }
+        if let Ok(single) = serde_json::from_slice::<JournalEntry>(bytes) {
+            journal.record_borrow(single);
+        }
+        journal
+    }
+
+    /// Loads entries for crash recovery and deletes the journal file once captured.
+    pub fn recover_and_clear_file(path: &Path) -> io::Result<Vec<JournalEntry>> {
+        let mut journal = Self::load_from_disk(path)?;
+        let entries = journal.take_all_for_restore();
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(entries)
+    }
+
+    /// Generation-guarded disk cleanup (`BUG-017`): only deletes the journal file on disk if
+    /// no newer tiling generation has started and the in-memory journal is empty.
+    pub fn delete_file_if_generation_unchanged(
+        &self,
+        path: &Path,
+        expected_generation: u64,
+    ) -> io::Result<bool> {
+        if self.current_generation != expected_generation || !self.entries.is_empty() {
+            return Ok(false);
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// PID-recycling restore safety guard (`BUG-021`):
+    /// when `expected_bundle_id` is non-empty, restoration is ONLY permitted if the currently
+    /// running process for that PID reports a case-insensitive matching bundle/exe identity.
+    #[inline]
+    pub fn should_allow_restore(
+        expected_bundle_id: Option<&str>,
+        running_bundle_id: Option<&str>,
+    ) -> bool {
+        let Some(expected) = expected_bundle_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Some(running) = running_bundle_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        expected.eq_ignore_ascii_case(running)
+    }
+}

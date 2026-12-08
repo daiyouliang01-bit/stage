@@ -1,56 +1,55 @@
 import Foundation
 
-/// 卡片里的轻量 Markdown：行内语法（粗体、斜体、行内代码、链接）交给 AttributedString，
-/// 行首语法（标题、引用、列表）先换成可读的纯文本符号。结果按原文缓存，长会话刷新时不重复解析。
+/// Lightweight cached Markdown renderer and code-fence splitter (zero regex).
 enum MarkdownLite {
-  private final class Box {
-    let value: AttributedString
-    init(_ value: AttributedString) { self.value = value }
+  private final class Box<T> { let value: T; init(_ value: T) { self.value = value } }
+  private static func makeCache<T>(_ limit: Int) -> NSCache<NSString, Box<T>> { let c = NSCache<NSString, Box<T>>(); c.countLimit = limit; return c }
+  private static let cache: NSCache<NSString, Box<AttributedString>> = makeCache(600)
+  private static let blocksCache: NSCache<NSString, Box<[(isCode: Bool, lang: String, content: String)]>> = makeCache(400)
+
+  private static func cached<T>(_ key: String, in store: NSCache<NSString, Box<T>>, build: () -> T) -> T {
+    let ns = key as NSString
+    if let hit = store.object(forKey: ns) { return hit.value }
+    let val = build(); store.setObject(Box(val), forKey: ns); return val
   }
 
-  private static let cache: NSCache<NSString, Box> = {
-    let c = NSCache<NSString, Box>()
-    c.countLimit = 600
-    return c
-  }()
-
-  static func render(_ text: String) -> AttributedString {
-    let key = text as NSString
-    if let hit = cache.object(forKey: key) { return hit.value }
-    let value = parse(text)
-    cache.setObject(Box(value), forKey: key)
-    return value
-  }
+  static func render(_ text: String) -> AttributedString { cached(text, in: cache) { parse(text) } }
 
   static func parse(_ text: String) -> AttributedString {
-    let lines = text.components(separatedBy: "\n").map(rewriteLinePrefix)
-    let source = lines.joined(separator: "\n")
-    let options = AttributedString.MarkdownParsingOptions(
-      allowsExtendedAttributes: false,
-      interpretedSyntax: .inlineOnlyPreservingWhitespace,
-      failurePolicy: .returnPartiallyParsedIfPossible
+    let src = text.split(separator: "\n", omittingEmptySubsequences: false).map { rewriteLinePrefix(String($0)) }.joined(separator: "\n")
+    let opts = AttributedString.MarkdownParsingOptions(
+      allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible
     )
-    return (try? AttributedString(markdown: source, options: options)) ?? AttributedString(text)
+    return (try? AttributedString(markdown: src, options: opts)) ?? AttributedString(text)
   }
 
-  /// 行首语法 → 纯文本符号；标题整行加粗。
+  static func codeBlocks(_ text: String) -> [(isCode: Bool, lang: String, content: String)] {
+    cached(text, in: blocksCache) {
+      let chunks = text.components(separatedBy: "```")
+      guard chunks.count > 1 else { return [(false, "", text)] }
+      var out: [(isCode: Bool, lang: String, content: String)] = []
+      for (idx, chunk) in chunks.enumerated() {
+        let isCode = (idx & 1) == 1; var lang = "", body = chunk
+        if isCode, let nl = body.firstIndex(of: "\n") {
+          let first = body[..<nl].trimmingCharacters(in: .whitespaces)
+          if first.count <= 18 && !first.contains(" ") { lang = first; body = String(body[body.index(after: nl)...]) }
+        }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { out.append((isCode, lang, trimmed)) }
+      }
+      return out.isEmpty ? [(false, "", text)] : out
+    }
+  }
+
   static func rewriteLinePrefix(_ line: String) -> String {
-    let trimmed = line.drop(while: { $0 == " " })
-    let indent = String(repeating: " ", count: line.count - trimmed.count)
-    if let m = trimmed.range(of: "^#{1,6}\\s+", options: .regularExpression) {
-      let body = trimmed[m.upperBound...].trimmingCharacters(in: .whitespaces)
+    let trimmed = line.drop(while: { $0 == " " }), indent = String(repeating: " ", count: line.count - trimmed.count)
+    let hashes = trimmed.prefix(while: { $0 == "#" })
+    if (1...6).contains(hashes.count), let first = trimmed.dropFirst(hashes.count).first, first == " " || first == "\t" {
+      let body = trimmed.dropFirst(hashes.count).trimmingCharacters(in: .whitespaces)
       return body.isEmpty ? "" : indent + "**" + body.replacingOccurrences(of: "**", with: "") + "**"
     }
-    if trimmed.hasPrefix(">") {
-      let body = trimmed.drop(while: { $0 == ">" || $0 == " " })
-      return indent + "▎ " + body
-    }
-    if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-      return indent + "• " + trimmed.dropFirst(2)
-    }
-    if trimmed == "---" || trimmed == "***" {
-      return indent + "———"
-    }
-    return line
+    if trimmed.hasPrefix(">") { return indent + "▎ " + trimmed.drop(while: { $0 == ">" || $0 == " " }) }
+    if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") { return indent + "• " + trimmed.dropFirst(2) }
+    return (trimmed == "---" || trimmed == "***") ? indent + "———" : line
   }
 }

@@ -1,22 +1,10 @@
 import Cocoa
 import Foundation
-import os
 import SwiftUI
 
-// 顶栏小组件：FlClash / Magpie / 系统脉搏遥测。
-// 存储属性仍定义在 MissionStore.swift。
-
 struct LiveAppQuotaChipItem: Identifiable, Equatable {
-  let id: String
-  let entityId: String
-  let appName: String
-  let chipLabel: String
-  let appPath: String?
-  let bundleId: String?
-  let provider: String
-  let source: String
-  let accountUser: String
-  let plan: String?
+  let id, entityId, appName, chipLabel, provider, source, accountUser: String
+  let appPath, bundleId, plan: String?
   let updatedAt: Date?
   let primaryWindow: QuotaWindowInfo
   let primaryExpired: Bool
@@ -25,7 +13,41 @@ struct LiveAppQuotaChipItem: Identifiable, Equatable {
   let speed: TokenSpeedSample?
 }
 
+/// Reusable stamped cache replacing 7× duplicated local quota caches (`PERF-010`).
+private final class StampedCache<K: Equatable, V>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var key: K?
+  private var value: V
+  init(_ initial: V) { self.value = initial }
+  func matches(_ nextKey: K) -> Bool { lock.withLock { key == nextKey } }
+  func get(_ nextKey: K, compute: () -> V) -> V {
+    if let hit = lock.withLock({ key == nextKey ? value : nil }) { return hit }
+    let fresh = compute()
+    lock.withLock { key = nextKey; value = fresh }
+    return fresh
+  }
+}
+
+private struct FileStamp: Equatable { let mtime: Date; let size: UInt64 }
+private struct PathStamp: Equatable { let path: String?; let stamp: FileStamp? }
+
+private final class QuotaCacheBag: @unchecked Sendable {
+  let lock = NSLock()
+  var lastDiscoveryAt: Date = .distantPast, hasInitialized = false
+  var discovered: (codex: String?, agy: String?, claude: String?) = (nil, nil, nil)
+  let magpie = StampedCache<FileStamp?, [QuotaAccountInfo]>([])
+  let agyBundle = StampedCache<[FileStamp?], (email: String?, accounts: [QuotaAccountInfo])>((nil, []))
+  let agySpeed = StampedCache<PathStamp, TokenSpeedSample?>(nil)
+  let claudeMeta = StampedCache<FileStamp?, (email: String?, plan: String?)>((nil, nil))
+  let claudeHist = StampedCache<[FileStamp?], QuotaAccountInfo?>(nil)
+  let claudeSpeed = StampedCache<PathStamp, TokenSpeedSample?>(nil)
+  let codex = StampedCache<PathStamp, (account: QuotaAccountInfo?, speed: TokenSpeedSample?)>((nil, nil))
+  let customDrops = StampedCache<[String: FileStamp], (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample])>(([], []))
+}
+
 extension MissionStore {
+  private nonisolated static let quotaCache = QuotaCacheBag()
+
   func toggleQuotaBarLayoutMode() {
     quotaBarLayoutMode = (quotaBarLayoutMode == .twoByTwo) ? .singleRow : .twoByTwo
     storage.saveSetting(key: "quota_bar_layout_mode", value: quotaBarLayoutMode.rawValue)
@@ -33,462 +55,223 @@ extension MissionStore {
 
   func setQuotaAllowAggregatorFallback(_ enabled: Bool) {
     guard quotaAllowAggregatorFallback != enabled else { return }
-    quotaAllowAggregatorFallback = enabled
-    storage.saveSetting(key: "quota_allow_aggregator_fallback", value: enabled)
+    quotaAllowAggregatorFallback = enabled; storage.saveSetting(key: "quota_allow_aggregator_fallback", value: enabled)
     showToast(enabled ? "已开启已打开 App 聚合器额度补全" : "已切换为仅本机直读额度")
   }
 
-  /// 确保开放额度目录 `~/.config/macstage/quotas.d` 存在并在空目录时写入示例文件，随后在访达中打开。
   func openCustomQuotasDirectory() {
-    let fm = FileManager.default
-    let dirURL = URL(fileURLWithPath: AppPaths.customQuotasDir, isDirectory: true)
+    let fm = FileManager.default, dirURL = URL(fileURLWithPath: AppPaths.customQuotasDir, isDirectory: true)
     try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
-    let existing = (try? fm.contentsOfDirectory(atPath: dirURL.path))?.filter { !$0.hasPrefix(".") } ?? []
-    if existing.isEmpty {
-      let example = """
-      {
-        "provider": "workbuddy",
-        "name": "WorkBuddy",
-        "plan": "Pro",
-        "isActive": true,
-        "windows": [
-          { "label": "5h", "remainingPercent": 82 },
-          { "label": "7d", "remainingPercent": 64 }
-        ],
-        "tokensPerSecond": 58.0
-      }
-      """
-      let exampleURL = dirURL.appendingPathComponent("workbuddy.json.example")
-      try? example.write(to: exampleURL, atomically: true, encoding: .utf8)
+    if ((try? fm.contentsOfDirectory(atPath: dirURL.path))?.filter { !$0.hasPrefix(".") } ?? []).isEmpty {
+      let ex = "{\n  \"provider\": \"workbuddy\", \"name\": \"WorkBuddy\", \"plan\": \"Pro\", \"isActive\": true,\n  \"windows\": [{ \"label\": \"5h\", \"remainingPercent\": 82 }, { \"label\": \"7d\", \"remainingPercent\": 64 }],\n  \"tokensPerSecond\": 58.0\n}\n"
+      try? ex.write(to: dirURL.appendingPathComponent("workbuddy.json.example"), atomically: true, encoding: .utf8)
     }
     NSWorkspace.shared.open(dirURL)
   }
 
-  /// 仅返回「当前已打开（运行中或有窗）App」的实时订阅额度条目（按输入状态与分钟桶记忆化缓存，避免每次 body 重算）。
   func runningDirectQuotaChips(now: Date = Date()) -> [LiveAppQuotaChipItem] {
     let runningApps = entities.filter { $0.id == $0.baseId && ($0.isRunning || $0.windowCount > 0) }
-    let minuteBucket = Int(now.timeIntervalSince1970 / 60)
-    var fpParts: [String] = ["m=\(minuteBucket)", "fb=\(quotaAllowAggregatorFallback ? 1 : 0)"]
-    for e in runningApps {
-      let b = quotaProviderBindings[e.baseId] ?? ""
-      fpParts.append("\(e.id):\(e.bundleId):\(e.windowBadge ?? ""):\(b)")
-    }
-    for a in directQuotaAccounts {
-      fpParts.append("d:\(a.id):\(Int(a.updatedAt?.timeIntervalSince1970 ?? 0)):\(a.isActiveAccount ? 1 : 0)")
-    }
-    if quotaAllowAggregatorFallback {
-      for a in quotaAccounts {
-        fpParts.append("m:\(a.id):\(Int(a.updatedAt?.timeIntervalSince1970 ?? 0))")
-      }
-    }
-    for (p, s) in tokenSpeedByProvider.sorted(by: { $0.key < $1.key }) {
-      fpParts.append("s:\(p):\(Int(s.tokensPerSecond)):\(Int(s.sampledAt.timeIntervalSince1970))")
-    }
-    let fingerprint = fpParts.joined(separator: "|")
-    if let cached = cachedRunningQuotaChips, cached.fingerprint == fingerprint {
-      return cached.items
-    }
+    var fp = ["m=\(Int(now.timeIntervalSince1970 / 60))", "fb=\(quotaAllowAggregatorFallback ? 1 : 0)"]
+    fp.append(contentsOf: runningApps.map { "\($0.id):\($0.bundleId):\($0.windowBadge ?? ""):\(quotaProviderBindings[$0.baseId] ?? "")" })
+    fp.append(contentsOf: directQuotaAccounts.map { "d:\($0.id):\(Int($0.updatedAt?.timeIntervalSince1970 ?? 0)):\($0.isActiveAccount ? 1 : 0)" })
+    if quotaAllowAggregatorFallback { fp.append(contentsOf: quotaAccounts.map { "m:\($0.id):\(Int($0.updatedAt?.timeIntervalSince1970 ?? 0))" }) }
+    fp.append(contentsOf: tokenSpeedByProvider.sorted { $0.key < $1.key }.map { "s:\($0.key):\(Int($0.value.tokensPerSecond)):\(Int($0.value.sampledAt.timeIntervalSince1970))" })
+    let fingerprint = fp.joined(separator: "|")
+    if let cached = cachedRunningQuotaChips, cached.fingerprint == fingerprint { return cached.items }
 
     var chips: [LiveAppQuotaChipItem] = []
     for ent in runningApps {
       guard let acc = QuotaMatcher.selectRunningAppAccount(
-        bundleId: ent.bundleId,
-        name: ent.name,
-        boundProvider: quotaProviderBindings[ent.baseId],
-        directAccounts: directQuotaAccounts,
-        mergedAccounts: quotaAccounts,
-        allowAggregatorFallback: quotaAllowAggregatorFallback,
-        now: now
+        bundleId: ent.bundleId, name: ent.name, boundProvider: quotaProviderBindings[ent.baseId],
+        directAccounts: directQuotaAccounts, mergedAccounts: quotaAccounts,
+        allowAggregatorFallback: quotaAllowAggregatorFallback, now: now
       ), acc.hasQuotaData else { continue }
+      let windows: [QuotaWindowInfo] = !acc.windows.isEmpty ? acc.windows : (acc.balance?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+        $0.isEmpty ? nil : [QuotaWindowInfo(id: "\(acc.id)#balance", label: "余额", pool: nil, usedPercent: 0, display: $0, resetsAt: nil)]
+      } ?? []
+      guard !windows.isEmpty else { continue }
 
-      let effectiveWindows: [QuotaWindowInfo] = {
-        if !acc.windows.isEmpty { return acc.windows }
-        if let bal = acc.balance?.trimmingCharacters(in: .whitespacesAndNewlines), !bal.isEmpty {
-          return [QuotaWindowInfo(id: "\(acc.id)#balance", label: "余额", pool: nil, usedPercent: 0, display: bal, resetsAt: nil)]
-        }
-        return []
-      }()
-      guard !effectiveWindows.isEmpty else { continue }
-
-      // 提取去重池顺序（如 Antigravity 的 "Gemini" 与 "Claude & GPT"）
-      var orderedPools: [String] = []
-      var groupedByPool: [String: [QuotaWindowInfo]] = [:]
-      for w in effectiveWindows {
-        let poolKey = (w.pool?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? ""
-        if groupedByPool[poolKey] == nil { orderedPools.append(poolKey) }
-        groupedByPool[poolKey, default: []].append(w)
+      var pools: [String] = [], byPool: [String: [QuotaWindowInfo]] = [:]
+      for w in windows {
+        let k = w.pool?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if byPool[k] == nil { pools.append(k) }
+        byPool[k, default: []].append(w)
       }
-      let multiPool = orderedPools.filter { !$0.isEmpty }.count > 1
-      let speed = tokenSpeedByProvider[acc.provider.lowercased()]
-      let baseDisplayName = ent.windowBadge ?? ent.name
-
-      for (idx, poolKey) in orderedPools.enumerated() {
-        let poolWindows = groupedByPool[poolKey] ?? []
-        guard !poolWindows.isEmpty else { continue }
-        let activeWin = poolWindows.first(where: { !$0.isExpired(updatedAt: acc.updatedAt, now: now) })
-        let primary = activeWin ?? poolWindows[0]
-        let isExpired = (activeWin == nil)
-        let secondary = poolWindows.first(where: {
-          $0.id != primary.id && !$0.isExpired(updatedAt: acc.updatedAt, now: now)
-        })
+      let multiPool = pools.filter { !$0.isEmpty }.count > 1
+      let speed = tokenSpeedByProvider[acc.provider.lowercased()], baseName = ent.windowBadge ?? ent.name
+      for (idx, pk) in pools.enumerated() {
+        guard let pw = byPool[pk], !pw.isEmpty else { continue }
+        let active = pw.first { !$0.isExpired(updatedAt: acc.updatedAt, now: now) }
+        let primary = active ?? pw[0], expired = (active == nil)
+        let secondary = pw.first { $0.id != primary.id && !$0.isExpired(updatedAt: acc.updatedAt, now: now) }
         let shortLabel: String = {
-          guard multiPool, !poolKey.isEmpty else { return baseDisplayName }
-          let lower = poolKey.lowercased()
-          let poolShort = lower.contains("gemini") ? "Gem"
-            : (lower.contains("claude") || lower.contains("gpt") ? "CG" : QuotaFormat.poolAbbrev(poolKey))
-          let prefix = acc.provider.lowercased() == "antigravity" ? "AG" : String(baseDisplayName.prefix(4))
-          return "\(prefix)·\(poolShort)"
+          guard multiPool, !pk.isEmpty else { return baseName }
+          let l = pk.lowercased()
+          let ps = l.contains("gemini") ? "Gem" : ((l.contains("claude") || l.contains("gpt")) ? "CG" : QuotaFormat.poolAbbrev(pk))
+          return "\(acc.provider.lowercased() == "antigravity" ? "AG" : String(baseName.prefix(4)))·\(ps)"
         }()
-        let health = QuotaHealthLevel.from(remainingPercent: primary.remainingPercent, isExpired: isExpired)
         chips.append(LiveAppQuotaChipItem(
-          id: "\(ent.id)#\(poolKey.isEmpty ? "main" : poolKey)",
-          entityId: ent.id,
-          appName: baseDisplayName,
-          chipLabel: shortLabel,
-          appPath: ent.appPath,
-          bundleId: ent.bundleId,
-          provider: acc.provider,
-          source: acc.source,
-          accountUser: acc.user,
-          plan: acc.plan,
-          updatedAt: acc.updatedAt,
-          primaryWindow: primary,
-          primaryExpired: isExpired,
-          secondaryWindow: secondary,
-          healthLevel: health,
-          speed: idx == 0 ? speed : nil
+          id: "\(ent.id)#\(pk.isEmpty ? "main" : pk)", entityId: ent.id, appName: baseName, chipLabel: shortLabel,
+          provider: acc.provider, source: acc.source, accountUser: acc.user, appPath: ent.appPath, bundleId: ent.bundleId,
+          plan: acc.plan, updatedAt: acc.updatedAt, primaryWindow: primary, primaryExpired: expired, secondaryWindow: secondary,
+          healthLevel: QuotaHealthLevel.from(remainingPercent: primary.remainingPercent, isExpired: expired), speed: idx == 0 ? speed : nil
         ))
       }
     }
-    cachedRunningQuotaChips = (fingerprint: fingerprint, items: chips)
+    cachedRunningQuotaChips = (fingerprint, chips)
     return chips
   }
 
   func applyTelemetry(_ tel: WidgetsTelemetry) {
-    if !widgetsTelemetry.hasSamePayload(as: tel) {
-      widgetsTelemetry = tel
-    }
-    let effectivePort = configuredGatewayPort != 7890 ? configuredGatewayPort : tel.flclash.mixedPort
-    let activeLatency = tel.flclash.proxyDelayMs ?? tel.flclash.tcpLatencyMs
-    let nextGateway = GatewayStatus(
-      port: effectivePort,
-      online: tel.flclash.running || tel.flclash.tcpLatencyMs > 0,
-      latencyMs: activeLatency,
-      engineLabel: tel.flclash.running
-        ? "FlClash · \(tel.flclash.primaryNode)"
-        : "Port \(effectivePort)"
-    )
-    if gateway != nextGateway {
-      gateway = nextGateway
-    }
+    if !widgetsTelemetry.hasSamePayload(as: tel) { widgetsTelemetry = tel }
+    let port = configuredGatewayPort != 7890 ? configuredGatewayPort : tel.flclash.mixedPort
+    let next = GatewayStatus(port: port, online: tel.flclash.running || tel.flclash.tcpLatencyMs > 0,
+                             latencyMs: tel.flclash.proxyDelayMs ?? tel.flclash.tcpLatencyMs,
+                             engineLabel: tel.flclash.running ? "FlClash · \(tel.flclash.primaryNode)" : "Port \(port)")
+    if gateway != next { gateway = next }
   }
 
   func refreshTelemetry(forcePing: Bool, forceQuota: Bool = false) async {
-    let tel = await telemetryService.collectAll(forcePing: forcePing)
-    applyTelemetry(tel)
+    applyTelemetry(await telemetryService.collectAll(forcePing: forcePing))
     await refreshQuotaAccounts(force: forceQuota)
   }
 
-  private nonisolated static let quotaReadCache = QuotaLocalReadCache()
-
-  /// 只读合并本机各 App 的订阅额度缓存（Antigravity / Claude / Codex）与 Magpie quotas.json（绝不调网关接口）；
-  /// 同时按文件级 (mtime, size) 增量缓存，活跃会话追加时不重复读静态 JSON，目录发现带 20s 缓存。
   func refreshQuotaAccounts(force: Bool = false) async {
-    if quotaRefreshInFlight {
-      quotaRefreshPending = true
-      return
-    }
-    quotaRefreshInFlight = true
-    defer { quotaRefreshInFlight = false }
-
-    let home = NSHomeDirectory()
-    let magpiePath = home + "/.config/magpie/quotas.json"
-    let agySamplesPath = home + "/.gemini/antigravity/plugin_data/agy-powertools/quota-samples.json"
-    let agyTimelinePath = home + "/.gemini/antigravity/plugin_data/agy-powertools/account-timeline.json"
-    let agyAccountsPath = home + "/.gemini/antigravity/plugin_data/agy-powertools/accounts.json"
-    let agyBrainDir = home + "/.gemini/antigravity/brain"
-    let googleAccountsPath = home + "/.gemini/google_accounts.json"
-    let claudeHistoryPath = home + "/Library/Application Support/Claude/plan-usage-history.json"
-    let claudeProjectsDir = home + "/.claude/projects"
-    let claudeMetaPath = home + "/.claude.json"
-    let codexSessionsDir = home + "/.codex/sessions"
-    let customQuotasDir = AppPaths.customQuotasDir
-
-    let result: (
-      mtimes: [String: Date],
-      accounts: [QuotaAccountInfo]?,
-      directOnly: [QuotaAccountInfo]?,
-      speeds: [String: TokenSpeedSample]?,
-      customDropCount: Int?
-    ) = await Task.detached(priority: .utility) {
-      let fm = FileManager.default
-      func stamp(_ path: String) -> QuotaFileStamp? {
-        guard let attrs = try? fm.attributesOfItem(atPath: path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let mt = attrs[.modificationDate] as? Date else { return nil }
-        let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        return QuotaFileStamp(mtime: mt, size: sz)
+    if quotaRefreshInFlight { quotaRefreshPending = true; return }
+    quotaRefreshInFlight = true; defer { quotaRefreshInFlight = false }
+    let home = NSHomeDirectory(), customDir = AppPaths.customQuotasDir
+    let res = await Task.detached(priority: .utility) { () -> ([String: Date], [QuotaAccountInfo]?, [QuotaAccountInfo]?, [String: TokenSpeedSample]?, Int?) in
+      let fm = FileManager.default, bag = Self.quotaCache
+      var mtimes: [String: Date] = [:]
+      func st(_ p: String?) -> FileStamp? {
+        guard let p, let a = try? fm.attributesOfItem(atPath: p), (a[.type] as? FileAttributeType) == .typeRegular, let mt = a[.modificationDate] as? Date else { return nil }
+        mtimes[p] = mt; return FileStamp(mtime: mt, size: (a[.size] as? NSNumber)?.uint64Value ?? 0)
       }
-
-      let cache = Self.quotaReadCache
-      let discovered = cache.discoveredPaths(force: force) {
-        (
-          codex: Self.findLatestCodexSessionPath(root: codexSessionsDir),
-          agy: Self.findLatestAntigravityTranscriptPath(root: agyBrainDir),
-          claude: Self.findLatestClaudeSessionPath(root: claudeProjectsDir)
+      let disc: (codex: String?, agy: String?, claude: String?) = {
+        let now = Date()
+        if let hit = bag.lock.withLock({ (!force && now.timeIntervalSince(bag.lastDiscoveryAt) < 20.0) ? bag.discovered : nil }) { return hit }
+        let fresh = (
+          Self.findLatestCodexSessionPath(root: home + "/.codex/sessions"),
+          SessionTranscriptService.cachedLatestPath(for: .antigravity) ?? Self.findLatestAntigravityTranscriptPath(root: home + "/.gemini/antigravity/brain"),
+          SessionTranscriptService.cachedLatestPath(for: .claude) ?? Self.findLatestClaudeSessionPath(root: home + "/.claude/projects")
         )
-      }
-      let latestCodexPath = discovered.codex
-      let latestAgyTranscriptPath = discovered.agy
-      let latestClaudeSessionPath = discovered.claude
-
-      let customDropFiles: [String] = {
-        guard let names = try? fm.contentsOfDirectory(atPath: customQuotasDir) else { return [] }
-        return names
-          .filter { !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".json") }
-          .sorted()
-          .prefix(64)
-          .map { (customQuotasDir as NSString).appendingPathComponent($0) }
+        bag.lock.withLock { bag.discovered = fresh; bag.lastDiscoveryAt = now }
+        return fresh
       }()
 
-      var curMtimes: [String: Date] = [:]
-      func trackStamp(_ path: String?) -> QuotaFileStamp? {
-        guard let path, let s = stamp(path) else { return nil }
-        curMtimes[path] = s.mtime
-        return s
-      }
+      let pMp = home + "/.config/magpie/quotas.json"
+      let pAgyS = home + "/.gemini/antigravity/plugin_data/agy-powertools/quota-samples.json"
+      let pAgyT = home + "/.gemini/antigravity/plugin_data/agy-powertools/account-timeline.json"
+      let pAgyA = home + "/.gemini/antigravity/plugin_data/agy-powertools/accounts.json"
+      let pGoog = home + "/.gemini/google_accounts.json"
+      let pClH = home + "/Library/Application Support/Claude/plan-usage-history.json", pClM = home + "/.claude.json"
 
-      let magpieStamp = trackStamp(magpiePath)
-      let agySamplesStamp = trackStamp(agySamplesPath)
-      let agyTimelineStamp = trackStamp(agyTimelinePath)
-      let agyAccountsStamp = trackStamp(agyAccountsPath)
-      let googleAcctStamp = trackStamp(googleAccountsPath)
-      let claudeHistStamp = trackStamp(claudeHistoryPath)
-      let claudeMetaStamp = trackStamp(claudeMetaPath)
-      let agyTransStamp = trackStamp(latestAgyTranscriptPath)
-      let claudeSessStamp = trackStamp(latestClaudeSessionPath)
-      let codexSessStamp = trackStamp(latestCodexPath)
-      var customDropStamps: [String: QuotaFileStamp] = [:]
-      for p in customDropFiles {
-        if let s = trackStamp(p), s.size > 0, s.size <= 512 * 1024 {
-          customDropStamps[p] = s
+      let mpSt = st(pMp), agySt = [st(pAgyS), st(pAgyT), st(pAgyA), st(pGoog)], agyKey = PathStamp(path: disc.agy, stamp: st(disc.agy))
+      let clMSt = st(pClM), clHSt = [st(pClH), clMSt], clKey = PathStamp(path: disc.claude, stamp: st(disc.claude)), cxKey = PathStamp(path: disc.codex, stamp: st(disc.codex))
+      var drops: [String: FileStamp] = [:]
+      for n in ((try? fm.contentsOfDirectory(atPath: customDir)) ?? []).filter({ !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".json") }).sorted().prefix(64) {
+        let p = (customDir as NSString).appendingPathComponent(n)
+        if let s = st(p), s.size > 0, s.size <= 512 * 1024 { drops[p] = s }
+      }
+      let first = bag.lock.withLock { () -> Bool in let f = !bag.hasInitialized; bag.hasInitialized = true; return f }
+      guard force || first || !bag.magpie.matches(mpSt) || !bag.agyBundle.matches(agySt) || !bag.agySpeed.matches(agyKey)
+        || !bag.claudeMeta.matches(clMSt) || !bag.claudeHist.matches(clHSt) || !bag.claudeSpeed.matches(clKey)
+        || !bag.codex.matches(cxKey) || !bag.customDrops.matches(drops) else { return (mtimes, nil, nil, nil, nil) }
+
+      let magpie = bag.magpie.get(mpSt) { mpSt == nil ? [] : (fm.contents(atPath: pMp).map(QuotaParser.parse) ?? []) }
+      let agyRes = bag.agyBundle.get(agySt) {
+        let tl = fm.contents(atPath: pAgyT), ga = fm.contents(atPath: pGoog), ac = fm.contents(atPath: pAgyA)
+        var accs = ac.map(LocalQuotaParser.parseAntigravityAccountsSnapshot) ?? []
+        if let sd = fm.contents(atPath: pAgyS) { accs.append(contentsOf: LocalQuotaParser.parseAntigravitySamples(sd, tiers: LocalQuotaParser.parseAntigravityTiers(accountsData: ac))) }
+        return (LocalQuotaParser.parseAntigravityActiveEmail(timelineData: tl, googleAccountsData: ga, accountsData: ac), accs)
+      }
+      let agySpd = bag.agySpeed.get(agyKey) { disc.agy.flatMap { p in FileTailReader.readTailData(path: p, maxBytes: 65_536).flatMap { LocalTokenSpeedParser.parseAntigravityTranscript($0.data, fallbackEndAt: mtimes[p]) } } }
+      let clMeta = bag.claudeMeta.get(clMSt) { clMSt == nil ? (nil, nil) : (fm.contents(atPath: pClM).map(LocalQuotaParser.parseClaudeAccountMeta) ?? (nil, nil)) }
+      let clHist = bag.claudeHist.get(clHSt) { fm.contents(atPath: pClH).flatMap { LocalQuotaParser.parseClaudeUsageHistory($0, email: clMeta.email, plan: clMeta.plan) } }
+      let clSpd = bag.claudeSpeed.get(clKey) { disc.claude.flatMap { FileTailReader.readTailData(path: $0, maxBytes: 65_536).flatMap { LocalTokenSpeedParser.parseClaudeSession($0.data) } } }
+      let cxRes = bag.codex.get(cxKey) {
+        guard let p = disc.codex, let t = FileTailReader.readTailData(path: p, maxBytes: 65_536)?.data else { return (nil, nil) }
+        return (LocalQuotaParser.parseCodexSessionRateLimits(t, fallbackUpdatedAt: mtimes[p]), LocalTokenSpeedParser.parseCodexSession(t))
+      }
+      let dropRes = bag.customDrops.get(drops) {
+        var accs: [QuotaAccountInfo] = [], spds: [TokenSpeedSample] = []
+        for p in drops.keys.sorted() {
+          if let d = fm.contents(atPath: p), let s = drops[p] {
+            let r = LocalQuotaParser.parseCustomQuotaDropFile(d, fallbackUpdatedAt: s.mtime, fileName: (p as NSString).lastPathComponent)
+            accs.append(contentsOf: r.accounts); spds.append(contentsOf: r.speeds)
+          }
         }
+        return (accs, spds)
       }
 
-      if !cache.hasAnyDelta(
-        force: force,
-        magpie: magpieStamp,
-        agyBundle: [agySamplesStamp, agyTimelineStamp, agyAccountsStamp, googleAcctStamp],
-        agyTransPath: latestAgyTranscriptPath, agyTransStamp: agyTransStamp,
-        claudeMeta: claudeMetaStamp, claudeHist: claudeHistStamp,
-        claudeSessPath: latestClaudeSessionPath, claudeSessStamp: claudeSessStamp,
-        codexPath: latestCodexPath, codexStamp: codexSessStamp,
-        customDrops: customDropStamps
-      ) {
-        return (curMtimes, nil, nil, nil, nil)
-      }
-
-      // 逐块增量更新，未变动的文件直接命中缓存，不再重复 FileRead/JSONSerialization
-      let magpie = cache.magpie(stamp: magpieStamp) {
-        fm.contents(atPath: magpiePath).map(QuotaParser.parse) ?? []
-      }
-
-      let agyStamps = [agySamplesStamp, agyTimelineStamp, agyAccountsStamp, googleAcctStamp]
-      let agyResult = cache.agyBundle(stamps: agyStamps) {
-        let agyTimelineData = fm.contents(atPath: agyTimelinePath)
-        let googleAcctData = fm.contents(atPath: googleAccountsPath)
-        let agyAcctData = fm.contents(atPath: agyAccountsPath)
-        let email = LocalQuotaParser.parseAntigravityActiveEmail(
-          timelineData: agyTimelineData,
-          googleAccountsData: googleAcctData,
-          accountsData: agyAcctData
-        )
-        let tiers = LocalQuotaParser.parseAntigravityTiers(accountsData: agyAcctData)
-        var accs: [QuotaAccountInfo] = []
-        if let acctData = agyAcctData {
-          accs.append(contentsOf: LocalQuotaParser.parseAntigravityAccountsSnapshot(acctData))
-        }
-        if let sampleData = fm.contents(atPath: agySamplesPath) {
-          accs.append(contentsOf: LocalQuotaParser.parseAntigravitySamples(sampleData, tiers: tiers))
-        }
-        return (email: email, accounts: accs)
-      }
-
-      let agySpeed = cache.agySpeed(path: latestAgyTranscriptPath, stamp: agyTransStamp) {
-        guard let ap = latestAgyTranscriptPath,
-              let tail = FileTailReader.readTailData(path: ap, maxBytes: 65_536)?.data else { return nil }
-        return LocalTokenSpeedParser.parseAntigravityTranscript(tail, fallbackEndAt: curMtimes[ap])
-      }
-
-      let claudeMeta = cache.claudeMeta(stamp: claudeMetaStamp) {
-        fm.contents(atPath: claudeMetaPath).map(LocalQuotaParser.parseClaudeAccountMeta) ?? (nil, nil)
-      }
-      let claudeHistAcc = cache.claudeHistory(stamps: [claudeHistStamp, claudeMetaStamp]) {
-        guard let histData = fm.contents(atPath: claudeHistoryPath) else { return nil }
-        return LocalQuotaParser.parseClaudeUsageHistory(histData, email: claudeMeta.email, plan: claudeMeta.plan)
-      }
-      let claudeSpeed = cache.claudeSpeed(path: latestClaudeSessionPath, stamp: claudeSessStamp) {
-        guard let clp = latestClaudeSessionPath,
-              let tail = FileTailReader.readTailData(path: clp, maxBytes: 65_536)?.data else { return nil }
-        return LocalTokenSpeedParser.parseClaudeSession(tail)
-      }
-
-      let codexParsed = cache.codex(path: latestCodexPath, stamp: codexSessStamp) {
-        guard let cp = latestCodexPath,
-              let tail = FileTailReader.readTailData(path: cp, maxBytes: 65_536)?.data else { return (nil, nil) }
-        return (
-          LocalQuotaParser.parseCodexSessionRateLimits(tail, fallbackUpdatedAt: curMtimes[cp]),
-          LocalTokenSpeedParser.parseCodexSession(tail)
-        )
-      }
-
-      var direct: [QuotaAccountInfo] = agyResult.accounts
-      var activeUsers: [String: String] = [:]
-      if let email = agyResult.email { activeUsers["antigravity"] = email }
-      if let email = claudeMeta.email { activeUsers["claude"] = email }
-      if let acc = claudeHistAcc { direct.append(acc) }
-      if let acc = codexParsed.account { direct.append(acc) }
-
-      var speeds: [String: TokenSpeedSample] = [:]
-      if let s = agySpeed { speeds["antigravity"] = s }
-      if let s = claudeSpeed { speeds["claude"] = s }
-      if let s = codexParsed.speed { speeds["codex"] = s }
-
-      let dropParsed = cache.customDrops(stamps: customDropStamps) { path, st in
-        guard let data = fm.contents(atPath: path) else { return ([], []) }
-        let fileName = (path as NSString).lastPathComponent
-        return LocalQuotaParser.parseCustomQuotaDropFile(data, fallbackUpdatedAt: st.mtime, fileName: fileName)
-      }
-      direct.append(contentsOf: dropParsed.accounts)
-      let customDropCount = dropParsed.accounts.count
-      for spd in dropParsed.speeds {
-        if let existing = speeds[spd.provider] {
-          if spd.sampledAt > existing.sampledAt { speeds[spd.provider] = spd }
-        } else {
-          speeds[spd.provider] = spd
-        }
-      }
-
-      let merged = QuotaMerger.merge(direct: direct, magpie: magpie, activeUsersByProvider: activeUsers)
-      let directOnly = QuotaMerger.merge(direct: direct, magpie: [], activeUsersByProvider: activeUsers)
-      return (curMtimes, merged, directOnly, speeds, customDropCount)
+      let direct = agyRes.accounts + [clHist, cxRes.account].compactMap { $0 } + dropRes.accounts
+      var activeUsers: [String: String] = [:], speeds: [String: TokenSpeedSample] = [:]
+      if let e = agyRes.email { activeUsers["antigravity"] = e }; if let e = clMeta.email { activeUsers["claude"] = e }
+      if let s = agySpd { speeds["antigravity"] = s }; if let s = clSpd { speeds["claude"] = s }; if let s = cxRes.speed { speeds["codex"] = s }
+      for spd in dropRes.speeds where speeds[spd.provider].map({ spd.sampledAt > $0.sampledAt }) ?? true { speeds[spd.provider] = spd }
+      return (mtimes, QuotaMerger.merge(direct: direct, magpie: magpie, activeUsersByProvider: activeUsers),
+              QuotaMerger.merge(direct: direct, magpie: [], activeUsersByProvider: activeUsers), speeds, dropRes.accounts.count)
     }.value
 
-    quotaFileMtimes = result.mtimes
-    if let parsed = result.accounts, parsed != quotaAccounts {
-      quotaAccounts = parsed
-    }
-    if let directParsed = result.directOnly, directParsed != directQuotaAccounts {
-      directQuotaAccounts = directParsed
-    }
-    if let parsedSpeeds = result.speeds, parsedSpeeds != tokenSpeedByProvider {
-      tokenSpeedByProvider = parsedSpeeds
-    }
-    if let cCount = result.customDropCount, cCount != customQuotaDropCount {
-      customQuotaDropCount = cCount
-    }
-    if quotaRefreshPending {
-      quotaRefreshPending = false
-      await refreshQuotaAccounts(force: false)
-    }
+    quotaFileMtimes = res.0
+    if let p = res.1, p != quotaAccounts { quotaAccounts = p }
+    if let d = res.2, d != directQuotaAccounts { directQuotaAccounts = d }
+    if let s = res.3, s != tokenSpeedByProvider { tokenSpeedByProvider = s }
+    if let c = res.4, c != customQuotaDropCount { customQuotaDropCount = c }
+    if quotaRefreshPending { quotaRefreshPending = false; await refreshQuotaAccounts(force: false) }
   }
 
-  /// 为指定 App（按 baseId）手动绑定或解绑订阅额度服务商；持久化到 kv_store。
   func setQuotaProviderBinding(for baseId: String, provider: String?) {
     let trimmed = provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if trimmed.isEmpty {
-      quotaProviderBindings.removeValue(forKey: baseId)
-      storage.saveSetting(key: "quota_provider_bindings", value: quotaProviderBindings)
-      showToast("已恢复自动匹配订阅额度")
-      return
-    }
-    quotaProviderBindings[baseId] = trimmed
+    quotaProviderBindings[baseId] = trimmed.isEmpty ? nil : trimmed
     storage.saveSetting(key: "quota_provider_bindings", value: quotaProviderBindings)
-    let label = quotaAccounts
-      .first(where: { $0.provider.caseInsensitiveCompare(trimmed) == .orderedSame })
-      .map(QuotaMatcher.providerDisplayName) ?? trimmed
+    if trimmed.isEmpty { showToast("已恢复自动匹配订阅额度"); return }
+    let label = quotaAccounts.first(where: { $0.provider.caseInsensitiveCompare(trimmed) == .orderedSame }).map(QuotaMatcher.providerDisplayName) ?? trimmed
     showToast("已绑定 \(label) 额度到当前 App")
   }
 
-  private nonisolated static func findLatestCodexSessionPath(root: String) -> String? {
+  private nonisolated static func newestJSONL(in dir: String) -> (path: String, mtime: Date)? {
     let fm = FileManager.default
-    func sortedNumericDirs(in dir: String) -> [String] {
-      guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
-      return items.filter { $0.allSatisfy(\.isNumber) }.sorted(by: >).map { dir + "/" + $0 }
+    var best: (path: String, mtime: Date)?
+    for f in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where f.hasSuffix(".jsonl") {
+      let full = dir + "/" + f
+      if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date, best == nil || mt > best!.mtime { best = (full, mt) }
     }
-    // 支持跨日空目录回退：按年/月/日倒序检索第一个含 .jsonl 的目录
-    for y in sortedNumericDirs(in: root) {
-      for m in sortedNumericDirs(in: y) {
-        for d in sortedNumericDirs(in: m) {
-          guard let files = try? fm.contentsOfDirectory(atPath: d) else { continue }
-          var best: (path: String, mtime: Date)? = nil
-          for f in files where f.hasSuffix(".jsonl") {
-            let full = d + "/" + f
-            if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
-              if best == nil || mt > best!.mtime { best = (full, mt) }
-            }
-          }
-          if let best { return best.path }
-        }
-      }
-    }
+    return best
+  }
+
+  private nonisolated static func findLatestCodexSessionPath(root: String) -> String? {
+    func numDirs(_ d: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.allSatisfy(\.isNumber) }.sorted(by: >).map { d + "/" + $0 } }
+    for y in numDirs(root) { for m in numDirs(y) { for d in numDirs(m) { if let b = newestJSONL(in: d) { return b.path } } } }
     return nil
   }
 
   private nonisolated static func findLatestAntigravityTranscriptPath(root: String) -> String? {
     let fm = FileManager.default
-    guard let dirs = try? fm.contentsOfDirectory(atPath: root) else { return nil }
-    var best: (path: String, mtime: Date)? = nil
-    for dir in dirs where !dir.hasPrefix(".") {
-      let full = root + "/" + dir + "/.system_generated/logs/transcript.jsonl"
-      if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
-        if best == nil || mt > best!.mtime { best = (full, mt) }
-      }
+    var best: (path: String, mtime: Date)?
+    for d in (try? fm.contentsOfDirectory(atPath: root)) ?? [] where !d.hasPrefix(".") {
+      let full = root + "/" + d + "/.system_generated/logs/transcript.jsonl"
+      if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date, best == nil || mt > best!.mtime { best = (full, mt) }
     }
     return best?.path
   }
 
   private nonisolated static func findLatestClaudeSessionPath(root: String) -> String? {
     let fm = FileManager.default
-    guard let projects = try? fm.contentsOfDirectory(atPath: root) else { return nil }
-    // 先按项目目录 mtime 降序排列，只扫最近活跃的 8 个项目目录，避免两层全量遍历
-    let sortedProjects: [(path: String, mtime: Date)] = projects
-      .filter { !$0.hasPrefix(".") }
-      .compactMap { proj in
-        let projDir = root + "/" + proj
-        let mt = ((try? fm.attributesOfItem(atPath: projDir)[.modificationDate]) as? Date) ?? .distantPast
-        return (projDir, mt)
-      }
-      .sorted { $0.mtime > $1.mtime }
-      .prefix(8)
-      .map { $0 }
-
-    var best: (path: String, mtime: Date)? = nil
-    for proj in sortedProjects {
-      guard let files = try? fm.contentsOfDirectory(atPath: proj.path) else { continue }
-      for f in files where f.hasSuffix(".jsonl") {
-        let full = proj.path + "/" + f
-        if let mt = (try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date {
-          if best == nil || mt > best!.mtime { best = (full, mt) }
-        }
-      }
-    }
+    let dirs = ((try? fm.contentsOfDirectory(atPath: root)) ?? []).filter { !$0.hasPrefix(".") }.map { p -> (String, Date) in
+      let full = root + "/" + p; return (full, ((try? fm.attributesOfItem(atPath: full)[.modificationDate]) as? Date) ?? .distantPast)
+    }.sorted { $0.1 > $1.1 }.prefix(8)
+    var best: (path: String, mtime: Date)?
+    for (d, _) in dirs { if let hit = newestJSONL(in: d), best == nil || hit.mtime > best!.mtime { best = hit } }
     return best?.path
   }
 
   func selectFlClashProxy(groupName: String, proxyName: String) {
-    let snapshot = widgetsTelemetry.flclash
+    let snap = widgetsTelemetry.flclash
     Task {
-      let (ok, msg) = await telemetryService.selectFlClashProxy(
-        groupName: groupName,
-        proxyName: proxyName,
-        telemetry: snapshot
-      )
+      let (ok, msg) = await telemetryService.selectFlClashProxy(groupName: groupName, proxyName: proxyName, telemetry: snap)
       showToast(msg)
-      if ok {
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        await refreshTelemetry(forcePing: true)
-      }
+      if ok { try? await Task.sleep(nanoseconds: 350_000_000); await refreshTelemetry(forcePing: true) }
     }
   }
 
@@ -496,250 +279,13 @@ extension MissionStore {
     Task {
       let (ok, msg) = await telemetryService.selectFlClashMode(mode)
       showToast(msg)
-      if ok {
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        telemetryService.invalidateFlClashCache()
-        await refreshTelemetry(forcePing: false)
-      }
+      if ok { try? await Task.sleep(nanoseconds: 250_000_000); telemetryService.invalidateFlClashCache(); await refreshTelemetry(forcePing: false) }
     }
   }
 
   func setGatewayPort(_ port: Int) {
     guard port > 0 && port < 65536 else { return }
-    configuredGatewayPort = port
-    storage.saveSetting(key: "gateway_port", value: port)
-    Task {
-      await refreshTelemetry(forcePing: true)
-      showToast("网关探测端口已切换为 \(port)")
-    }
-  }
-}
-
-private struct QuotaFileStamp: Equatable {
-  let mtime: Date
-  let size: UInt64
-}
-
-private final class QuotaLocalReadCache: @unchecked Sendable {
-  private let lock = NSLock()
-  private var lastDiscoveryAt: Date = .distantPast
-  private var cachedDiscovery: (codex: String?, agy: String?, claude: String?) = (nil, nil, nil)
-
-  private var magpieStamp: QuotaFileStamp?
-  private var magpieAccounts: [QuotaAccountInfo] = []
-
-  private var agyBundleStamps: [QuotaFileStamp?] = []
-  private var agyBundleResult: (email: String?, accounts: [QuotaAccountInfo]) = (nil, [])
-
-  private var agySpeedKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
-  private var agySpeedSample: TokenSpeedSample?
-
-  private var claudeMetaStamp: QuotaFileStamp?
-  private var claudeMetaValue: (email: String?, plan: String?) = (nil, nil)
-
-  private var claudeHistoryStamps: [QuotaFileStamp?] = []
-  private var claudeHistoryAccount: QuotaAccountInfo?
-
-  private var claudeSpeedKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
-  private var claudeSpeedSample: TokenSpeedSample?
-
-  private var codexKey: (path: String?, stamp: QuotaFileStamp?) = (nil, nil)
-  private var codexResult: (account: QuotaAccountInfo?, speed: TokenSpeedSample?) = (nil, nil)
-
-  private var customDropsByPath: [String: (stamp: QuotaFileStamp, accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample])] = [:]
-  private var hasInitializedOnce = false
-
-  func discoveredPaths(force: Bool, compute: () -> (codex: String?, agy: String?, claude: String?)) -> (codex: String?, agy: String?, claude: String?) {
-    lock.lock()
-    let now = Date()
-    if !force && now.timeIntervalSince(lastDiscoveryAt) < 20.0 {
-      let cached = cachedDiscovery
-      lock.unlock()
-      return cached
-    }
-    lock.unlock()
-    let fresh = compute()
-    lock.lock()
-    cachedDiscovery = fresh
-    lastDiscoveryAt = now
-    lock.unlock()
-    return fresh
-  }
-
-  func hasAnyDelta(
-    force: Bool,
-    magpie: QuotaFileStamp?,
-    agyBundle: [QuotaFileStamp?],
-    agyTransPath: String?, agyTransStamp: QuotaFileStamp?,
-    claudeMeta: QuotaFileStamp?, claudeHist: QuotaFileStamp?,
-    claudeSessPath: String?, claudeSessStamp: QuotaFileStamp?,
-    codexPath: String?, codexStamp: QuotaFileStamp?,
-    customDrops: [String: QuotaFileStamp]
-  ) -> Bool {
-    lock.lock()
-    defer {
-      hasInitializedOnce = true
-      lock.unlock()
-    }
-    if force || !hasInitializedOnce { return true }
-    if magpie != magpieStamp { return true }
-    if agyBundle != agyBundleStamps { return true }
-    if agyTransPath != agySpeedKey.path || agyTransStamp != agySpeedKey.stamp { return true }
-    if claudeMeta != claudeMetaStamp { return true }
-    if [claudeHist, claudeMeta] != claudeHistoryStamps { return true }
-    if claudeSessPath != claudeSpeedKey.path || claudeSessStamp != claudeSpeedKey.stamp { return true }
-    if codexPath != codexKey.path || codexStamp != codexKey.stamp { return true }
-    if Set(customDrops.keys) != Set(customDropsByPath.keys) { return true }
-    for (p, s) in customDrops {
-      if customDropsByPath[p]?.stamp != s { return true }
-    }
-    return false
-  }
-
-  func magpie(stamp: QuotaFileStamp?, parse: () -> [QuotaAccountInfo]) -> [QuotaAccountInfo] {
-    lock.lock()
-    if stamp == magpieStamp && magpieStamp != nil {
-      let res = magpieAccounts
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = stamp == nil ? [] : parse()
-    lock.lock()
-    magpieStamp = stamp
-    magpieAccounts = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func agyBundle(stamps: [QuotaFileStamp?], parse: () -> (email: String?, accounts: [QuotaAccountInfo])) -> (email: String?, accounts: [QuotaAccountInfo]) {
-    lock.lock()
-    if stamps == agyBundleStamps {
-      let res = agyBundleResult
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = parse()
-    lock.lock()
-    agyBundleStamps = stamps
-    agyBundleResult = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func agySpeed(path: String?, stamp: QuotaFileStamp?, parse: () -> TokenSpeedSample?) -> TokenSpeedSample? {
-    lock.lock()
-    if path == agySpeedKey.path && stamp == agySpeedKey.stamp {
-      let res = agySpeedSample
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = (path != nil && stamp != nil) ? parse() : nil
-    lock.lock()
-    agySpeedKey = (path, stamp)
-    agySpeedSample = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func claudeMeta(stamp: QuotaFileStamp?, parse: () -> (email: String?, plan: String?)) -> (email: String?, plan: String?) {
-    lock.lock()
-    if stamp == claudeMetaStamp && claudeMetaStamp != nil {
-      let res = claudeMetaValue
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = stamp == nil ? (nil, nil) : parse()
-    lock.lock()
-    claudeMetaStamp = stamp
-    claudeMetaValue = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func claudeHistory(stamps: [QuotaFileStamp?], parse: () -> QuotaAccountInfo?) -> QuotaAccountInfo? {
-    lock.lock()
-    if stamps == claudeHistoryStamps {
-      let res = claudeHistoryAccount
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = parse()
-    lock.lock()
-    claudeHistoryStamps = stamps
-    claudeHistoryAccount = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func claudeSpeed(path: String?, stamp: QuotaFileStamp?, parse: () -> TokenSpeedSample?) -> TokenSpeedSample? {
-    lock.lock()
-    if path == claudeSpeedKey.path && stamp == claudeSpeedKey.stamp {
-      let res = claudeSpeedSample
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = (path != nil && stamp != nil) ? parse() : nil
-    lock.lock()
-    claudeSpeedKey = (path, stamp)
-    claudeSpeedSample = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func codex(path: String?, stamp: QuotaFileStamp?, parse: () -> (account: QuotaAccountInfo?, speed: TokenSpeedSample?)) -> (account: QuotaAccountInfo?, speed: TokenSpeedSample?) {
-    lock.lock()
-    if path == codexKey.path && stamp == codexKey.stamp {
-      let res = codexResult
-      lock.unlock()
-      return res
-    }
-    lock.unlock()
-    let fresh = (path != nil && stamp != nil) ? parse() : (nil, nil)
-    lock.lock()
-    codexKey = (path, stamp)
-    codexResult = fresh
-    lock.unlock()
-    return fresh
-  }
-
-  func customDrops(stamps: [String: QuotaFileStamp], parse: (String, QuotaFileStamp) -> (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample])) -> (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample]) {
-    lock.lock()
-    for existingPath in Array(customDropsByPath.keys) where stamps[existingPath] == nil {
-      customDropsByPath.removeValue(forKey: existingPath)
-    }
-    var toParse: [(String, QuotaFileStamp)] = []
-    for (p, s) in stamps.sorted(by: { $0.key < $1.key }) {
-      if customDropsByPath[p]?.stamp != s {
-        toParse.append((p, s))
-      }
-    }
-    lock.unlock()
-
-    var parsedUpdates: [(String, QuotaFileStamp, [QuotaAccountInfo], [TokenSpeedSample])] = []
-    for (p, s) in toParse {
-      let res = parse(p, s)
-      parsedUpdates.append((p, s, res.accounts, res.speeds))
-    }
-
-    lock.lock()
-    for (p, s, accs, spds) in parsedUpdates {
-      customDropsByPath[p] = (s, accs, spds)
-    }
-    var allAccounts: [QuotaAccountInfo] = []
-    var allSpeeds: [TokenSpeedSample] = []
-    for p in stamps.keys.sorted() {
-      if let entry = customDropsByPath[p] {
-        allAccounts.append(contentsOf: entry.accounts)
-        allSpeeds.append(contentsOf: entry.speeds)
-      }
-    }
-    lock.unlock()
-    return (allAccounts, allSpeeds)
+    configuredGatewayPort = port; storage.saveSetting(key: "gateway_port", value: port)
+    Task { await refreshTelemetry(forcePing: true); showToast("网关探测端口已切换为 \(port)") }
   }
 }

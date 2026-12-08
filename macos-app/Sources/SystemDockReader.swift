@@ -1,112 +1,60 @@
 import Foundation
 
-struct SystemDockAppItem: Identifiable, Codable, Equatable, Hashable, Sendable {
-  let id: String
-  let name: String
-  let bundleId: String
-  let appPath: String
-}
+struct SystemDockAppItem: Identifiable, Codable, Equatable, Hashable, Sendable { let id, name, bundleId, appPath: String }
 
-/// 只读解析系统程序坞 `~/Library/Preferences/com.apple.dock.plist`，绝不改动或重启系统 Dock。
+/// Read-only parser for `~/Library/Preferences/com.apple.dock.plist`.
 enum SystemDockReader {
-  static let defaultExcludedBundleIds: Set<String> = [
-    "local.macstage.desktop",
-    "com.apple.apps.launcher",
-  ]
+  static let defaultExcludedBundleIds: Set<String> = ["local.macstage.desktop", "com.apple.apps.launcher"]
+  static let defaultExcludedPaths: Set<String> = ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"]
 
-  static let defaultExcludedPaths: Set<String> = [
-    "/System/Applications/Apps.app",
-    "/System/Applications/Launchpad.app",
-  ]
+  private static func normalizePath(_ path: String) -> String {
+    var p = path; while p.count > 1 && p.hasSuffix("/") { p.removeLast() }; return p
+  }
+
+  private static func decodeFileURLPath(_ raw: String) -> String {
+    if let url = URL(string: raw), url.isFileURL { return url.path }
+    let lower = raw.lowercased()
+    let stripped = lower.hasPrefix("file://localhost/") ? String(raw.dropFirst("file://localhost".count))
+      : (lower == "file://localhost" ? "" : (lower.hasPrefix("file://") ? String(raw.dropFirst("file://".count)) : raw))
+    return stripped.removingPercentEncoding ?? stripped
+  }
 
   static func parsePersistentApps(
-    from plistData: Data,
-    excludingBundleIds: Set<String> = defaultExcludedBundleIds,
-    excludingPaths: Set<String> = defaultExcludedPaths
+    from plistData: Data, excludingBundleIds: Set<String> = defaultExcludedBundleIds, excludingPaths: Set<String> = defaultExcludedPaths
   ) -> [SystemDockAppItem] {
-    guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil),
-          let dict = plist as? [String: Any],
-          let rawApps = dict["persistent-apps"] as? [[String: Any]] else {
-      return []
-    }
-
-    var results: [SystemDockAppItem] = []
-    var seenKeys: Set<String> = []
-
+    guard let dict = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
+          let rawApps = dict["persistent-apps"] as? [[String: Any]] else { return [] }
+    let exBundles = Set(excludingBundleIds.map { $0.lowercased() }), exPaths = Set(excludingPaths.map(normalizePath))
+    var results: [SystemDockAppItem] = [], seen = Set<String>()
     for entry in rawApps {
-      guard let tileData = entry["tile-data"] as? [String: Any],
-            let fileData = tileData["file-data"] as? [String: Any],
-            let rawURLString = fileData["_CFURLString"] as? String else {
-        continue
-      }
-
-      let rawPath: String
-      if let parsedURL = URL(string: rawURLString), parsedURL.isFileURL {
-        rawPath = parsedURL.path
-      } else {
-        let stripped = rawURLString.replacingOccurrences(of: "file://", with: "")
-        rawPath = stripped.removingPercentEncoding ?? stripped
-      }
-
-      let normalizedPath = rawPath.hasSuffix("/") && rawPath.count > 1
-        ? String(rawPath.dropLast())
-        : rawPath
-      guard !normalizedPath.isEmpty else { continue }
-
-      let rawBundleId = (tileData["bundle-identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let bundleId = rawBundleId
-      let lowerBundleId = bundleId.lowercased()
-
-      if !lowerBundleId.isEmpty && excludingBundleIds.contains(lowerBundleId) { continue }
-      if excludingPaths.contains(normalizedPath) { continue }
-
-      let dedupeKey = lowerBundleId.isEmpty ? normalizedPath.lowercased() : lowerBundleId
-      if seenKeys.contains(dedupeKey) || seenKeys.contains(normalizedPath.lowercased()) {
-        continue
-      }
-      seenKeys.insert(dedupeKey)
-      seenKeys.insert(normalizedPath.lowercased())
-
-      let rawLabel = (tileData["file-label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let fallbackName = URL(fileURLWithPath: normalizedPath).deletingPathExtension().lastPathComponent
-      let displayName = rawLabel.isEmpty ? fallbackName : rawLabel
-
-      let stableId = lowerBundleId.isEmpty ? normalizedPath : lowerBundleId
-      results.append(
-        SystemDockAppItem(
-          id: stableId,
-          name: displayName.isEmpty ? "App" : displayName,
-          bundleId: bundleId,
-          appPath: normalizedPath
-        )
-      )
+      guard let tile = entry["tile-data"] as? [String: Any], let fd = tile["file-data"] as? [String: Any],
+            let rawURL = fd["_CFURLString"] as? String else { continue }
+      let path = normalizePath(decodeFileURLPath(rawURL))
+      guard !path.isEmpty else { continue }
+      let bid = (tile["bundle-identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), lbid = bid.lowercased()
+      if (!lbid.isEmpty && exBundles.contains(lbid)) || exPaths.contains(path) { continue }
+      let pk = path.lowercased(), dk = lbid.isEmpty ? pk : lbid
+      guard !seen.contains(dk) && !seen.contains(pk) else { continue }
+      seen.insert(dk); seen.insert(pk)
+      let label = (tile["file-label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let name = label.isEmpty ? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent : label
+      results.append(SystemDockAppItem(id: lbid.isEmpty ? path : lbid, name: name.isEmpty ? "App" : name, bundleId: bid, appPath: path))
     }
-
     return results
   }
 
+  private static func readDockPlistData() -> Data? {
+    try? Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Preferences/com.apple.dock.plist"))
+  }
+
   static func loadInstalledSystemDockApps() -> [SystemDockAppItem] {
-    let plistPath = NSHomeDirectory() + "/Library/Preferences/com.apple.dock.plist"
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)) else {
-      return []
-    }
-    return parsePersistentApps(from: data).filter {
-      FileManager.default.fileExists(atPath: $0.appPath)
-    }
+    readDockPlistData().map { parsePersistentApps(from: $0).filter { FileManager.default.fileExists(atPath: $0.appPath) } } ?? []
   }
 
   static func isSystemDockAutoHidden() -> Bool {
-    if let suite = UserDefaults(suiteName: "com.apple.dock"),
-       suite.object(forKey: "autohide") != nil {
-      return suite.bool(forKey: "autohide")
-    }
-    let plistPath = NSHomeDirectory() + "/Library/Preferences/com.apple.dock.plist"
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
-          let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-          let dict = plist as? [String: Any],
-          let hidden = dict["autohide"] as? Bool else {
-      return false
-    }
-    return hidden
+    if let suite = UserDefaults(suiteName: "com.apple.dock"), suite.object(forKey: "autohide") != nil { return suite.bool(forKey: "autohide") }
+    guard let data = readDockPlistData(),
+          let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { return false }
+    return dict["autohide"] as? Bool ?? false
   }
 }
