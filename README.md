@@ -9,7 +9,7 @@
 
 > **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit. Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views: a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows) with a `40pt` drag-to-reorder bottom rail, real-time local quota/token-speed marquee, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
 
-[核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台规划](#跨平台规划macos--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
+[界面与功能图览](#界面与功能图览) · [核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [性能优化实测](#性能优化实测) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台规划](#跨平台规划macos--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
 
 ---
 
@@ -24,6 +24,89 @@ https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
 
 ---
 
+## 界面与功能图览
+
+> 以下图片均基于 **100% 脱敏演示数据** 与离线渲染生成，完整展示 MacStage 在空间调度、真窗并排、顶栏实时监控、底栏交互及性能优化上的核心设计。
+
+### 1. 空间模式 · 全局卡片墙
+
+![空间模式全局卡片墙](docs/images/01-spatial-wall.jpg)
+
+- **自适应瀑布流总览**：将所有运行中的桌面应用与 AI Agent 收拢在同一空间卡片墙中，支持「原生会话流 / 实景画面」切换与自动瀑布流排布。
+- **零延迟焦点交互**：顶部居中匀速跑马灯（`28 pt/s`）汇总多 Agent 实时动态，点击可直达对应卡片；**单击卡片放大查看细节，双击直接切入统一舞台聚焦该窗口**。
+
+### 2. 统一舞台 · 1 栏聚焦与多栏严格等宽真窗
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/02-stage-1col-shelf.jpg" alt="1 栏聚焦与右侧中转篮" />
+      <br />
+      <strong>1 栏聚焦 + 右侧中转篮</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/03-stage-multi-col.jpg" alt="2/3 栏严格等宽零重叠并排" />
+      <br />
+      <strong>2 / 3 栏严格等宽零重叠真窗</strong>
+    </td>
+  </tr>
+</table>
+
+- **调度真实系统窗口**：切入舞台后隐藏主窗，以全屏背景窗与四周非激活浮动面板（ADR-0004）托底，中间直接调用 macOS Accessibility API 平铺**真实 App 窗口**（点击不抢焦点，原汁原味保留每个 App 的快捷键、滚动与右键）。
+- **1 栏中转篮 + 2/3 栏严格等宽自动降栏**：1 栏聚焦时右侧常驻「中转篮 & 剪贴板」，支持一键采集访达文件或跨 App 投递；切至 2/3 栏时自动学习并记忆各 App 最小宽度（例如「系统设置」固定 `740pt`），在 `1440pt` 屏幕下遇超宽窗口自动降为严格等宽 `2→1` 或 `3→2`，绝不遮挡或大小眼。
+- **全屏底板覆盖 & 夹心层自愈**：舞台背景窗自动延伸至屏幕最底端（覆盖 Dock 下方桌面壁纸），后台巡检若发现其他窗口夹入主副平铺窗之间会自动静默重整 Z 序。
+
+### 3. 顶栏实时本地额度双跑马灯 & Dusk / Dawn 双主题
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/04-quota-marquee.jpg" alt="顶栏本地实时额度双跑马灯" />
+      <br />
+      <strong>顶栏本地直读额度 + 实时输出速度跑马灯</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/05-dual-theme.jpg" alt="Dusk 暗夜与 Dawn 晨光双主题" />
+      <br />
+      <strong>Dusk 暗夜 / Dawn 晨光双主题（可选仅上下栏动态背景）</strong>
+    </td>
+  </tr>
+</table>
+
+- **本地直读订阅额度 & `tok/s` 分色速度**：无需任何外部聚合服务，直读本机 Antigravity / Claude / Codex / 开放目录 `quotas.d/*.json` 的剩余配额与真实生成速度，以双排或单排胶囊融入顶栏左侧，悬停即停查看详情。
+- **Dusk / Dawn 双主题与上下栏可选动态背景**：内置星云暗夜（Dusk）与晨光浅色（Dawn）预渲染 HEVC 背景，支持同步跟随系统外观；设置页提供 **「舞台上下栏动态背景」** 可选开关（默认关闭）——开启后**共享同一套播放器**仅在顶栏与底栏呈现柔和流动光影，中间 App 区域保持静态以降低 `WindowServer` 合成功耗。
+
+### 4. `40pt` 统一底栏 · 双击置顶 GPU 流光 & 程序坞接管（方案 A）
+
+![40pt 统一底栏双击置顶流光与程序坞接管方案 A](docs/images/06-bottom-rail-pin-dock.jpg)
+
+| 交互 / 模块 | 效果与设计细节 |
+| :--- | :--- |
+| **单击选中（冰蓝光标）** | 零延迟聚焦并切出对应 App 窗口；普通选中胶囊采用**冷调冰蓝**渐变描边与聚焦点，对应舞台槽位同步冰蓝边框 |
+| **双击置顶（暖金流光）** | 未置顶 App **双击立即排到第 1 位并常驻左侧锁区**（再次双击取消）；采用纯 GPU `CAGradientLayer(.conic)` + `CABasicAnimation` **琥珀暖金流光慢转边框**，不触发 SwiftUI 主线程重排，遮挡或锁屏自动停转 |
+| **自由拖排 & 跨线锁定** | 左右拖动任意 App 胶囊自由调序；拖过暖金锁区竖线左侧自动锁定常驻，拖回右侧自动解锁（始终为右侧保留至少 `1` 栏可滚动） |
+| **程序坞接管（方案 A）** | 仅只读读取 `~/Library/Preferences/com.apple.dock.plist`，**绝不修改或重启系统 Dock**；左下角 `dock.rectangle` 按钮展开全部系统 Dock 应用网格（带运行绿点与「去开启自动隐藏」快捷跳转），右侧紧邻展示默认 `4` 个**未打开常用 App 纯图标**（开窗后自动让位不重复） |
+
+---
+
+## 性能优化实测
+
+![看图弹窗上下栏智能避让与性能优化实测](docs/images/07-popup-safe-zone-and-perf.jpg)
+
+- **看图 / 子弹窗上下栏智能避让**：针对微信「图片和视频」、预览（Preview）及 QuickLook 等子弹窗，纵向安全区严格收敛在**顶栏下沿 +2pt 至底栏上沿 -2pt**（`StageLayout.clampPopupRect`）；对超限弹窗**先缩尺寸再移位**防被 WindowServer 顶回顶栏之下，图片异步加载撑大后自动二次收敛；遇到拒绝 AX 缩放的看图窗自动临时降级上下栏避让，关窗即恢复。
+- **三阶段深度性能优化（Phase 1–3，真机 `top` / `ps` / `sample` 实测）**：
+
+| 指标 | 优化前基线（PID `25053`） | 优化后真·后台闲置态（PID `45747`） | 降幅与关键措施 |
+| :--- | :--- | :--- | :--- |
+| **后台闲置 CPU** | `top 72.9%` / `ps ~107%` | **静默段 `top 0.1%–1.7%` / `ps 0.0%`** \* | **-98%**：失焦停 `SCStream`、后台动画/跑马灯卸载（`0` 帧空转）、Claude AX 探针仅前台 + 15s 限流 |
+| **物理内存（RSS）** | `214 MB` | **`75.7 MB`** | **-64%**：消除第 2 套 HEVC 解码器、OCR 缩略图真降采样与 `autoreleasepool` 及时释放 |
+| **上下文切换（CSW）** | `~4,600 / s` | **`~37–165 / s`**（静默段） | **-96%–99%**：会话 `inode + offset` 增量追加读尾（免全量重复解析）、OCR 帧像素与语义双判重 |
+| **工程质量门禁** | — | **`369 passed, 0 failed`** | `swift build` **0 源码警告**、`verify_stage.py` 全量端到端验证通过 |
+
+> \* 注：切至其他应用进入后台闲置时，静默期 `top %CPU` 为 `0.1%–1.7%`，每隔 ~8–10 秒有一次短暂周期巡检脉冲（`28.9%–35.3%`）后立即回落至 `0.1%`。
+
+---
+
 ## 核心特性
 
 - **统一双视图：`空间` + `统一舞台（1 / 2 / 3 栏）`**
@@ -33,8 +116,8 @@ https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
   - 纯图标切换双排 / 单排额度条；
   - 严格直读本机 App 本地缓存的订阅额度与真实输出速度（`tok/s` 分色显示），右侧衔接分色动态跑马灯，两组跑马灯统一 `28 pt/s` 匀速滚动并支持对称柔和淡入淡出与悬停暂停。
 - **`40pt` 统一底栏与自由拖排**
-  - 最左下角提供 macOS **Apps** 纯图标快速启动键（右键可在访达打开 `/Applications`）；
-  - `[1栏 | 2栏 | 3栏]` 快捷切换 + 中段同心胶囊全量 App 轨道（支持自由拖拽排序与跨锁区固定/解锁）+ 右侧同心细滑块与页码胶囊。
+  - 最左下角提供 macOS **Apps** 启动键与**程序坞接管（方案 A）**入口（点击弹出系统 Dock 应用网格 + 未打开常用 App 纯图标自动让位）；
+  - `[1栏 | 2栏 | 3栏]` 快捷切换 + 中段同心胶囊全量 App 轨道（支持**单击冰蓝选中、双击暖金 GPU 流光置顶排第 1 位、自由拖拽排序**与跨锁区固定/解锁）+ 右侧同心细滑块与页码胶囊。
 - **双主题与微交互**
   - 内置 **Dusk 暗夜**（星云流光）与 **Dawn 晨光**双主题预渲染无缝循环视频背景（[render_background.swift](scripts/render_background.swift)）；
   - 自带右侧「中转篮 & 剪贴板」与顶部快捷指令投递栏（[DirectInputInjector.swift](macos-app/Sources/DirectInputInjector.swift)）。
@@ -75,7 +158,7 @@ https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 1. 跑纯逻辑单元测试（320+ 用例）
+# 1. 跑纯逻辑单元测试（369 个用例）
 ./scripts/test.sh
 
 # 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）
