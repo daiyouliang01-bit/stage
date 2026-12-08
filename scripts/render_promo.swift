@@ -1,11 +1,11 @@
-// MacStage 36s 产品介绍视频离线渲染器（1920x1080 @ 30fps, 输出 straight BGRA 到 stdout）。
+// MacStage 64s 产品介绍视频离线渲染器（1920x1080 @ 30fps, 输出 straight BGRA 到 stdout）。
 //
 // 编译（CommandLineTools 环境下需显式指定 MacOSX26.5.sdk）：
 //   SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swiftc -O -target arm64-apple-macosx14.0 \
 //     scripts/render_promo.swift -o /tmp/render_promo \
 //     -framework AppKit -framework CoreGraphics -framework CoreText -framework Accelerate -framework Foundation
 //
-// 单帧调试：/tmp/render_promo --root . --keyframe 27.4 /tmp/kf.png
+// 单帧调试：/tmp/render_promo --root . --keyframe 36.8 /tmp/kf.png
 // 全片管道：/tmp/render_promo --root . | ffmpeg ...
 
 import Accelerate
@@ -19,8 +19,8 @@ import Foundation
 let W = 1920
 let H = 1080
 let FPS = 30
-let DURATION: Double = 36.0
-let TOTAL_FRAMES = Int(DURATION * Double(FPS)) // 1080
+let DURATION: Double = 64.0
+let TOTAL_FRAMES = Int(DURATION * Double(FPS)) // 1920
 
 @inline(__always) func clamp01(_ x: Double) -> Double { min(1.0, max(0.0, x)) }
 @inline(__always) func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
@@ -92,6 +92,10 @@ enum Palette {
   static let textMuted = RGBA(1.0, 1.0, 1.0, 0.45)
   static let liveGreen = RGBA(0.24, 0.82, 0.52, 1.0)
   static let urgentAmber = RGBA(0.95, 0.64, 0.25, 1.0)
+  static let ribbonPin = RGBA(0.98, 0.72, 0.24, 1.0)       // 琥珀暖金置顶色
+  static let ribbonSelect = RGBA(0.30, 0.78, 1.00, 1.0)    // 冷调冰蓝选中色
+  static let shimmerPeak = RGBA(1.00, 0.97, 0.86, 1.0)     // 香槟白金流光高光
+  static let alertRed = RGBA(0.96, 0.36, 0.36, 1.0)
 
   // App 品牌点缀色
   static let appAG = RGBA(0.36, 0.66, 1.00, 1.0)
@@ -1208,15 +1212,446 @@ func renderScene5DetailsAndDrag(_ ctx: CGContext, assets: Assets, t: Double, alp
   )
 }
 
-func renderScene6ThemesAndOutro(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
-  let splitOut = t >= 33.1 ? smoothstep(33.1, 33.7, t) : 0.0
+func drawRotatingShimmerCapsule(
+  _ ctx: CGContext,
+  rect: CGRect,
+  phase: Double,
+  lineWidth: CGFloat = 2.6,
+  alpha: CGFloat = 1.0,
+  colorSpace: CGColorSpace
+) {
+  guard alpha > 0.005, rect.width > 4, rect.height > 4 else { return }
+  let r = rect.height * 0.5
+  let outerPath = roundedRectPath(rect, radius: r)
+  let innerRect = rect.insetBy(dx: lineWidth, dy: lineWidth)
+  let innerPath = roundedRectPath(innerRect, radius: max(1, innerRect.height * 0.5))
+
+  // 外圈柔光光晕
+  ctx.saveGState()
+  ctx.addPath(outerPath)
+  ctx.setStrokeColor(Palette.ribbonPin.alpha(0.26 * alpha).cgColor)
+  ctx.setLineWidth(lineWidth + 3.0)
+  ctx.strokePath()
+  ctx.restoreGState()
+
+  // 胶囊环裁切 + 随时间旋转的渐变流光
+  ctx.saveGState()
+  ctx.addPath(outerPath)
+  ctx.addPath(innerPath)
+  ctx.clip(using: .evenOdd)
+
+  let colors = [
+    Palette.ribbonPin.alpha(0.24 * alpha).cgColor,
+    Palette.ribbonPin.alpha(0.60 * alpha).cgColor,
+    Palette.ribbonPin.alpha(0.92 * alpha).cgColor,
+    Palette.shimmerPeak.alpha(alpha).cgColor,
+    Palette.ribbonPin.alpha(0.92 * alpha).cgColor,
+    Palette.ribbonPin.alpha(0.28 * alpha).cgColor,
+  ] as CFArray
+  let locs: [CGFloat] = [0.0, 0.24, 0.40, 0.50, 0.60, 1.0]
+  if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locs) {
+    let radius = hypot(rect.width, rect.height) * 0.55
+    let dx = CGFloat(cos(phase)) * radius
+    let dy = CGFloat(sin(phase)) * radius
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    ctx.drawLinearGradient(
+      grad,
+      start: CGPoint(x: center.x - dx, y: center.y - dy),
+      end: CGPoint(x: center.x + dx, y: center.y + dy),
+      options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    )
+  }
+  ctx.restoreGState()
+}
+
+func renderScene6DoubleClickPin(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
+  drawText("04 · 单击选中、双击置顶与冷暖双色光标", at: CGPoint(x: 190, y: 58), font: makeFont(size: 24, weight: .bold), color: Palette.ribbonPin.alpha(CGFloat(alpha)))
+  drawText("单击冰蓝光标即时选中 · 双击琥珀暖金 GPU 流光置顶排第 1 位（再双击取消）", at: CGPoint(x: 190, y: 94), font: makeFont(size: 20, weight: .regular), color: Palette.textSecondary.alpha(CGFloat(alpha)))
+
+  // 上特写卡片：底栏双击置顶动画
+  let topCardR = CGRect(x: 150, y: 162, width: 1620, height: 326)
+  drawGlassPanel(ctx, topCardR, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.90 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.85 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.42 * alpha))
+  drawText("40pt 底栏 App 轨道交互特写", at: CGPoint(x: topCardR.minX + 34, y: topCardR.minY + 26), font: makeFont(size: 20, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+
+  let pinnedPhase = t >= 34.8
+  let badgeText = pinnedPhase ? "✓ 已置顶 Claude 到第 1 位（GPU 流光 · 再双击取消）" : "单击 Antigravity · 冰蓝光标即时选中"
+  let badgeColor = pinnedPhase ? Palette.ribbonPin : Palette.ribbonSelect
+  _ = drawPill(ctx, text: badgeText, center: CGPoint(x: topCardR.maxX - 248, y: topCardR.minY + 38), font: makeFont(size: 13, weight: .semibold), textColor: badgeColor.alpha(CGFloat(alpha)), fill: badgeColor.alpha(CGFloat(0.16 * alpha)), border: badgeColor.alpha(CGFloat(0.58 * alpha)), padH: 16, height: 30)
+
+  // 放大底栏轨道
+  let railR = CGRect(x: topCardR.minX + 34, y: topCardR.minY + 114, width: topCardR.width - 68, height: 74)
+  drawGlassPanel(ctx, railR, radius: 37, fill: Palette.panelBg.alpha(CGFloat(0.96 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.85 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.30 * alpha))
+
+  let colBoxR = CGRect(x: railR.minX + 22, y: railR.midY - 21, width: 174, height: 42)
+  fillRoundRect(ctx, colBoxR, radius: 21, color: Palette.inputBg.alpha(CGFloat(alpha)))
+  strokeRoundRect(ctx, colBoxR, radius: 21, color: Palette.rim.alpha(CGFloat(alpha)), lineWidth: 1.0)
+  for cols in 1...3 {
+    let br = CGRect(x: colBoxR.minX + 4 + CGFloat(cols - 1) * 56, y: colBoxR.minY + 4, width: 54, height: 34)
+    let act = (cols == 2)
+    if act { fillRoundRect(ctx, br, radius: 17, color: Palette.accent.alpha(CGFloat(alpha))) }
+    drawText("\(cols)栏", at: CGPoint(x: br.midX, y: br.midY - 8), font: makeFont(size: 13.5, weight: act ? .semibold : .medium), color: (act ? RGBA(0.08, 0.08, 0.10) : Palette.textSecondary).alpha(CGFloat(alpha)), alignment: .center)
+  }
+
+  let trackR = CGRect(x: colBoxR.maxX + 26, y: railR.minY + 11, width: railR.maxX - colBoxR.maxX - 54, height: 52)
+  fillRoundRect(ctx, trackR, radius: 26, color: Palette.inputBg.alpha(CGFloat(0.82 * alpha)))
+  strokeRoundRect(ctx, trackR, radius: 26, color: Palette.rim.alpha(CGFloat(0.75 * alpha)), lineWidth: 1.0)
+
+  let swapP = t >= 34.7 ? easeInOutCubic((t - 34.7) / 0.95) : 0.0
+  let slotW = (trackR.width - 28) / 6.0
+  let slotX: (Int) -> CGFloat = { idx in trackR.minX + 10 + CGFloat(idx) * slotW }
+  let agX = lerpCG(slotX(0), slotX(1), swapP)
+  let clX = lerpCG(slotX(1), slotX(0), swapP)
+
+  let caps: [(idx: Int, x: CGFloat, name: String, isPinned: Bool, isSelected: Bool)] = [
+    (0, agX, "Antigravity", false, true),
+    (1, clX, "Claude", pinnedPhase, pinnedPhase),
+    (2, slotX(2), "ChatGPT", false, false),
+    (3, slotX(3), "微信", false, false),
+    (4, slotX(4), "备忘录", false, false),
+    (5, slotX(5), "终端", false, false),
+  ]
+
+  for c in caps.sorted(by: { (!$0.isPinned && $1.isPinned) }) {
+    let cr = CGRect(x: c.x + 4, y: trackR.minY + 6, width: slotW - 10, height: trackR.height - 12)
+    if c.isPinned {
+      fillRoundRect(ctx, cr, radius: cr.height * 0.5, color: Palette.ribbonPin.alpha(CGFloat(0.28 * alpha)))
+      let shimmerPhase = (t - 34.8) * 1.35
+      drawRotatingShimmerCapsule(ctx, rect: cr, phase: shimmerPhase, lineWidth: 2.8, alpha: CGFloat(alpha), colorSpace: assets.colorSpace)
+      drawSymbol("pin.fill", in: CGRect(x: cr.minX + 12, y: cr.midY - 7.5, width: 14, height: 15), color: Palette.ribbonPin.alpha(CGFloat(alpha)))
+      drawImage(assets.apps[c.idx].icon, in: CGRect(x: cr.minX + 31, y: cr.midY - 12, width: 24, height: 24), cornerRadius: 6, ctx: ctx, alpha: CGFloat(alpha))
+      drawText(c.name, at: CGPoint(x: cr.minX + 61, y: cr.midY - 8.5), font: makeFont(size: 14.5, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)), maxWidth: cr.width - 78)
+      fillRoundRect(ctx, CGRect(x: cr.maxX - 15, y: cr.midY - 3, width: 6, height: 6), radius: 3, color: Palette.ribbonPin.alpha(CGFloat(alpha)))
+    } else if c.isSelected {
+      fillRoundRect(ctx, cr, radius: cr.height * 0.5, color: Palette.ribbonSelect.alpha(CGFloat(0.22 * alpha)))
+      strokeRoundRect(ctx, cr, radius: cr.height * 0.5, color: Palette.ribbonSelect.alpha(CGFloat(0.92 * alpha)), lineWidth: 1.8)
+      drawImage(assets.apps[c.idx].icon, in: CGRect(x: cr.minX + 12, y: cr.midY - 12, width: 24, height: 24), cornerRadius: 6, ctx: ctx, alpha: CGFloat(alpha))
+      drawText(c.name, at: CGPoint(x: cr.minX + 42, y: cr.midY - 8.5), font: makeFont(size: 14.5, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)), maxWidth: cr.width - 60)
+      fillRoundRect(ctx, CGRect(x: cr.maxX - 15, y: cr.midY - 3, width: 6, height: 6), radius: 3, color: Palette.ribbonSelect.alpha(CGFloat(alpha)))
+    } else {
+      drawImage(assets.apps[c.idx].icon, in: CGRect(x: cr.minX + 12, y: cr.midY - 12, width: 24, height: 24), cornerRadius: 6, ctx: ctx, alpha: CGFloat(0.92 * alpha))
+      drawText(c.name, at: CGPoint(x: cr.minX + 42, y: cr.midY - 8.5), font: makeFont(size: 14, weight: .regular), color: Palette.textSecondary.alpha(CGFloat(alpha)), maxWidth: cr.width - 48)
+    }
+  }
+
+  if swapP > 0.25 {
+    let divA = CGFloat(alpha * smoothstep(0.25, 0.85, swapP))
+    fillRoundRect(ctx, CGRect(x: slotX(1) - 1, y: trackR.minY + 10, width: 3, height: trackR.height - 20), radius: 1.5, color: Palette.ribbonPin.alpha(0.92 * divA))
+  }
+
+  if t >= 31.3 && t < 35.6 {
+    let curA = alpha * smoothstep(31.3, 31.7, t) * smoothstep(35.6, 35.2, t)
+    let moveP = t >= 33.2 ? easeInOutCubic((t - 33.2) / 0.85) : 0.0
+    let cx = lerpCG(slotX(0) + slotW * 0.5, slotX(1) + slotW * 0.5, moveP)
+    let cy = trackR.midY + 6
+    if t >= 32.15 && t < 32.85 {
+      let rp = (t - 32.15) / 0.70
+      let r = 10 + CGFloat(rp) * 34
+      strokeRoundRect(ctx, CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2), radius: r, color: Palette.ribbonSelect.alpha(CGFloat((1 - rp) * 0.9 * alpha)), lineWidth: 2.2)
+    }
+    for hit in [34.25, 34.50] where t >= hit && t < hit + 0.65 {
+      let rp = (t - hit) / 0.65
+      let r = 10 + CGFloat(rp) * 38
+      strokeRoundRect(ctx, CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2), radius: r, color: Palette.ribbonPin.alpha(CGFloat((1 - rp) * 0.95 * alpha)), lineWidth: 2.6)
+    }
+    drawCursorArrow(ctx, at: CGPoint(x: cx, y: cy), scale: 1.35, alpha: CGFloat(curA))
+  }
+
+  _ = drawPill(ctx, text: "暖金 GPU 流光 = 置顶锁定（常驻左侧第 1 位）", center: CGPoint(x: topCardR.minX + 260, y: topCardR.maxY - 46), font: makeFont(size: 13.5, weight: .semibold), textColor: Palette.ribbonPin.alpha(CGFloat(alpha)), fill: Palette.ribbonPin.alpha(CGFloat(0.14 * alpha)), border: Palette.ribbonPin.alpha(CGFloat(0.45 * alpha)), padH: 16, height: 32)
+  _ = drawPill(ctx, text: "冷调冰蓝 = 正常选中（随右侧滚动）", center: CGPoint(x: topCardR.maxX - 245, y: topCardR.maxY - 46), font: makeFont(size: 13.5, weight: .semibold), textColor: Palette.ribbonSelect.alpha(CGFloat(alpha)), fill: Palette.ribbonSelect.alpha(CGFloat(0.14 * alpha)), border: Palette.ribbonSelect.alpha(CGFloat(0.45 * alpha)), padH: 16, height: 32)
+
+  // 下半部分：2 栏舞台实效演示
+  let stageBox = CGRect(x: 150, y: 518, width: 1620, height: 392)
+  drawGlassPanel(ctx, stageBox, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.84 * alpha)), border: Palette.rim.alpha(CGFloat(alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.36 * alpha))
+  drawText("2 栏舞台实效：左侧常驻锁死，右侧自由滚切不移走", at: CGPoint(x: stageBox.minX + 34, y: stageBox.minY + 22), font: makeFont(size: 18, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+
+  let leftWinR = CGRect(x: stageBox.minX + 34, y: stageBox.minY + 64, width: 760, height: 300)
+  let rightWinR = CGRect(x: leftWinR.maxX + 32, y: stageBox.minY + 64, width: 760, height: 300)
+
+  let leftIdx = pinnedPhase ? 1 : 0
+  drawDemoWindowCard(ctx, app: assets.apps[leftIdx], rect: leftWinR, highlighted: false, alpha: CGFloat(alpha), compact: true)
+  strokeRoundRect(ctx, leftWinR, radius: 14, color: (pinnedPhase ? Palette.ribbonPin : Palette.ribbonSelect).alpha(CGFloat(0.85 * alpha)), lineWidth: 2.0)
+  _ = drawPill(ctx, text: pinnedPhase ? "已置顶锁定 · 滑动不移走" : "当前焦点", center: CGPoint(x: leftWinR.maxX - 125, y: leftWinR.maxY - 24), font: makeFont(size: 12, weight: .semibold), textColor: (pinnedPhase ? Palette.ribbonPin : Palette.ribbonSelect).alpha(CGFloat(alpha)), fill: Palette.panelBg.alpha(CGFloat(0.92 * alpha)), border: (pinnedPhase ? Palette.ribbonPin : Palette.ribbonSelect).alpha(CGFloat(0.55 * alpha)), padH: 14, height: 26)
+
+  let scrollStep = t < 35.8 ? 0.0 : (t - 35.8) / 1.55
+  let rIdx = scrollStep < 1.0 ? (pinnedPhase ? 0 : 1) : (scrollStep < 2.0 ? 2 : 3)
+  drawDemoWindowCard(ctx, app: assets.apps[rIdx], rect: rightWinR, highlighted: false, alpha: CGFloat(alpha), compact: true)
+  strokeRoundRect(ctx, rightWinR, radius: 14, color: Palette.ribbonSelect.alpha(CGFloat(0.75 * alpha)), lineWidth: 1.6)
+  _ = drawPill(ctx, text: "右侧滚动区 · \(assets.apps[rIdx].name)", center: CGPoint(x: rightWinR.maxX - 115, y: rightWinR.maxY - 24), font: makeFont(size: 12, weight: .semibold), textColor: Palette.ribbonSelect.alpha(CGFloat(alpha)), fill: Palette.panelBg.alpha(CGFloat(0.92 * alpha)), border: Palette.ribbonSelect.alpha(CGFloat(0.55 * alpha)), padH: 14, height: 26)
+}
+
+func renderScene7DockTakeover(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
+  drawText("05 · 程序坞接管（方案 A · 只读同步零副作用）", at: CGPoint(x: 190, y: 58), font: makeFont(size: 24, weight: .bold), color: Palette.accent.alpha(CGFloat(alpha)))
+  drawText("底栏左侧挂载系统 Dock 应用抽屉与未开常用纯图标，开窗后自动让位不重复", at: CGPoint(x: 190, y: 94), font: makeFont(size: 20, weight: .regular), color: Palette.textSecondary.alpha(CGFloat(alpha)))
+
+  let popProgress = t >= 40.1 ? easeOutCubic((t - 40.1) / 0.55) : 0.0
+  let launchedTerminal = t >= 43.2
+  let launchShift = launchedTerminal ? easeInOutCubic((t - 43.2) / 0.45) : 0.0
+
+  if popProgress > 0.02 {
+    let popA = CGFloat(alpha * popProgress)
+    let popScale = lerpCG(0.92, 1.0, popProgress)
+    let basePop = CGRect(x: 150, y: 170, width: 720, height: 530)
+    let popR = CGRect(
+      x: basePop.minX,
+      y: basePop.maxY - basePop.height * popScale,
+      width: basePop.width * popScale,
+      height: basePop.height * popScale
+    )
+    drawGlassPanel(ctx, popR, radius: 22, fill: Palette.panelBg.alpha(0.96 * popA), border: Palette.rimBright.alpha(0.9 * popA), borderWidth: 1.2, shadowAlpha: 0.48 * popA)
+
+    drawSymbol("dock.rectangle", in: CGRect(x: popR.minX + 28, y: popR.minY + 26, width: 22, height: 20), color: Palette.accent.alpha(popA))
+    drawText("程序坞（10）", at: CGPoint(x: popR.minX + 58, y: popR.minY + 23), font: makeFont(size: 19, weight: .semibold), color: Palette.textPrimary.alpha(popA))
+    _ = drawPill(ctx, text: "↻ 同步", center: CGPoint(x: popR.maxX - 58, y: popR.minY + 35), font: makeFont(size: 13, weight: .medium), textColor: Palette.textSecondary.alpha(popA), fill: Palette.inputBg.alpha(popA), border: Palette.rim.alpha(popA), padH: 14, height: 28)
+
+    let tipR = CGRect(x: popR.minX + 28, y: popR.minY + 68, width: popR.width - 56, height: 40)
+    fillRoundRect(ctx, tipR, radius: 10, color: Palette.urgentAmber.alpha(0.13 * popA))
+    strokeRoundRect(ctx, tipR, radius: 10, color: Palette.urgentAmber.alpha(0.38 * popA), lineWidth: 0.9)
+    fillRoundRect(ctx, CGRect(x: tipR.minX + 14, y: tipR.midY - 4, width: 8, height: 8), radius: 4, color: Palette.urgentAmber.alpha(popA))
+    drawText("开启系统「自动隐藏程序坞」释放底部空间", at: CGPoint(x: tipR.minX + 30, y: tipR.midY - 8.5), font: makeFont(size: 13.5), color: Palette.textSecondary.alpha(popA))
+    _ = drawPill(ctx, text: "去系统设置", center: CGPoint(x: tipR.maxX - 60, y: tipR.midY), font: makeFont(size: 12, weight: .semibold), textColor: Palette.accent.alpha(popA), fill: Palette.accent.alpha(0.18 * popA), border: Palette.accent.alpha(0.5 * popA), padH: 12, height: 26)
+
+    let gridApps: [(String, String, RGBA, Bool)] = [
+      ("Safari", "safari.fill", Palette.ribbonSelect, true),
+      ("Finder", "face.smiling.fill", Palette.appAG, true),
+      ("Notes", "note.text", Palette.appNotes, true),
+      ("Terminal", "terminal.fill", Palette.appTerminal, launchedTerminal),
+      ("Mail", "envelope.fill", Palette.ribbonSelect, false),
+      ("Photos", "photo.on.rectangle", Palette.appClaude, false),
+      ("Calendar", "calendar", Palette.alertRed, false),
+      ("Music", "music.note", Palette.appClaude, false),
+      ("Preview", "doc.text.magnifyingglass", Palette.appAG, false),
+      ("Settings", "gearshape.fill", Palette.textSecondary, false),
+    ]
+    let cellW = (popR.width - 56 - 40) / 5.0
+    let cellH: CGFloat = 172
+    for (idx, item) in gridApps.enumerated() {
+      let col = CGFloat(idx % 5)
+      let row = CGFloat(idx / 5)
+      let cr = CGRect(x: popR.minX + 28 + col * (cellW + 10), y: popR.minY + 126 + row * (cellH + 14), width: cellW, height: cellH)
+      let isTarget = (idx == 3 && launchedTerminal)
+      fillRoundRect(ctx, cr, radius: 14, color: (isTarget ? Palette.liveGreen.alpha(0.14 * popA) : Palette.inputBg.alpha(0.66 * popA)))
+      strokeRoundRect(ctx, cr, radius: 14, color: (isTarget ? Palette.liveGreen : Palette.rim).alpha(0.7 * popA), lineWidth: isTarget ? 1.5 : 0.8)
+
+      let badgeR = CGRect(x: cr.midX - 28, y: cr.minY + 24, width: 56, height: 56)
+      fillRoundRect(ctx, badgeR, radius: 14, color: item.2.alpha(0.24 * popA))
+      strokeRoundRect(ctx, badgeR, radius: 14, color: item.2.alpha(0.65 * popA), lineWidth: 1.0)
+      drawSymbol(item.1, in: badgeR.insetBy(dx: 12, dy: 12), color: item.2.alpha(popA))
+
+      drawText(item.0, at: CGPoint(x: cr.midX, y: badgeR.maxY + 14), font: makeFont(size: 13.5, weight: .medium), color: Palette.textPrimary.alpha(popA), alignment: .center, maxWidth: cellW - 8)
+      if item.3 {
+        fillRoundRect(ctx, CGRect(x: cr.midX - 3.5, y: cr.maxY - 20, width: 7, height: 7), radius: 3.5, color: Palette.liveGreen.alpha(popA))
+      }
+    }
+  }
+
+  let rightCard = CGRect(x: 910, y: 170, width: 860, height: 530)
+  drawGlassPanel(ctx, rightCard, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.88 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.8 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.38 * alpha))
+  drawText("为什么采用「方案 A」只读接管？", at: CGPoint(x: rightCard.minX + 34, y: rightCard.minY + 30), font: makeFont(size: 22, weight: .bold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+
+  let cards: [(String, String, String, String, RGBA)] = [
+    ("doc.text.magnifyingglass", "只读读取 ~/Library/Preferences/com.apple.dock.plist", "自动导入系统 Dock 常用应用并过滤 MacStage 与重复项", "全程只读解析，绝不改动任何系统偏好文件", Palette.accent),
+    ("shield.checkered", "绝不强杀或修改系统 Dock（退出零副作用）", "保留系统 ⌘Tab、调度中心与桌面空间稳定性", "设置页可一键跳转开启系统「自动隐藏程序坞」", Palette.liveGreen),
+    ("sparkles", "未开常用纯图标 · 开窗后自动让位", "默认展示 4 个未开窗常用 App（可设 仅弹出 / 4 / 6 / 8 个）", "一旦启动开窗立即融入运行轨道，底栏绝不重复占位", Palette.ribbonSelect),
+  ]
+  for (i, c) in cards.enumerated() {
+    let cr = CGRect(x: rightCard.minX + 34, y: rightCard.minY + 92 + CGFloat(i) * 134, width: rightCard.width - 68, height: 114)
+    fillRoundRect(ctx, cr, radius: 14, color: Palette.inputBg.alpha(CGFloat(0.86 * alpha)))
+    strokeRoundRect(ctx, cr, radius: 14, color: c.4.alpha(CGFloat(0.38 * alpha)), lineWidth: 1.0)
+    let ir = CGRect(x: cr.minX + 20, y: cr.midY - 22, width: 44, height: 44)
+    fillRoundRect(ctx, ir, radius: 12, color: c.4.alpha(CGFloat(0.18 * alpha)))
+    drawSymbol(c.0, in: ir.insetBy(dx: 10, dy: 10), color: c.4.alpha(CGFloat(alpha)))
+    drawText(c.1, at: CGPoint(x: ir.maxX + 18, y: cr.minY + 16), font: makeFont(size: 16.5, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)), maxWidth: cr.width - 104)
+    drawText(c.2, at: CGPoint(x: ir.maxX + 18, y: cr.minY + 46), font: makeFont(size: 13.5), color: Palette.textSecondary.alpha(CGFloat(alpha)), maxWidth: cr.width - 104)
+    drawText(c.3, at: CGPoint(x: ir.maxX + 18, y: cr.minY + 70), font: makeFont(size: 13.5), color: Palette.textSecondary.alpha(CGFloat(alpha)), maxWidth: cr.width - 104)
+  }
+
+  let botBar = CGRect(x: 150, y: 760, width: 1620, height: 68)
+  drawGlassPanel(ctx, botBar, radius: 34, fill: Palette.panelBg.alpha(CGFloat(0.95 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.85 * alpha)), borderWidth: 1.1)
+
+  let appsR = CGRect(x: botBar.minX + 18, y: botBar.midY - 21, width: 42, height: 42)
+  drawImage(assets.appsLauncherIcon, in: appsR, cornerRadius: 10, ctx: ctx, alpha: CGFloat(alpha))
+  let dockR = CGRect(x: appsR.maxX + 12, y: botBar.midY - 21, width: 42, height: 42)
+  fillRoundRect(ctx, dockR, radius: 11, color: Palette.cardElevated.alpha(CGFloat(alpha)))
+  strokeRoundRect(ctx, dockR, radius: 11, color: Palette.accent.alpha(CGFloat(0.9 * alpha)), lineWidth: 1.4)
+  drawSymbol("dock.rectangle", in: dockR.insetBy(dx: 9, dy: 10), color: Palette.accent.alpha(CGFloat(alpha)))
+
+  let quickSymbols: [(String, RGBA, Bool)] = [
+    ("terminal.fill", Palette.appTerminal, true),
+    ("envelope.fill", Palette.ribbonSelect, false),
+    ("calendar", Palette.alertRed, false),
+    ("music.note", Palette.appClaude, false),
+  ]
+  var qx = dockR.maxX + 14
+  for item in quickSymbols {
+    let keepScale: CGFloat = item.2 ? CGFloat(1.0 - launchShift) : 1.0
+    if keepScale > 0.05 {
+      let sz = 34 * keepScale
+      let qr = CGRect(x: qx, y: botBar.midY - sz * 0.5, width: sz, height: sz)
+      fillRoundRect(ctx, qr, radius: 9 * keepScale, color: item.1.alpha(CGFloat(0.24 * alpha) * keepScale))
+      strokeRoundRect(ctx, qr, radius: 9 * keepScale, color: item.1.alpha(CGFloat(0.65 * alpha) * keepScale), lineWidth: 1.0)
+      drawSymbol(item.0, in: qr.insetBy(dx: 7 * keepScale, dy: 7 * keepScale), color: item.1.alpha(CGFloat(alpha) * keepScale))
+      qx += (sz + 10 * keepScale)
+    }
+  }
+
+  fillRoundRect(ctx, CGRect(x: qx + 4, y: botBar.midY - 16, width: 1.2, height: 32), radius: 0.6, color: Palette.rim.alpha(CGFloat(alpha)))
+  drawText(
+    launchedTerminal ? "✓ Terminal 已开启，自动融入运行轨道、快捷位自动让位" : "运行中窗口轨道（单击冰蓝选中 · 双击暖金流光置顶）",
+    at: CGPoint(x: qx + 24, y: botBar.midY - 9),
+    font: makeFont(size: 14.5, weight: launchedTerminal ? .semibold : .regular),
+    color: (launchedTerminal ? Palette.liveGreen : Palette.textSecondary).alpha(CGFloat(alpha))
+  )
+
+  if t >= 39.4 && t < 40.8 {
+    let curA = alpha * smoothstep(39.4, 39.7, t) * smoothstep(40.8, 40.4, t)
+    drawCursorArrow(ctx, at: CGPoint(x: dockR.midX, y: dockR.midY + 6), scale: 1.35, alpha: CGFloat(curA))
+  }
+}
+
+func renderScene8PopupSafeZone(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
+  drawText("06 · 看图弹窗上下栏智能避让与背景细节", at: CGPoint(x: 190, y: 58), font: makeFont(size: 24, weight: .bold), color: Palette.liveGreen.alpha(CGFloat(alpha)))
+  drawText("先缩尺寸再移位 · 图片撑大二次收敛 · QuickLook 自动降级栏级避让", at: CGPoint(x: 190, y: 94), font: makeFont(size: 20, weight: .regular), color: Palette.textSecondary.alpha(CGFloat(alpha)))
+
+  let leftCard = CGRect(x: 150, y: 162, width: 920, height: 742)
+  drawGlassPanel(ctx, leftCard, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.90 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.85 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.40 * alpha))
+  drawText("图片 / 看图子弹窗安全区收敛演示", at: CGPoint(x: leftCard.minX + 32, y: leftCard.minY + 24), font: makeFont(size: 19, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+
+  let simR = CGRect(x: leftCard.minX + 32, y: leftCard.minY + 70, width: leftCard.width - 64, height: 590)
+  fillRoundRect(ctx, simR, radius: 16, color: RGBA(0.03, 0.036, 0.055, CGFloat(0.96 * alpha)))
+  strokeRoundRect(ctx, simR, radius: 16, color: Palette.rim.alpha(CGFloat(alpha)), lineWidth: 1.0)
+
+  let simTop = CGRect(x: simR.minX + 18, y: simR.minY + 18, width: simR.width - 36, height: 74)
+  fillRoundRect(ctx, simTop, radius: 14, color: Palette.cardElevated.alpha(CGFloat(alpha)))
+  strokeRoundRect(ctx, simTop, radius: 14, color: Palette.rim.alpha(CGFloat(alpha)), lineWidth: 1.0)
+  drawText("L3 浮动顶栏（topPanel）", at: CGPoint(x: simTop.midX, y: simTop.midY - 9), font: makeFont(size: 15, weight: .semibold), color: Palette.textSecondary.alpha(CGFloat(alpha)), alignment: .center)
+
+  let simBot = CGRect(x: simR.minX + 18, y: simR.maxY - 70, width: simR.width - 36, height: 52)
+  fillRoundRect(ctx, simBot, radius: 26, color: Palette.cardElevated.alpha(CGFloat(alpha)))
+  strokeRoundRect(ctx, simBot, radius: 26, color: Palette.rim.alpha(CGFloat(alpha)), lineWidth: 1.0)
+  drawText("L3 浮动底栏（ribbonScrollPanel）", at: CGPoint(x: simBot.midX, y: simBot.midY - 9), font: makeFont(size: 15, weight: .semibold), color: Palette.textSecondary.alpha(CGFloat(alpha)), alignment: .center)
+
+  let safeZone = CGRect(x: simR.minX + 18, y: simTop.maxY + 8, width: simR.width - 36, height: simBot.minY - simTop.maxY - 16)
+  fillRoundRect(ctx, CGRect(x: safeZone.minX, y: safeZone.minY, width: safeZone.width * 0.49, height: safeZone.height), radius: 12, color: RGBA(1, 1, 1, CGFloat(0.03 * alpha)))
+  fillRoundRect(ctx, CGRect(x: safeZone.maxX - safeZone.width * 0.49, y: safeZone.minY, width: safeZone.width * 0.49, height: safeZone.height), radius: 12, color: RGBA(1, 1, 1, CGFloat(0.03 * alpha)))
+
+  let clampP = t >= 47.8 ? easeInOutCubic((t - 47.8) / 0.95) : 0.0
+  let pulse2 = (t >= 49.6 && t < 50.8) ? sin(((t - 49.6) / 1.2) * .pi) : 0.0
+  let overflowRect = CGRect(x: simR.midX - 240, y: simTop.minY + 12, width: 480, height: simBot.maxY - simTop.minY - 24)
+  let safeWinRect = CGRect(x: simR.midX - 230, y: safeZone.minY + 10, width: 460, height: safeZone.height - 20)
+  var curPop = lerpRect(overflowRect, safeWinRect, clampP)
+  if pulse2 > 0.01 {
+    curPop.origin.y -= CGFloat(14 * pulse2)
+    curPop.size.height += CGFloat(24 * pulse2)
+  }
+
+  strokeRoundRect(ctx, safeZone, radius: 12, color: Palette.liveGreen.alpha(CGFloat(0.45 * alpha)), lineWidth: 1.5)
+
+  let isSafe = clampP > 0.92 && pulse2 < 0.25
+  fillRoundRect(ctx, curPop, radius: 14, color: RGBA(0.08, 0.11, 0.16, CGFloat(0.96 * alpha)))
+  strokeRoundRect(ctx, curPop, radius: 14, color: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(alpha)), lineWidth: 2.2)
+  fillRoundRect(ctx, CGRect(x: curPop.minX, y: curPop.minY, width: curPop.width, height: 36), radius: 12, color: RGBA(0.14, 0.17, 0.22, CGFloat(alpha)))
+  drawTrafficLights(ctx, origin: CGPoint(x: curPop.minX + 16, y: curPop.minY + 13), dotSize: 10, spacing: 6, alpha: CGFloat(alpha))
+  drawText("图片与视频预览", at: CGPoint(x: curPop.minX + 76, y: curPop.minY + 10), font: makeFont(size: 13.5, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+  let bodyR = CGRect(x: curPop.minX + 22, y: curPop.minY + 48, width: curPop.width - 44, height: max(80, curPop.height - 96))
+  fillRoundRect(ctx, bodyR, radius: 10, color: Palette.ribbonSelect.alpha(CGFloat(0.14 * alpha)))
+  drawSymbol("photo.artframe", in: CGRect(x: bodyR.midX - 36, y: bodyR.midY - 32, width: 72, height: 64), color: Palette.ribbonSelect.alpha(CGFloat(alpha)))
+  _ = drawPill(ctx, text: "安全区：顶栏下沿 +2pt ~ 底栏上沿 -2pt", center: CGPoint(x: curPop.midX, y: curPop.maxY - 24), font: makeFont(size: 12, weight: .semibold), textColor: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(alpha)), fill: Palette.panelBg.alpha(CGFloat(0.95 * alpha)), border: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(0.6 * alpha)), padH: 14, height: 26)
+
+  _ = drawPill(
+    ctx,
+    text: isSafe ? "✓ 已自动收敛至安全区，关闭键与工具栏完整露出" : "修复前：弹窗上下溢出并被顶栏/底栏遮挡",
+    center: CGPoint(x: leftCard.midX, y: leftCard.maxY - 32),
+    font: makeFont(size: 14, weight: .semibold),
+    textColor: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(alpha)),
+    fill: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(0.14 * alpha)),
+    border: (isSafe ? Palette.liveGreen : Palette.alertRed).alpha(CGFloat(0.45 * alpha)),
+    padH: 18,
+    height: 34
+  )
+
+  let rightCard = CGRect(x: 1102, y: 162, width: 668, height: 742)
+  drawGlassPanel(ctx, rightCard, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.88 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.8 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.38 * alpha))
+  drawText("细节打磨与边界保护", at: CGPoint(x: rightCard.minX + 32, y: rightCard.minY + 26), font: makeFont(size: 20, weight: .bold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+
+  let details: [(String, String, String, String, RGBA)] = [
+    ("arrow.down.right.and.arrow.up.left", "先缩尺寸再移位 + 异步二次收敛", "先调 AX setSize 再 applyFrame，防止过高窗口被系统弹回顶栏", "图片异步加载撑大或翻页切图时自动二次拉回安全区", Palette.liveGreen),
+    ("macwindow.on.rectangle", "QuickLook 等不可缩放窗自动避让", "若看图窗拒绝 AX 缩小且位于前台，自动将遮挡栏降至普通层", "关窗或切回安全区后立即恢复 .floating 悬浮层", Palette.ribbonSelect),
+    ("rectangle.inset.filled.and.person.filled", "背景窗封底 & 可选上下栏动态背景", "背景窗向下延展覆盖 Dock 底部，杜绝浅色模式透出壁纸", "设置可开「舞台上下栏动态背景」，共享单套解码器省电流畅", Palette.accent),
+  ]
+  for (i, d) in details.enumerated() {
+    let dr = CGRect(x: rightCard.minX + 32, y: rightCard.minY + 86 + CGFloat(i) * 204, width: rightCard.width - 64, height: 184)
+    fillRoundRect(ctx, dr, radius: 14, color: Palette.inputBg.alpha(CGFloat(0.85 * alpha)))
+    strokeRoundRect(ctx, dr, radius: 14, color: d.4.alpha(CGFloat(0.4 * alpha)), lineWidth: 1.0)
+    let ir = CGRect(x: dr.minX + 20, y: dr.minY + 20, width: 38, height: 38)
+    fillRoundRect(ctx, ir, radius: 10, color: d.4.alpha(CGFloat(0.18 * alpha)))
+    drawSymbol(d.0, in: ir.insetBy(dx: 8, dy: 8), color: d.4.alpha(CGFloat(alpha)))
+    drawText(d.1, at: CGPoint(x: ir.maxX + 14, y: dr.minY + 28), font: makeFont(size: 16.5, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)), maxWidth: dr.width - 90)
+    drawText(d.2, at: CGPoint(x: dr.minX + 20, y: dr.minY + 80), font: makeFont(size: 14), color: Palette.textSecondary.alpha(CGFloat(alpha)), maxWidth: dr.width - 40)
+    drawText(d.3, at: CGPoint(x: dr.minX + 20, y: dr.minY + 110), font: makeFont(size: 14), color: Palette.textSecondary.alpha(CGFloat(alpha)), maxWidth: dr.width - 40)
+  }
+}
+
+func renderScene9Performance(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
+  drawText("07 · 轻量化架构与真机性能实测", at: CGPoint(x: 190, y: 58), font: makeFont(size: 24, weight: .bold), color: Palette.liveGreen.alpha(CGFloat(alpha)))
+  drawText("真机实测对比：优化前基线 (PID 25053) vs 优化后真·后台闲置态 (PID 45747)", at: CGPoint(x: 190, y: 94), font: makeFont(size: 20, weight: .regular), color: Palette.textSecondary.alpha(CGFloat(alpha)))
+
+  let card = CGRect(x: 150, y: 162, width: 1620, height: 742)
+  drawGlassPanel(ctx, card, radius: 22, fill: Palette.cardBg.alpha(CGFloat(0.90 * alpha)), border: Palette.rimBright.alpha(CGFloat(0.85 * alpha)), borderWidth: 1.1, shadowAlpha: CGFloat(0.42 * alpha))
+
+  let items: [(title: String, before: String, after: String, badge: String, bFrac: CGFloat, aFrac: CGFloat)] = [
+    ("后台闲置 CPU 占用（top / ps）", "优化前 72.9%（ps ~107%）", "优化后 0.1%–1.7%（ps 0.0%）*", "-98%", 0.84, 0.03),
+    ("物理内存占用（RSS / MEM）", "优化前 214 MB", "优化后 75.7 MB", "-64%", 0.88, 0.31),
+    ("线程上下文切换（CSW / 秒）", "优化前 ~4,600 / s", "优化后 ~37–165 / s", "-96%~99%", 0.92, 0.04),
+    ("背景视频解码器 & 后台跑马灯", "优化前 2 套解码器 · 后台 333 帧", "优化后 1 套共享 · 后台 0 帧", "0 帧空转", 0.86, 0.08),
+  ]
+
+  for (i, m) in items.enumerated() {
+    let prog = easeOutCubic((t - 52.1 - Double(i) * 0.22) / 0.9)
+    let box = CGRect(x: card.minX + 36, y: card.minY + 34 + CGFloat(i) * 142, width: card.width - 72, height: 122)
+    fillRoundRect(ctx, box, radius: 14, color: Palette.inputBg.alpha(CGFloat(0.88 * alpha)))
+    strokeRoundRect(ctx, box, radius: 14, color: Palette.rim.alpha(CGFloat(0.85 * alpha)), lineWidth: 1.0)
+
+    drawText(m.title, at: CGPoint(x: box.minX + 24, y: box.minY + 16), font: makeFont(size: 18, weight: .semibold), color: Palette.textPrimary.alpha(CGFloat(alpha)))
+    _ = drawPill(ctx, text: m.badge, center: CGPoint(x: box.maxX - 84, y: box.minY + 28), font: makeFont(size: 14, weight: .bold, mono: true), textColor: Palette.liveGreen.alpha(CGFloat(alpha)), fill: Palette.liveGreen.alpha(CGFloat(0.16 * alpha)), border: Palette.liveGreen.alpha(CGFloat(0.6 * alpha)), padH: 16, height: 30)
+
+    let barX = box.minX + 24
+    let barW: CGFloat = 880
+    fillRoundRect(ctx, CGRect(x: barX, y: box.minY + 56, width: barW, height: 14), radius: 7, color: RGBA(1, 1, 1, CGFloat(0.06 * alpha)))
+    fillRoundRect(ctx, CGRect(x: barX, y: box.minY + 56, width: max(14, barW * m.bFrac * CGFloat(prog)), height: 14), radius: 7, color: Palette.alertRed.alpha(CGFloat(0.68 * alpha)))
+    drawText(m.before, at: CGPoint(x: barX + barW + 24, y: box.minY + 52), font: makeFont(size: 15), color: Palette.textMuted.alpha(CGFloat(alpha)))
+
+    fillRoundRect(ctx, CGRect(x: barX, y: box.minY + 86, width: barW, height: 14), radius: 7, color: RGBA(1, 1, 1, CGFloat(0.06 * alpha)))
+    fillRoundRect(ctx, CGRect(x: barX, y: box.minY + 86, width: max(16, barW * m.aFrac * CGFloat(prog)), height: 14), radius: 7, color: Palette.liveGreen.alpha(CGFloat(alpha)))
+    drawText(m.after, at: CGPoint(x: barX + barW + 24, y: box.minY + 82), font: makeFont(size: 16, weight: .semibold), color: Palette.liveGreen.alpha(CGFloat(alpha)))
+  }
+
+  drawText(
+    "* 注：静默期 top CPU 0.1%–1.7%，每 ~8–10s 有一次短暂周期巡检脉冲（28.9%–35.3%）后立即回落 0.1%。",
+    at: CGPoint(x: card.minX + 36, y: card.maxY - 122),
+    font: makeFont(size: 14),
+    color: Palette.textMuted.alpha(CGFloat(alpha))
+  )
+
+  let pills = [
+    ("✓ 纯逻辑单测 369 passed · 0 failed", Palette.liveGreen),
+    ("✓ swift build 0 源码警告", Palette.ribbonSelect),
+    ("✓ verify_stage 端到端全绿", Palette.accent),
+  ]
+  for (i, p) in pills.enumerated() {
+    let cx = card.minX + 286 + CGFloat(i) * 524
+    _ = drawPill(ctx, text: p.0, center: CGPoint(x: cx, y: card.maxY - 54), font: makeFont(size: 16, weight: .semibold), textColor: Palette.textPrimary.alpha(CGFloat(alpha)), fill: p.1.alpha(CGFloat(0.15 * alpha)), border: p.1.alpha(CGFloat(0.55 * alpha)), padH: 24, height: 44)
+  }
+}
+
+func renderScene10ThemesAndOutro(_ ctx: CGContext, assets: Assets, t: Double, alpha: Double) {
+  let splitOut = t >= 60.4 ? smoothstep(60.4, 61.0, t) : 0.0
   let splitA = alpha * (1.0 - splitOut)
 
   if splitA > 0.01 {
     drawText("暗夜与晨光双主题 · 全场景一致适配", at: CGPoint(x: 960, y: 78), font: makeFont(size: 40, weight: .bold), color: Palette.textPrimary.alpha(CGFloat(splitA)), alignment: .center)
 
     let boxR = CGRect(x: 240, y: 170, width: 1440, height: 690)
-    let sweep = easeInOutCubic((t - 31.3) / 1.4)
+    let sweep = easeInOutCubic((t - 58.1) / 1.8)
     let splitX = lerp(boxR.minX + boxR.width * 0.65, boxR.minX + boxR.width * 0.35, sweep)
 
     // 左：Dusk 暗夜
@@ -1237,6 +1672,8 @@ func renderScene6ThemesAndOutro(_ ctx: CGContext, assets: Assets, t: Double, alp
     ctx.clip()
     ctx.clip(to: CGRect(x: splitX, y: boxR.minY, width: boxR.maxX - splitX, height: boxR.height))
     fillRoundRect(ctx, boxR, radius: 0, color: RGBA(0.960, 0.942, 0.905, CGFloat(0.97 * splitA)))
+    fillRoundRect(ctx, CGRect(x: boxR.minX + 20, y: boxR.minY + 14, width: boxR.width - 40, height: 46), radius: 16, color: RGBA(1, 1, 1, CGFloat(0.86 * splitA)))
+    strokeRoundRect(ctx, CGRect(x: boxR.minX + 20, y: boxR.minY + 14, width: boxR.width - 40, height: 46), radius: 16, color: RGBA(0, 0, 0, CGFloat(0.08 * splitA)), lineWidth: 1.0)
     let dawnCard = CGRect(x: boxR.minX + 720, y: boxR.minY + 90, width: 650, height: 480)
     fillRoundRect(ctx, dawnCard, radius: 14, color: RGBA(1, 1, 1, CGFloat(0.92 * splitA)))
     strokeRoundRect(ctx, dawnCard, radius: 14, color: RGBA(0, 0, 0, CGFloat(0.10 * splitA)), lineWidth: 1.0)
@@ -1258,19 +1695,19 @@ func renderScene6ThemesAndOutro(_ ctx: CGContext, assets: Assets, t: Double, alp
     strokeRoundRect(ctx, boxR, radius: 24, color: Palette.rimBright.alpha(CGFloat(0.8 * splitA)), lineWidth: 1.2)
   }
 
-  // 33.2s - 36.0s 品牌与隐私安全收尾
-  if t >= 33.2 {
-    let outroA = alpha * smoothstep(33.2, 33.8, t) * smoothstep(36.0, 35.2, t)
+  // 60.5s - 64.0s 品牌与隐私安全收尾
+  if t >= 60.5 {
+    let outroA = alpha * smoothstep(60.5, 61.1, t) * smoothstep(64.0, 63.2, t)
     drawGlow(ctx, center: CGPoint(x: 960, y: 380), radius: 380, color: Palette.accent.alpha(CGFloat(0.26 * outroA)), colorSpace: assets.colorSpace)
-    let iconR = CGRect(x: 960 - 74, y: 235, width: 148, height: 148)
+    let iconR = CGRect(x: 960 - 74, y: 225, width: 148, height: 148)
     drawImage(assets.appIcon, in: iconR, cornerRadius: 34, ctx: ctx, alpha: CGFloat(outroA))
-    drawText("MacStage", at: CGPoint(x: 960, y: 416), font: makeFont(size: 68, weight: .bold, rounded: true), color: Palette.textPrimary.alpha(CGFloat(outroA)), alignment: .center)
-    drawText("让桌面成为你的指挥台", at: CGPoint(x: 960, y: 506), font: makeFont(size: 28, weight: .medium), color: Palette.accent.alpha(CGFloat(outroA)), alignment: .center)
+    drawText("MacStage", at: CGPoint(x: 960, y: 406), font: makeFont(size: 68, weight: .bold, rounded: true), color: Palette.textPrimary.alpha(CGFloat(outroA)), alignment: .center)
+    drawText("让桌面成为你的指挥台", at: CGPoint(x: 960, y: 496), font: makeFont(size: 28, weight: .medium), color: Palette.accent.alpha(CGFloat(outroA)), alignment: .center)
 
-    let trust = ["零外部服务器", "零网络端口", "原生窗口借还日志"]
+    let trust = ["零外部服务器", "零网络端口", "原生窗口借还日志", "369 项单测护航"]
     for (idx, item) in trust.enumerated() {
-      let cx: CGFloat = 960 + CGFloat(idx - 1) * 235
-      _ = drawPill(ctx, text: "✓ " + item, center: CGPoint(x: cx, y: 598), font: makeFont(size: 16, weight: .semibold), textColor: Palette.textPrimary.alpha(CGFloat(outroA)), fill: Palette.cardElevated.alpha(CGFloat(0.85 * outroA)), border: Palette.rimBright.alpha(CGFloat(0.75 * outroA)), padH: 20, height: 38)
+      let cx: CGFloat = 960 + (CGFloat(idx) - 1.5) * 230
+      _ = drawPill(ctx, text: "✓ " + item, center: CGPoint(x: cx, y: 588), font: makeFont(size: 15.5, weight: .semibold), textColor: Palette.textPrimary.alpha(CGFloat(outroA)), fill: Palette.cardElevated.alpha(CGFloat(0.85 * outroA)), border: Palette.rimBright.alpha(CGFloat(0.75 * outroA)), padH: 18, height: 38)
     }
   }
 }
@@ -1284,7 +1721,11 @@ func subtitleText(at t: Double) -> (text: String, alpha: Double)? {
     (10.2, 15.8, "空间模式：全局卡片墙与居中匀速跑马灯，一览全局进展"),
     (16.2, 23.8, "统一舞台：1 / 2 / 3 栏真实窗口严格等宽、零重叠并排协同"),
     (24.2, 30.8, "实时本地额度、匀速双跑马灯，底栏自由拖排与系统应用直达"),
-    (31.2, 35.6, "暗夜与晨光双主题 · 零外部服务 · 让桌面成为你的指挥台"),
+    (31.2, 38.8, "底栏交互：单击冰蓝选中，双击暖金 GPU 流光置顶排第 1 位"),
+    (39.2, 45.8, "程序坞接管（方案 A）：只读同步系统 Dock 常用应用，开窗自动让位"),
+    (46.2, 51.8, "看图弹窗严格收敛至上下栏之间，背景封底且可选上下栏动态效果"),
+    (52.2, 57.8, "三阶段深度轻量化：后台静默 CPU 0.1%–1.7%，内存降至 75.7 MB"),
+    (58.2, 63.6, "Dusk 暗夜与 Dawn 晨光双主题 · 零外传 · 让桌面成为你的指挥台"),
   ]
   for (s, e, text) in cues where t >= s && t <= e {
     return (text, smoothstep(s, s + 0.3, t) * smoothstep(e, e - 0.3, t))
@@ -1311,17 +1752,25 @@ func renderFrame(_ ctx: CGContext, rawPtr: UnsafeMutablePointer<UInt8>, assets: 
   let a3 = sceneAlpha(t, start: 9.8, end: 16.2, fadeIn: 0.45, fadeOut: 0.45)
   let a4 = sceneAlpha(t, start: 15.8, end: 24.2, fadeIn: 0.45, fadeOut: 0.45)
   let a5 = sceneAlpha(t, start: 23.8, end: 31.2, fadeIn: 0.45, fadeOut: 0.45)
-  let a6 = sceneAlpha(t, start: 30.8, end: 36.0, fadeIn: 0.45, fadeOut: 0.55)
+  let a6 = sceneAlpha(t, start: 30.8, end: 39.2, fadeIn: 0.45, fadeOut: 0.45)
+  let a7 = sceneAlpha(t, start: 38.8, end: 46.2, fadeIn: 0.45, fadeOut: 0.45)
+  let a8 = sceneAlpha(t, start: 45.8, end: 52.2, fadeIn: 0.45, fadeOut: 0.45)
+  let a9 = sceneAlpha(t, start: 51.8, end: 58.2, fadeIn: 0.45, fadeOut: 0.45)
+  let a10 = sceneAlpha(t, start: 57.8, end: 64.0, fadeIn: 0.45, fadeOut: 0.55)
 
   if a1 > 0.005 { renderScene1Hero(ctx, assets: assets, t: t, alpha: a1) }
   if a2 > 0.005 { renderScene2ChaosToOrder(ctx, assets: assets, t: t, alpha: a2) }
   if a3 > 0.005 { renderScene3Spatial(ctx, assets: assets, t: t, alpha: a3) }
   if a4 > 0.005 { renderScene4UnifiedStage(ctx, assets: assets, t: t, alpha: a4) }
   if a5 > 0.005 { renderScene5DetailsAndDrag(ctx, assets: assets, t: t, alpha: a5) }
-  if a6 > 0.005 { renderScene6ThemesAndOutro(ctx, assets: assets, t: t, alpha: a6) }
+  if a6 > 0.005 { renderScene6DoubleClickPin(ctx, assets: assets, t: t, alpha: a6) }
+  if a7 > 0.005 { renderScene7DockTakeover(ctx, assets: assets, t: t, alpha: a7) }
+  if a8 > 0.005 { renderScene8PopupSafeZone(ctx, assets: assets, t: t, alpha: a8) }
+  if a9 > 0.005 { renderScene9Performance(ctx, assets: assets, t: t, alpha: a9) }
+  if a10 > 0.005 { renderScene10ThemesAndOutro(ctx, assets: assets, t: t, alpha: a10) }
 
-  // 右上角轻量演示标识（仅 Scene 3–5 显示）
-  let demoTagA = max(a3, max(a4, a5)) * 0.72
+  // 右上角轻量演示标识（仅 Scene 3–8 显示）
+  let demoTagA = max(max(a3, max(a4, a5)), max(a6, max(a7, a8))) * 0.72
   if demoTagA > 0.02 {
     _ = drawPill(ctx, text: "演示界面 · 脱敏数据", center: CGPoint(x: 1740, y: 74), font: makeFont(size: 12, weight: .medium), textColor: Palette.textSecondary.alpha(CGFloat(demoTagA)), fill: Palette.panelBg.alpha(CGFloat(0.75 * demoTagA)), border: Palette.rim.alpha(CGFloat(demoTagA)), padH: 14, height: 26)
   }

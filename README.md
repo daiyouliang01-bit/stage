@@ -17,7 +17,7 @@
 
 https://github.com/user-attachments/assets/8783181a-c877-4e13-8a4c-e02fd44db4e6
 
-> 完整演示视频：`36s · 1080p @ 30fps`（含中文字幕与旁白，基于 `100%` 脱敏演示数据），展示空间卡片墙、统一舞台 `1 / 2 / 3` 栏实时切换、顶栏实时额度双跑马灯及 `Dusk / Dawn` 双主题效果。成品 `.mp4` 已在 `.gitignore` 中排除以保持仓库轻量，可随时离线重渲染：
+> 完整离线演示视频已升级至 **`64s · 10 幕 · 1080p @ 30fps`**（含烧录中文字幕、立体声配乐与交互音效，基于 `100%` 脱敏演示数据），依次呈现空间卡片墙、统一舞台 `1 / 2 / 3` 栏严格等宽真窗、顶栏实时额度双跑马灯、**底栏单击冰蓝选中 / 双击暖金 GPU 流光置顶、程序坞接管（方案 A）、看图弹窗上下栏智能避让、三阶段轻量化实测（静默 CPU `0.1%–1.7%`）及 `Dusk / Dawn` 双主题**。成品 `.mp4` 已在 `.gitignore` 中排除以保持仓库轻量（GitHub 网页端当前内嵌为初版预览流，可在本地随时重渲染最新 `64s` 全片）：
 > - 伴随字幕：[macstage-intro.srt](docs/promo/macstage-intro.srt)
 > - 分镜与旁白脚本：[voiceover-script.md](docs/promo/voiceover-script.md)
 > - 离线重渲染脚本：[render_promo.swift](scripts/render_promo.swift) / [generate_promo_audio.py](scripts/generate_promo_audio.py)

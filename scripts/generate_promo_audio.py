@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""生成 MacStage 36 秒产品介绍视频的温暖极简立体声氛围配乐与微交互音效。"""
+"""生成 MacStage 64 秒产品介绍视频的温暖极简立体声氛围配乐与微交互音效。"""
 
 import wave
 import numpy as np
 
 SR = 48_000
-DURATION = 36.0
+DURATION = 64.0
 N = int(SR * DURATION)
 OUT_PATH = "/tmp/macstage-promo-audio.wav"
 
@@ -83,8 +83,8 @@ def main() -> None:
         freqs = chords[bar_i][2]
         pattern = [0, 2, 4, 3, 1, 2, 4, 2]
         f = freqs[pattern[arp_idx % len(pattern)] % len(freqs)]
-        if pos >= 16.0 and pos < 31.0:
-            # 中段舞台演示轻微提亮八度交替
+        if (16.0 <= pos < 38.5) or (52.0 <= pos < 58.0):
+            # 舞台与性能展示段轻微提亮八度交替
             if arp_idx % 4 == 2:
                 f *= 2.0
 
@@ -105,7 +105,7 @@ def main() -> None:
         pos += step
         arp_idx += 1
 
-    # 3. 场景切点轻柔微光 Shimmer Chime
+    # 3. 场景切点轻柔微光 Shimmer Chime（10 幕切点）
     shimmer_times = [
         (0.20, 783.99),   # G5
         (5.00, 659.25),   # E5
@@ -113,6 +113,10 @@ def main() -> None:
         (16.00, 987.77),  # B5
         (24.00, 1046.50), # C6
         (31.00, 1174.66), # D6
+        (39.00, 987.77),  # B5
+        (46.00, 880.00),  # A5
+        (52.00, 1046.50), # C6
+        (58.00, 1174.66), # D6
     ]
     for st, sf in shimmer_times:
         s_idx = int(st * SR)
@@ -127,13 +131,25 @@ def main() -> None:
             audio[s_idx : s_idx + seg_len, 0] += chime * 0.92
             audio[s_idx : s_idx + seg_len, 1] += chime * 1.08
 
-    # 4. UI 轻触音（栏数切换 & 拖排落位）
-    for ct, pan in [(18.50, 0.42), (21.00, 0.58), (28.40, 0.50)]:
+    # 4. UI 轻触音（栏数切换、拖排落位、单击冰蓝、双击置顶双音、Dock 弹出与让位、弹窗收敛、性能条展开）
+    ui_clicks = [
+        (18.50, 0.42, 620.0),
+        (21.00, 0.58, 620.0),
+        (28.40, 0.50, 660.0),
+        (32.20, 0.40, 680.0),
+        (34.30, 0.44, 740.0),
+        (34.52, 0.44, 880.0),
+        (40.15, 0.36, 600.0),
+        (43.25, 0.38, 720.0),
+        (48.10, 0.50, 760.0),
+        (52.35, 0.52, 640.0),
+    ]
+    for ct, pan, base_f in ui_clicks:
         s_idx = int(ct * SR)
         seg_len = min(int(0.09 * SR), N - s_idx)
         if seg_len > 0:
             lt = np.arange(seg_len, dtype=np.float64) / SR
-            f_sweep = 620.0 * np.exp(-lt * 16.0) + 260.0
+            f_sweep = base_f * np.exp(-lt * 16.0) + 260.0
             phase = 2.0 * np.pi * np.cumsum(f_sweep) / SR
             tick = np.clip(lt / 0.003, 0.0, 1.0) * np.exp(-lt * 55.0) * np.sin(phase) * 0.11
             audio[s_idx : s_idx + seg_len, 0] += tick * (1.0 - pan * 0.4)
