@@ -66,6 +66,16 @@ struct StagePalette {
   var urgentAmber: Color {
     Color(red: 0.95, green: 0.64, blue: 0.25)
   }
+
+  /// 舞台底栏/槽位：正常选中（未置顶）光标色（冷调冰蓝，与暖金置顶色强对比）
+  var ribbonSelectTint: Color {
+    isDark ? Color(red: 0.30, green: 0.78, blue: 1.00) : Color(red: 0.08, green: 0.48, blue: 0.88)
+  }
+
+  /// 舞台底栏/槽位：双击置顶/固定常驻光标色（暖调琥珀金）
+  var ribbonPinTint: Color {
+    isDark ? Color(red: 0.98, green: 0.72, blue: 0.24) : Color(red: 0.78, green: 0.46, blue: 0.04)
+  }
 }
 
 struct AmbientNatureBackgroundView: View {

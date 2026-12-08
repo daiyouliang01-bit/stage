@@ -39,6 +39,12 @@ enum RibbonStripTests {
       let t2 = RibbonStrip.togglePin("a", in: t1.next)
       check(!t2.pinned && t2.next == ["b", "c"], "unpin")
       check(RibbonStrip.pinToFirst("c", in: ["a", "b", "c"]) == ["c", "a", "b"], "pinToFirst")
+      let tf1 = RibbonStrip.togglePinToFirst("c", in: ["a", "b"])
+      check(tf1.pinned && tf1.next == ["c", "a", "b"], "双击置顶插入第 1 位")
+      let tf2 = RibbonStrip.togglePinToFirst("c", in: tf1.next)
+      check(!tf2.pinned && tf2.next == ["a", "b"], "再次双击首位取消置顶")
+      let tf3 = RibbonStrip.togglePinToFirst("b", in: ["a", "b", "a", "c"])
+      check(!tf3.pinned && tf3.next == ["a", "c"], "双击非首位已固定项移除并去重")
       check(RibbonStrip.movePin("b", in: ["a", "b", "c"], delta: -1) == ["b", "a", "c"], "movePin left")
       check(RibbonStrip.movePin("b", in: ["a", "b", "c"], delta: 1) == ["a", "c", "b"], "movePin right")
       check(

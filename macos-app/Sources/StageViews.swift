@@ -1816,6 +1816,8 @@ struct RibbonBottomScrollBarView: View {
   @State private var draggingId: String? = nil
   @State private var dragCurrentX: CGFloat = 0
   @State private var dragActive: Bool = false
+  @State private var lastTapEntityId: String? = nil
+  @State private var lastTapAt: Date = .distantPast
 
   // 悬停质感交互状态
   @State private var appsHovered: Bool = false
@@ -1939,6 +1941,10 @@ struct RibbonBottomScrollBarView: View {
         let safeCount = max(1, total)
         let segW = trackW / CGFloat(safeCount)
         let visibleSet = Set(vp.visibleIds)
+        let pinnedSet = Set(store.ribbonPinnedIds)
+        let frozenSet = Set(vp.frozenIds)
+        let pinTint = palette.ribbonPinTint
+        let selectTint = palette.ribbonSelectTint
         let dropTargetIdx = max(0, min(max(0, total - 1), Int(dragCurrentX / max(1, segW))))
         let fromDragIdx = draggingId.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
         let insertSlotX: CGFloat? = {
@@ -1964,13 +1970,21 @@ struct RibbonBottomScrollBarView: View {
               ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, ent in
                 let inViewport = visibleSet.contains(ent.id)
                 let isPrimary = (ent.id == store.activeEntityId)
+                let isPinned = pinnedSet.contains(ent.id)
+                let isFrozen = frozenSet.contains(ent.id)
                 let isHovered = (!dragActive && hoveredTrackIdx == idx)
                 let isBeingDragged = (dragActive && draggingId == ent.id)
-                let appTint = StageAppColors.color(entityId: ent.id, name: ent.name, isDark: palette.isDark)
                 let nextVisible = (idx + 1 < total) && visibleSet.contains(ordered[idx + 1].id)
                 let nextHovered = (!dragActive && hoveredTrackIdx == idx + 1)
 
                 HStack(spacing: 5) {
+                  if isPinned && segW >= 52 {
+                    Image(systemName: isFrozen ? "pin.fill" : "pin")
+                      .font(.system(size: 8.5, weight: .bold))
+                      .foregroundColor(isFrozen ? pinTint : pinTint.opacity(0.75))
+                      .rotationEffect(.degrees(-25))
+                  }
+
                   RealAppIconView(
                     appPath: ent.appPath,
                     bundleId: ent.bundleId,
@@ -1978,15 +1992,25 @@ struct RibbonBottomScrollBarView: View {
                     size: 18,
                     cornerRadius: 4.5
                   )
+                  .overlay(alignment: .topTrailing) {
+                    if isPinned && segW < 52 {
+                      Circle()
+                        .fill(pinTint)
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: 1.5, y: -1.5)
+                    }
+                  }
                   .shadow(color: Color.black.opacity(0.20), radius: 1.5, y: 0.5)
 
                   if segW >= 58 {
                     Text(ent.windowBadge ?? ent.name)
-                      .font(.system(size: 11.5, weight: isPrimary ? .semibold : (inViewport ? .medium : .regular)))
+                      .font(.system(size: 11.5, weight: (isPrimary || isPinned) ? .semibold : (inViewport ? .medium : .regular)))
                       .foregroundColor(
                         isPrimary
                           ? palette.textPrimary
-                          : (inViewport ? palette.textPrimary.opacity(0.92) : palette.textPrimary.opacity(isHovered ? 0.88 : 0.74))
+                          : (isPinned
+                              ? palette.textPrimary.opacity(0.95)
+                              : (inViewport ? palette.textPrimary.opacity(0.92) : palette.textPrimary.opacity(isHovered ? 0.88 : 0.74)))
                       )
                       .lineLimit(1)
                       .truncationMode(.tail)
@@ -1994,20 +2018,20 @@ struct RibbonBottomScrollBarView: View {
 
                   if isPrimary && segW >= 78 {
                     Circle()
-                      .fill(appTint)
+                      .fill(isPinned ? pinTint : selectTint)
                       .frame(width: 4.5, height: 4.5)
                   }
                 }
                 .padding(.horizontal, 6)
                 .frame(width: segW, height: visualH)
                 .background {
-                  if isPrimary {
+                  if isPinned && isPrimary {
                     Capsule()
                       .fill(
                         LinearGradient(
                           colors: [
-                            appTint.opacity(palette.isDark ? 0.28 : 0.18),
-                            appTint.opacity(palette.isDark ? 0.14 : 0.09)
+                            pinTint.opacity(palette.isDark ? 0.36 : 0.24),
+                            pinTint.opacity(palette.isDark ? 0.18 : 0.12)
                           ],
                           startPoint: .top,
                           endPoint: .bottom
@@ -2017,19 +2041,60 @@ struct RibbonBottomScrollBarView: View {
                       .padding(.horizontal, 2)
                       .overlay {
                         Capsule()
-                          .strokeBorder(appTint.opacity(0.82), lineWidth: 1.05)
+                          .strokeBorder(pinTint.opacity(0.96), lineWidth: 1.4)
                           .padding(.vertical, 2.5)
                           .padding(.horizontal, 2)
                       }
-                      .shadow(color: appTint.opacity(0.16), radius: 3, y: 0)
-                  } else if inViewport {
+                      .shadow(color: pinTint.opacity(0.24), radius: 4, y: 0)
+                  } else if isPinned {
                     Capsule()
-                      .fill(appTint.opacity(palette.isDark ? 0.14 : 0.09))
+                      .fill(
+                        LinearGradient(
+                          colors: [
+                            pinTint.opacity(palette.isDark ? (isFrozen ? 0.21 : 0.14) : (isFrozen ? 0.15 : 0.09)),
+                            pinTint.opacity(palette.isDark ? 0.09 : 0.05)
+                          ],
+                          startPoint: .top,
+                          endPoint: .bottom
+                        )
+                      )
                       .padding(.vertical, 2.5)
                       .padding(.horizontal, 2)
                       .overlay {
                         Capsule()
-                          .strokeBorder(appTint.opacity(0.38), lineWidth: 0.75)
+                          .strokeBorder(pinTint.opacity(isFrozen ? 0.72 : 0.48), lineWidth: isFrozen ? 1.05 : 0.85)
+                          .padding(.vertical, 2.5)
+                          .padding(.horizontal, 2)
+                      }
+                  } else if isPrimary {
+                    Capsule()
+                      .fill(
+                        LinearGradient(
+                          colors: [
+                            selectTint.opacity(palette.isDark ? 0.28 : 0.19),
+                            selectTint.opacity(palette.isDark ? 0.14 : 0.10)
+                          ],
+                          startPoint: .top,
+                          endPoint: .bottom
+                        )
+                      )
+                      .padding(.vertical, 2.5)
+                      .padding(.horizontal, 2)
+                      .overlay {
+                        Capsule()
+                          .strokeBorder(selectTint.opacity(0.88), lineWidth: 1.15)
+                          .padding(.vertical, 2.5)
+                          .padding(.horizontal, 2)
+                      }
+                      .shadow(color: selectTint.opacity(0.18), radius: 3, y: 0)
+                  } else if inViewport {
+                    Capsule()
+                      .fill(selectTint.opacity(palette.isDark ? 0.12 : 0.08))
+                      .padding(.vertical, 2.5)
+                      .padding(.horizontal, 2)
+                      .overlay {
+                        Capsule()
+                          .strokeBorder(selectTint.opacity(0.38), lineWidth: 0.75)
                           .padding(.vertical, 2.5)
                           .padding(.horizontal, 2)
                       }
@@ -2050,8 +2115,8 @@ struct RibbonBottomScrollBarView: View {
                 .overlay(alignment: .leading) {
                   if idx == vp.frozenCount && vp.frozenCount > 0 {
                     RoundedRectangle(cornerRadius: 1)
-                      .fill(palette.accent.opacity(0.65))
-                      .frame(width: 1.5, height: 18)
+                      .fill(pinTint.opacity(0.85))
+                      .frame(width: 2, height: 18)
                   }
                 }
                 .overlay(alignment: .trailing) {
@@ -2076,7 +2141,7 @@ struct RibbonBottomScrollBarView: View {
             }
 
             if let ghost = draggedEntity {
-              let ghostTint = StageAppColors.color(entityId: ghost.id, name: ghost.name, isDark: palette.isDark)
+              let ghostTint = pinnedSet.contains(ghost.id) ? pinTint : selectTint
               let halfGhostW = min(max(36, segW * 0.45), 76)
               let ghostCenterX = min(max(halfGhostW, dragCurrentX), max(halfGhostW, trackW - halfGhostW))
               HStack(spacing: 5) {
@@ -2140,13 +2205,26 @@ struct RibbonBottomScrollBarView: View {
               guard total > 0 else { return }
               let endIdx = max(0, min(total - 1, Int(max(0, min(trackW - 1, value.location.x)) / max(1, segW))))
               if wasDragging, let dragged {
+                lastTapEntityId = nil
+                lastTapAt = .distantPast
                 store.reorderRibbonEntity(id: dragged, toIndex: endIdx)
               } else {
-                store.focusRibbonEntity(ordered[endIdx].id)
+                let tappedId = dragged ?? ordered[endIdx].id
+                let now = Date()
+                let dblWindow = max(0.28, min(0.45, NSEvent.doubleClickInterval))
+                if lastTapEntityId == tappedId && now.timeIntervalSince(lastTapAt) <= dblWindow {
+                  lastTapEntityId = nil
+                  lastTapAt = .distantPast
+                  store.togglePinToFrontRibbonEntity(tappedId)
+                } else {
+                  lastTapEntityId = tappedId
+                  lastTapAt = now
+                  store.focusRibbonEntity(tappedId)
+                }
               }
             }
         )
-        .help("点击直接聚焦对应 App，左右拖动可自由调整排序（拖入/拖出左侧锁区自动固定或解除固定）")
+        .help("单击选中 App · 双击置顶到最前排（再次双击取消）· 左右拖动可自由排序")
       }
       .frame(height: 36)
 

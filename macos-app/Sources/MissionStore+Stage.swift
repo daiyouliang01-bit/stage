@@ -360,6 +360,38 @@ extension MissionStore {
     }
   }
 
+  /// 双击 App：未固定时置顶并自动排到第 1 位；已固定时取消置顶。
+  func togglePinToFrontRibbonEntity(_ entityId: String) {
+    let label = entities.first(where: { $0.id == entityId }).map { $0.windowBadge ?? $0.name } ?? entityId
+    let res = RibbonStrip.togglePinToFirst(entityId, in: ribbonPinnedIds)
+    ribbonPinnedIds = res.next
+    storage.saveSetting(key: "ribbon_pinned_ids", value: ribbonPinnedIds)
+    let curCap = max(1, min(ribbonMaxColumns, ribbonEffectiveColumns))
+    if res.pinned {
+      ribbonAnchorEntityId = entityId
+      activeEntityId = entityId
+      recordEntityUse(entityId)
+      lastManualFocusSelectAt = Date()
+      let fitted = ribbonFittedLayout(offset: 0, currentCap: curCap, anchorId: entityId)
+      applyFittedRibbon(fitted)
+      let vp = fitted.viewport
+      if vp.orderedIds.count > vp.cap && vp.pinnedCount >= vp.cap {
+        showToast("已置顶「\(label)」到第 1 位（\(vp.cap) 栏常驻前 \(vp.frozenCount) 列，双击可取消）")
+      } else {
+        showToast("已置顶「\(label)」到第 1 位（再次双击取消）")
+      }
+    } else {
+      let fitted = ribbonFittedLayout(currentCap: curCap, anchorId: entityId)
+      applyFittedRibbon(fitted)
+      activeEntityId = entityId
+      showToast("已取消置顶「\(label)」")
+    }
+    syncCaptureTargets()
+    if viewMode == .stage {
+      perimeterStage.syncStageLayout(forceRetile: true)
+    }
+  }
+
   /// 调整已固定 App 在前排的先后顺序（delta=-1 前移，+1 后移）
   func movePinnedRibbonEntity(_ entityId: String, delta: Int) {
     let updated = RibbonStrip.movePin(entityId, in: ribbonPinnedIds, delta: delta)

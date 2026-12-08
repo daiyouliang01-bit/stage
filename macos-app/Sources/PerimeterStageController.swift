@@ -1333,6 +1333,12 @@ private struct PerimeterBackdropHostView: View {
 
       ForEach(Array(controller.activeWellRectsInBackdrop.enumerated()), id: \.offset) { idx, well in
         let eid = idx < controller.wellEntityIds.count ? controller.wellEntityIds[idx] : ""
+        let isWellPinned = !eid.isEmpty && store.ribbonPinnedIds.contains(eid)
+        let isWellActive = !eid.isEmpty && eid == store.activeEntityId
+        let wellBorderColor: Color = isWellPinned
+          ? palette.ribbonPinTint.opacity(0.62)
+          : (isWellActive ? palette.ribbonSelectTint.opacity(0.52) : palette.rimBorder)
+        let wellBorderWidth: CGFloat = isWellPinned ? 1.5 : (isWellActive ? 1.25 : 1)
         let pendingEntity = controller.pendingWellIds.contains(eid) ? store.entities.first(where: { $0.id == eid }) : nil
         let snapshotHost: WindowVideoSinkLayerHost? = {
           guard pendingEntity != nil, !eid.isEmpty else { return nil }
@@ -1343,7 +1349,7 @@ private struct PerimeterBackdropHostView: View {
           .fill(palette.cardBg.opacity(palette.isDark ? 0.42 : 0.50))
           .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-              .strokeBorder(palette.rimBorder, lineWidth: 1)
+              .strokeBorder(wellBorderColor, lineWidth: wellBorderWidth)
           )
           .overlay {
             // 真窗口就位前的快照代理过渡层（优先复用最新 IOSurface 缓存，无缓存时优雅回退图标名牌；去掉转圈）

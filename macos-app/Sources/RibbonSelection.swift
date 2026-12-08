@@ -181,6 +181,20 @@ enum RibbonStrip {
     return next
   }
 
+  /// 双击置顶切换：未固定时置顶插到第 1 位；已固定时取消固定。
+  static func togglePinToFirst(_ id: String, in pinnedIds: [String]) -> (next: [String], pinned: Bool) {
+    var deduped: [String] = []
+    for item in pinnedIds where !deduped.contains(item) {
+      deduped.append(item)
+    }
+    if let idx = deduped.firstIndex(of: id) {
+      deduped.remove(at: idx)
+      return (deduped, false)
+    }
+    deduped.insert(id, at: 0)
+    return (deduped, true)
+  }
+
   struct ReorderResult: Equatable {
     let baseOrderIds: [String]
     let pinnedIds: [String]
