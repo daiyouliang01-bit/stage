@@ -23,8 +23,12 @@ enum EntityMerger {
       let stamped = (app.windows ?? []).map { AppWindowInfo(windowId: $0.windowId, title: $0.title, bounds: $0.bounds, pid: $0.pid ?? app.pid) }
       let norm = RunningApp(pid: app.pid, name: app.name, bundleId: app.bundleId, appPath: app.appPath, isActive: app.isActive, windowCount: stamped.isEmpty ? app.windowCount : stamped.count, primaryWindowId: app.primaryWindowId ?? stamped.first?.windowId, windowTitle: app.windowTitle, bounds: app.bounds ?? stamped.first?.bounds, windows: stamped.isEmpty ? app.windows : stamped, processName: app.processName, dockBadgeLabel: app.dockBadgeLabel)
       if let gi = groupIdx[key] {
-        let ex = mergedRunning[gi], primary = ((norm.pid > 0 && ex.pid <= 0) || (!(ex.pid > 0 && norm.pid <= 0) && ((norm.isActive && !ex.isActive) || (ex.primaryWindowId == nil && norm.primaryWindowId != nil)))) ? norm : ex
-        let combined = dedupWindows(ex.isActive ? (ex.windows ?? []) + (norm.windows ?? []) : (norm.isActive ? (norm.windows ?? []) + (ex.windows ?? []) : (ex.windows ?? []) + (norm.windows ?? []))), pWin = combined.first
+        let ex = mergedRunning[gi]
+        let pickNorm = (norm.pid > 0 && ex.pid <= 0) || (!(ex.pid > 0 && norm.pid <= 0) && ((norm.isActive && !ex.isActive) || (ex.primaryWindowId == nil && norm.primaryWindowId != nil)))
+        let primary = pickNorm ? norm : ex
+        let exWins = ex.windows ?? [], normWins = norm.windows ?? []
+        let combined = dedupWindows((!ex.isActive && norm.isActive) ? (normWins + exWins) : (exWins + normWins))
+        let pWin = combined.first
         mergedRunning[gi] = RunningApp(pid: primary.pid, name: primary.name, bundleId: primary.bundleId, appPath: primary.appPath.isEmpty ? ex.appPath : primary.appPath, isActive: ex.isActive || norm.isActive, windowCount: combined.isEmpty ? max(ex.windowCount, norm.windowCount) : combined.count, primaryWindowId: pWin?.windowId ?? primary.primaryWindowId, windowTitle: primary.windowTitle.isEmpty ? (pWin?.title ?? ex.windowTitle) : primary.windowTitle, bounds: pWin?.bounds ?? primary.bounds, windows: combined.isEmpty ? primary.windows : combined, processName: primary.processName ?? ex.processName, dockBadgeLabel: primary.dockBadgeLabel ?? ex.dockBadgeLabel)
       } else { groupIdx[key] = mergedRunning.count; mergedRunning.append(norm) }
     }
@@ -68,7 +72,13 @@ enum EntityMerger {
   }
 
   private static func asciiEquals(_ a: String, _ b: String) -> Bool {
-    a.utf8.count == b.utf8.count && !zip(a.utf8, b.utf8).contains { ((($0 >= 65 && $0 <= 90) ? $0 + 32 : $0) != (($1 >= 65 && $1 <= 90) ? $1 + 32 : $1)) }
+    guard a.utf8.count == b.utf8.count else { return false }
+    for (x, y) in zip(a.utf8, b.utf8) {
+      let lx = (x >= 65 && x <= 90) ? x + 32 : x
+      let ly = (y >= 65 && y <= 90) ? y + 32 : y
+      if lx != ly { return false }
+    }
+    return true
   }
 
   static func entityId(forAppBundleId bundleId: String, name: String, pid: Int? = nil) -> String {
