@@ -19,8 +19,8 @@ struct MissionControlRootView: View {
         AmbientNatureBackgroundView(theme: store.theme)
         VStack(spacing: 0) {
           AmbientHeaderView().frame(maxWidth: .infinity).frame(height: StageLayout.singleRowTopBarHeight)
-            .background { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(p.panelBg)) }
-            .overlay(alignment: .bottom) { Rectangle().fill(p.rimBorder.opacity(0.65)).frame(height: 0.75) }
+            .background { if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(p.panelBg)) } }
+            .overlay(alignment: .bottom) { Rectangle().fill(p.rimBorder.opacity(0.42)).frame(height: 0.5) }
           HStack(spacing: 12) {
             SpatialStageView().frame(maxWidth: .infinity, maxHeight: .infinity)
             if store.todosOpen { TaskDrawerView().padding(.trailing, 14).padding(.vertical, 6).transition(.move(edge: .trailing).combined(with: .opacity)) }
@@ -55,8 +55,9 @@ private struct SpatialWindowConfigurator: NSViewRepresentable {
     override func layout() { super.layout(); apply() }
     func apply() {
       guard let win = window else { return }
-      if configuredWindow === win && win.titlebarSeparatorStyle == .none && win.titlebarAppearsTransparent && win.titleVisibility == .hidden { return }
-      configuredWindow = win; MainActor.assumeIsolated { AppDelegate.configureMainWindow(win) }
+      let firstAttach = configuredWindow !== win
+      if !firstAttach && win.titlebarSeparatorStyle == .none && win.titlebarAppearsTransparent && win.titleVisibility == .hidden { return }
+      configuredWindow = win; MainActor.assumeIsolated { AppDelegate.configureMainWindow(win); if firstAttach { AppDelegate.syncMainWindowToVisibleFrame(win) } }
     }
   }
   func makeNSView(context: Context) -> AnchorView { AnchorView() }
@@ -73,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if win.toolbar != nil { win.toolbar = nil }
     if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }
     if win.isMovableByWindowBackground { win.isMovableByWindowBackground = false }
-    if !win.isOpaque { win.isOpaque = true }; win.minSize = NSSize(width: 960, height: 640)
+    if !win.isOpaque { win.isOpaque = true }; if win.animationBehavior != .none { win.animationBehavior = .none }; win.minSize = NSSize(width: 960, height: 640)
     if let closeBtn = win.standardWindowButton(.closeButton), let titlebarView = closeBtn.superview {
       let hideBackdrop: (NSView) -> Void = { sub in
         guard !(sub is NSButton) else { return }
@@ -86,12 +87,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       if let container = titlebarView.superview { container.wantsLayer = true; container.layer?.backgroundColor = NSColor.clear.cgColor; for sub in container.subviews where sub !== titlebarView { hideBackdrop(sub) } }
     }
   }
+  @MainActor static func syncMainWindowToVisibleFrame(_ win: NSWindow, screen: NSScreen? = nil) {
+    guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop", !win.styleMask.contains(.fullScreen) else { return }
+    guard let vis = (screen ?? win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+    let target = StageLayout.unifiedShellFrame(for: vis)
+    if target.width > 0, win.frame != target { win.setFrame(target, display: true, animate: false) }
+  }
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); MainActor.assumeIsolated { Self.sharedStore?.start() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
       for win in NSApp.windows where !(win is NSPanel) && win.identifier?.rawValue != "MacStageMainBackdrop" {
-        MainActor.assumeIsolated { Self.configureMainWindow(win) }
-        if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil); if let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame { win.setFrame(vis, display: true) } }
+        MainActor.assumeIsolated {
+          Self.configureMainWindow(win)
+          if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
+          Self.syncMainWindowToVisibleFrame(win)
+        }
       }
     }
   }
@@ -100,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if NSApp.windows.contains(where: { $0.identifier?.rawValue == "MacStageMainBackdrop" && $0.isVisible }) { return false }
     if let mainWin = NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "MacStageMainBackdrop" && $0.frame.width > 400 }) {
-      MainActor.assumeIsolated { Self.configureMainWindow(mainWin) }
+      MainActor.assumeIsolated { Self.configureMainWindow(mainWin); Self.syncMainWindowToVisibleFrame(mainWin) }
       if mainWin.isMiniaturized { mainWin.deminiaturize(nil) } else if !mainWin.isVisible { mainWin.alphaValue = 1; mainWin.makeKeyAndOrderFront(nil) }
       MainActor.assumeIsolated { Self.sharedStore?.resumeAfterWindowReopen() }; NSApp.activate(ignoringOtherApps: true); return false
     }

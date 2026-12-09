@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 61.5973,
-  "total_obligations": 98,
-  "total_proved": 98,
+  "elapsed_seconds": 17.4863,
+  "total_obligations": 99,
+  "total_proved": 99,
   "proved_baseline": 39,
-  "proved_fixed_and_verified": 59,
+  "proved_fixed_and_verified": 60,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -2399,6 +2399,42 @@
         "inv_id": "INV-058b",
         "passed": true,
         "detail": "PerimeterStageController uses GPU-native RadialGradient (zero .blur(radius: 14) & zero childWindowWatchTask), WindowStreamPool stops loop on empty specs, and HorizontalMarqueeView gates TimelineView strictly on shouldScroll"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-059",
+      "title": "Spatial <-> Stage(1/2/3) unified shell frame & pixel-locked 44pt top/bottom chrome invariance (BUG-110)",
+      "module": "StageLayout.swift / MacStageApp.swift / PerimeterStageController.swift / StageViews.swift / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LRA across AppKit multi-display & all 8 Windows DPIs 100%..300%, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix Spatial mainWin remained at floating 1440x870 (1680,120) while Stage spanned 1920x1050 (1440,30), faded top/bottom bars in/out on every mode switch, shifted leftInfoWidth by 4-8pt, and Windows hid top_bar_hwnd in Spatial mode. Fixed unifiedShellFrame sync, zero-blink bar handoff, invariant leftInfoWidth, and Windows always-visible top+bottom chrome proved UNSAT for any shell/bar position, width, height, or overlap drift.",
+      "counterexample": {
+        "stage_shell": [
+          1440,
+          30,
+          1920,
+          1050
+        ],
+        "old_spatial_mainWin": [
+          1680,
+          120,
+          1440,
+          870
+        ],
+        "delta_wh": [
+          480,
+          180
+        ],
+        "old_win_top_bar_hidden_in_spatial": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:13, MacStageApp.swift:90-115, PerimeterStageController.swift:155-182,400-425 & windows-app/src/ui/chrome.rs:189-225,1630-1655",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-059",
+        "passed": true,
+        "detail": "macOS & Windows keep shell frame, 44pt top bar & 44pt bottom rail completely invariant across Spatial <-> Stage(1/2/3) transitions"
       },
       "final_status": "PROVED_FIXED"
     }

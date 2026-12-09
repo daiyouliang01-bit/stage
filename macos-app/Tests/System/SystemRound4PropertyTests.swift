@@ -31,6 +31,7 @@ enum SystemRound4PropertyTests {
     propBug107_RuntimeSmoothnessBoundedCacheNonBlockingTodoAndPerfGuards()
     propBug108_BoundedReplacementTerminationAndMultiColumnSelfHeal()
     propBug109_BottomRailDestructiveQuitAppSafety()
+    propBug110_SpatialStageShellFrameAndChromeInvariance()
   }
 
   // MARK: - PROP-BUG-102 (Unified 4-State [⊞ | 1 | 2 | 3] Mode Switching & Always-Visible Bottom Rail)
@@ -1306,6 +1307,117 @@ enum SystemRound4PropertyTests {
             || !stageStoreSrc.contains("Self.canSafelyQuit(pid: pid)")
             || !stageStoreSrc.contains("releaseBorrowedWindowForQuit(") {
           return "BUG-109 regression: MissionStore+Stage.swift quitEntityApp missing canSafelyQuit or releaseBorrowedWindowForQuit"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-110 (Spatial <-> Stage Shell Frame & Top/Bottom Chrome Invariance)
+
+  private struct ShellInvarianceCase: CustomStringConvertible {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    let showQuota: Bool
+    let showMarquee: Bool
+    let isOneCol: Bool
+    let hasMultiDisplay: Bool
+    var description: String {
+      "rect=(\(Int(x)),\(Int(y)),\(Int(width))x\(Int(height))) q=\(showQuota) m=\(showMarquee) 1col=\(isOneCol) md=\(hasMultiDisplay)"
+    }
+  }
+
+  private static func propBug110_SpatialStageShellFrameAndChromeInvariance() {
+    let appSrc = readRepoFile("macos-app/Sources/MacStageApp.swift")
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+    let stageViewsSrc = readRepoFile("macos-app/Sources/StageViews.swift")
+    let headerSrc = readRepoFile("macos-app/Sources/AmbientHeaderView.swift")
+    let winChromeSrc = readRepoFile("windows-app/src/ui/chrome.rs")
+
+    let seeds: [ShellInvarianceCase] = [
+      // Exact live dual-monitor regression witness: primary 1440x870 vs secondary 1920x1050 at x=1440, y=-180
+      ShellInvarianceCase(x: 1440, y: -180, width: 1920, height: 1050, showQuota: true, showMarquee: true, isOneCol: false, hasMultiDisplay: true),
+      ShellInvarianceCase(x: 0, y: 0, width: 1440, height: 870, showQuota: true, showMarquee: true, isOneCol: true, hasMultiDisplay: false),
+      ShellInvarianceCase(x: -2560, y: 0, width: 2560, height: 1410, showQuota: false, showMarquee: false, isOneCol: false, hasMultiDisplay: true),
+      ShellInvarianceCase(x: 0, y: 25, width: 660, height: 440, showQuota: true, showMarquee: false, isOneCol: true, hasMultiDisplay: false),
+      ShellInvarianceCase(x: 0, y: 0, width: 5120, height: 2850, showQuota: true, showMarquee: true, isOneCol: false, hasMultiDisplay: true),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-110",
+      "Spatial <-> Stage(1/2/3) preserves identical shell frame (visibleFrame), exact 44pt top/bottom chrome coordinates, identical leftInfoWidth & zero bar fade-blink across macOS & Windows",
+      adversarialSeeds: seeds,
+      generate: { rng in
+        ShellInvarianceCase(
+          x: rng.nextDouble(in: -3840...3840).rounded(),
+          y: rng.nextDouble(in: -2160...2160).rounded(),
+          width: rng.nextDouble(in: 660...5120).rounded(),
+          height: rng.nextDouble(in: 440...2880).rounded(),
+          showQuota: rng.nextBool(),
+          showMarquee: rng.nextBool(),
+          isOneCol: rng.nextBool(),
+          hasMultiDisplay: rng.nextBool()
+        )
+      },
+      shrink: { c in
+        var out: [ShellInvarianceCase] = []
+        if c.width > 660 { out.append(ShellInvarianceCase(x: c.x, y: c.y, width: max(660, (c.width / 2).rounded()), height: c.height, showQuota: c.showQuota, showMarquee: c.showMarquee, isOneCol: c.isOneCol, hasMultiDisplay: c.hasMultiDisplay)) }
+        if c.height > 440 { out.append(ShellInvarianceCase(x: c.x, y: c.y, width: c.width, height: max(440, (c.height / 2).rounded()), showQuota: c.showQuota, showMarquee: c.showMarquee, isOneCol: c.isOneCol, hasMultiDisplay: c.hasMultiDisplay)) }
+        return out
+      },
+      property: { c in
+        // 1. Unified shell frame matches Stage outer bounds identically (0pt drift in X, Y, W, H)
+        let vis = CGRect(x: c.x, y: c.y, width: c.width, height: c.height)
+        let shell = StageLayout.unifiedShellFrame(for: vis)
+        let stageLayout = StageLayout.compute(visible: vis, hasRightDrawer: c.isOneCol)
+        if shell != vis {
+          return "BUG-110 regression: unifiedShellFrame(\(vis)) == \(shell) != \(vis)"
+        }
+        // Spatial top & bottom 44pt bars derived from shell must match Stage topBar & ribbonScrollBar bit-for-bit
+        let spatialTop = CGRect(x: shell.minX, y: shell.maxY - StageLayout.singleRowTopBarHeight, width: shell.width, height: StageLayout.singleRowTopBarHeight)
+        let spatialBot = CGRect(x: shell.minX, y: shell.minY, width: shell.width, height: StageLayout.ribbonScrollBarHeight)
+        if spatialTop != stageLayout.topBar {
+          return "BUG-110 regression: Spatial topBar \(spatialTop) != Stage topBar \(stageLayout.topBar)"
+        }
+        if spatialBot != stageLayout.ribbonScrollBar {
+          return "BUG-110 regression: Spatial bottomBar \(spatialBot) != Stage ribbonScrollBar \(stageLayout.ribbonScrollBar)"
+        }
+        // Non-finite or non-positive visible rects degrade safely to .zero
+        if StageLayout.unifiedShellFrame(for: CGRect(x: CGFloat.nan, y: 0, width: 1000, height: 800)) != .zero
+            || StageLayout.unifiedShellFrame(for: CGRect(x: 0, y: 0, width: 0, height: 800)) != .zero {
+          return "BUG-110 regression: unifiedShellFrame failed to sanitize invalid rect"
+        }
+
+        // 2. TopBarPartition leftInfoWidth is invariant across Spatial <-> Stage (0pt horizontal shift)
+        let pStage = StageViewMath.topBarPartition(totalWidth: c.width, isStage: true, isOneCol: c.isOneCol, showQuota: c.showQuota, showMarquee: c.showMarquee, hasMultiDisplay: c.hasMultiDisplay)
+        let pSpatial = StageViewMath.topBarPartition(totalWidth: c.width, isStage: false, isOneCol: c.isOneCol, showQuota: c.showQuota, showMarquee: c.showMarquee, hasMultiDisplay: c.hasMultiDisplay)
+        if pStage.leftInfoWidth != pSpatial.leftInfoWidth || pStage.padX != pSpatial.padX {
+          return "BUG-110 regression: leftInfoWidth/padX shifted between Stage (\(pStage.leftInfoWidth), \(pStage.padX)) and Spatial (\(pSpatial.leftInfoWidth), \(pSpatial.padX))"
+        }
+
+        // 3. Source guards: shell-frame sync on macOS & zero fade-blink on topBar/ribbonBar + Windows always-visible top+bottom bars
+        if !appSrc.contains("static func syncMainWindowToVisibleFrame(")
+            || !appSrc.contains("AppDelegate.syncMainWindowToVisibleFrame(win)")
+            || !appSrc.contains("StageBarDynamicBackdropView(theme: store.theme, edge: .top)") {
+          return "BUG-110 regression: MacStageApp.swift missing syncMainWindowToVisibleFrame or top-bar backdrop parity"
+        }
+        if !perimSrc.contains("let shellFrame = StageLayout.unifiedShellFrame(for: visible)")
+            || !perimSrc.contains("mainWin.setFrame(shellFrame, display: true, animate: false)")
+            || perimSrc.contains("for role: StagePanelKind in [.topBar, .rightDrawer, .ribbonBar] { animateIn(")
+            || perimSrc.contains("[panels[.topBar], panels[.rightDrawer], panels[.ribbonBar], backdropWindow]") {
+          return "BUG-110 regression: PerimeterStageController.swift missing shellFrame sync or still fades topBar/ribbonBar on mode switch"
+        }
+        if stageViewsSrc.contains("stageBarsDynamicBackground && !isSpatial") {
+          return "BUG-110 regression: StageViews.swift bottom bar background diverges in Spatial mode"
+        }
+        if !headerSrc.contains("let tlSlotW = max(0, 68 - CGFloat(part.padX))") {
+          return "BUG-110 regression: AmbientHeaderView.swift missing unified traffic-light slot width across Stage/Spatial"
+        }
+        if !winChromeSrc.contains("pub const fn top_bar_visible_in_mode(")
+            || winChromeSrc.contains("[self.backdrop_hwnd, self.top_bar_hwnd, self.shelf_hwnd]") {
+          return "BUG-110 regression: windows-app/src/ui/chrome.rs still hides top_bar_hwnd in Spatial mode"
         }
         return nil
       }

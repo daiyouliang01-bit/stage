@@ -42,7 +42,7 @@ enum StageViewMath {
     let safeW = (totalWidth.isFinite && totalWidth > 0) ? min(totalWidth, 1_000_000) : 0, tier = safeW < 820 ? 0 : (safeW < 1120 ? 1 : (safeW < 1380 ? 2 : 3))
     let padX = min(floor(safeW * 0.04), tier == 0 ? 8 : 10), innerMaxX = max(padX, safeW - padX), innerW = max(0, innerMaxX - padX)
     let clusterGap = min(floor(innerW * 0.05), [6.0, 7.0, 8.0, 8.0][tier]), subGap = [4.0, 5.0, 6.0, 6.0][tier]
-    let leftInfoWidth = min(isStage ? (tier < 2 ? 96.0 : 124.0) : (tier < 2 ? 100.0 : 132.0), floor(innerW * 0.30)), leftInfoMaxX = padX + leftInfoWidth
+    let leftInfoWidth = min(tier < 2 ? 100.0 : 132.0, floor(innerW * 0.30)), leftInfoMaxX = padX + leftInfoWidth
     let desiredUtility = tier == 0 ? 88.0 : 102.0, desiredDock = [166.0, 206.0, 252.0, 306.0][tier] + (hasMultiDisplay ? (tier == 0 ? 24 : 26) : 0)
     let desiredComposer: Double = (isStage && safeW >= 1640.0) ? 220.0 : 0.0
     let desiredCtx: Double = isStage ? (tier == 0 ? (isOneCol ? 84 : 56) : (tier == 1 ? (isOneCol ? 112 : 56) : (tier == 2 ? (isOneCol ? 234 : 124) : (desiredComposer > 0 ? (isOneCol ? desiredComposer + 236 : desiredComposer + 102) : (isOneCol ? 258 : 124))))) : [82.0, 84.0, 206.0, 212.0][tier]
@@ -426,7 +426,7 @@ struct RibbonBottomScrollBarView: View {
       }.padding(.horizontal, CGFloat(rail.padX)).frame(width: geo.size.width, height: geo.size.height, alignment: .leading).clipped()
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background { if store.stageBarsDynamicBackground && !isSpatial { StageBarDynamicBackdropView(theme: store.theme, edge: .bottom) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(p.panelBg)) } }
+    .background { if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .bottom) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(p.panelBg)) } }
     .overlay(alignment: .top) { Rectangle().fill(p.rimBorder).frame(height: 0.75) }
     .popover(item: $aliasTarget, arrowEdge: .top) { t in StageAliasPopover(name: t.name, draft: $aliasDraft, onCancel: { aliasTarget = nil }) { store.setWindowAlias(t.id, alias: aliasDraft); aliasTarget = nil } }
   }

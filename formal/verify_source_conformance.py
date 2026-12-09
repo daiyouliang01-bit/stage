@@ -786,6 +786,22 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     )
     record("INV-058b", ok_058b, det_058b)
 
+    # INV-059: Spatial <-> Stage(1/2/3) unified shell frame & pixel-locked 44pt top/bottom chrome invariance (BUG-110)
+    ok_059, det_059 = _fmt(
+        [
+            ("swift.unifiedShellFrame", "static func unifiedShellFrame(for visible: CGRect) -> CGRect" in sl),
+            ("swift.syncMainWindowToVisibleFrame", "static func syncMainWindowToVisibleFrame(" in app and "Self.syncMainWindowToVisibleFrame(win)" in app),
+            ("swift.perim_syncs_shellFrame", "let shellFrame = StageLayout.unifiedShellFrame(for: visible)" in ps and "mainWin.setFrame(shellFrame, display: true, animate: false)" in ps),
+            ("swift.zero_blink_bar_handoff", "for role: StagePanelKind in [.topBar, .rightDrawer, .ribbonBar] { animateIn(" not in ps and "[panels[.topBar], panels[.rightDrawer], panels[.ribbonBar], backdropWindow]" not in ps),
+            ("swift.top_bottom_backdrop_parity", "StageBarDynamicBackdropView(theme: store.theme, edge: .top)" in app and "stageBarsDynamicBackground && !isSpatial" not in sv),
+            ("swift.leftInfoWidth_invariant", "let leftInfoWidth = min(tier < 2 ? 100.0 : 132.0, floor(innerW * 0.30))" in sv),
+            ("win.top_bar_always_visible", "pub const fn top_bar_visible_in_mode(" in win_chrome and "[self.backdrop_hwnd, self.top_bar_hwnd, self.shelf_hwnd]" not in win_chrome),
+            ("win.spatial_between_both_44pt_bars", "layout.top_bar.max_y().clamp(wa.min_y(), wa.max_y())" in win_chrome and "layout.ribbon_scroll_bar.min_y().clamp(top_y, wa.max_y())" in win_chrome),
+        ],
+        "macOS & Windows keep shell frame, 44pt top bar & 44pt bottom rail completely invariant across Spatial <-> Stage(1/2/3) transitions",
+    )
+    record("INV-059", ok_059, det_059)
+
     return checks
 
 

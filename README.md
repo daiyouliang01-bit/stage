@@ -11,8 +11,8 @@
 [![Shared Core](https://img.shields.io/badge/Core-Rust%20%2B%20C11%20ABI-DEA584?logo=rust&logoColor=black)](core)
 [![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
-[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-98%2F98%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
-[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-121%20Swift%20%2B%2080%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
+[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-99%2F99%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
+[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-122%20Swift%20%2B%2080%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-d97706)](LICENSE)
 
 <br />
@@ -139,8 +139,8 @@ Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带
 
 | 验证维度 | 实测结果 | 覆盖范围与细节 |
 | :--- | :--- | :--- |
-| **macOS Swift 测试套件** | **`407` 单元 + `121` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-109`（`44` 核心 PBT + `77` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
-| **Z3 / BMC 形式化证明** | **`98 / 98 PROVED`（0 未解决反例）** | 覆盖 `44pt` 8 档 DPI 精确像素、单调加宽底栏、4 态模式双射、652 对跨端 WCAG 2.1 sRGB 对比度、有界自愈终止、`realpath` 防逃逸、并发波次与 **62/62 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
+| **macOS Swift 测试套件** | **`407` 单元 + `122` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-110`（`44` 核心 PBT + `78` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
+| **Z3 / BMC 形式化证明** | **`99 / 99 PROVED`（0 未解决反例）** | 覆盖 `44pt` 8 档 DPI 精确像素、空间⇄舞台外壳与上下栏零跳变、单调加宽底栏、4 态模式双射、652 对跨端 WCAG 2.1 sRGB 对比度、有界自愈终止、`realpath` 防逃逸与 **63/63 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
 | **Rust 核心 & Windows 端** | **核心 `50/50` + Win `30/30` + 自检 `22/22` 全绿** | `RUSTFLAGS="-D warnings"` 零警告；GitHub Actions `windows-latest` 真机执行 MSVC 编译、自检、基准测试与 Win32 GUI 4 阶段冒烟测试 |
 | **极简源码 & 运行时优化** | **Swift 核心源码净减 `51.0%`（`15,228 -> 7,462 LOC`）** | `53 -> 41` 文件零功能回归；多属性批量 AX IPC（单窗 `7-8 -> 1`）、消除双路 `1.5s` 轮询、有界 `128/30s` 异步图标缓存、空闲零唤醒捕获与跑马灯 |
 | **macOS 27 真机响应实测** | **热切 `21–74ms` · 多栏中位 `187ms`（最快 `27ms`）** | 外部冷启自动接管：系统设置 `1.58s`、计算器 `0.69s`、预览 `0.52s`；`verify_stage.py --stranger-apps` 与默认 E2E 双套 `EXIT 0` |

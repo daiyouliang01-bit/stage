@@ -34,7 +34,8 @@ use stage_win::platform::windows::{
 };
 use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::chrome::{
-    bottom_rail_visible_in_mode, spatial_window_rect, BackdropColumnFrame, BottomRailState,
+    bottom_rail_visible_in_mode, spatial_window_rect, top_bar_visible_in_mode, BackdropColumnFrame,
+    BottomRailState,
     ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState, ShelfItemKind,
     TopBarLayout, UnifiedMode, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
 };
@@ -2675,25 +2676,30 @@ fn prop_round4_44pt_symmetry_across_all_8_dpis_and_always_visible_bottom_rail() 
                 {
                     return Err("vertical seam detected between 44pt bars and stage_slot".to_string());
                 }
-                // Spatial Card Wall window sits flush & strictly above the always-visible 44pt bottom rail!
+                // BUG-110 / INV-059: Spatial Card Wall sits flush strictly BETWEEN the always-visible
+                // 44pt top bar and 44pt bottom rail so BOTH chrome bars stay invariant across Spatial <-> Stage!
+                assert!(top_bar_visible_in_mode(ViewMode::Spatial));
+                assert!(top_bar_visible_in_mode(ViewMode::Stage));
                 let sp = spatial_window_rect(mon.work_area, &p);
-                if sp.overlaps_strictly(p.ribbon_scroll_bar) {
+                if sp.overlaps_strictly(p.top_bar) || sp.overlaps_strictly(p.ribbon_scroll_bar) {
                     return Err(format!(
-                        "Spatial window {:?} overlapped always-visible 44pt bottom rail {:?}",
-                        sp, p.ribbon_scroll_bar
+                        "Spatial window {:?} overlapped 44pt chrome top={:?} bot={:?}",
+                        sp, p.top_bar, p.ribbon_scroll_bar
                     ));
                 }
-                if (sp.max_y() - p.ribbon_scroll_bar.min_y()).abs() > 1e-6 {
+                if (sp.min_y() - p.top_bar.max_y()).abs() > 1e-6
+                    || (sp.max_y() - p.ribbon_scroll_bar.min_y()).abs() > 1e-6
+                {
                     return Err(format!(
-                        "Spatial window {:?} not flush above bottom rail {:?}",
-                        sp, p.ribbon_scroll_bar
+                        "Spatial window {:?} not flush between top={:?} and bot={:?}",
+                        sp, p.top_bar, p.ribbon_scroll_bar
                     ));
                 }
-                let spanned_h = p.ribbon_scroll_bar.max_y() - mon.work_area.min_y();
-                if (sp.height + p.ribbon_scroll_bar.height - spanned_h).abs() > 1e-6
+                let spanned_h = p.ribbon_scroll_bar.max_y() - p.top_bar.min_y();
+                if (p.top_bar.height + sp.height + p.ribbon_scroll_bar.height - spanned_h).abs() > 1e-6
                     || (mon.work_area.height - spanned_h).abs() > scale.ceil()
                 {
-                    return Err("Spatial window + bottom rail did not conserve monitor work_area height".to_string());
+                    return Err("top bar + Spatial window + bottom rail did not conserve monitor work_area height".to_string());
                 }
             }
             Ok(())

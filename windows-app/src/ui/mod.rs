@@ -9,9 +9,9 @@ pub mod theme;
 
 pub use chrome::{
     bottom_rail_visible_in_mode, effective_top_bar_height, spatial_window_rect,
-    BackdropColumnFrame, BottomRailItem, BottomRailState, ChromeAction, ChromePanelKind,
-    ChromeRenderSnapshot, ClipboardShelf, HotkeyId, MarqueeSegment, MarqueeState, ShelfItem,
-    ShelfItemKind, TopBarLayout, UnifiedMode, NON_ACTIVATING_PANEL_EX_STYLE,
+    top_bar_visible_in_mode, BackdropColumnFrame, BottomRailItem, BottomRailState, ChromeAction,
+    ChromePanelKind, ChromeRenderSnapshot, ClipboardShelf, HotkeyId, MarqueeSegment, MarqueeState,
+    ShelfItem, ShelfItemKind, TopBarLayout, UnifiedMode, NON_ACTIVATING_PANEL_EX_STYLE,
 };
 pub use spatial::{
     compute_spatial_grid, compute_thumbnail_projection, hit_test_card, DwmThumbnailBackend,

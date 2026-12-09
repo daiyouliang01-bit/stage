@@ -10,6 +10,7 @@ struct StageLayout: Equatable {
 
   static func isManageableWindowSize(width: CGFloat, height: CGFloat) -> Bool { width.isFinite && height.isFinite && width >= minManageableWindowWidth && height >= minManageableWindowHeight }
   static func effectiveTopBarHeight(showQuota: Bool, showMarquee: Bool) -> CGFloat { _ = (showQuota, showMarquee); return topBarHeight }
+  static func unifiedShellFrame(for visible: CGRect) -> CGRect { guard isFiniteRect(visible), visible.width > 0, visible.height > 0 else { return .zero }; return visible.standardized }
 
   var topBar, leftRail, rightDrawer, ribbonScrollBar, stageSlot: CGRect
   var showsLeftRail, showsRightDrawer, showsRibbonScrollBar: Bool

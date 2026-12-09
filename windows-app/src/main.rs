@@ -397,12 +397,13 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
             } else {
                 app.sync_bottom_rail_layout();
                 let sp_rect = stage_win::ui::spatial_window_rect(mon.work_area, &phys_layout);
-                let top_bar_phys_h = phys_layout.top_bar.height;
+                // BUG-110: spatial_hwnd is already positioned strictly between the always-visible
+                // 44pt top_bar_hwnd and 44pt bottom_rail_hwnd, so its client content starts at y=0.
                 let content_rect = Rect::new(
                     0.0,
-                    top_bar_phys_h,
+                    0.0,
                     sp_rect.width,
-                    (sp_rect.height - top_bar_phys_h).max(120.0),
+                    sp_rect.height.max(120.0),
                 );
                 let cards = app.compute_spatial_cards(content_rect, 0.0);
                 let _ = dwm_thumbs.sync_cards(

@@ -184,24 +184,36 @@ impl UnifiedMode {
     }
 }
 
+/// Returns `true`: the `44pt` top bar is ALWAYS visible in BOTH Spatial and Stage modes (`BUG-110`).
+#[inline]
+pub const fn top_bar_visible_in_mode(_view_mode: ViewMode) -> bool {
+    true
+}
+
 /// Returns `true`: the `44pt` bottom rail is ALWAYS visible in BOTH Spatial and Stage modes.
 #[inline]
 pub const fn bottom_rail_visible_in_mode(_view_mode: ViewMode) -> bool {
     true
 }
 
-/// Computes the Spatial Card Wall window rectangle positioned strictly above the `44pt` symmetric
-/// bottom rail (`sp.max_y() == layout.ribbon_scroll_bar.min_y()`) so Spatial NEVER overlaps or
-/// gets clipped by the bottom rail at any DPI or fractional physical work-area height.
+/// Computes the Spatial Card Wall window rectangle positioned strictly between the always-visible
+/// `44pt` top bar (`sp.min_y() == layout.top_bar.max_y()`) and `44pt` symmetric bottom rail
+/// (`sp.max_y() == layout.ribbon_scroll_bar.min_y()`), keeping BOTH chrome bars completely
+/// invariant in size & position when toggling `Spatial <-> 1/2/3` (`BUG-110`, `INV-059`).
 #[inline]
 pub fn spatial_window_rect(work_area: Rect, layout: &StageLayout) -> Rect {
     let wa = work_area.sanitized();
+    let top_y = if layout.top_bar.height > 0.0 {
+        layout.top_bar.max_y().clamp(wa.min_y(), wa.max_y())
+    } else {
+        wa.min_y()
+    };
     let bottom_y = if layout.ribbon_scroll_bar.height > 0.0 {
-        layout.ribbon_scroll_bar.min_y().clamp(wa.min_y(), wa.max_y())
+        layout.ribbon_scroll_bar.min_y().clamp(top_y, wa.max_y())
     } else {
         wa.max_y()
     };
-    Rect::new(wa.x, wa.y, wa.width, (bottom_y - wa.min_y()).max(0.0))
+    Rect::new(wa.x, top_y, wa.width, (bottom_y - top_y).max(0.0))
 }
 
 /// High-level user action emitted by chrome panels, tray menu, spatial wall, or global hotkeys.
@@ -1620,12 +1632,14 @@ pub mod win32 {
                         ShowWindow(self.spatial_hwnd, SW_HIDE);
                     }
                 } else {
-                    for hwnd in [self.backdrop_hwnd, self.top_bar_hwnd, self.shelf_hwnd] {
+                    for hwnd in [self.backdrop_hwnd, self.shelf_hwnd] {
                         if !hwnd.is_null() {
                             ShowWindow(hwnd, SW_HIDE);
                         }
                     }
-                    // Round 4: keep the symmetric 44pt bottom rail ALWAYS visible in Spatial mode too!
+                    // BUG-110 / INV-059: keep BOTH symmetric 44pt top bar & bottom rail ALWAYS visible
+                    // and pixel-locked across Spatial <-> Stage transitions!
+                    position_window(self.top_bar_hwnd, layout.top_bar, HWND_TOPMOST, true);
                     position_window(
                         self.bottom_rail_hwnd,
                         layout.ribbon_scroll_bar,

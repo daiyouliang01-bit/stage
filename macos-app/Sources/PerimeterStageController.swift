@@ -115,7 +115,13 @@ final class PerimeterStageController: ObservableObject {
   }
   func markProgrammaticSwitch() { lastProgrammaticSwitchAt = CFAbsoluteTimeGetCurrent() }
   func recordExternalAdoption(entityId: String) { autoAdoptedCount &+= 1; lastAdoptedEntityId = entityId; lastExternalAdoptionAt = CFAbsoluteTimeGetCurrent(); markProgrammaticSwitch() }
-  func relocateToPreferredScreen() { pinnedStageScreen = nil; pinnedStageDisplayID = nil; resetCrossScreenTransitionState(); store.tilingEngine.updateDisplayScaleMilli(WindowTilingEngine.screenScaleMilli(NSScreen.main ?? NSScreen.screens.first)); if isActive || store.viewMode == .stage { syncStageLayout(forceRetile: true) } }
+  func relocateToPreferredScreen() {
+    pinnedStageScreen = nil; pinnedStageDisplayID = nil; resetCrossScreenTransitionState()
+    let mainWin = store.tilingEngine.mainMacStageWindow(), chosen = resolvePinnedStageScreen(mainWin: mainWin) ?? NSScreen.main ?? NSScreen.screens.first
+    store.tilingEngine.updateDisplayScaleMilli(WindowTilingEngine.screenScaleMilli(chosen))
+    if isActive || store.viewMode == .stage { syncStageLayout(forceRetile: true) }
+    else if let mainWin, let chosen { let target = StageLayout.unifiedShellFrame(for: chosen.visibleFrame); if target.width > 0, mainWin.frame != target { mainWin.setFrame(target, display: true, animate: false) } }
+  }
 
   init(store: MissionStore) {
     self.store = store
@@ -136,7 +142,13 @@ final class PerimeterStageController: ObservableObject {
     for delay in StageTiming.externalLaunchCheckDelaysSeconds { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in guard let self, self.isActive, !self.isScreenAsleep else { return }; if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid || app.isActive { self.keepFrontTiledAppAboveBackdrop() } } }
   }
   private func handleScreenParametersChanged() {
-    store.refreshAvailableDisplays(); guard isActive else { return }
+    store.refreshAvailableDisplays()
+    guard isActive else {
+      if let mainWin = store.tilingEngine.mainMacStageWindow(), mainWin.isVisible, !mainWin.styleMask.contains(.fullScreen), let vis = (mainWin.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+        let target = StageLayout.unifiedShellFrame(for: vis); if target.width > 0, mainWin.frame != target { mainWin.setFrame(target, display: true, animate: false) }
+      }
+      return
+    }
     if let p = pinnedStageScreen, !NSScreen.screens.contains(where: { $0 === p }) { pinnedStageScreen = pinnedStageDisplayID.flatMap { id in NSScreen.screens.first { Self.displayID(for: $0) == id } } }
     if pinnedStageScreen == nil || (!store.stageDisplayPreferenceKey.isEmpty && StageLayout.resolveStageDisplayID(available: Self.currentDisplayDescriptors(), preferredKey: store.stageDisplayPreferenceKey, preferredNameFallback: store.stageDisplayPreferenceName, pinnedDisplayID: pinnedStageDisplayID, mainWindowDisplayID: nil, activeMainDisplayID: nil) != pinnedStageDisplayID) { pinnedStageScreen = nil; pinnedStageDisplayID = nil }
     resetCrossScreenTransitionState(); store.tilingEngine.updateDisplayScaleMilli(WindowTilingEngine.screenScaleMilli(pinnedStageScreen ?? NSScreen.main ?? NSScreen.screens.first)); syncStageLayout(forceRetile: true)
@@ -159,7 +171,15 @@ final class PerimeterStageController: ObservableObject {
       if bd.frame != bdFrame { bd.setFrame(bdFrame, display: false, animate: false) }; bd.alphaValue = 1
       if entering, let mainWin, mainWin.isVisible { bd.order(.below, relativeTo: mainWin.windowNumber) } else if !bd.isVisible { bd.orderFrontRegardless() }
     }
-    if let mainWin, mainWin.isVisible { if entering { animateFade(mainWin, to: 0, duration: Self.transitionOut) { [weak self, weak mainWin] in if self?.isActive == true { mainWin?.orderOut(nil) }; mainWin?.alphaValue = 1 } } else { mainWin.orderOut(nil) } }
+    let shellFrame = StageLayout.unifiedShellFrame(for: visible)
+    if let mainWin, mainWin.isVisible {
+      if entering {
+        animateFade(mainWin, to: 0, duration: Self.transitionOut) { [weak self, weak mainWin] in
+          if self?.isActive == true { mainWin?.orderOut(nil); if let mainWin, shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }
+          mainWin?.alphaValue = 1
+        }
+      } else { mainWin.orderOut(nil); if shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }
+    }
     let hasRightDrawer = store.shouldShowRightDrawerNow, topBarH = StageLayout.effectiveTopBarHeight(showQuota: store.showQuotaStrip, showMarquee: store.showActivityMarquee)
     let layout = StageLayout.compute(visible: visible, hasRightDrawer: hasRightDrawer, topBarHeight: topBarH), stageSlotRect = layout.stageSlot, prevStageSlotRect = lastStageSlotRect; lastStageSlotRect = stageSlotRect
     syncPanel(.topBar, show: true, frame: layout.topBar); setIfChanged(&isToastVisible, store.toastMessage != nil)
@@ -169,7 +189,7 @@ final class PerimeterStageController: ObservableObject {
       let wasVis = dp.isVisible
       if hasRightDrawer { syncPanel(.rightDrawer, show: true, frame: layout.rightDrawer); if !wasVis && !entering { animateIn(dp) } } else if wasVis { if entering { dp.orderOut(nil) } else { animateOut(dp) { [weak self] in self?.store.shouldShowRightDrawerNow == true } } }
     }
-    if entering { for role: StagePanelKind in [.topBar, .rightDrawer, .ribbonBar] { animateIn(panels[role]) } }
+    if entering, hasRightDrawer { animateIn(panels[.rightDrawer]) }
     let hasModal = store.hasBlockingModal; setIfChanged(&isModalVisible, hasModal)
     let mSz = store.commandPaletteOpen ? NSSize(width: 560, height: 440) : (store.settingsOpen ? NSSize(width: 500, height: 470) : (store.agentRegistryOpen ? NSSize(width: 660, height: 490) : NSSize(width: 680, height: 520)))
     syncPanel(.modal, show: hasModal, frame: NSRect(x: visible.midX - mSz.width * 0.5, y: visible.midY - mSz.height * 0.5, width: mSz.width, height: mSz.height), makeKey: true)
@@ -392,16 +412,34 @@ final class PerimeterStageController: ObservableObject {
   }
   func deactivateIfNeeded(reactivateMainWindow: Bool, restoreWindows: Bool = false, waitTimeoutSeconds: Double = 0) {
     guard isActive || backdropWindow?.isVisible == true || panels[.topBar]?.isVisible == true else { if restoreWindows { store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: true, waitTimeoutSeconds: waitTimeoutSeconds) }; return }
+    let targetScreen = pinnedStageScreen ?? backdropWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    let shellFrame = targetScreen.map { StageLayout.unifiedShellFrame(for: $0.visibleFrame) }
     isActive = false; isToastVisible = false; isModalVisible = false; isCenterFallbackVisible = false; lastTiledColumnCount = nil; pinnedStageScreen = nil; pinnedStageDisplayID = nil; activeColumnIndex = nil
     setIfChanged(&store.activeStageDisplayID, nil); activeWellRectsInBackdrop = []; activeWellRectsInTopBar = []; wellEntityIds = []; pendingWellIds = []; resetCrossScreenTransitionState()
     tiledPids = []; tiledAppPathPrefixes = []; tiledOwnerNames = []; tiledBundleIds = []; cachedRelatedPids = []; relatedPidsDirty = true; handledOffScreenAXPopupKeys = []; lastTiledEntityIds = []; outOfSlotHealCountForSig.removeAll(); replacementAttemptsByKey.removeAll()
     if !store.ribbonDisplayedIds.isEmpty { store.ribbonDisplayedIds = [] }; store.ribbonEffectiveColumns = store.ribbonMaxColumns; store.ribbonAnchorEntityId = nil; store.tilingEngine.isPerimeterModeActive = false
     let mainWin = reactivateMainWindow ? store.tilingEngine.mainMacStageWindow() : nil
-    if let mainWin { mainWin.ignoresMouseEvents = false; mainWin.level = .normal; mainWin.alphaValue = 1; if let bd = backdropWindow, bd.isVisible, mainWin.screen === bd.screen { mainWin.order(.below, relativeTo: bd.windowNumber) } else { mainWin.makeKeyAndOrderFront(nil) } }
-    for case let w? in ([panels[.topBar], panels[.rightDrawer], panels[.ribbonBar], backdropWindow] as [NSWindow?]) { animateOut(w) }
+    if let mainWin {
+      if let shellFrame, shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: true, animate: false) }
+      mainWin.ignoresMouseEvents = false; mainWin.level = .normal; mainWin.alphaValue = 1
+      if let bd = backdropWindow, bd.isVisible { mainWin.order(.below, relativeTo: bd.windowNumber) } else { mainWin.makeKeyAndOrderFront(nil) }
+    }
+    let finishChromeHandoff: @MainActor @Sendable () -> Void = { [weak self, weak mainWin] in
+      guard let self, !self.isActive else { return }
+      self.panels[.topBar]?.orderOut(nil); self.panels[.ribbonBar]?.orderOut(nil)
+      if let mainWin { mainWin.makeKeyAndOrderFront(nil) }
+    }
+    if let bd = backdropWindow, bd.isVisible, mainWin != nil {
+      if let rp = panels[.rightDrawer], rp.isVisible { animateOut(rp) }
+      animateOut(bd)
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.transitionOut + 0.02, execute: finishChromeHandoff)
+    } else {
+      finishChromeHandoff()
+      for case let w? in ([panels[.rightDrawer], backdropWindow] as [NSWindow?]) { animateOut(w) }
+    }
     for role: StagePanelKind in [.toast, .centerFallback, .modal] { panels[role]?.orderOut(nil) }; removeRibbonWheelMonitor()
     store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: restoreWindows, waitTimeoutSeconds: waitTimeoutSeconds)
-    if let mainWin { NSApp.activate(ignoringOtherApps: true); DispatchQueue.main.asyncAfter(deadline: .now() + Self.transitionOut + 0.02) { [weak self, weak mainWin] in MainActor.assumeIsolated { if self?.isActive != true { mainWin?.makeKeyAndOrderFront(nil) } } } }
+    if mainWin != nil { NSApp.activate(ignoringOtherApps: true) }
   }
   func shutdown(waitTimeoutSeconds: Double = 0) {
     deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true, waitTimeoutSeconds: waitTimeoutSeconds)
@@ -490,25 +528,23 @@ private struct PerimeterPanelHostView: View {
             }
           }
         }.animation(.spring(response: 0.36, dampingFraction: 0.86), value: controller.activeWellRectsInBackdrop).animation(.spring(response: 0.38, dampingFraction: 0.86), value: store.activeEntityId).animation(.easeOut(duration: 0.22), value: controller.pendingWellIds)
-      case .ribbonBar: if store.viewMode == .stage { RibbonBottomScrollBarView() } else { Color.clear }
+      case .ribbonBar: RibbonBottomScrollBarView()
       case .topBar:
-        if store.viewMode != .stage { Color.clear } else {
-          AmbientHeaderView().frame(maxWidth: .infinity, maxHeight: .infinity).background {
-            ZStack {
-              if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
-              // BUG-100: Borderless spring-gliding ambient spotlight inside the top bar (GPU-native RadialGradient).
-              GeometryReader { geo in
-                if controller.activeWellRectsInTopBar.count >= 2, let seg = StageViewMath.activeColumnIndicatorSegment(wells: controller.activeWellRectsInTopBar, wellEntityIds: controller.wellEntityIds, activeEntityId: store.activeEntityId, topBarWidth: Double(geo.size.width)), seg.width > 0 {
-                  let aura = (!store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)) ? palette.ribbonPinTint : (palette.isDark ? Color.white : palette.accent), auraW = min(max(120, seg.width * 0.56), seg.width), auraH = max(24, geo.size.height * 0.84)
-                  ZStack(alignment: .top) {
-                    Ellipse().fill(RadialGradient(stops: [.init(color: aura.opacity(palette.isDark ? 0.14 : 0.11), location: 0), .init(color: aura.opacity(palette.isDark ? 0.05 : 0.04), location: 0.55), .init(color: .clear, location: 1)], center: .center, startRadius: 2, endRadius: auraW * 0.5))
-                    Capsule().fill(LinearGradient(colors: [.clear, aura.opacity(palette.isDark ? 0.22 : 0.16), .clear], startPoint: .leading, endPoint: .trailing)).frame(width: auraW * 0.62, height: 1.5).padding(.top, 1)
-                  }.frame(width: auraW, height: auraH).offset(x: seg.minX + (seg.width - auraW) * 0.5, y: (geo.size.height - auraH) * 0.5).animation(.spring(response: 0.42, dampingFraction: 0.84), value: seg)
-                }
-              }.clipped().allowsHitTesting(false)
-            }
-          }.overlay(alignment: .bottom) { Rectangle().fill(palette.rimBorder.opacity(0.42)).frame(height: 0.5).allowsHitTesting(false) }
-        }
+        AmbientHeaderView().frame(maxWidth: .infinity, maxHeight: .infinity).background {
+          ZStack {
+            if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
+            // BUG-100: Borderless spring-gliding ambient spotlight inside the top bar (GPU-native RadialGradient).
+            GeometryReader { geo in
+              if controller.activeWellRectsInTopBar.count >= 2, let seg = StageViewMath.activeColumnIndicatorSegment(wells: controller.activeWellRectsInTopBar, wellEntityIds: controller.wellEntityIds, activeEntityId: store.activeEntityId, topBarWidth: Double(geo.size.width)), seg.width > 0 {
+                let aura = (!store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)) ? palette.ribbonPinTint : (palette.isDark ? Color.white : palette.accent), auraW = min(max(120, seg.width * 0.56), seg.width), auraH = max(24, geo.size.height * 0.84)
+                ZStack(alignment: .top) {
+                  Ellipse().fill(RadialGradient(stops: [.init(color: aura.opacity(palette.isDark ? 0.14 : 0.11), location: 0), .init(color: aura.opacity(palette.isDark ? 0.05 : 0.04), location: 0.55), .init(color: .clear, location: 1)], center: .center, startRadius: 2, endRadius: auraW * 0.5))
+                  Capsule().fill(LinearGradient(colors: [.clear, aura.opacity(palette.isDark ? 0.22 : 0.16), .clear], startPoint: .leading, endPoint: .trailing)).frame(width: auraW * 0.62, height: 1.5).padding(.top, 1)
+                }.frame(width: auraW, height: auraH).offset(x: seg.minX + (seg.width - auraW) * 0.5, y: (geo.size.height - auraH) * 0.5).animation(.spring(response: 0.42, dampingFraction: 0.84), value: seg)
+              }
+            }.clipped().allowsHitTesting(false)
+          }
+        }.overlay(alignment: .bottom) { Rectangle().fill(palette.rimBorder.opacity(0.42)).frame(height: 0.5).allowsHitTesting(false) }
       case .toast: if controller.isToastVisible, let toast = store.toastMessage { Text(toast).font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary).padding(.horizontal, 14).padding(.vertical, 6).background(.ultraThinMaterial, in: Capsule()).background(palette.cardElevatedBg, in: Capsule()).overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)) } else { Color.clear }
       case .rightDrawer:
         let active = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.focusOrderedEntities(freezeOrder: true).first

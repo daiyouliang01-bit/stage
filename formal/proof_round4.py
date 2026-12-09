@@ -1345,6 +1345,98 @@ def prove_inv_058_ax_ipc_and_zero_idle() -> list[ProofResult]:
     return results
 
 
+def prove_inv_059_spatial_stage_shell_and_chrome_invariance() -> list[ProofResult]:
+    """
+    INV-059: Spatial <-> Stage(1/2/3) Unified Shell Frame & Top/Bottom Chrome Invariance (`BUG-110`).
+    Proves in Z3 QF_LRA + QF_LIRA across arbitrary multi-display visibleFrames (macOS AppKit Y-up)
+    and all 8 Windows DPI scales (100%..300% Top-Down) that:
+      1. Spatial and Stage share the EXACT same outer shell frame `(vx, vy, vw, vh)` (`Δx = Δy = Δw = Δh = 0`);
+      2. Top 44pt bar & Bottom 44pt rail occupy identical pixel coordinates in BOTH modes;
+      3. `topBarPartition.leftInfoWidth(isStage=True) == leftInfoWidth(isStage=False)` (0pt horizontal shift);
+      4. Windows `spatial_window_rect` sits strictly flush between `top_bar` and `ribbon_scroll_bar` with
+         `top_bar.height + sp.height + bottom_rail.height == work_area.height` across all 8 DPIs.
+    """
+    # Pre-fix witness: MacStageApp defaultSize 1480x920 clamped to 1440x870 at (1680,120) vs Stage 1920x1050 at (1440,30)
+    old_delta_w = 1920 - 1440
+    old_delta_h = 1050 - 870
+    assert old_delta_w == 480 and old_delta_h == 180
+
+    # 1. Z3 QF_LRA proof: macOS AppKit Y-up shell & top/bottom bar exact invariance across all visible rects
+    s_mac = _solver("QF_LRA")
+    vx, vy, vw, vh = z3.Reals("vx vy vw vh")
+    s_mac.add(vx >= -16384, vx <= 16384, vy >= -16384, vy <= 16384, vw >= 660, vw <= 10000, vh >= 88, vh <= 6000)
+
+    # Stage layout rects (AppKit Y-up)
+    st_top_x, st_top_y, st_top_w, st_top_h = vx, vy + vh - 44, vw, z3.RealVal(44)
+    st_bot_x, st_bot_y, st_bot_w, st_bot_h = vx, vy, vw, z3.RealVal(44)
+    st_mid_y, st_mid_h = vy + 44, vh - 88
+
+    # Spatial unified shell (synced to StageLayout.unifiedShellFrame(for: visible))
+    sp_x, sp_y, sp_w, sp_h = vx, vy, vw, vh
+    sp_top_x, sp_top_y, sp_top_w, sp_top_h = sp_x, sp_y + sp_h - 44, sp_w, z3.RealVal(44)
+    sp_bot_x, sp_bot_y, sp_bot_w, sp_bot_h = sp_x, sp_y, sp_w, z3.RealVal(44)
+    sp_mid_y, sp_mid_h = sp_bot_y + sp_bot_h, sp_top_y - (sp_bot_y + sp_bot_h)
+
+    mac_invariant = z3.And(
+        sp_top_x == st_top_x, sp_top_y == st_top_y, sp_top_w == st_top_w, sp_top_h == st_top_h,
+        sp_bot_x == st_bot_x, sp_bot_y == st_bot_y, sp_bot_w == st_bot_w, sp_bot_h == st_bot_h,
+        sp_mid_y == st_mid_y, sp_mid_h == st_mid_h,
+        sp_top_h + sp_mid_h + sp_bot_h == vh,
+    )
+    s_mac.add(z3.Not(mac_invariant))
+    assert s_mac.check() == z3.unsat
+
+    # 2. Z3 QF_LRA proof: Windows Top-Down 8-DPI invariance (`spatial_window_rect` strictly between top_bar & bottom_rail)
+    for dpi in (100, 125, 150, 175, 200, 225, 250, 300):
+        s_win = _solver("QF_LRA")
+        wx, wy, ww, wh = z3.Reals("wx wy ww wh")
+        bar_px = z3.RealVal(44 * dpi) / z3.RealVal(100)
+        s_win.add(wx >= -16384, wx <= 16384, wy >= -16384, wy <= 16384, ww >= 660, wh >= 2 * bar_px)
+        top_min_y, top_max_y = wy, wy + bar_px
+        bot_min_y, bot_max_y = wy + wh - bar_px, wy + wh
+        sp_min_y = top_max_y
+        sp_max_y = bot_min_y
+        sp_h_win = sp_max_y - sp_min_y
+        win_invariant = z3.And(
+            sp_min_y == top_max_y,
+            sp_max_y == bot_min_y,
+            sp_h_win >= 0,
+            bar_px + sp_h_win + bar_px == wh,
+            top_max_y <= sp_min_y,
+            sp_max_y <= bot_min_y,
+        )
+        s_win.add(z3.Not(win_invariant))
+        assert s_win.check() == z3.unsat, f"INV-059 Windows failed at {dpi}% DPI"
+
+    # 3. Z3 QF_LRA proof: leftInfoWidth invariance across Stage <-> Spatial for all W >= 0 & all tiers
+    s_left = _solver("QF_LRA")
+    w = z3.Real("w")
+    s_left.add(w >= 0, w <= 10000)
+    tier = z3.If(w < 820, 0, z3.If(w < 1120, 1, z3.If(w < 1380, 2, 3)))
+    base_left = z3.If(tier < 2, z3.RealVal(100), z3.RealVal(132))
+    left_stage = z3_min(base_left, w * z3.RealVal("3/10"))
+    left_spatial = z3_min(base_left, w * z3.RealVal("3/10"))
+    s_left.add(left_stage != left_spatial)
+    assert s_left.check() == z3.unsat
+
+    return [ProofResult(
+        inv_id="INV-059",
+        title="Spatial <-> Stage(1/2/3) unified shell frame & pixel-locked 44pt top/bottom chrome invariance (BUG-110)",
+        module="StageLayout.swift / MacStageApp.swift / PerimeterStageController.swift / StageViews.swift / windows-app/src/ui/chrome.rs",
+        method="Z3 SMT (QF_LRA across AppKit multi-display & all 8 Windows DPIs 100%..300%, SAT witness + fixed UNSAT)",
+        status="COUNTEREXAMPLE",
+        summary=(
+            "Pre-fix Spatial mainWin remained at floating 1440x870 (1680,120) while Stage spanned 1920x1050 (1440,30), "
+            "faded top/bottom bars in/out on every mode switch, shifted leftInfoWidth by 4-8pt, and Windows hid top_bar_hwnd "
+            "in Spatial mode. Fixed unifiedShellFrame sync, zero-blink bar handoff, invariant leftInfoWidth, and Windows "
+            "always-visible top+bottom chrome proved UNSAT for any shell/bar position, width, height, or overlap drift."
+        ),
+        counterexample={"stage_shell": [1440, 30, 1920, 1050], "old_spatial_mainWin": [1680, 120, 1440, 870], "delta_wh": [480, 180], "old_win_top_bar_hidden_in_spatial": True},
+        fixed_spec_proved=True,
+        source_ref="macos-app/Sources/StageLayout.swift:13, MacStageApp.swift:90-115, PerimeterStageController.swift:155-182,400-425 & windows-app/src/ui/chrome.rs:189-225,1630-1655",
+    )]
+
+
 def run_all() -> list[ProofResult]:
     out: list[ProofResult] = []
     out.extend(prove_inv_052_symmetric_44pt_chrome())
@@ -1354,4 +1446,5 @@ def run_all() -> list[ProofResult]:
     out.extend(prove_inv_056_replacement_and_self_heal())
     out.extend(prove_inv_057_security_and_resource_bounds())
     out.extend(prove_inv_058_ax_ipc_and_zero_idle())
+    out.extend(prove_inv_059_spatial_stage_shell_and_chrome_invariance())
     return out

@@ -32,7 +32,8 @@ use crate::platform::windows::{
     WindowStyleProbe,
 };
 use crate::ui::chrome::{
-    bottom_rail_visible_in_mode, spatial_window_rect, BackdropColumnFrame, ChromeAction,
+    bottom_rail_visible_in_mode, spatial_window_rect, top_bar_visible_in_mode, BackdropColumnFrame,
+    ChromeAction,
     ShelfItemKind, TopBarLayout, UnifiedMode,
 };
 use crate::ui::theme::{Rgba, WinPalette};
@@ -1140,9 +1141,13 @@ pub fn run_self_test() -> SelfTestReport {
             (expected_px - expected_px.round()).abs() < 1e-12
                 && (pl.top_bar.height - expected_px).abs() < 1e-6
                 && (pl.ribbon_scroll_bar.height - expected_px).abs() < 1e-6
+                && !sp.overlaps_strictly(pl.top_bar)
                 && !sp.overlaps_strictly(pl.ribbon_scroll_bar)
+                && (sp.min_y() - pl.top_bar.max_y()).abs() <= 1.0
                 && (sp.max_y() - pl.ribbon_scroll_bar.min_y()).abs() <= 1.0
         })
+        && top_bar_visible_in_mode(ViewMode::Spatial)
+        && top_bar_visible_in_mode(ViewMode::Stage)
         && bottom_rail_visible_in_mode(ViewMode::Spatial)
         && bottom_rail_visible_in_mode(ViewMode::Stage);
     check(

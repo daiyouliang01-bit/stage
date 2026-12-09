@@ -20,10 +20,11 @@ struct AmbientHeaderView: View {
       let dockGap = max(0, CGFloat(part.rightGroupMaxX - part.workspaceDockWidth - (part.utilityX + part.utilityWidth)))
       HStack(spacing: 0) {
         HStack(spacing: tier == 0 ? 5 : 6) {
+          let tlSlotW = max(0, 68 - CGFloat(part.padX))
           if isStage {
             TrafficLightsView(closeHelp: "关闭舞台窗口（归还全部外部窗口，点 Dock 可重开）", minimizeHelp: "最小化到 Dock（还原时恢复当前模式）", zoomHelp: "退出舞台，返回空间窗口",
-                              onClose: { store.closeStageWindow() }, onMinimize: { store.minimizeStageWindow() }, onZoom: { store.zoomOrExitStage() }).padding(.leading, 2)
-          } else { Color.clear.frame(width: max(0, 68 - CGFloat(part.padX)), height: 1) }
+                              onClose: { store.closeStageWindow() }, onMinimize: { store.minimizeStageWindow() }, onZoom: { store.zoomOrExitStage() }).padding(.leading, max(2, 14 - CGFloat(part.padX))).frame(width: tlSlotW, alignment: .leading)
+          } else { Color.clear.frame(width: tlSlotW, height: 1) }
           HStack(spacing: 4) {
             Circle().fill(p.liveGreen).frame(width: 6.5, height: 6.5)
             Text(tier < 2 ? "\(activeCount)" : "\(activeCount) 在线").font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundColor(p.textSecondary).lineLimit(1)

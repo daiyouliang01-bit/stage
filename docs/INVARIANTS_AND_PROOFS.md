@@ -1,6 +1,6 @@
 # Stage (MacStage) Formal Invariants & Machine-Checked Proofs
 
-This document catalogs all **58 implicit invariant families (98 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, and **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds & Batched AX IPC / Zero-Idle invariants (`INV-052`..`INV-058`)**.
+This document catalogs all **59 implicit invariant families (99 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, and **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds, Batched AX IPC / Zero-Idle & Spatial↔Stage Shell/Chrome Invariance invariants (`INV-052`..`INV-059`)**.
 
 Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bounded model checking + live source-conformance suite in [`formal/verify_invariants.py`](../formal/verify_invariants.py) and [`formal/verify_source_conformance.py`](../formal/verify_source_conformance.py).
 
@@ -10,13 +10,13 @@ Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bo
 # 1) One-time venv setup (already installed at formal/.venv with Z3 5.5.0)
 cd formal && uv venv .venv && uv pip install --python .venv/bin/python z3-solver && cd ..
 
-# 2) Run all 98 formal proofs + 62 live Swift/Rust/Windows conformance checks (~18s wall time)
+# 2) Run all 99 formal proofs + 63 live Swift/Rust/Windows conformance checks (~18s wall time)
 formal/.venv/bin/python formal/verify_invariants.py
 
-# 3) Strict zero-counterexample CI gate (exits 0 iff all 98 obligations are PROVED / PROVED_FIXED)
+# 3) Strict zero-counterexample CI gate (exits 0 iff all 99 obligations are PROVED / PROVED_FIXED)
 formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 
-# 4) Run standalone live source-conformance guard suite (exits 0 iff all 62/62 checks PASS)
+# 4) Run standalone live source-conformance guard suite (exits 0 iff all 63/63 checks PASS)
 python3 formal/verify_source_conformance.py
 
 # 5) Re-run baseline witness report only (skips live conformance check)
@@ -620,3 +620,12 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
   - `INV-058b` (**Zero-Idle Wakeup & GPU-Native Spotlight**, Z3 `QF_LIA` + Boolean gating): `(specs == 0 || (inStage && !cropEditor)) => captureWakeups == 0 && activeStreams == 0` (`loopTask` cancelled, zero `childWindowWatchTask`); `(!frameShouldScroll || reduceMotion || !visible || asleep || (pauseOnHover && hovered) || (spatial && !appActive)) => marqueeFrames == 0` (`TimelineView` unmounted); top-bar spotlight uses GPU-native `RadialGradient` with zero `.blur(radius: 14)`.
 - **Proof Method**: Z3 SMT (`QF_NIA` + `QF_AUFLIA` + `QF_LIA`, `SAT` witnesses + fixed `UNSAT`)
 - **Status**: **PROVED / FIXED** (live Swift conformance verified).
+
+### `INV-059` — Spatial $\leftrightarrow$ Stage (`1/2/3`) Unified Shell Frame & Pixel-Locked `44pt` Top/Bottom Chrome Invariance (`BUG-110`)
+- **Source**: `macos-app/Sources/StageLayout.swift:13`, `MacStageApp.swift:21-24,60-115`, `PerimeterStageController.swift:120-185,400-430,505-525`, `StageViews.swift:45,429`, `AmbientHeaderView.swift:22-27`, `windows-app/src/ui/chrome.rs:189-225,1630-1655`
+- **Formal Specification**:
+  1. **macOS Multi-Display Shell & Bar Coordinate Invariance (`QF_LRA`, UNSAT)**: Across ALL finite visible screen frames $(v_x, v_y, v_w, v_h)$ with $v_w \ge 660, v_h \ge 88$: `unifiedShellFrame(visible) == visible` implies Spatial and Stage have **identical** outer frame, identical top `44pt` bar (`x = v_x, y = v_y + v_h - 44, w = v_w, h = 44`), identical bottom `44pt` rail (`x = v_x, y = v_y, w = v_w, h = 44`), identical center cavity (`h = v_h - 88`), and `0pt` horizontal shift in `topBarPartition.leftInfoWidth`.
+  2. **Windows All-8-DPI Always-Visible Top & Bottom Chrome (`QF_LRA`, UNSAT)**: Across all 8 Windows DPIs (`100%..300%`), BOTH `top_bar_hwnd` and `bottom_rail_hwnd` remain visible in Spatial & Stage, and `spatial_window_rect` sits strictly flush between them (`sp.min_y == top_bar.max_y && sp.max_y == bottom_rail.min_y && top + sp + bot == work_area.height`).
+- **Pre-Fix Counterexample**: Live macOS 27 dual-display showed Stage at `(1440, 30, 1920×1050)` while Spatial `mainWin` jumped to floating `(1680, 120, 1440×870)` (`ΔW = 480pt, ΔH = 180pt`), faded `.topBar`/`.ribbonBar` out/in, shifted `leftInfoWidth` by `4–8pt`, and Windows hid `top_bar_hwnd` in Spatial mode.
+- **Proof Method**: Z3 SMT (`QF_LRA`, `SAT` witness + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live macOS Swift + Windows Rust conformance verified).
