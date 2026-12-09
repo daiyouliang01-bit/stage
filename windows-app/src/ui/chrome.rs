@@ -2462,27 +2462,17 @@ pub mod win32 {
             RestoreDC(hdc, saved);
         }
 
-        // Crisp 2px bottom-edge active-column focus indicator on the floating TopBar (`BUG-092`)
-        // so the focused column stands out unmistakably even across dark full-bleed Win32 apps!
+        // BUG-100: Keep top-bar bottom seam clean and neutral (zero colored lines hugging app edges).
         if is_stage_mode {
-            for col in snap.backdrop_columns.iter().filter(|c| c.is_active) {
-                let accent = if col.is_pinned {
-                    palette.ribbon_pin_tint
-                } else {
-                    palette.accent
-                };
-                let ind_rc = RECT {
-                    left: (col.slot_rect.min_x().round() as i32).clamp(rc.left, rc.right),
-                    top: (rc.bottom - 2).max(rc.top),
-                    right: (col.slot_rect.max_x().round() as i32).clamp(rc.left, rc.right),
-                    bottom: rc.bottom,
-                };
-                if ind_rc.right > ind_rc.left {
-                    let br = CreateSolidBrush(accent.to_colorref());
-                    FillRect(hdc, &ind_rc, br);
-                    DeleteObject(br);
-                }
-            }
+            let seam_rc = RECT {
+                left: rc.left,
+                top: (rc.bottom - 1).max(rc.top),
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            let br = CreateSolidBrush(palette.rim_border.to_colorref());
+            FillRect(hdc, &seam_rc, br);
+            DeleteObject(br);
         }
         update_top_bar_hit_chips(hit_chips);
     }
@@ -2493,38 +2483,26 @@ pub mod win32 {
         snap: &ChromeRenderSnapshot,
         palette: &WinPalette,
     ) {
-        // 1. Subtle recessed column frame behind each tiled slot (frames fixed/aspect-locked apps).
+        // 1. Borderless subtle recessed column surfaces behind each tiled slot (zero colored app-edge lines, `BUG-100`).
         for col in &snap.backdrop_columns {
             let sr = col.slot_rect;
-            let border = if col.is_active {
-                if col.is_pinned {
-                    palette.ribbon_pin_tint
-                } else {
-                    palette.accent
-                }
+            let fill = if col.is_active {
+                palette.panel_bg
             } else {
-                palette.rim_border
+                palette.canvas_top
             };
-            let pen = CreatePen(PS_SOLID, 1, border.to_colorref());
-            let br = CreateSolidBrush(palette.canvas_top.to_colorref());
-            let old_pen = SelectObject(hdc, pen);
-            let old_br = SelectObject(hdc, br);
-            RoundRect(
-                hdc,
-                sr.min_x().round() as i32,
-                sr.min_y().round() as i32,
-                sr.max_x().round() as i32,
-                sr.max_y().round() as i32,
-                4,
-                4,
-            );
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_br);
-            DeleteObject(pen);
+            let slot_rc = RECT {
+                left: sr.min_x().round() as i32,
+                top: sr.min_y().round() as i32,
+                right: sr.max_x().round() as i32,
+                bottom: sr.max_y().round() as i32,
+            };
+            let br = CreateSolidBrush(fill.to_colorref());
+            FillRect(hdc, &slot_rc, br);
             DeleteObject(br);
         }
 
-        // 2. Crisp vertical gutter hairlines centered in each 6pt inter-column visual gutter.
+        // 2. Subtle neutral vertical gutter dividers centered in each 6pt inter-column visual gutter (inset away from corners).
         if !snap.gutter_dividers.is_empty() {
             let div_br = CreateSolidBrush(palette.rim_border.to_colorref());
             for d in &snap.gutter_dividers {
@@ -2537,44 +2515,6 @@ pub mod win32 {
                 FillRect(hdc, &dr, div_br);
             }
             DeleteObject(div_br);
-        }
-
-        // 3. Crisp active-column focus accent rim & top bar inside the gutter frame (`INV-045`).
-        for col in snap.backdrop_columns.iter().filter(|c| c.is_active) {
-            let accent = if col.is_pinned {
-                palette.ribbon_pin_tint
-            } else {
-                palette.accent
-            };
-            let ring = col.accent_ring_rect;
-            let pen = CreatePen(PS_SOLID, 2, accent.to_colorref());
-            let br = CreateSolidBrush(palette.accent_soft.to_colorref());
-            let old_pen = SelectObject(hdc, pen);
-            let old_br = SelectObject(hdc, br);
-            RoundRect(
-                hdc,
-                ring.min_x().round() as i32,
-                ring.min_y().round() as i32,
-                ring.max_x().round() as i32,
-                ring.max_y().round() as i32,
-                6,
-                6,
-            );
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_br);
-            DeleteObject(pen);
-            DeleteObject(br);
-
-            let top = col.top_accent_rect;
-            let top_rc = RECT {
-                left: top.min_x().round() as i32,
-                top: top.min_y().round() as i32,
-                right: top.max_x().round() as i32,
-                bottom: top.max_y().round().max(top.min_y().round() + 2.0) as i32,
-            };
-            let top_br = CreateSolidBrush(accent.to_colorref());
-            FillRect(hdc, &top_rc, top_br);
-            DeleteObject(top_br);
         }
     }
 

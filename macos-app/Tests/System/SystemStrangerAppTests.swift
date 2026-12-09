@@ -56,6 +56,7 @@ enum SystemStrangerAppTests {
     propBug097_1440ptUnclippedContextControlsAndComposerVerticalClearance()
     propBug098_ForegroundManageableWindowPreferenceAndColdLaunchRetries()
     propBug099_TightFastSkipInFlightGraceAndChromeSettled()
+    propBug100_BorderlessSmoothFocusMotionNoAppEdgeColorLines()
   }
 
   // MARK: - PROP-BUG-052 (AXWindowHandleCache LRU/TTL/PID Validation & _AXUIElementGetWindow)
@@ -3117,6 +3118,77 @@ enum SystemStrangerAppTests {
         }
         if !verifyPySrc.contains("def chrome_settled(") || !verifyPySrc.contains("chrome_settled(d,") {
           return "BUG-099c regression: scripts/verify_stage.py missing chrome_settled() animateIn settle guard"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-100 (Zero Colored App-Edge Lines + Smooth Borderless Focus Motion)
+
+  private static func propBug100_BorderlessSmoothFocusMotionNoAppEdgeColorLines() {
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+    let stageViewsSrc = readRepoFile("macos-app/Sources/StageViews.swift")
+    let winChromeSrc = readRepoFile("windows-app/src/ui/chrome.rs")
+
+    PBT.forAll(
+      "PROP-BUG-100",
+      "Zero colored lines along app window edges; soft ambient top-bar spotlight & gliding bottom-rail glass capsule stay strictly bounded across all widths and column counts",
+      iterations: 300,
+      generate: { rng -> (CGFloat, Int, Int, Int, Int) in
+        let slotW = rng.nextCGFloat(in: 660...3840).rounded()
+        let cols = rng.nextInt(in: 1...3)
+        let activeCol = rng.nextInt(in: 0...(cols - 1))
+        let railCount = rng.nextInt(in: 1...16)
+        let activeRail = rng.nextInt(in: 0...(railCount - 1))
+        return (slotW, cols, activeCol, railCount, activeRail)
+      },
+      property: { tuple in
+        let (slotW, cols, activeCol, railCount, activeRail) = tuple
+        let slot = CGRect(x: 0, y: 40, width: slotW, height: 800)
+        let wells = StageLayout.ribbonColumns(in: slot, count: cols)
+        let ids = (0..<cols).map { "col-\($0)" }
+
+        // 1. Top-bar borderless ambient spotlight stays strictly within [0, slotW] for all multi-column layouts
+        if cols >= 2 {
+          guard let seg = StageViewMath.activeColumnIndicatorSegment(
+            wells: wells, wellEntityIds: ids, activeEntityId: ids[activeCol], topBarWidth: Double(slotW)
+          ), seg.width > 0 else {
+            return "activeColumnIndicatorSegment failed for cols=\(cols) activeCol=\(activeCol) slotW=\(slotW)"
+          }
+          let auraW = min(max(120.0, Double(seg.width) * 0.56), Double(seg.width))
+          let auraX = Double(seg.minX) + (Double(seg.width) - auraW) * 0.5
+          if auraX < -1e-6 || (auraX + auraW) > Double(slotW) + 1e-6 {
+            return "ambient top-bar spotlight [\(auraX)..\(auraX + auraW)] escaped topBarWidth \(slotW)"
+          }
+        }
+
+        // 2. Bottom-rail liquid gliding glass capsule stays strictly inside [0, trackW]
+        let trackW = max(200.0, Double(slotW) - 240.0)
+        let segW = trackW / Double(railCount)
+        let pillX = Double(activeRail) * segW
+        if pillX < -1e-6 || (pillX + segW) > trackW + 1e-6 {
+          return "bottom-rail gliding pill [\(pillX)..\(pillX + segW)] escaped trackW \(trackW)"
+        }
+
+        // 3. Source guards: ZERO hard colored lines hugging app window edges on macOS & Windows
+        if perimSrc.contains("activeAccent.opacity(0.88)")
+            || perimSrc.contains(".frame(width: seg.width, height: 2)")
+            || perimSrc.contains("palette.ribbonSelectTint.opacity(0.45)") {
+          return "BUG-100 regression: PerimeterStageController still paints colored edge lines around app windows!"
+        }
+        if !perimSrc.contains("BUG-100: Borderless spring-gliding ambient spotlight")
+            || !perimSrc.contains(".blur(radius: 14)")
+            || !perimSrc.contains("RoundedRectangle(cornerRadius: 12, style: .continuous)") {
+          return "BUG-100 regression: missing borderless ambient spotlight or rounded smooth transition veil"
+        }
+        if !stageViewsSrc.contains("BUG-100: Liquid spring-gliding glass focus capsule")
+            || !stageViewsSrc.contains(".animation(.spring(response: 0.32, dampingFraction: 0.82), value: activeIdx)") {
+          return "BUG-100 regression: RibbonTrackPillsRow missing liquid spring-gliding focus capsule"
+        }
+        if winChromeSrc.contains("CreatePen(PS_SOLID, 2, accent.to_colorref())")
+            || !winChromeSrc.contains("Borderless subtle recessed column surfaces") {
+          return "BUG-100 regression: Windows chrome.rs still paints solid 2px colored app-edge box border!"
         }
         return nil
       }

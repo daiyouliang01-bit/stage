@@ -103,7 +103,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 | **物理内存（RSS）** | `214 MB` | **`75.7 MB`** | **-64%**：消除第 2 套 HEVC 解码器、OCR 缩略图真降采样与 `autoreleasepool` 及时释放 |
 | **上下文切换（CSW）** | `~4,600 / s` | **`~37–165 / s`**（静默段） | **-96%–99%**：会话 `inode + offset` 增量追加读尾（免全量重复解析）、OCR 帧像素与语义双判重 |
 | **切窗响应 & 零泄漏实测** | — | **macOS 27 真机 `min=27ms, p50=187ms`，`0` 泄漏** | 并发按 PID 平铺波次 + **0-IPC 稳态跳过** + 跨重启 SQLite `CapabilityStore` + 零夹心 Z 序 + 最小化/全屏无损借还 |
-| **工程质量门禁** | — | **`407` 单元测试 + `110` Swift 缩减属性测试（覆盖 `BUG-001..099`）+ `80/80` Z3/BMC 形式化证明 & `44/44` 源码一致性核验** | `swift build` **0 源码警告**、`core/`（`46/46`）与 `windows-app/`（`26/26` + `18/18 --self-test`）全绿 |
+| **工程质量门禁** | — | **`407` 单元测试 + `111` Swift 缩减属性测试（覆盖 `BUG-001..100`）+ `80/80` Z3/BMC 形式化证明 & `44/44` 源码一致性核验** | `swift build` **0 源码警告**、`core/`（`46/46`）与 `windows-app/`（`26/26` + `18/18 --self-test`）全绿 |
 
 > \* 注：切至其他应用进入后台闲置时，静默期 `top %CPU` 为 `0.1%–1.7%`，每隔 ~8–10 秒有一次短暂周期巡检脉冲（`28.9%–35.3%`）后立即回落至 `0.1%`。
 
@@ -162,7 +162,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 1. 跑纯逻辑与全模块系统测试（407 单元用例 + 110 Swift 缩减属性测试，覆盖 BUG-001..099）
+# 1. 跑纯逻辑与全模块系统测试（407 单元用例 + 111 Swift 缩减属性测试，覆盖 BUG-001..100）
 ./scripts/test.sh
 
 # 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）

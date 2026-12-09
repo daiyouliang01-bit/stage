@@ -955,7 +955,7 @@ final class PerimeterStageController: ObservableObject {
     let wasVis = panel.isVisible; if !wasVis { panel.alphaValue = 0 }
     if let tp = topPanel, tp.isVisible { panel.order(.below, relativeTo: tp.windowNumber) } else { panel.orderFrontRegardless() }
     if let rp = rightDrawerPanel, rp.isVisible { panel.order(.below, relativeTo: rp.windowNumber) }
-    if !wasVis { NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.08; ctx.timingFunction = CAMediaTimingFunction(name: .easeOut); panel.animator().alphaValue = 1 } }
+    if !wasVis { NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.10; ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0); panel.animator().alphaValue = 1 } }
     else { panel.alphaValue = 1 }
     DispatchQueue.main.async { [weak self] in if let self, self.isActive, self.veilGeneration == gen { self.veilWellRects = toLocal } }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in if let self, self.veilGeneration == gen, self.veilDismissStartedGen != gen { self.dismissMorphVeil(generation: gen, delay: 0) } }
@@ -970,8 +970,8 @@ final class PerimeterStageController: ObservableObject {
         guard let self, let panel, self.veilGeneration == gen else { return }
         panel.orderOut(nil); panel.alphaValue = 1; self.veilWellRects = []; self.veilWellEntityIds = []
       }
-      NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.15; ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0); panel.animator().alphaValue = 0 }, completionHandler: { MainActor.assumeIsolated { finish() } })
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { finish() }
+      NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.22; ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0); panel.animator().alphaValue = 0 }, completionHandler: { MainActor.assumeIsolated { finish() } })
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) { finish() }
     }
     if delay > 0.005 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { startFade() } } else { startFade() }
   }
@@ -1043,30 +1043,47 @@ private struct PerimeterPanelHostView: View {
         if store.viewMode != .stage { Color.clear } else {
           AmbientHeaderView()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) } }
-            .overlay(alignment: .bottom) {
-              // BUG-092: 2pt active-column accent indicator along floating top-bar bottom edge (never occluded by opaque apps!).
-              GeometryReader { geo in
-                let seg = StageViewMath.activeColumnIndicatorSegment(
-                  wells: controller.activeWellRectsInTopBar,
-                  wellEntityIds: controller.wellEntityIds,
-                  activeEntityId: store.activeEntityId,
-                  topBarWidth: Double(geo.size.width)
-                )
-                let isPinned = !store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)
-                ZStack(alignment: .bottomLeading) {
-                  Rectangle().fill(palette.rimBorder.opacity(0.75)).frame(height: 1)
-                  if let seg, seg.width > 0 {
-                    Rectangle()
-                      .fill(isPinned ? palette.ribbonPinTint : palette.ribbonSelectTint)
-                      .frame(width: seg.width, height: 2)
-                      .offset(x: seg.minX)
-                      .animation(.easeOut(duration: 0.14), value: seg)
+            .background {
+              ZStack {
+                if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) }
+                else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
+                // BUG-100: Borderless spring-gliding ambient spotlight inside the top bar (zero colored lines on app edges).
+                GeometryReader { geo in
+                  if controller.activeWellRectsInTopBar.count >= 2,
+                     let seg = StageViewMath.activeColumnIndicatorSegment(
+                       wells: controller.activeWellRectsInTopBar,
+                       wellEntityIds: controller.wellEntityIds,
+                       activeEntityId: store.activeEntityId,
+                       topBarWidth: Double(geo.size.width)
+                     ), seg.width > 0 {
+                    let isPinned = !store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)
+                    let auraColor = isPinned ? palette.ribbonPinTint : (palette.isDark ? Color.white : palette.accent)
+                    let auraW = min(max(120, seg.width * 0.56), seg.width)
+                    let auraH = max(24, geo.size.height * 0.72)
+                    let auraX = seg.minX + (seg.width - auraW) * 0.5
+                    Capsule()
+                      .fill(
+                        LinearGradient(
+                          colors: [.clear, auraColor.opacity(palette.isDark ? 0.12 : 0.09), .clear],
+                          startPoint: .leading,
+                          endPoint: .trailing
+                        )
+                      )
+                      .frame(width: auraW, height: auraH)
+                      .blur(radius: 14)
+                      .offset(x: auraX, y: (geo.size.height - auraH) * 0.5)
+                      .animation(.spring(response: 0.42, dampingFraction: 0.84), value: seg)
                   }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                }
+                .clipped()
+                .allowsHitTesting(false)
               }
-              .frame(height: 2)
-              .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+              Rectangle()
+                .fill(palette.rimBorder.opacity(0.42))
+                .frame(height: 0.5)
+                .allowsHitTesting(false)
             }
         }
       case .toast:
@@ -1144,36 +1161,41 @@ private struct PerimeterBackdropHostView: View {
       activeEntityId: store.activeEntityId,
       columnGap: Double(StageLayout.columnGap)
     )
-    let activeIsPinned = !store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)
-    let activeAccent = activeIsPinned ? palette.ribbonPinTint : palette.ribbonSelectTint
     ZStack(alignment: .topLeading) {
       AmbientNatureBackgroundView(theme: store.theme, animated: false)
       ForEach(Array(controller.activeWellRectsInBackdrop.enumerated()), id: \.offset) { idx, well in
         let eid = idx < controller.wellEntityIds.count ? controller.wellEntityIds[idx] : ""
-        let isPinned = !eid.isEmpty && store.ribbonPinnedIds.contains(eid), isActive = !eid.isEmpty && eid == store.activeEntityId
-        let border = isPinned ? palette.ribbonPinTint.opacity(0.55) : (isActive ? palette.ribbonSelectTint.opacity(0.45) : palette.rimBorder.opacity(0.65))
+        let isActive = !eid.isEmpty && eid == store.activeEntityId
         let pendingEnt = controller.pendingWellIds.contains(eid) ? store.entities.first(where: { $0.id == eid }) : nil
-        shape.fill(palette.cardBg.opacity(palette.isDark ? 0.42 : 0.50)).overlay(shape.strokeBorder(border, lineWidth: isPinned ? 1 : 0.5))
+        // BUG-100: Borderless breathing depth behind app windows (zero colored edge strokes).
+        shape.fill(palette.cardBg.opacity(isActive ? (palette.isDark ? 0.34 : 0.40) : (palette.isDark ? 0.48 : 0.56)))
           .overlay { if let ent = pendingEnt { StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: palette, iconSize: 42, blurRadius: 3.5, snapshotOpacity: 0.76, useBehindBlur: false).transition(.opacity.combined(with: .scale(scale: 0.96))) } }
           .frame(width: well.width, height: well.height).offset(x: well.minX, y: well.minY)
       }
-      // BUG-092: 1pt vertical hairline + 2pt active-column glow rim inside the exposed 6pt inter-column gutter!
+      // BUG-100: Whisper-soft vertically feathered neutral divider centered in the 6pt gutter (no colored vertical edge strip).
       ForEach(Array(gutterSpecs.enumerated()), id: \.offset) { _, spec in
-        if let firstWell = controller.activeWellRectsInBackdrop.first {
+        if let firstWell = controller.activeWellRectsInBackdrop.first, firstWell.height > 48 {
+          let insetY: CGFloat = min(22, firstWell.height * 0.08)
           Rectangle()
-            .fill(palette.rimBorder.opacity(0.45))
-            .frame(width: 1, height: firstWell.height)
-            .offset(x: CGFloat(spec.hairlineX) - 0.5, y: firstWell.minY)
-        }
-        if let rim = spec.activeRimRect, rim.width > 0, rim.height > 0 {
-          Rectangle()
-            .fill(activeAccent.opacity(0.88))
-            .frame(width: rim.width, height: rim.height)
-            .offset(x: rim.minX, y: rim.minY)
+            .fill(
+              LinearGradient(
+                stops: [
+                  .init(color: .clear, location: 0.0),
+                  .init(color: palette.rimBorder.opacity(palette.isDark ? 0.22 : 0.14), location: 0.14),
+                  .init(color: palette.rimBorder.opacity(palette.isDark ? 0.22 : 0.14), location: 0.86),
+                  .init(color: .clear, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+              )
+            )
+            .frame(width: 0.5, height: max(1, firstWell.height - insetY * 2))
+            .offset(x: CGFloat(spec.hairlineX) - 0.25, y: firstWell.minY + insetY)
         }
       }
     }
     .animation(.spring(response: 0.36, dampingFraction: 0.86), value: controller.activeWellRectsInBackdrop)
+    .animation(.spring(response: 0.38, dampingFraction: 0.86), value: store.activeEntityId)
     .animation(.easeOut(duration: 0.22), value: controller.pendingWellIds).frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 }
@@ -1189,17 +1211,18 @@ private struct StageTransitionVeilHostView: View {
   @EnvironmentObject var store: MissionStore
   @ObservedObject var controller: PerimeterStageController
   var body: some View {
-    let palette = StagePalette(theme: store.theme), shape = Rectangle()
+    let palette = StagePalette(theme: store.theme), shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     ZStack(alignment: .topLeading) {
       ForEach(Array(controller.veilWellRects.enumerated()), id: \.offset) { idx, well in
         let eid = idx < controller.veilWellEntityIds.count ? controller.veilWellEntityIds[idx] : ""
         let ent = store.entities.first(where: { $0.id == eid })
         StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: palette, iconSize: 34, blurRadius: 5, snapshotOpacity: 0.32, useBehindBlur: true)
-          .clipShape(shape).overlay(shape.strokeBorder(palette.rimBorder.opacity(0.85), lineWidth: 1))
+          .clipShape(shape)
+          .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 14, y: 4)
           .frame(width: max(40, well.width), height: max(40, well.height)).offset(x: well.minX, y: well.minY)
       }
     }
-    .animation(.spring(response: 0.30, dampingFraction: 0.88), value: controller.veilWellRects)
+    .animation(.spring(response: 0.34, dampingFraction: 0.88), value: controller.veilWellRects)
     .frame(maxWidth: .infinity, maxHeight: .infinity).preferredColorScheme(store.theme == .dusk ? .dark : .light)
   }
 }

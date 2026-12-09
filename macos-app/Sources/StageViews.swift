@@ -1260,51 +1260,92 @@ private struct RibbonTrackPillsRow: View {
 
   var body: some View {
     let total = ordered.count, pinTint = palette.ribbonPinTint, selectTint = palette.ribbonSelectTint
-    HStack(spacing: 0) {
-      ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, ent in
-        let inVp = visibleSet.contains(ent.id), isPrimary = ent.id == activeId
-        let isPinned = pinnedSet.contains(ent.id), isFrozen = frozenSet.contains(ent.id)
-        let nextVis = (idx + 1 < total) && visibleSet.contains(ordered[idx + 1].id)
-        HStack(spacing: 5) {
-          if isPinned && segW >= 52 {
-            Image(systemName: isFrozen ? "pin.fill" : "pin").font(.system(size: 8.5, weight: .bold))
-              .foregroundColor(isFrozen ? pinTint : pinTint.opacity(0.75)).rotationEffect(.degrees(-25))
-          }
-          RealAppIconView(appPath: ent.appPath, bundleId: ent.bundleId, fallbackName: ent.name, size: 18, cornerRadius: 4.5)
-            .overlay(alignment: .topTrailing) { if isPinned && segW < 52 { Circle().fill(pinTint).frame(width: 5.5, height: 5.5).offset(x: 1.5, y: -1.5) } }
-            .shadow(color: Color.black.opacity(0.20), radius: 1.5, y: 0.5)
-          if segW >= 58 {
-            Text(ent.windowBadge ?? ent.name).font(.system(size: 11.5, weight: (isPrimary || isPinned) ? .semibold : (inVp ? .medium : .regular)))
-              .foregroundColor(palette.textPrimary.opacity(isPrimary ? 1 : (isPinned ? 0.95 : (inVp ? 0.92 : 0.78)))).lineLimit(1)
-          }
-          if isPrimary && segW >= 78 { Circle().fill(isPinned ? pinTint : selectTint).frame(width: 4.5, height: 4.5) }
-        }
-        .padding(.horizontal, 6).frame(width: segW, height: 32)
-        .background { pillBackground(isPinned: isPinned, isPrimary: isPrimary, isFrozen: isFrozen, inVp: inVp) }
-        .opacity(dragActive && draggingId == ent.id ? 0.25 : 1)
-        .overlay(alignment: .leading) { if idx == frozenCount && frozenCount > 0 { RoundedRectangle(cornerRadius: 1).fill(pinTint.opacity(0.85)).frame(width: 2, height: 18) } }
-        .overlay(alignment: .trailing) { if idx < total - 1 && (idx + 1) != frozenCount && !inVp && !nextVis { Rectangle().fill(palette.rimBorder.opacity(0.32)).frame(width: 0.5, height: 13) } }
+    let activeIdx = ordered.firstIndex(where: { $0.id == activeId })
+    let activeIsPinned = !activeId.isEmpty && pinnedSet.contains(activeId)
+    let activeTint = activeIsPinned ? pinTint : selectTint
+    ZStack(alignment: .leading) {
+      // BUG-100: Liquid spring-gliding glass focus capsule along the bottom rail track.
+      if let activeIdx, segW > 4 {
+        let topA: Double = activeIsPinned ? (palette.isDark ? 0.32 : 0.20) : (palette.isDark ? 0.24 : 0.16)
+        let botA: Double = activeIsPinned ? (palette.isDark ? 0.14 : 0.08) : (palette.isDark ? 0.10 : 0.06)
+        Capsule()
+          .fill(
+            LinearGradient(
+              colors: [activeTint.opacity(topA), activeTint.opacity(botA)],
+              startPoint: .top,
+              endPoint: .bottom
+            )
+          )
+          .overlay(
+            Capsule().strokeBorder(
+              LinearGradient(
+                colors: [Color.white.opacity(palette.isDark ? 0.28 : 0.65), activeTint.opacity(palette.isDark ? 0.36 : 0.26)],
+                startPoint: .top,
+                endPoint: .bottom
+              ),
+              lineWidth: 0.85
+            )
+          )
+          .padding(.vertical, 2.5).padding(.horizontal, 2)
+          .frame(width: segW, height: 32)
+          .shadow(color: activeTint.opacity(palette.isDark ? 0.22 : 0.14), radius: 6, y: 1)
+          .opacity(dragActive && draggingId == activeId ? 0.25 : 1)
+          .offset(x: CGFloat(activeIdx) * segW)
+          .animation(.spring(response: 0.32, dampingFraction: 0.82), value: activeIdx)
+          .animation(.easeOut(duration: 0.20), value: activeIsPinned)
       }
+      HStack(spacing: 0) {
+        ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, ent in
+          let inVp = visibleSet.contains(ent.id), isPrimary = ent.id == activeId
+          let isPinned = pinnedSet.contains(ent.id), isFrozen = frozenSet.contains(ent.id)
+          let nextVis = (idx + 1 < total) && visibleSet.contains(ordered[idx + 1].id)
+          HStack(spacing: 5) {
+            if isPinned && segW >= 52 {
+              Image(systemName: isFrozen ? "pin.fill" : "pin").font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(isFrozen ? pinTint : pinTint.opacity(0.75)).rotationEffect(.degrees(-25))
+            }
+            RealAppIconView(appPath: ent.appPath, bundleId: ent.bundleId, fallbackName: ent.name, size: 18, cornerRadius: 4.5)
+              .overlay(alignment: .topTrailing) { if isPinned && segW < 52 { Circle().fill(pinTint).frame(width: 5.5, height: 5.5).offset(x: 1.5, y: -1.5) } }
+              .shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5)
+              .scaleEffect(isPrimary ? 1.04 : 1.0)
+              .animation(.spring(response: 0.28, dampingFraction: 0.80), value: isPrimary)
+            if segW >= 58 {
+              Text(ent.windowBadge ?? ent.name).font(.system(size: 11.5, weight: (isPrimary || isPinned) ? .semibold : (inVp ? .medium : .regular)))
+                .foregroundColor(palette.textPrimary.opacity(isPrimary ? 1 : (isPinned ? 0.95 : (inVp ? 0.90 : 0.76)))).lineLimit(1)
+            }
+            if isPrimary && segW >= 78 {
+              Circle().fill(isPinned ? pinTint : selectTint).frame(width: 4.5, height: 4.5)
+                .transition(.scale.combined(with: .opacity))
+            }
+          }
+          .padding(.horizontal, 6).frame(width: segW, height: 32)
+          .background { pillBackground(isPinned: isPinned, isPrimary: isPrimary, isFrozen: isFrozen, inVp: inVp) }
+          .opacity(dragActive && draggingId == ent.id ? 0.25 : 1)
+          .overlay(alignment: .leading) { if idx == frozenCount && frozenCount > 0 { RoundedRectangle(cornerRadius: 1).fill(pinTint.opacity(0.65)).frame(width: 1.5, height: 16) } }
+          .overlay(alignment: .trailing) { if idx < total - 1 && (idx + 1) != frozenCount && !inVp && !nextVis { Rectangle().fill(palette.rimBorder.opacity(0.28)).frame(width: 0.5, height: 12) } }
+        }
+      }.frame(height: 32)
     }.frame(height: 32).allowsHitTesting(false)
   }
 
   @ViewBuilder
   private func pillBackground(isPinned: Bool, isPrimary: Bool, isFrozen: Bool, inVp: Bool) -> some View {
-    if isPinned || isPrimary || inVp {
+    if isPrimary {
+      if isPinned {
+        PinShimmerBorderView(tint: palette.ribbonPinTint, lineWidth: 1.35, cornerRadius: nil, isPrimary: true, isDark: palette.isDark, animated: true)
+          .padding(.vertical, 2.5).padding(.horizontal, 2).allowsHitTesting(false)
+      }
+    } else if isPinned || inVp {
       let tint = isPinned ? palette.ribbonPinTint : palette.ribbonSelectTint
-      let topA = isPinned ? (isPrimary ? (palette.isDark ? 0.36 : 0.24) : (palette.isDark ? (isFrozen ? 0.21 : 0.14) : (isFrozen ? 0.15 : 0.09)))
-        : (isPrimary ? (palette.isDark ? 0.28 : 0.19) : (palette.isDark ? 0.12 : 0.08))
-      let botA = isPinned ? (isPrimary ? (palette.isDark ? 0.18 : 0.12) : (palette.isDark ? 0.09 : 0.05)) : (isPrimary ? (palette.isDark ? 0.14 : 0.10) : topA)
-      let strokeA = isPinned ? (isPrimary ? 0.32 : (isFrozen ? 0.28 : 0.48)) : (isPrimary ? 0.88 : 0.38)
-      Capsule().fill(LinearGradient(colors: [tint.opacity(topA), tint.opacity(botA)], startPoint: .top, endPoint: .bottom))
-        .overlay(Capsule().strokeBorder(tint.opacity(strokeA), lineWidth: isPrimary ? (isPinned ? 1 : 1.15) : (isPinned ? 0.85 : 0.75)))
+      let fillA = isPinned ? (palette.isDark ? (isFrozen ? 0.18 : 0.12) : (isFrozen ? 0.13 : 0.08)) : (palette.isDark ? 0.10 : 0.07)
+      Capsule().fill(tint.opacity(fillA))
+        .overlay(Capsule().strokeBorder(isPinned ? tint.opacity(isFrozen ? 0.26 : 0.36) : palette.rimBorder.opacity(0.32), lineWidth: 0.7))
         .overlay {
-          if isPinned && (isPrimary || isFrozen) {
-            PinShimmerBorderView(tint: tint, lineWidth: isPrimary ? 1.8 : 1.35, cornerRadius: nil, isPrimary: isPrimary, isDark: palette.isDark, animated: true).allowsHitTesting(false)
+          if isPinned && isFrozen {
+            PinShimmerBorderView(tint: tint, lineWidth: 1.2, cornerRadius: nil, isPrimary: false, isDark: palette.isDark, animated: true).allowsHitTesting(false)
           }
         }
         .padding(.vertical, 2.5).padding(.horizontal, 2)
-        .shadow(color: isPrimary ? tint.opacity(isPinned ? 0.24 : 0.18) : .clear, radius: isPinned ? 4 : 3, y: 0)
     }
   }
 }
