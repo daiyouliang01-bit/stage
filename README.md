@@ -17,9 +17,9 @@
 
 <br />
 
-<img src="docs/images/hero-stage-workflow.gif" alt="Stage 真实工作流演示：1/2/3 栏严格等宽无边缘彩线切换、平滑焦点滑移与 Dusk 暗夜空间墙" width="92%" />
+<img src="docs/images/hero-stage-workflow.gif" alt="Stage 第 4 轮实机工作流演示：Apple Liquid Glass 晨光/暗夜双主题、1/2/3 栏严格等宽与空间墙 0.0pt 零漂移切换" width="92%" />
 
-<sub>▲ <b>macOS 27 真机实拍（已脱敏）</b>：统一舞台 <code>1 栏聚焦 + 中转篮</code> → <code>2 栏 / 3 栏严格等宽（6pt 缝隙、无边缘彩线）</code> → <code>底栏液态滑移切换</code> → <code>Dusk 暗夜空间卡片墙</code></sub>
+<sub>▲ <b>macOS 27 第 4 轮实机实拍（已脱敏）</b>：Apple Liquid Glass <code>Dawn 1 栏聚焦 + 中转篮</code> → <code>2 栏 / 3 栏严格等宽（双 6pt 缝隙、无边缘彩线）</code> → <code>Dusk 暗夜 3 栏</code> → <code>空间卡片墙（44pt 顶/底栏 0.0pt 零漂移锁定）</code></sub>
 
 <br />
 
@@ -56,16 +56,16 @@
     <td width="50%" align="center" valign="top">
       <img src="docs/images/01-stage-1col-focus.jpg" alt="1 栏聚焦模式与右侧中转篮" />
       <br />
-      <strong>1 栏聚焦 + 右侧中转篮（0pt 贴边 / 4pt 抽屉缝）</strong>
+      <strong>1 栏聚焦 + 右侧中转篮（44pt 对称玻璃顶/底栏 · 4pt 抽屉缝）</strong>
       <br />
-      <sub>左主槽直接平铺真实 OS 窗口；右侧常驻中转篮与剪贴板，支持一键采集访达文件或跨 App 投递。</sub>
+      <sub>左主槽直接平铺真实 OS 窗口，右置中转篮与剪贴板支持跨窗投递；顶栏集成 <code>[访达 | 下载]</code>，底栏采用 <code>[⊞ | 1 | 2 | 3]</code> 合并加宽轨道。</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="docs/images/02-stage-multi-col.jpg" alt="3 栏严格等宽零重叠与固定尺寸居中" />
+      <img src="docs/images/02-stage-multi-col.jpg" alt="真 3 栏严格等宽零重叠与固定尺寸居中" />
       <br />
-      <strong>2 / 3 栏严格等宽真窗（双 6pt 列缝 · 无边缘彩线）</strong>
+      <strong>真 3 栏严格等宽真窗（双 6pt 列缝 · 无边缘彩线）</strong>
       <br />
-      <sub>文档、终端与固定尺寸「计算器」自动等宽零重叠并排，固定尺寸窗口优雅居中，窗口边缘干净无硬框线。</sub>
+      <sub>文本编辑、脚本编辑器与固定尺寸「计算器」自动等宽零重叠并排，固定尺寸窗口优雅居中，窗口边缘干净无硬框线。</sub>
     </td>
   </tr>
 </table>
@@ -99,7 +99,7 @@
 <div align="center">
   <img src="docs/images/03-dual-theme-and-topbar.jpg" alt="统一 44pt 右置顶栏四档开关与 Dawn/Dusk 双主题对比" width="92%" />
   <br />
-  <sub>▲ <b>上</b>：统一单层 <code>44pt</code> 右置顶栏的 4 种额度 / 跑马灯开关组合（无时钟、无冗余分栏重复按钮、空间与舞台完全同步）；<b>下</b>：Dawn 晨光舞台与 Dusk 暗夜空间真实对比。</sub>
+  <sub>▲ <b>上</b>：Apple Liquid Glass 统一 <code>44pt</code> 顶栏四档组合（集成右置 <code>[访达 | 下载]</code>）与对称 <code>44pt</code> 合并加宽底栏（<code>[⊞ | 1 | 2 | 3]</code>）；<b>下</b>：Dawn 晨光真 3 栏舞台与 Dusk 暗夜空间墙实拍对比，上下两栏像素级对齐、切换零漂移。</sub>
 </div>
 
 - **空间与舞台双模式合并、顶栏聚焦高频目录**：原顶栏 `[空间 | 舞台]` 迁移合并到底栏左侧统一四态切换器 **`[⊞ | 1 | 2 | 3]`**（空间与舞台共享同宽对称 `44pt` 底栏）；顶栏右侧原位升级为 **`[访达 | 下载]`** 目录工具胶囊（一键唤起访达/常用目录 + Liquid Glass 下载弹窗，支持 `realpath` 防符号链接逃逸校验、一键打开/在访达显示/加入中转篮），与 `[中转篮 · 采集 · 书签耳 · Agent · 任务 · 多屏 · 主题 · ⌘K · 设置]` 整齐右置；左侧至中部留给**实时订阅额度条**与**多 App 通用动态跑马灯**（4 档按需开关）。
@@ -114,7 +114,7 @@
 <div align="center">
   <img src="docs/images/04-spatial-wall.jpg" alt="Dusk 暗夜空间模式全局卡片墙（已隐私脱敏）" width="92%" />
   <br />
-  <sub>▲ <b>空间模式（Dusk 暗夜 · 已脱敏）</b>：与舞台共享同一套无遮罩 <code>44pt</code> 右置顶栏（彻底消除 macOS 27 原生 28pt 磨砂标题条遮挡），支持「原生会话 / 实景画面」与「自动瀑布流 / 手动自由排布」，单击放大预览、双击直入舞台。</sub>
+  <sub>▲ <b>空间模式（Dusk 暗夜 · 已脱敏）</b>：与舞台共享完全相同的 <code>44pt</code> Liquid Glass 顶栏（<code>[访达 | 下载]</code>）与常驻 <code>44pt</code> 合并底栏（<code>[⊞ | 1 | 2 | 3]</code>，<code>⊞</code> 高亮），切换 <code>空间 ⇄ 1/2/3</code> 整体窗口大小位置 <code>0.0pt</code> 零漂移，支持「原生 / 实景」与「自动排布 / 手动」。</sub>
 </div>
 
 ---
