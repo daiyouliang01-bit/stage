@@ -3,85 +3,46 @@ import ScreenCaptureKit
 import SwiftUI
 @MainActor final class TelemetryStoreState: ObservableObject {
   @Published var gateway = GatewayStatus(port: 7890, online: false, latencyMs: 0, engineLabel: "本机网关")
-  @Published var widgetsTelemetry: WidgetsTelemetry = .empty
-  @Published var downloads: [DownloadFile] = []
+  @Published var widgetsTelemetry: WidgetsTelemetry = .empty; @Published var downloads: [DownloadFile] = []
 }
 @MainActor final class LiveFeedState: ObservableObject {
-  @Published var latestTickerText = "MacStage 原生单进程引擎就绪"
-  @Published var agentTickerItems: [AgentFeedItem] = []
+  @Published var latestTickerText = "MacStage 原生单进程引擎就绪"; @Published var agentTickerItems: [AgentFeedItem] = []
 }
 
 @MainActor
 final class MissionStore: ObservableObject {
-  enum ExclusiveModal: Equatable { case agentRegistry, commandPalette, settings, downloads }
+  enum ExclusiveModal: Equatable { case agentRegistry, commandPalette, settings, downloads, notifications }
   let projectRoot = AppPaths.projectRoot
-  @Published var viewMode: ViewMode = .spatial
-  @Published var theme: ThemeTone = .dusk
-  @Published var themePreference: ThemePreference = .dusk
-  @Published var syncAppsWithStageTheme = true
-  @Published var restoreSystemThemeOnExit = true
-  @Published var stageBarsDynamicBackground = false
-  @Published var availableDisplays: [StageDisplayDescriptor] = []
-  @Published var stageDisplayPreferenceKey = ""
-  @Published var stageDisplayPreferenceName = ""
-  @Published var activeStageDisplayID: UInt32? = nil
-  @Published var globalShortcutsEnabled = true
-  @Published var lastAppearanceSyncError: String? = nil
-  @Published var entities: [StageEntity] = []
-  @Published var activeEntityId = ""
-  @Published var ribbonIds: [String] = EntityID.defaultRibbon
-  @Published var spatialRects: [String: SpatialRect] = [:]
-  @Published var spatialZOrder: [String] = []
-  @Published var messages: [StoredMessage] = []
+  @Published var viewMode: ViewMode = .spatial { didSet { syncNotificationBannerPanel() } }; @Published var theme: ThemeTone = .dusk { didSet { syncNotificationBannerPanel() } }; @Published var themePreference: ThemePreference = .dusk
+  @Published var syncAppsWithStageTheme = true; @Published var restoreSystemThemeOnExit = true; @Published var stageBarsDynamicBackground = false
+  @Published var availableDisplays: [StageDisplayDescriptor] = []; @Published var stageDisplayPreferenceKey = ""; @Published var stageDisplayPreferenceName = ""
+  @Published var activeStageDisplayID: UInt32? = nil; @Published var globalShortcutsEnabled = true; @Published var lastAppearanceSyncError: String? = nil
+  @Published var entities: [StageEntity] = []; @Published var activeEntityId = ""; @Published var ribbonIds: [String] = EntityID.defaultRibbon
+  @Published var spatialRects: [String: SpatialRect] = [:]; @Published var spatialZOrder: [String] = []; @Published var messages: [StoredMessage] = []
   @Published var todos: [TodoTask] = [] { didSet { pendingTodoCount = todos.filter { $0.status != "done" }.count } }
-  @Published var installedApps: [InstalledApp] = []
-  @Published var discoveredAgents: [DiscoveredAgent] = []
-  @Published var runningApps: [RunningApp] = []
-  @Published var recentDownloads: [DownloadFile] = []
-  @Published var shortcuts: [DockShortcutItem] = []
-  @Published var workbenches: [CompanionWorkbench] = []
-  @Published var companionHostId = ""
-  @Published var activeWorkbenchId: String? = nil { didSet { schedulePerimeterSync() } }
-  @Published var todosOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var cropEditorEntityId: String? = nil { didSet { schedulePerimeterSync() } }
-  @Published var customCropROIs: [String: CropROI] = [:]
-  @Published var sendKeyStyles: [String: SendKeyStyle] = [:]
-  @Published var windowAliases: [String: String] = [:]
-  @Published var focusRightShelfOpen = true { didSet { schedulePerimeterSync() } }
-  @Published var ribbonMaxColumns = 2
-  @Published var ribbonEffectiveColumns = 2
-  @Published var ribbonPinnedIds: [String] = []
-  @Published var ribbonOffset = 0
-  @Published var ribbonDisplayedIds: [String] = []
-  @Published var dockLauncherEnabled = true
-  @Published var dockLauncherInlineCount = 0
-  @Published var dockLauncherApps: [SystemDockAppItem] = []
-  @Published var systemDockAutoHidden = false
-  @Published var agentRegistryOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var commandPaletteOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var settingsOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var dockCustomizeOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var downloadsPopoverOpen = false { didSet { schedulePerimeterSync() } }
-  @Published var spatialDisplayStyle: SpatialCardDisplayStyle = .nativeDigest
-  @Published var quotaAccounts: [QuotaAccountInfo] = []
-  @Published var directQuotaAccounts: [QuotaAccountInfo] = []
-  @Published var tokenSpeedByProvider: [String: TokenSpeedSample] = [:]
-  @Published var quotaBarLayoutMode: QuotaBarLayoutMode = .twoByTwo
-  @Published var quotaAllowAggregatorFallback = false
-  @Published var customQuotaDropCount = 0
-  @Published var quotaProviderBindings: [String: String] = [:]
-  @Published var showQuotaStrip = true { didSet { schedulePerimeterSync() } }
-  @Published var showActivityMarquee = true { didSet { schedulePerimeterSync() } }
-  @Published var spatialAutoArrange = true
-  @Published var spatialCollapsedIds: Set<String> = []
-  @Published var spatialLiveOverrideIds: Set<String> = []
-  @Published var spatialDigestOverrideIds: Set<String> = []
-  @Published var toastMessage: String? = nil { didSet { schedulePerimeterSync() } }
-  @Published var isAccessibilityAuthorized = DirectInputInjector.isAccessibilityTrusted(prompt: false)
-  @Published var spatialPeekEntityId: String? = nil
+  @Published var installedApps: [InstalledApp] = []; @Published var discoveredAgents: [DiscoveredAgent] = []; @Published var runningApps: [RunningApp] = []
+  @Published var recentDownloads: [DownloadFile] = []; @Published var shortcuts: [DockShortcutItem] = []; @Published var workbenches: [CompanionWorkbench] = []
+  @Published var companionHostId = ""; @Published var activeWorkbenchId: String? = nil { didSet { schedulePerimeterSync() } }
+  @Published var todosOpen = false { didSet { schedulePerimeterSync() } }; @Published var cropEditorEntityId: String? = nil { didSet { schedulePerimeterSync() } }
+  @Published var customCropROIs: [String: CropROI] = [:]; @Published var sendKeyStyles: [String: SendKeyStyle] = [:]; @Published var windowAliases: [String: String] = [:]
+  @Published var focusRightShelfOpen = true { didSet { schedulePerimeterSync() } }; @Published var ribbonMaxColumns = 2; @Published var ribbonEffectiveColumns = 2
+  @Published var ribbonPinnedIds: [String] = []; @Published var ribbonOffset = 0; @Published var ribbonDisplayedIds: [String] = []
+  @Published var dockLauncherEnabled = true; @Published var dockLauncherInlineCount = 0; @Published var dockLauncherApps: [SystemDockAppItem] = []; @Published var systemDockAutoHidden = false
+  @Published var agentRegistryOpen = false { didSet { schedulePerimeterSync() } }; @Published var commandPaletteOpen = false { didSet { schedulePerimeterSync() } }
+  @Published var settingsOpen = false { didSet { schedulePerimeterSync() } }; @Published var dockCustomizeOpen = false { didSet { schedulePerimeterSync() } }
+  @Published var downloadsPopoverOpen = false { didSet { schedulePerimeterSync() } }; @Published var notificationsPopoverOpen = false { didSet { schedulePerimeterSync() } }
+  @Published var notificationItems: [SystemNotificationItem] = []; @Published var activeNotificationBanner: SystemNotificationItem? = nil { didSet { syncNotificationBannerPanel() } }
+  @Published var notificationTakeoverEnabled = true; @Published var notificationAutoDismissNativeBanner = true; @Published var notificationDndEnabled = false; @Published var notificationMergeToMarquee = true
+  @Published var spatialDisplayStyle: SpatialCardDisplayStyle = .nativeDigest; @Published var quotaAccounts: [QuotaAccountInfo] = []; @Published var directQuotaAccounts: [QuotaAccountInfo] = []
+  @Published var tokenSpeedByProvider: [String: TokenSpeedSample] = [:]; @Published var quotaBarLayoutMode: QuotaBarLayoutMode = .twoByTwo
+  @Published var quotaAllowAggregatorFallback = false; @Published var customQuotaDropCount = 0; @Published var quotaProviderBindings: [String: String] = [:]
+  @Published var showQuotaStrip = true { didSet { schedulePerimeterSync() } }; @Published var showActivityMarquee = true { didSet { schedulePerimeterSync() } }
+  @Published var spatialAutoArrange = true; @Published var spatialCollapsedIds: Set<String> = []; @Published var spatialLiveOverrideIds: Set<String> = []; @Published var spatialDigestOverrideIds: Set<String> = []
+  @Published var toastMessage: String? = nil { didSet { schedulePerimeterSync() } }; @Published var isAccessibilityAuthorized = DirectInputInjector.isAccessibilityTrusted(prompt: false); @Published var spatialPeekEntityId: String? = nil
 
   let telemetryState = TelemetryStoreState(), liveFeed = LiveFeedState(), storage = StorageService(), agentRunner = AgentRunner(), telemetryService = TelemetryService()
   let captureService = LiveWindowCaptureService(), digestService = WindowDigestService(), transcriptService = SessionTranscriptService(), appCardService = AppCardService(), shelfService = ClipboardShelfService(), tilingEngine = WindowTilingEngine()
+  let notificationMonitor = SystemNotificationMonitor(), notificationBannerPanel = NotificationBannerPanelController()
   lazy var perimeterStage = PerimeterStageController(store: self); lazy var systemService = SystemService(agentsConfigPath: storage.agentsConfigPath)
   var downloads: [DownloadFile] { get { telemetryState.downloads } set { if telemetryState.downloads != newValue { telemetryState.downloads = newValue } } }
   var gateway: GatewayStatus { get { telemetryState.gateway } set { if telemetryState.gateway != newValue { telemetryState.gateway = newValue } } }
@@ -94,7 +55,8 @@ final class MissionStore: ObservableObject {
   var hasExplicitThemePreference = false, quotaRefreshInFlight = false, quotaRefreshPending = false, didOverrideSystemAppearance = false, hasShutDown = false
   var ribbonAnchorEntityId: String? = nil, ribbonBaseOrderIds: [String] = [], frozenFocusOrderIds: [String] = [], quotaFileMtimes: [String: Date] = [:]
   var focusUsage: [String: FocusUsageStat] = MissionStore.loadFocusUsage(), cachedRunningQuotaChips: (fingerprint: String, items: [LiveAppQuotaChipItem])? = nil
-  var spatialContainerWidth: Double = 1400, agentFeed = AgentActivityFeed(), configuredGatewayPort = 7890, appearanceSyncGeneration = 0
+  var spatialContainerWidth: Double = 1400, agentFeed = AgentActivityFeed(), notificationInbox = NotificationInbox(), configuredGatewayPort = 7890, appearanceSyncGeneration = 0
+  var isNotificationBannerHovered = false, isScreenAsleep = false, notificationBannerDismissTask: Task<Void, Never>?, notificationSleepObservers: [NSObjectProtocol] = []
   var lastManualFocusSelectAt: Date = .distantPast, lastFocusOrderRefreshAt: Date = .distantPast, suppressSystemThemeObserverUntil: Date = .distantPast
   var pendingDeminiaturizeMode: ViewMode? = nil, originalSystemDarkMode: Bool? = nil, coldLaunchAdoptPid: pid_t = 0
   var cachedRibbonViewportKey = "", cachedRibbonOrderedKey = "", cachedRibbonViewport: RibbonStrip.Viewport?, cachedRibbonOrdered: [StageEntity] = []
@@ -103,11 +65,11 @@ final class MissionStore: ObservableObject {
   private var initialLoadTask: Task<Void, Never>?, pollTask: Task<Void, Never>?, monitorSleepTask: Task<Void, Never>?, toastClearTask: Task<Void, Never>?
   private var lastActiveAtById: [String: Double] = [:], lastEntitySig = "", telemetryTickCounter = 0, hasStarted = false
   private var monitorWakeWorkspaceObservers: [NSObjectProtocol] = [], monitorWakeDefaultObservers: [NSObjectProtocol] = []
-  private var screenParamsObserver: NSObjectProtocol?
-  private var terminateObserver: NSObjectProtocol?, deminiaturizeObserver: NSObjectProtocol?
+  private var screenParamsObserver: NSObjectProtocol?; private var terminateObserver: NSObjectProtocol?, deminiaturizeObserver: NSObjectProtocol?
   private static let hhmmFmt: DateFormatter = { let df = DateFormatter(); df.dateFormat = "HH:mm"; return df }()
 
-  var hasBlockingModal: Bool { cropEditorEntityId != nil || agentRegistryOpen || commandPaletteOpen || settingsOpen || dockCustomizeOpen || downloadsPopoverOpen }
+  var hasBlockingModal: Bool { cropEditorEntityId != nil || agentRegistryOpen || commandPaletteOpen || settingsOpen || dockCustomizeOpen || downloadsPopoverOpen || notificationsPopoverOpen }
+  var unreadNotificationCount: Int { notificationInbox.unreadCount }
   var shouldShowRightDrawerNow: Bool { todosOpen || activeWorkbenchId != nil || (viewMode == .stage && ribbonMaxColumns == 1 && focusRightShelfOpen) }
   var monitorWakeObserverCount: Int { monitorWakeWorkspaceObservers.count + monitorWakeDefaultObservers.count }
   var hasScreenParamsObserver: Bool { screenParamsObserver != nil }
@@ -136,7 +98,7 @@ final class MissionStore: ObservableObject {
     (monitorWakeDefaultObservers + [screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver].compactMap { $0 }).forEach { NotificationCenter.default.removeObserver($0) }
     monitorWakeDefaultObservers.removeAll(); (screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver) = (nil, nil, nil, nil)
     removeRibbonShortcutMonitors(); removeSystemAppearanceObserver(); restoreSystemAppearanceOnExitIfNeeded(); tilingEngine.flushPersistedCapabilitiesIfNeeded(); perimeterStage.shutdown(waitTimeoutSeconds: 1.2)
-    captureService.stop(); digestService.stop(); transcriptService.stop(); appCardService.stop(); shelfService.stop(); storage.close()
+    stopNotificationTakeoverAndPurge(); captureService.stop(); digestService.stop(); transcriptService.stop(); appCardService.stop(); shelfService.stop(); storage.close()
   }
   func installDeminiaturizeObserverIfNeeded(for window: NSWindow) {
     if let o = deminiaturizeObserver { NotificationCenter.default.removeObserver(o) }
@@ -150,7 +112,7 @@ final class MissionStore: ObservableObject {
       return (s, apps, ag, sys.listInstalledApps(), sys.listDownloads(limit: 20), opt, SystemDockReader.isSystemDockAutoHidden())
     }.value
     guard !Task.isCancelled, !hasShutDown else { return }
-    messages = boot.0.messages; todos = boot.0.todos; systemDockAutoHidden = boot.6; applyPersistedSettings(boot.0.rawSettings, installedOptionalPaths: boot.5)
+    messages = boot.0.messages; todos = boot.0.todos; systemDockAutoHidden = boot.6; applyPersistedSettings(boot.0.rawSettings, installedOptionalPaths: boot.5); applyPersistedNotificationSettings(boot.0.rawSettings); startNotificationTakeoverIfNeeded()
     runningApps = boot.1; discoveredAgents = boot.2; installedApps = boot.3; downloads = boot.4; recentDownloads = boot.4
     runningAgentIds = agentRunner.runningEntityIds; appCardService.isScanningAllowed = (viewMode == .spatial); recomputeEntities()
     if (boot.0.rawSettings["spatial_v8_bento_two_rows"].flatMap { try? JSONDecoder().decode(Bool.self, from: $0) }) != true {
@@ -173,13 +135,14 @@ final class MissionStore: ObservableObject {
     pollTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { break }; StageActivity.isIdle = !NSApp.isActive && !self.perimeterStage.isActive
-        let ax = DirectInputInjector.isAccessibilityTrusted(prompt: false); if self.isAccessibilityAuthorized != ax { self.isAccessibilityAuthorized = ax }
+        let ax = DirectInputInjector.isAccessibilityTrusted(prompt: false); if self.isAccessibilityAuthorized != ax { self.isAccessibilityAuthorized = ax; self.syncNotificationMonitorState() }
         self.tilingEngine.hasBlockingModalOrSheet = self.hasBlockingModal; let sys = self.systemService
         let snap = await Task.detached(priority: .utility) { let a = sys.listRunningApps(); return (a, sys.discoverAllAgents(runningApps: a), sys.listDownloads()) }.value
         if self.runningApps != snap.0 { self.runningApps = snap.0 }; if self.discoveredAgents != snap.1 { self.discoveredAgents = snap.1 }; if self.downloads != snap.2 { self.downloads = snap.2 }
         if self.runningAgentIds != self.agentRunner.runningEntityIds { self.runningAgentIds = self.agentRunner.runningEntityIds }
         self.recomputeEntities(); self.refreshAgentTicker(); if self.perimeterStage.isActive { self.perimeterStage.keepFrontTiledAppAboveBackdrop() }
         self.telemetryTickCounter &+= 1; if self.telemetryTickCounter % (StageActivity.isIdle ? 4 : 2) == 1 { await self.refreshTelemetry(forcePing: false) }
+        if self.telemetryTickCounter % 4 == 0, self.notificationTakeoverEnabled, self.isAccessibilityAuthorized, !self.isScreenAsleep, !StageActivity.isIdle { self.notificationMonitor.requestSnapshotCalibration() }
         let ns = StageActivity.sleepNanos(StageTiming.monitorLoopNanos), sleeper = Task<Void, Never> { _ = try? await Task.sleep(nanoseconds: ns) }; self.monitorSleepTask = sleeper; await sleeper.value
       }
     }
@@ -203,12 +166,14 @@ final class MissionStore: ObservableObject {
   func openExclusiveModal(_ modal: ExclusiveModal?) {
     if agentRegistryOpen != (modal == .agentRegistry) { agentRegistryOpen = (modal == .agentRegistry) }; if commandPaletteOpen != (modal == .commandPalette) { commandPaletteOpen = (modal == .commandPalette) }
     if settingsOpen != (modal == .settings) { settingsOpen = (modal == .settings) }; if downloadsPopoverOpen != (modal == .downloads) { downloadsPopoverOpen = (modal == .downloads) }
-    if dockCustomizeOpen { dockCustomizeOpen = false }; if cropEditorEntityId != nil { cropEditorEntityId = nil; syncCaptureTargets() }
+    if notificationsPopoverOpen != (modal == .notifications) { notificationsPopoverOpen = (modal == .notifications) }
+    if dockCustomizeOpen { dockCustomizeOpen = false }; if cropEditorEntityId != nil { cropEditorEntityId = nil; syncCaptureTargets() }; if modal != nil { dismissActiveNotificationBanner() }
   }
   func setAgentRegistryOpen(_ open: Bool) { open ? openExclusiveModal(.agentRegistry) : (agentRegistryOpen ? (agentRegistryOpen = false) : ()) }
   func setCommandPaletteOpen(_ open: Bool) { open ? openExclusiveModal(.commandPalette) : (commandPaletteOpen ? (commandPaletteOpen = false) : ()) }
   func setSettingsOpen(_ open: Bool) { open ? openExclusiveModal(.settings) : (settingsOpen ? (settingsOpen = false) : ()) }
   func setDownloadsPopoverOpen(_ open: Bool) { if open { openExclusiveModal(.downloads); refreshDownloads() } else if downloadsPopoverOpen { downloadsPopoverOpen = false } }
+  func setNotificationsPopoverOpen(_ open: Bool) { if open { openExclusiveModal(.notifications) } else if notificationsPopoverOpen { notificationsPopoverOpen = false } }
   func refreshDownloads(limit: Int = 20) { let sys = systemService; Task.detached(priority: .utility) { [weak self] in let l = sys.listDownloads(limit: limit); await MainActor.run { [weak self] in guard let self else { return }; if self.recentDownloads != l { self.recentDownloads = l }; self.downloads = l } } }
   func openFinderFolder(_ url: URL? = nil) { if let url { NSWorkspace.shared.open(url) } else { systemService.activateApp(bundleId: BundleID.finder) } }
   func openDownloadFile(_ file: DownloadFile) { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }

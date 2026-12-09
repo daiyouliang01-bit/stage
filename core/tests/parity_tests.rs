@@ -9,17 +9,21 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use macstage_core::capability::{
-    clamp_role_rect, classify_foreground_activation, classify_window_role,
-    classify_window_role_with_state, fit_window_in_slot, neighbor_prewarm_ids,
-    neighbor_prewarm_ids_for_viewport, observe_actual_frame, plan_adaptive_columns,
-    AdoptionDecision, AdoptionGuard, CapabilityCacheKey, CapabilityRegistry, CapabilityStore,
-    ForegroundActivationInput, FrameObservationOutcome, ResizableHint, TilingOp,
-    TilingWavePlanner, WindowCapabilities, WindowPrepAction, WindowRole, WindowStateFlags,
+    clamp_role_rect, classify_foreground_activation, classify_foreground_activation_with_class,
+    classify_window_class, classify_window_role, classify_window_role_with_state,
+    compute_backdrop_z_order_action, fit_window_in_slot, is_transient_system_overlay_bundle_id,
+    neighbor_prewarm_ids, neighbor_prewarm_ids_for_viewport, observe_actual_frame,
+    plan_adaptive_columns, pre_classify_window, AdoptionDecision, AdoptionGuard,
+    BackdropZOrderAction, CapabilityCacheKey, CapabilityRegistry, CapabilityStore,
+    ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp,
+    TilingWavePlanner, WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction,
+    WindowRole, WindowStateFlags, ZOrderWindowEntry,
 };
 use macstage_core::feed::{
-    advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
-    ActivityPriority, AgentActivityFeed, AgentFeedKind, AgentSignal, UniversalActivityFeed,
-    UniversalAppSignal, UniversalFeedKind,
+    advance_marquee_phase, compute_marquee_frame, extract_source_app_name, extract_title_activity,
+    is_dismiss_action_name, is_self_notification_source, marquee_hit_test_x, ActivityPriority,
+    AgentActivityFeed, AgentFeedKind, AgentSignal, NotificationInbox, SystemNotificationItem,
+    UniversalActivityFeed, UniversalAppSignal, UniversalFeedKind,
 };
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
@@ -2026,5 +2030,373 @@ fn parity_round4_44pt_symmetry_bottom_rail_partition_and_bug101_self_heal() {
         let c_calc_kept = ffi::ms_capability_reconcile_live_size(&c_calc, 230.0, 408.0);
         assert_eq!(c_calc_kept.fixed_w, 230.0);
         assert_eq!(c_calc_kept.fixed_h, 408.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round 5 Parity Tests (BUG-111..118, INV-060..065)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_round5_window_class_pre_filter_z_order_lightbox_inbox_and_c_abi() {
+    // 1. WindowClass <-> WindowRole deterministic mapping & entity/adoption predicates
+    assert_eq!(WindowClass::AdaptiveMain.legacy_role(), WindowRole::Main);
+    assert_eq!(WindowClass::FixedConstraintMain.legacy_role(), WindowRole::Main);
+    assert_eq!(WindowClass::MediaLightbox.legacy_role(), WindowRole::Popup);
+    assert_eq!(WindowClass::TransientMenuOrPopover.legacy_role(), WindowRole::Utility);
+    assert_eq!(WindowClass::SystemOverlayOrNotification.legacy_role(), WindowRole::Utility);
+    assert!(WindowClass::AdaptiveMain.creates_stage_entity());
+    assert!(WindowClass::FixedConstraintMain.creates_stage_entity());
+    assert!(!WindowClass::MediaLightbox.creates_stage_entity());
+    assert!(!WindowClass::TransientMenuOrPopover.creates_stage_entity());
+    assert!(!WindowClass::SystemOverlayOrNotification.creates_stage_entity());
+
+    // 2. O(1) Pre-Filter (BUG-113): NotificationCenter, Chrome omnibox dropdown, offscreen ghost, QuickLook
+    assert!(is_transient_system_overlay_bundle_id("com.apple.notificationcenterui"));
+    let nc_pre = PreClassifyInput {
+        is_regular_app: false,
+        layer: 21,
+        rect: Rect::new(0.0, 0.0, 1440.0, 900.0),
+        title: s("Notification Center"),
+        bundle_id: s("com.apple.notificationcenterui"),
+        ..PreClassifyInput::default()
+    };
+    assert_eq!(
+        pre_classify_window(&nc_pre),
+        Some(WindowClass::SystemOverlayOrNotification)
+    );
+
+    let omnibox_pre = PreClassifyInput {
+        rect: Rect::new(100.0, 80.0, 1290.0, 178.0),
+        title: String::new(),
+        bundle_id: s("com.google.Chrome"),
+        has_main_sibling: true,
+        ..PreClassifyInput::default()
+    };
+    assert_eq!(
+        pre_classify_window(&omnibox_pre),
+        Some(WindowClass::TransientMenuOrPopover)
+    );
+
+    let offscreen_ghost = PreClassifyInput {
+        is_on_screen: false,
+        rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+        title: String::new(),
+        bundle_id: s("com.anthropic.claudefordesktop"),
+        ..PreClassifyInput::default()
+    };
+    assert_eq!(
+        pre_classify_window(&offscreen_ghost),
+        Some(WindowClass::TransientMenuOrPopover)
+    );
+
+    let ql_pre = PreClassifyInput {
+        is_regular_app: false,
+        layer: 3,
+        rect: Rect::new(200.0, 140.0, 800.0, 600.0),
+        title: s("diagram.png"),
+        bundle_id: s("com.apple.quicklook.uiservice"),
+        is_quicklook_or_pip: true,
+        ..PreClassifyInput::default()
+    };
+    assert_eq!(pre_classify_window(&ql_pre), Some(WindowClass::MediaLightbox));
+
+    // Standard compact main window (160x110) must NOT be falsely pruned by pre_classify_window!
+    let compact_main_pre = PreClassifyInput {
+        rect: Rect::new(100.0, 100.0, 160.0, 110.0),
+        title: s("Stickies"),
+        bundle_id: s("com.apple.Stickies"),
+        ..PreClassifyInput::default()
+    };
+    assert_eq!(pre_classify_window(&compact_main_pre), None);
+
+    // 3. Full 5-class classification: Chrome extension popup, WeChat image preview, Calculator, Chrome main
+    let chrome_ext_popup = WindowClassInput {
+        pre: PreClassifyInput {
+            rect: Rect::new(900.0, 90.0, 360.0, 520.0),
+            title: s("Extensions"),
+            bundle_id: s("com.google.Chrome"),
+            has_main_sibling: true,
+            ..PreClassifyInput::default()
+        },
+        role: s("AXWindow"),
+        subrole: s("AXDialog"),
+        is_modal: false,
+        is_main: false,
+        has_close_button: false,
+        has_zoom_button: false,
+        has_minimize_button: false,
+        has_fullscreen_button: false,
+        ..WindowClassInput::default()
+    };
+    assert_eq!(
+        classify_window_class(&chrome_ext_popup),
+        WindowClass::TransientMenuOrPopover
+    );
+
+    let wechat_preview = WindowClassInput {
+        pre: PreClassifyInput {
+            rect: Rect::new(320.0, 120.0, 700.0, 640.0),
+            title: s("图片查看"),
+            bundle_id: s("com.tencent.xinWeChat"),
+            has_main_sibling: true,
+            ..PreClassifyInput::default()
+        },
+        has_close_button: true,
+        ..WindowClassInput::default()
+    };
+    assert_eq!(
+        classify_window_class(&wechat_preview),
+        WindowClass::MediaLightbox
+    );
+
+    let calc_fixed = WindowClassInput {
+        pre: PreClassifyInput {
+            rect: Rect::new(200.0, 200.0, 230.0, 408.0),
+            title: s("Calculator"),
+            bundle_id: s("com.apple.calculator"),
+            ..PreClassifyInput::default()
+        },
+        role: s("AXWindow"),
+        subrole: s("AXStandardWindow"),
+        is_main: true,
+        has_close_button: true,
+        has_minimize_button: true,
+        has_zoom_button: false,
+        has_fullscreen_button: false,
+        size_settable: Some(false),
+        ..WindowClassInput::default()
+    };
+    assert_eq!(
+        classify_window_class(&calc_fixed),
+        WindowClass::FixedConstraintMain
+    );
+
+    let chrome_main = WindowClassInput {
+        pre: PreClassifyInput {
+            rect: Rect::new(0.0, 44.0, 1440.0, 812.0),
+            title: s("GitHub - Google Chrome"),
+            bundle_id: s("com.google.Chrome"),
+            ..PreClassifyInput::default()
+        },
+        role: s("AXWindow"),
+        subrole: s("AXStandardWindow"),
+        is_main: true,
+        has_close_button: true,
+        has_minimize_button: true,
+        has_zoom_button: true,
+        has_fullscreen_button: true,
+        size_settable: Some(true),
+        ..WindowClassInput::default()
+    };
+    assert_eq!(classify_window_class(&chrome_main), WindowClass::AdaptiveMain);
+
+    // Transient / System overlay NEVER auto-adopt
+    let base_fg = ForegroundActivationInput {
+        stage_active: true,
+        is_own_stage_app: false,
+        is_accessory_or_overlay: false,
+        is_on_stage_display: true,
+        within_programmatic_grace: false,
+        is_manageable_regular_window: true,
+        window_role: WindowRole::Main,
+        state_flags: WindowStateFlags::default(),
+        entity_id: Some(s("ext-app")),
+        window_id: 777,
+        visible_tiled_entity_ids: sv(&["main-1"]),
+        visible_tiled_pids: vec![100],
+        foreground_pid: 200,
+    };
+    assert_eq!(
+        classify_foreground_activation_with_class(&base_fg, WindowClass::TransientMenuOrPopover),
+        AdoptionDecision::IgnoreNonManageable
+    );
+    assert_eq!(
+        classify_foreground_activation_with_class(&base_fg, WindowClass::SystemOverlayOrNotification),
+        AdoptionDecision::IgnoreNonManageable
+    );
+    assert_eq!(
+        classify_foreground_activation_with_class(&base_fg, WindowClass::MediaLightbox),
+        AdoptionDecision::IgnoreNonManageable
+    );
+
+    // 4. clamp_media_lightbox_rect exact 3 regimes (BUG-112)
+    let safe = Rect::new(0.0, 44.0, 1440.0, 812.0);
+    // (a) Already inside safe -> bit-for-bit identity
+    let inside = Rect::new(320.5, 110.25, 640.5, 480.75);
+    assert_eq!(StageLayout::clamp_media_lightbox_rect(inside, safe), inside);
+    // (b) Fits inside safe but out of bounds -> pure 2D translation preserving size bit-for-bit
+    let oob = Rect::new(-80.0, 10.0, 640.5, 480.75);
+    let translated = StageLayout::clamp_media_lightbox_rect(oob, safe);
+    assert!(safe.contains_rect(translated));
+    assert_eq!(translated.width.to_bits(), oob.width.to_bits());
+    assert_eq!(translated.height.to_bits(), oob.height.to_bits());
+    assert_eq!(StageLayout::clamp_media_lightbox_rect(translated, safe), translated);
+    // (c) Strictly oversized -> proportional downscale (< 1.0), aspect error <= 1pt
+    let huge = Rect::new(-100.0, -50.0, 3840.0, 2160.0);
+    let scaled = StageLayout::clamp_media_lightbox_rect(huge, safe);
+    assert!(safe.contains_rect(scaled));
+    assert!(scaled.width < huge.width && scaled.height < huge.height);
+    let aspect_cross = (scaled.width * huge.height - scaled.height * huge.width).abs();
+    assert!(aspect_cross <= huge.width.max(huge.height));
+    assert_eq!(StageLayout::clamp_media_lightbox_rect(scaled, safe), scaled);
+
+    // 5. ZOrderWindowEntry with is_hosted_lightbox & transient exemption (BUG-114)
+    let stage = Some(Rect::new(0.0, 0.0, 1440.0, 900.0));
+    let hosted_stack = vec![
+        ZOrderWindowEntry::hosted_lightbox(501, Some(Rect::new(300.0, 140.0, 700.0, 520.0))),
+        ZOrderWindowEntry::transient_ignored(502, Some(Rect::new(800.0, 60.0, 260.0, 320.0))),
+        ZOrderWindowEntry::new(101, Some(Rect::new(0.0, 44.0, 1440.0, 812.0)), false),
+        ZOrderWindowEntry::new(900, stage, true),
+    ];
+    assert_eq!(
+        compute_backdrop_z_order_action(&hosted_stack, 900, &[101], stage),
+        BackdropZOrderAction::NoOp
+    );
+    // Genuine foreign window above backdrop STILL gets sunk!
+    let foreign_stack = vec![
+        ZOrderWindowEntry::new(701, Some(Rect::new(100.0, 100.0, 800.0, 600.0)), false),
+        ZOrderWindowEntry::new(101, Some(Rect::new(0.0, 44.0, 1440.0, 812.0)), false),
+        ZOrderWindowEntry::new(900, stage, true),
+    ];
+    assert_eq!(
+        compute_backdrop_z_order_action(&foreign_stack, 900, &[101], stage),
+        BackdropZOrderAction::HoistBackdropThenRaiseTargets {
+            target_window_ids: vec![101]
+        }
+    );
+
+    // 6. NotificationInbox parity (BUG-116..118)
+    assert!(is_self_notification_source(Some(BundleId::MAC_STAGE), "MacStage", "hi"));
+    assert!(is_self_notification_source(None, "Slack", "[macstage-probe] test"));
+    assert!(!is_self_notification_source(Some("com.tinyspeck.slackmacgap"), "Slack", "Deploy done"));
+    assert!(is_dismiss_action_name("Name:关闭\nTarget:0x0"));
+    assert!(is_dismiss_action_name("Dismiss"));
+    assert!(is_dismiss_action_name("AXCancel"));
+    assert!(!is_dismiss_action_name("AXPress"));
+    assert_eq!(
+        extract_source_app_name("微信 张三, 在吗？", "张三", "在吗？").as_deref(),
+        Some("微信")
+    );
+
+    let mut inbox = NotificationInbox::new();
+    inbox.seed_baseline_uuids(&["BASE-UUID-1"]);
+    // Baseline UUID silently ignored
+    assert!(inbox
+        .ingest(
+            SystemNotificationItem {
+                id: String::new(),
+                ax_identifier: Some(s("BASE-UUID-1")),
+                app_name: s("Slack"),
+                bundle_id: Some(s("com.tinyspeck.slackmacgap")),
+                app_path: None,
+                title: s("Old"),
+                subtitle: String::new(),
+                body: s("Already shown"),
+                received_at: 1000.0,
+                is_read: false,
+                repeat_count: 1,
+            },
+            1000.0,
+        )
+        .is_none());
+    // Valid item accepted + content fingerprint within 5s merges repeat_count
+    let first = inbox
+        .ingest(
+            SystemNotificationItem {
+                id: String::new(),
+                ax_identifier: Some(s("UUID-A")),
+                app_name: s("WeChat"),
+                bundle_id: Some(s("com.tencent.xinWeChat")),
+                app_path: None,
+                title: "T".repeat(220),
+                subtitle: "S".repeat(220),
+                body: "B".repeat(500),
+                received_at: 1010.0,
+                is_read: false,
+                repeat_count: 1,
+            },
+            1010.0,
+        )
+        .expect("should accept");
+    assert_eq!(first.title.chars().count(), NotificationInbox::MAX_TITLE_CHARS);
+    assert_eq!(first.subtitle.chars().count(), NotificationInbox::MAX_SUBTITLE_CHARS);
+    assert_eq!(first.body.chars().count(), NotificationInbox::MAX_BODY_CHARS);
+    assert_eq!(inbox.unread_count(), 1);
+
+    let merged = inbox
+        .ingest(
+            SystemNotificationItem {
+                id: String::new(),
+                ax_identifier: Some(s("UUID-B")),
+                app_name: s("WeChat"),
+                bundle_id: Some(s("com.tencent.xinWeChat")),
+                app_path: None,
+                title: "T".repeat(220),
+                subtitle: "S".repeat(220),
+                body: "B".repeat(500),
+                received_at: 1012.5,
+                is_read: false,
+                repeat_count: 1,
+            },
+            1012.5,
+        )
+        .expect("should merge");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(merged.repeat_count, 2);
+    assert!(!inbox.should_present_banner(true, false));
+    assert!(!inbox.should_present_banner(false, true));
+    assert!(inbox.should_present_banner(false, false));
+    assert_eq!(inbox.to_marquee_items(1050.0, 4).len(), 1);
+    assert_eq!(inbox.to_marquee_items(1200.0, 4).len(), 0); // past 120s TTL
+    assert!(inbox.mark_read(&first.id));
+    assert_eq!(inbox.unread_count(), 0);
+    assert!(inbox.dismiss(&first.id));
+    assert!(inbox.is_empty());
+
+    // 7. Round 5 C-ABI FFI roundtrips
+    unsafe {
+        let clamped_c = ffi::ms_layout_clamp_media_lightbox(huge.into(), safe.into());
+        assert_eq!(Rect::from(clamped_c), scaled);
+
+        let pre_json = CString::new(serde_json::to_string(&omnibox_pre).unwrap()).unwrap();
+        assert_eq!(ffi::ms_capability_pre_classify_json(pre_json.as_ptr()), 3);
+
+        let cls_json = CString::new(serde_json::to_string(&wechat_preview).unwrap()).unwrap();
+        assert_eq!(ffi::ms_capability_classify_class_json(cls_json.as_ptr()), 2);
+
+        let z_req = CString::new(
+            serde_json::json!({
+                "stack": hosted_stack,
+                "backdropWindowId": 900,
+                "targetWindowIds": [101],
+                "stageBounds": stage,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let z_ptr = ffi::ms_capability_backdrop_z_order_json(z_req.as_ptr());
+        assert!(!z_ptr.is_null());
+        let z_str = CStr::from_ptr(z_ptr).to_str().unwrap().to_string();
+        ffi::ms_string_free(z_ptr);
+        assert!(z_str.contains("noOp"));
+
+        let inbox_req = CString::new(
+            serde_json::json!({
+                "now": 1000.0,
+                "items": [
+                    { "appName": "MacStage", "bundleId": "com.macstage.app", "title": "loop", "body": "no", "receivedAt": 1000.0 },
+                    { "appName": "Slack", "bundleId": "com.tinyspeck.slackmacgap", "title": "Build", "body": "Green", "receivedAt": 1000.0 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let inbox_ptr = ffi::ms_feed_notification_inbox_ingest_json(inbox_req.as_ptr());
+        assert!(!inbox_ptr.is_null());
+        let inbox_str = CStr::from_ptr(inbox_ptr).to_str().unwrap().to_string();
+        ffi::ms_string_free(inbox_ptr);
+        assert!(inbox_str.contains("\"unreadCount\":1"));
+        assert!(!inbox_str.contains("MacStage"));
     }
 }

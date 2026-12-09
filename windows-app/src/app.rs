@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use macstage_core::feed::{
-    extract_title_activity, ActivityPriority, AgentActivityFeed, AgentSignal,
-    UniversalActivityFeed, UniversalAppSignal, UniversalFeedKind,
+    extract_title_activity, ActivityPriority, AgentActivityFeed, AgentSignal, NotificationInbox,
+    SystemNotificationItem, UniversalActivityFeed, UniversalAppSignal, UniversalFeedKind,
 };
 use macstage_core::layout::StageLayout;
 use macstage_core::merger::{AgentsConfig, EntityMerger, MergeInput};
@@ -89,6 +89,12 @@ pub struct StageApp<O: Win32WindowOps> {
     pub marquee: MarqueeState,
     pub bottom_rail: BottomRailState,
     pub shelf: ClipboardShelf,
+    /// Pure in-memory system notification inbox (`BUG-116..118`, `INV-064..065`, zero disk persistence!).
+    pub notification_inbox: NotificationInbox,
+    pub notifications_open: bool,
+    pub notification_dnd: bool,
+    pub notification_merge_marquee: bool,
+    pub active_notification_banner: Option<SystemNotificationItem>,
     pub tiler: StageTiler<O>,
     pub guardian: WinEventGuardian,
     pub should_quit: bool,
@@ -150,6 +156,11 @@ impl<O: Win32WindowOps> StageApp<O> {
             marquee: MarqueeState::new(38.0),
             bottom_rail: BottomRailState::default(),
             shelf: ClipboardShelf::new(),
+            notification_inbox: NotificationInbox::new(),
+            notifications_open: false,
+            notification_dnd: false,
+            notification_merge_marquee: true,
+            active_notification_banner: None,
             tiler,
             guardian: WinEventGuardian::new(self_pid),
             should_quit: false,
@@ -191,7 +202,8 @@ impl<O: Win32WindowOps> StageApp<O> {
         foreground_hwnd: Option<RawHwnd>,
         now_secs: f64,
     ) {
-        self.tiler.update_discovered_styles(discovered);
+        let classes = self.tiler.update_discovered_windows(discovered, self.self_pid);
+        self.guardian.update_window_classes(classes);
 
         let running_apps = windows_to_running_apps(discovered, self.self_pid, foreground_hwnd);
         let agents = self.agents_config.discover_running_agents(&running_apps);
@@ -439,6 +451,25 @@ impl<O: Win32WindowOps> StageApp<O> {
                     width_px: 0.0,
                 });
             }
+            if self.notification_merge_marquee {
+                for item in self.notification_inbox.to_marquee_items(now_secs, 4) {
+                    let repeat_suffix = if item.repeat_count > 1 {
+                        format!(" (×{})", item.repeat_count)
+                    } else {
+                        String::new()
+                    };
+                    activity_segs.push(MarqueeSegment {
+                        id: item.id.clone(),
+                        entity_id: self
+                            .resolve_entity_for_notification_source(&item.entity_id, &item.app_name),
+                        text: format!("🔔 {} · {}{}", item.app_name, item.text, repeat_suffix),
+                        is_urgent: false,
+                        is_live: false,
+                        start_x: 0.0,
+                        width_px: 0.0,
+                    });
+                }
+            }
         }
 
         self.quota_segments = quota_segs.clone();
@@ -448,6 +479,59 @@ impl<O: Win32WindowOps> StageApp<O> {
         combined.extend(quota_segs);
         combined.extend(activity_segs);
         self.marquee.set_rich_segments(combined);
+    }
+
+    fn resolve_entity_for_notification_source(
+        &self,
+        bundle_or_id: &str,
+        app_name: &str,
+    ) -> Option<String> {
+        let key = bundle_or_id.trim();
+        if !key.is_empty() && self.entities_by_id.contains_key(key) {
+            return Some(key.to_string());
+        }
+        if !key.is_empty() {
+            if let Some(ent) = self
+                .entities
+                .iter()
+                .find(|e| e.bundle_id.eq_ignore_ascii_case(key))
+            {
+                return Some(ent.id.clone());
+            }
+        }
+        let name = app_name.trim();
+        if !name.is_empty() {
+            if let Some(ent) = self
+                .entities
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+            {
+                return Some(ent.id.clone());
+            }
+        }
+        None
+    }
+
+    /// Ingests a captured system notification into the bounded in-memory `NotificationInbox`,
+    /// gating floating banner presentation on `!notification_dnd && !notifications_open` (`INV-064..065`).
+    pub fn ingest_system_notification(
+        &mut self,
+        item: SystemNotificationItem,
+        now_secs: f64,
+    ) -> bool {
+        let Some(accepted) = self.notification_inbox.ingest(item, now_secs) else {
+            return false;
+        };
+        if self
+            .notification_inbox
+            .should_present_banner(self.notification_dnd, self.notifications_open)
+        {
+            self.active_notification_banner = Some(accepted);
+        }
+        if self.notification_merge_marquee {
+            self.rebuild_marquee_segments(now_secs);
+        }
+        true
     }
 
     /// Hit-tests a click on the scrolling ambient marquee and focuses that stranger app immediately.
@@ -864,6 +948,51 @@ impl<O: Win32WindowOps> StageApp<O> {
             ChromeAction::OpenSettingsMenu => {
                 // Handled directly via Win32 popup context menu in `chrome::win32::panel_wnd_proc`.
             }
+            ChromeAction::ToggleNotificationCenter => {
+                self.notifications_open = !self.notifications_open;
+                if self.notifications_open {
+                    self.active_notification_banner = None;
+                }
+            }
+            ChromeAction::ToggleNotificationDnd => {
+                self.notification_dnd = !self.notification_dnd;
+                if self.notification_dnd {
+                    self.active_notification_banner = None;
+                }
+            }
+            ChromeAction::ClearNotifications => {
+                self.notification_inbox.clear_all();
+                self.active_notification_banner = None;
+                self.rebuild_marquee_segments(now_secs);
+            }
+            ChromeAction::ActivateNotificationSource(id_or_source) => {
+                let matched_item = self
+                    .notification_inbox
+                    .items()
+                    .iter()
+                    .find(|it| it.id == id_or_source)
+                    .cloned();
+                let _ = self.notification_inbox.mark_read(&id_or_source);
+                self.notifications_open = false;
+                if self
+                    .active_notification_banner
+                    .as_ref()
+                    .is_some_and(|b| b.id == id_or_source)
+                {
+                    self.active_notification_banner = None;
+                }
+                let target_eid = if let Some(it) = matched_item {
+                    self.resolve_entity_for_notification_source(
+                        it.bundle_id.as_deref().unwrap_or(""),
+                        &it.app_name,
+                    )
+                } else {
+                    self.resolve_entity_for_notification_source(&id_or_source, &id_or_source)
+                };
+                if let Some(eid) = target_eid {
+                    self.handle_action(ChromeAction::SelectEntity(eid), now_secs);
+                }
+            }
             ChromeAction::RestoreAllWindows => {
                 self.guardian.mark_programmatic_switch(now_secs);
                 let _ = self.tiler.restore_all_borrowed();
@@ -874,6 +1003,8 @@ impl<O: Win32WindowOps> StageApp<O> {
             }
             ChromeAction::Quit => {
                 let _ = self.tiler.restore_all_borrowed();
+                self.notification_inbox.clear_all();
+                self.active_notification_banner = None;
                 self.should_quit = true;
             }
         }
@@ -919,6 +1050,11 @@ impl<O: Win32WindowOps> StageApp<O> {
             rail_items: self.bottom_rail.items.clone(),
             shelf_items: self.shelf.items().cloned().collect(),
             shelf_open: self.shelf_open && self.desired_columns == 1,
+            notifications_open: self.notifications_open,
+            notification_dnd: self.notification_dnd,
+            unread_notification_count: self.notification_inbox.unread_count(),
+            notification_items: self.notification_inbox.items().to_vec(),
+            active_notification_banner: self.active_notification_banner.clone(),
         }
     }
 }

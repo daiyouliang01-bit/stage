@@ -10,7 +10,6 @@ struct MissionControlRootView: View {
       set: { if $0 == nil { if store.cropEditorEntityId != nil { store.closeCropEditor() }; store.openExclusiveModal(nil) } }
     )
   }
-
   var body: some View {
     let p = StagePalette(theme: store.theme)
     ZStack {
@@ -29,12 +28,14 @@ struct MissionControlRootView: View {
           RibbonBottomScrollBarView().frame(maxWidth: .infinity).frame(height: StageLayout.ribbonScrollBarHeight)
         }.ignoresSafeArea(.container, edges: .top)
       }
-      if let toast = store.toastMessage {
-        VStack { Spacer(); Text(toast).font(.system(size: 12, weight: .medium)).foregroundColor(p.textPrimary).padding(.horizontal, 16).padding(.vertical, 9).stageCapsule(palette: p, material: true, border: p.accent.opacity(0.45)).shadow(radius: 14).padding(.bottom, 64) }.allowsHitTesting(false)
+      if store.viewMode == .spatial, let banner = store.activeNotificationBanner, NotificationInbox.shouldPresentBanner(dndEnabled: store.notificationDndEnabled, hasBlockingModal: store.hasBlockingModal) {
+        VStack { HStack { Spacer(); NotificationBannerCardView(item: banner, palette: p, onTap: { store.focusNotificationSource(banner) }, onDismiss: { store.dismissActiveNotificationBanner() }, onHoverChanged: { store.setNotificationBannerHovered($0) }) }; Spacer() }
+          .padding(.top, StageLayout.singleRowTopBarHeight + 8).padding(.trailing, 12).transition(.move(edge: .top).combined(with: .opacity))
       }
+      if let toast = store.toastMessage { VStack { Spacer(); Text(toast).font(.system(size: 12, weight: .medium)).foregroundColor(p.textPrimary).padding(.horizontal, 16).padding(.vertical, 9).stageCapsule(palette: p, material: true, border: p.accent.opacity(0.45)).shadow(radius: 14).padding(.bottom, 64) }.allowsHitTesting(false) }
     }
-    .preferredColorScheme(store.theme == .dusk ? .dark : .light)
-    .background(SpatialWindowConfigurator())
+    .onChange(of: store.viewMode) { _, _ in store.syncNotificationBannerPanel() }.onChange(of: store.hasBlockingModal) { _, _ in store.syncNotificationBannerPanel() }.onChange(of: store.theme) { _, _ in store.syncNotificationBannerPanel() }
+    .preferredColorScheme(store.theme == .dusk ? .dark : .light).background(SpatialWindowConfigurator())
     .sheet(item: activeSheet) { sheet in
       Group {
         switch sheet {
@@ -54,8 +55,7 @@ private struct SpatialWindowConfigurator: NSViewRepresentable {
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
     override func layout() { super.layout(); apply() }
     func apply() {
-      guard let win = window else { return }
-      let firstAttach = configuredWindow !== win
+      guard let win = window else { return }; let firstAttach = configuredWindow !== win
       if !firstAttach && win.titlebarSeparatorStyle == .none && win.titlebarAppearsTransparent && win.titleVisibility == .hidden { return }
       configuredWindow = win; MainActor.assumeIsolated { AppDelegate.configureMainWindow(win); if firstAttach { AppDelegate.syncMainWindowToVisibleFrame(win) } }
     }
@@ -68,20 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   static weak var sharedStore: MissionStore?
   @MainActor static func configureMainWindow(_ win: NSWindow) {
     guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop" else { return }
-    if win.titleVisibility != .hidden { win.titleVisibility = .hidden }
-    if !win.titlebarAppearsTransparent { win.titlebarAppearsTransparent = true }
-    if win.titlebarSeparatorStyle != .none { win.titlebarSeparatorStyle = .none }
-    if win.toolbar != nil { win.toolbar = nil }
-    if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }
-    if win.isMovableByWindowBackground { win.isMovableByWindowBackground = false }
+    if win.titleVisibility != .hidden { win.titleVisibility = .hidden }; if !win.titlebarAppearsTransparent { win.titlebarAppearsTransparent = true }
+    if win.titlebarSeparatorStyle != .none { win.titlebarSeparatorStyle = .none }; if win.toolbar != nil { win.toolbar = nil }
+    if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }; if win.isMovableByWindowBackground { win.isMovableByWindowBackground = false }
     if !win.isOpaque { win.isOpaque = true }; if win.animationBehavior != .none { win.animationBehavior = .none }; win.minSize = NSSize(width: 960, height: 640)
     if let closeBtn = win.standardWindowButton(.closeButton), let titlebarView = closeBtn.superview {
       let hideBackdrop: (NSView) -> Void = { sub in
-        guard !(sub is NSButton) else { return }
-        let cls = String(describing: type(of: sub))
-        if sub is NSVisualEffectView || cls.contains("Background") || cls.contains("Backdrop") || cls.contains("Decoration") || cls.contains("Separator") || cls.contains("Pocket") || cls.contains("Material") || cls.contains("Glass") {
-          if !sub.isHidden { sub.isHidden = true }; if sub.alphaValue > 0 { sub.alphaValue = 0 }
-        }
+        guard !(sub is NSButton) else { return }; let cls = String(describing: type(of: sub))
+        if sub is NSVisualEffectView || cls.contains("Background") || cls.contains("Backdrop") || cls.contains("Decoration") || cls.contains("Separator") || cls.contains("Pocket") || cls.contains("Material") || cls.contains("Glass") { if !sub.isHidden { sub.isHidden = true }; if sub.alphaValue > 0 { sub.alphaValue = 0 } }
       }
       for sub in titlebarView.subviews { hideBackdrop(sub) }
       if let container = titlebarView.superview { container.wantsLayer = true; container.layer?.backgroundColor = NSColor.clear.cgColor; for sub in container.subviews where sub !== titlebarView { hideBackdrop(sub) } }
@@ -90,18 +84,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   @MainActor static func syncMainWindowToVisibleFrame(_ win: NSWindow, screen: NSScreen? = nil) {
     guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop", !win.styleMask.contains(.fullScreen) else { return }
     guard let vis = (screen ?? win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
-    let target = StageLayout.unifiedShellFrame(for: vis)
-    if target.width > 0, win.frame != target { win.setFrame(target, display: true, animate: false) }
+    let target = StageLayout.unifiedShellFrame(for: vis); if target.width > 0, win.frame != target { win.setFrame(target, display: true, animate: false) }
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); MainActor.assumeIsolated { Self.sharedStore?.start() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
       for win in NSApp.windows where !(win is NSPanel) && win.identifier?.rawValue != "MacStageMainBackdrop" {
-        MainActor.assumeIsolated {
-          Self.configureMainWindow(win)
-          if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
-          Self.syncMainWindowToVisibleFrame(win)
-        }
+        MainActor.assumeIsolated { Self.configureMainWindow(win); if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }; Self.syncMainWindowToVisibleFrame(win) }
       }
     }
   }

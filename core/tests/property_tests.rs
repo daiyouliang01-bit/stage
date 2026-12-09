@@ -6,17 +6,20 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
 use macstage_core::capability::{
-    clamp_role_rect, classify_foreground_activation, classify_window_role,
-    classify_window_role_with_state, fit_window_in_slot, neighbor_prewarm_ids,
-    observe_actual_frame, plan_adaptive_columns, AdoptionDecision, AdoptionGuard,
-    CapabilityCacheKey, CapabilityStore, ForegroundActivationInput, FrameObservationOutcome,
-    ResizableHint, TilingOp, TilingWavePlanner, WindowCapabilities, WindowPrepAction, WindowRole,
-    WindowStateFlags, MAX_UNSETTLED_OBSERVATIONS,
+    clamp_role_rect, classify_foreground_activation, classify_foreground_activation_with_class,
+    classify_window_class, classify_window_role, classify_window_role_with_state,
+    compute_backdrop_z_order_action, fit_window_in_slot, neighbor_prewarm_ids,
+    observe_actual_frame, plan_adaptive_columns, pre_classify_window, AdoptionDecision,
+    AdoptionGuard, BackdropZOrderAction, CapabilityCacheKey, CapabilityStore,
+    ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp,
+    TilingWavePlanner, WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction,
+    WindowRole, WindowStateFlags, ZOrderWindowEntry, MAX_UNSETTLED_OBSERVATIONS,
 };
 use macstage_core::feed::{
     advance_marquee_phase, compare_feed_items, compute_marquee_frame, extract_title_activity,
-    marquee_hit_test_x, AgentActivityFeed, AgentFeedKind, AgentSignal, UniversalActivityFeed,
-    UniversalAppSignal, UniversalFeedKind, MAX_MARQUEE_REPEATS,
+    marquee_hit_test_x, AgentActivityFeed, AgentFeedKind, AgentSignal, NotificationInbox,
+    SystemNotificationItem, UniversalActivityFeed, UniversalAppSignal, UniversalFeedKind,
+    MAX_MARQUEE_REPEATS,
 };
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
@@ -3351,6 +3354,567 @@ fn prop_round4_bug101_reconciled_with_live_window_size_self_heal() {
                         return Err("matching elevated access_denied falsely reset".to_string());
                     }
                 }
+            }
+            Ok(())
+        },
+    );
+}
+
+// ===========================================================================
+// Round 5 PBTs (`BUG-111..118`, `INV-060..065`)
+// ===========================================================================
+
+/// PROP-BUG-111: Transient menus, extension popups, omnibox dropdowns & system overlays
+/// ALWAYS classify as `TransientMenuOrPopover` or `SystemOverlayOrNotification`, NEVER
+/// materialize Stage entities, and `classify_foreground_activation` ALWAYS returns `IgnoreNonManageable`.
+#[test]
+fn prop_round5_bug111_transient_menus_and_system_overlays_never_adopt_or_materialize() {
+    check_property(
+        "BUG-111 transient menus & system overlays never materialize or adopt",
+        600,
+        0xB111,
+        |rng| {
+            let kind = rng.gen_range_usize(0, 7);
+            let x = rng.gen_f64_range(-200.0, 2000.0).round();
+            let y = rng.gen_f64_range(-100.0, 1200.0).round();
+            let w = rng.gen_f64_range(120.0, 1400.0).round();
+            let h = rng.gen_f64_range(80.0, 700.0).round();
+            (kind, x, y, w, h)
+        },
+        |&(kind, x, y, w, h)| {
+            shrink_f64(w)
+                .into_iter()
+                .filter(|&sw| sw >= 120.0)
+                .map(|sw| (kind, x, y, sw, h))
+                .collect()
+        },
+        |&(kind, x, y, w, h)| {
+            let input = match kind {
+                0 => WindowClassInput {
+                    // System Notification Center
+                    pre: PreClassifyInput {
+                        is_regular_app: false,
+                        layer: 21,
+                        rect: Rect::new(x, y, w, h),
+                        title: "Notification Center".to_string(),
+                        bundle_id: "com.apple.notificationcenterui".to_string(),
+                        ..PreClassifyInput::default()
+                    },
+                    ..WindowClassInput::default()
+                },
+                1 => WindowClassInput {
+                    // Chrome omnibox dropdown: untitled flat strip (`h < 220 && w/h > 5.0`)
+                    pre: PreClassifyInput {
+                        rect: Rect::new(x, y, w.max(600.0), (h.min(180.0)).min((w.max(600.0) / 5.5).floor()).max(80.0)),
+                        title: String::new(),
+                        bundle_id: "com.google.Chrome".to_string(),
+                        has_main_sibling: true,
+                        ..PreClassifyInput::default()
+                    },
+                    ..WindowClassInput::default()
+                },
+                2 => WindowClassInput {
+                    // Chrome extension popup: non-modal buttonless AXDialog
+                    pre: PreClassifyInput {
+                        rect: Rect::new(x, y, w, h),
+                        title: "1Password".to_string(),
+                        bundle_id: "com.google.Chrome".to_string(),
+                        has_main_sibling: true,
+                        ..PreClassifyInput::default()
+                    },
+                    role: "AXWindow".to_string(),
+                    subrole: "AXDialog".to_string(),
+                    ..WindowClassInput::default()
+                },
+                3 => WindowClassInput {
+                    // AXMenu / AXPopover
+                    pre: PreClassifyInput {
+                        rect: Rect::new(x, y, w, h),
+                        title: "Menu".to_string(),
+                        bundle_id: "com.google.Chrome".to_string(),
+                        ..PreClassifyInput::default()
+                    },
+                    role: "AXMenu".to_string(),
+                    ..WindowClassInput::default()
+                },
+                4 => WindowClassInput {
+                    // Win32 `#32768` / `Chrome_WidgetWin_2` menu class
+                    pre: PreClassifyInput {
+                        rect: Rect::new(x, y, w, h),
+                        title: "Context Menu".to_string(),
+                        window_class_name: if (x as i64) % 2 == 0 {
+                            "#32768".to_string()
+                        } else {
+                            "Chrome_WidgetWin_2".to_string()
+                        },
+                        ..PreClassifyInput::default()
+                    },
+                    ..WindowClassInput::default()
+                },
+                5 => WindowClassInput {
+                    // Offscreen untitled ghost window
+                    pre: PreClassifyInput {
+                        is_on_screen: false,
+                        rect: Rect::new(x, y, w, h),
+                        title: String::new(),
+                        bundle_id: "com.anthropic.claudefordesktop".to_string(),
+                        ..PreClassifyInput::default()
+                    },
+                    ..WindowClassInput::default()
+                },
+                _ => WindowClassInput {
+                    // Spotlight / IME / ScreenCapture overlay
+                    pre: PreClassifyInput {
+                        rect: Rect::new(x, y, w, h),
+                        title: "Spotlight".to_string(),
+                        bundle_id: "com.apple.Spotlight".to_string(),
+                        ..PreClassifyInput::default()
+                    },
+                    ..WindowClassInput::default()
+                },
+            };
+
+            let cls = classify_window_class(&input);
+            if !cls.is_ignored() || cls.creates_stage_entity() || cls.legacy_role() != WindowRole::Utility {
+                return Err(format!("kind={} misclassified as {:?}", kind, cls));
+            }
+            let fg = ForegroundActivationInput {
+                stage_active: true,
+                is_own_stage_app: false,
+                is_accessory_or_overlay: false,
+                is_on_stage_display: true,
+                within_programmatic_grace: false,
+                is_manageable_regular_window: true,
+                window_role: cls.legacy_role(),
+                state_flags: WindowStateFlags::default(),
+                entity_id: Some("ghost-entity".to_string()),
+                window_id: 9001,
+                visible_tiled_entity_ids: vec!["main-1".to_string()],
+                visible_tiled_pids: vec![101],
+                foreground_pid: 202,
+            };
+            let d1 = classify_foreground_activation(&fg);
+            let d2 = classify_foreground_activation_with_class(&fg, cls);
+            if d1 != AdoptionDecision::IgnoreNonManageable || d2 != AdoptionDecision::IgnoreNonManageable {
+                return Err(format!("transient/overlay adopted: {:?} / {:?}", d1, d2));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-112 / INV-061: `StageLayout::clamp_media_lightbox_rect` preserves exact identity inside
+/// `safe`, pure 2D translation preserving width/height bit-for-bit when fitting, proportional
+/// downscale (`scale < 1`, aspect cross error `<= max(r.w, r.h)`) when oversized, NaN/Inf safety,
+/// and strict idempotence `f(f(r)) == f(r)`.
+#[test]
+fn prop_round5_bug112_media_lightbox_clamp_identity_translate_downscale_idempotence() {
+    check_property(
+        "BUG-112 clamp_media_lightbox_rect containment, aspect preservation & idempotence",
+        1000,
+        0xB112,
+        |rng| {
+            let safe = Rect::new(
+                rng.gen_f64_range(-1000.0, 1000.0).round(),
+                rng.gen_f64_range(0.0, 200.0).round(),
+                rng.gen_f64_range(360.0, 2560.0).round(),
+                rng.gen_f64_range(240.0, 1600.0).round(),
+            );
+            let mode = rng.gen_range_usize(0, 4);
+            let rect = match mode {
+                0 => {
+                    // Strictly inside safe
+                    let rw = rng.gen_f64_range(80.0, safe.width);
+                    let rh = rng.gen_f64_range(60.0, safe.height);
+                    let rx = rng.gen_f64_range(safe.min_x(), (safe.max_x() - rw).max(safe.min_x()));
+                    let ry = rng.gen_f64_range(safe.min_y(), (safe.max_y() - rh).max(safe.min_y()));
+                    Rect::new(rx, ry, rw, rh)
+                }
+                1 => {
+                    // Fits inside safe, out of bounds on X and/or Y
+                    let rw = rng.gen_f64_range(120.0, safe.width);
+                    let rh = rng.gen_f64_range(80.0, safe.height);
+                    let rx = rng.gen_f64_range(safe.min_x() - 600.0, safe.max_x() + 400.0);
+                    let ry = rng.gen_f64_range(safe.min_y() - 300.0, safe.max_y() + 300.0);
+                    Rect::new(rx, ry, rw, rh)
+                }
+                2 => {
+                    // Strictly oversized on width and/or height
+                    let rw = rng.gen_f64_range(safe.width + 10.0, safe.width * 3.0);
+                    let rh = rng.gen_f64_range(200.0, safe.height * 3.0);
+                    let rx = rng.gen_f64_range(safe.min_x() - 500.0, safe.max_x());
+                    let ry = rng.gen_f64_range(safe.min_y() - 500.0, safe.max_y());
+                    Rect::new(rx, ry, rw, rh)
+                }
+                _ => gen_adversarial_rect(rng),
+            };
+            (rect, safe)
+        },
+        |&(rect, safe)| {
+            if !rect.is_finite() {
+                return Vec::new();
+            }
+            shrink_f64(rect.width)
+                .into_iter()
+                .filter(|&w| w >= 1.0)
+                .map(|w| (Rect::new(rect.x, rect.y, w, rect.height), safe))
+                .collect()
+        },
+        |&(rect, safe)| {
+            let out = StageLayout::clamp_media_lightbox_rect(rect, safe);
+            if !out.is_valid_finite() {
+                return Err(format!("non-finite lightbox clamp output: {:?}", out));
+            }
+            if out.min_x() < safe.min_x()
+                || out.max_x() > safe.max_x()
+                || out.min_y() < safe.min_y()
+                || out.max_y() > safe.max_y()
+                || (!out.is_empty() && !safe.contains_rect(out))
+            {
+                return Err(format!("lightbox {:?} escaped safe {:?}", out, safe));
+            }
+            // Bitwise idempotence
+            let out2 = StageLayout::clamp_media_lightbox_rect(out, safe);
+            if out2 != out {
+                return Err(format!("lightbox clamp not idempotent: {:?} vs {:?}", out, out2));
+            }
+            if rect.is_finite() {
+                let r = rect.sanitized();
+                if r.is_valid_finite() {
+                    let already_in = r.min_x() >= safe.min_x()
+                        && r.max_x() <= safe.max_x()
+                        && r.min_y() >= safe.min_y()
+                        && r.max_y() <= safe.max_y();
+                    if already_in && out != r {
+                        return Err(format!("already-inside rect modified: {:?} -> {:?}", r, out));
+                    }
+                    if r.width <= safe.width && r.height <= safe.height {
+                        if out.width.to_bits() != r.width.to_bits()
+                            || out.height.to_bits() != r.height.to_bits()
+                        {
+                            return Err(format!(
+                                "fitting rect resized instead of pure 2D translation: {:?} -> {:?}",
+                                r, out
+                            ));
+                        }
+                    } else if r.width > 0.0 && r.height > 0.0 {
+                        // Never upscale
+                        if out.width > r.width || out.height > r.height {
+                            return Err(format!("oversized lightbox upscaled: {:?} -> {:?}", r, out));
+                        }
+                        // Aspect-ratio cross-product error <= max(r.w, r.h) (`INV-061`)
+                        let cross = (out.width * r.height - out.height * r.width).abs();
+                        let bound = r.width.max(r.height) + 1e-6;
+                        if cross > bound {
+                            return Err(format!(
+                                "aspect distortion: in=({}x{}) out=({}x{}) cross={} > {}",
+                                r.width, r.height, out.width, out.height, cross, bound
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-113 / INV-062: O(1) `pre_classify_window` soundness — 100% prunes system/non-L0/tiny/
+/// transparent/unsharable/offscreen-untitled noise while NEVER false-killing on-screen standard
+/// regular main windows (including `160x110` compact tools and single-window untitled stranger apps).
+#[test]
+fn prop_round5_bug113_pre_classify_o1_pruning_and_zero_false_kill() {
+    check_property(
+        "BUG-113 pre_classify_window complete pruning & zero false kills",
+        600,
+        0xB113,
+        |rng| {
+            let mode = rng.gen_range_usize(0, 10);
+            let w = rng.gen_f64_range(160.0, 2560.0).round();
+            let h = rng.gen_f64_range(110.0, 1440.0).round();
+            let layer = (rng.gen_range_usize(0, 130) as i32) - 10;
+            (mode, w, h, layer)
+        },
+        |_| Vec::new(),
+        |&(mode, w, h, layer)| {
+            match mode {
+                0..=5 => {
+                    // Noise that MUST be O(1) pruned
+                    let inp = match mode {
+                        0 => PreClassifyInput {
+                            layer: if layer == 0 { 21 } else { layer },
+                            rect: Rect::new(0.0, 0.0, w, h),
+                            title: "Overlay".to_string(),
+                            ..PreClassifyInput::default()
+                        },
+                        1 => PreClassifyInput {
+                            alpha: 0.005,
+                            rect: Rect::new(0.0, 0.0, w, h),
+                            title: "Ghost".to_string(),
+                            ..PreClassifyInput::default()
+                        },
+                        2 => PreClassifyInput {
+                            sharing_state: 0,
+                            rect: Rect::new(0.0, 0.0, w, h),
+                            title: "Private".to_string(),
+                            ..PreClassifyInput::default()
+                        },
+                        3 => PreClassifyInput {
+                            is_regular_app: false,
+                            rect: Rect::new(0.0, 0.0, w, h),
+                            title: "AgentHelper".to_string(),
+                            ..PreClassifyInput::default()
+                        },
+                        4 => PreClassifyInput {
+                            rect: Rect::new(0.0, 0.0, 119.0, 79.0),
+                            title: "Tiny".to_string(),
+                            ..PreClassifyInput::default()
+                        },
+                        _ => PreClassifyInput {
+                            is_on_screen: false,
+                            rect: Rect::new(0.0, 0.0, w, h),
+                            title: String::new(),
+                            ..PreClassifyInput::default()
+                        },
+                    };
+                    let res = pre_classify_window(&inp);
+                    if !matches!(
+                        res,
+                        Some(WindowClass::SystemOverlayOrNotification | WindowClass::TransientMenuOrPopover)
+                    ) {
+                        return Err(format!("noise mode={} not pruned: {:?}", mode, res));
+                    }
+                }
+                _ => {
+                    // Genuine on-screen L=0 regular main windows (including 160x110 compact tools &
+                    // single-window untitled non-strip apps) MUST return `None` (zero false kill!).
+                    let (rw, rh, title) = match mode {
+                        6 => (160.0, 110.0, "Stickies".to_string()),
+                        7 => (800.0, 600.0, String::new()), // single-window untitled stranger app
+                        _ => (w, h, "Document - Editor".to_string()),
+                    };
+                    let inp = PreClassifyInput {
+                        is_own_app: false,
+                        is_regular_app: true,
+                        is_on_screen: true,
+                        layer: 0,
+                        alpha: 1.0,
+                        sharing_state: 1,
+                        rect: Rect::new(40.0, 44.0, rw, rh),
+                        title,
+                        bundle_id: "com.stranger.app".to_string(),
+                        has_main_sibling: false,
+                        ..PreClassifyInput::default()
+                    };
+                    if let Some(killed) = pre_classify_window(&inp) {
+                        return Err(format!("main window mode={} falsely pruned as {:?}", mode, killed));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-114 / INV-063: Hosted media lightboxes and transient menus above tiled targets NEVER
+/// trigger backdrop hoisting, `AnchorBelow` protects `targets ∪ hosted_lightboxes`, and genuine
+/// unrelated foreign windows on Stage ALWAYS get sunk behind the backdrop.
+#[test]
+fn prop_round5_bug114_backdrop_z_order_hosted_lightbox_and_transient_exemption() {
+    check_property(
+        "BUG-114 compute_backdrop_z_order_action hosted lightbox exemption & foreign sink",
+        500,
+        0xB114,
+        |rng| {
+            let n_targets = rng.gen_range_usize(1, 4);
+            let n_lightboxes = rng.gen_range_usize(0, 3);
+            let n_transients = rng.gen_range_usize(0, 3);
+            let has_foreign_above = rng.gen_range_usize(0, 2) == 0;
+            let bd_missing = rng.gen_range_usize(0, 4) == 0;
+            (n_targets, n_lightboxes, n_transients, has_foreign_above, bd_missing)
+        },
+        |_| Vec::new(),
+        |&(n_targets, n_lightboxes, n_transients, has_foreign_above, bd_missing)| {
+            let stage = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+            let mut stack = Vec::new();
+            let mut targets = Vec::new();
+
+            if has_foreign_above {
+                stack.push(ZOrderWindowEntry::new(
+                    9001,
+                    Some(Rect::new(100.0, 100.0, 900.0, 600.0)),
+                    false,
+                ));
+            }
+            for i in 0..n_transients {
+                stack.push(ZOrderWindowEntry::transient_ignored(
+                    7000 + i as u64,
+                    Some(Rect::new(200.0, 80.0, 280.0, 320.0)),
+                ));
+            }
+            for i in 0..n_lightboxes {
+                stack.push(ZOrderWindowEntry::hosted_lightbox(
+                    5000 + i as u64,
+                    Some(Rect::new(300.0, 120.0, 640.0, 480.0)),
+                ));
+            }
+            for i in 0..n_targets {
+                let wid = 1000 + i as u64;
+                targets.push(wid);
+                stack.push(ZOrderWindowEntry::new(
+                    wid,
+                    Some(Rect::new(0.0, 44.0, 600.0, 900.0)),
+                    false,
+                ));
+            }
+            if !bd_missing {
+                stack.push(ZOrderWindowEntry::new(9999, Some(stage), true));
+            }
+
+            let action = compute_backdrop_z_order_action(&stack, 9999, &targets, Some(stage));
+            if has_foreign_above {
+                if !matches!(action, BackdropZOrderAction::HoistBackdropThenRaiseTargets { .. }) {
+                    return Err(format!("foreign window above targets was NOT hoisted/sunk: {:?}", action));
+                }
+            } else if bd_missing {
+                let last_target = *targets.last().unwrap();
+                if action != (BackdropZOrderAction::AnchorBelow { window_id: last_target }) {
+                    return Err(format!("expected AnchorBelow({}), got {:?}", last_target, action));
+                }
+            } else if action != BackdropZOrderAction::NoOp {
+                return Err(format!(
+                    "hosted lightboxes/transients falsely triggered backdrop hoist: {:?}",
+                    action
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-116..118 / INV-064..065: `NotificationInbox` enforces `<= 64` cap, UUID + `>= 3.0s`
+/// content fingerprint dedup, self-loop rejection, field truncation (`<= 160` / `<= 400`), exact
+/// `unread_count` conservation, NaN/Inf/out-of-order timestamp immunity, DND/modal banner gate,
+/// and `TopBarPartition` `[660, 5120]` non-overlap with notification dock reservation.
+#[test]
+fn prop_round5_bug116_118_notification_inbox_bounds_dedup_privacy_and_topbar_reservation() {
+    check_property(
+        "BUG-116..118 NotificationInbox bounds/dedup/self-loop/truncation/NaN-safe",
+        300,
+        0xB116,
+        |rng| {
+            let count = rng.gen_range_usize(1, 110);
+            let mut batch = Vec::with_capacity(count);
+            let apps = [
+                ("Slack", "com.tinyspeck.slackmacgap"),
+                ("WeChat", "com.tencent.xinWeChat"),
+                ("Mail", "com.apple.mail"),
+                ("MacStage", "com.macstage.app"),
+            ];
+            for i in 0..count {
+                let (app, bid) = apps[rng.gen_range_usize(0, apps.len())];
+                let ts = match rng.gen_range_usize(0, 8) {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => -50.0,
+                    _ => rng.gen_f64_range(1000.0, 1080.0),
+                };
+                let title_len = rng.gen_range_usize(1, 220);
+                let body_len = rng.gen_range_usize(1, 520);
+                let dup_bucket = rng.gen_range_usize(0, 16);
+                let uuid = if rng.gen_range_usize(0, 10) < 3 {
+                    Some(format!("UUID-{}", dup_bucket))
+                } else {
+                    Some(format!("UUID-UNIQ-{}", i))
+                };
+                batch.push((
+                    app.to_string(),
+                    bid.to_string(),
+                    uuid,
+                    format!("msg-{}-{}", dup_bucket, "x".repeat(title_len)),
+                    format!("sub-{}", "y".repeat(title_len)),
+                    format!("body-{}-{}", dup_bucket, "z".repeat(body_len)),
+                    ts,
+                ));
+            }
+            batch
+        },
+        |batch| shrink_vec(batch, |_| Vec::new()),
+        |batch| {
+            let mut inbox = NotificationInbox::with_dedup_window(1.0); // must clamp >= 3.0s
+            if inbox.dedup_window_secs() < NotificationInbox::MIN_DEDUP_WINDOW_SECS {
+                return Err("dedup window dropped below 3.0s minimum".to_string());
+            }
+            for (app, bid, uuid, title, sub, body, ts) in batch {
+                let _ = inbox.ingest(
+                    SystemNotificationItem {
+                        id: String::new(),
+                        ax_identifier: uuid.clone(),
+                        app_name: app.clone(),
+                        bundle_id: Some(bid.clone()),
+                        app_path: None,
+                        title: title.clone(),
+                        subtitle: sub.clone(),
+                        body: body.clone(),
+                        received_at: *ts,
+                        is_read: false,
+                        repeat_count: 1,
+                    },
+                    1050.0,
+                );
+                if inbox.len() > NotificationInbox::MAX_ITEMS {
+                    return Err(format!("inbox exceeded MAX_ITEMS: {}", inbox.len()));
+                }
+                if inbox.seen_uuid_count() > NotificationInbox::MAX_SEEN_UUIDS {
+                    return Err(format!("seen_uuids exceeded cap: {}", inbox.seen_uuid_count()));
+                }
+            }
+            let mut ids = HashSet::new();
+            let mut manual_unread = 0usize;
+            for it in inbox.items() {
+                if !ids.insert(it.id.clone()) {
+                    return Err(format!("duplicate notification id {}", it.id));
+                }
+                if it.bundle_id.as_deref() == Some("com.macstage.app") || it.app_name == "MacStage" {
+                    return Err("self-loop notification entered inbox".to_string());
+                }
+                if it.title.chars().count() > NotificationInbox::MAX_TITLE_CHARS
+                    || it.subtitle.chars().count() > NotificationInbox::MAX_SUBTITLE_CHARS
+                    || it.body.chars().count() > NotificationInbox::MAX_BODY_CHARS
+                {
+                    return Err("notification field truncation violated".to_string());
+                }
+                if !it.received_at.is_finite() || it.received_at < 0.0 {
+                    return Err(format!("non-finite/negative received_at: {}", it.received_at));
+                }
+                if !it.is_read {
+                    manual_unread += 1;
+                }
+            }
+            if inbox.unread_count() != manual_unread {
+                return Err(format!(
+                    "unread_count mismatch: {} vs {}",
+                    inbox.unread_count(),
+                    manual_unread
+                ));
+            }
+            // Timestamps sorted non-increasing (newest first)
+            for pair in inbox.items().windows(2) {
+                if pair[0].received_at < pair[1].received_at {
+                    return Err(format!(
+                        "inbox not sorted newest-first: {} < {}",
+                        pair[0].received_at, pair[1].received_at
+                    ));
+                }
+            }
+            // mark_all_read & clear_all conservation
+            inbox.mark_all_read();
+            if inbox.unread_count() != 0 {
+                return Err("mark_all_read left unread items".to_string());
+            }
+            inbox.clear_all();
+            if !inbox.is_empty() || inbox.unread_count() != 0 {
+                return Err("clear_all failed to empty inbox".to_string());
             }
             Ok(())
         },

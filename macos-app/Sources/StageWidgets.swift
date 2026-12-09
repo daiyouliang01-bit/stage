@@ -34,7 +34,6 @@ struct TrafficLightsView: View {
   var body: some View { HStack(spacing: spacing) { light(Color(red: 1, green: 0.373, blue: 0.341), "xmark", 6.5, canClose, closeHelp, onClose); light(Color(red: 0.996, green: 0.737, blue: 0.180), minimizeSymbol, 6.5, true, minimizeHelp, onMinimize); light(Color(red: 0.157, green: 0.784, blue: 0.251), "arrow.up.left.and.arrow.down.right", 6, true, zoomHelp, onZoom) }.fixedSize().onHover { hovering = $0 } }
   private func light(_ c: Color, _ s: String, _ sz: CGFloat, _ en: Bool, _ h: String, _ a: @escaping () -> Void) -> some View { Button(action: a) { ZStack { Circle().fill(en ? c : Color.gray.opacity(0.35)).overlay(Circle().strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5)); if hovering && en { Image(systemName: s).font(.system(size: sz, weight: .bold)).foregroundColor(Color.black.opacity(0.62)) } }.frame(width: 12, height: 12).contentShape(Circle()) }.buttonStyle(.plain).disabled(!en).help(h) }
 }
-
 struct ROICropEditorSheet: View {
   @EnvironmentObject var store: MissionStore; let entity: StageEntity
   var body: some View { ROICropEditorContent(entity: entity, captureService: store.captureService) }
@@ -51,8 +50,7 @@ private struct ROICropEditorContent: View {
       HStack(spacing: 7) { Text("快速预设：").font(.system(size: 11.5, weight: .medium)).foregroundColor(p.textSecondary); ForEach(Self.presets, id: \.0) { l, pr in StagePillButton(title: l, active: roi == pr, palette: p) { roi = pr } }; Spacer() }
       ZStack {
         RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.black.opacity(0.86))
-        if let img = captureService.snapshotNSImage(for: entity.id) { cropCanvas(img: img, p: p).padding(10) }
-        else { VStack(spacing: 8) { ProgressView(); Text("正在同步整窗全景画面…").font(.system(size: 12)).foregroundColor(.white.opacity(0.75)) } }
+        if let img = captureService.snapshotNSImage(for: entity.id) { cropCanvas(img: img, p: p).padding(10) } else { VStack(spacing: 8) { ProgressView(); Text("正在同步整窗全景画面…").font(.system(size: 12)).foregroundColor(.white.opacity(0.75)) } }
       }.frame(height: 390)
       HStack {
         Button("重置为系统自动判断") { store.saveCropROI(entityId: entity.id, roi: nil); store.closeCropEditor() }; Spacer()
@@ -85,14 +83,11 @@ struct SendToTargetPanel: View {
   @EnvironmentObject var store: MissionStore; let payload: SendPayload; var onDone: () -> Void; var onBack: (() -> Void)? = nil
   @State private var selectedId: String? = nil; @State private var note = ""
   var body: some View {
-    let p = StagePalette(theme: store.theme)
-    let list = store.entities.filter { $0.windowCount > 0 || $0.hasCliRunner }.sorted { ($0.kind == .agent) != ($1.kind == .agent) ? ($0.kind == .agent) : ($0.name.localizedStandardCompare($1.name) == .orderedAscending) }
-    let chosen = list.first(where: { $0.id == selectedId })
+    let p = StagePalette(theme: store.theme), list = store.entities.filter { $0.windowCount > 0 || $0.hasCliRunner }.sorted { ($0.kind == .agent) != ($1.kind == .agent) ? ($0.kind == .agent) : ($0.name.localizedStandardCompare($1.name) == .orderedAscending) }, chosen = list.first(where: { $0.id == selectedId })
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
         if let onBack { Button(action: onBack) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)) }.buttonStyle(.plain) }
-        Image(systemName: "paperplane.fill").font(.system(size: 11)).foregroundColor(p.accent); Text("发往…").font(.system(size: 12.5, weight: .semibold))
-        Text(payload.title).font(.system(size: 11)).foregroundColor(p.textSecondary).lineLimit(1).truncationMode(.middle); Spacer(minLength: 0)
+        Image(systemName: "paperplane.fill").font(.system(size: 11)).foregroundColor(p.accent); Text("发往…").font(.system(size: 12.5, weight: .semibold)); Text(payload.title).font(.system(size: 11)).foregroundColor(p.textSecondary).lineLimit(1).truncationMode(.middle); Spacer(minLength: 0)
       }
       ScrollView { LazyVStack(spacing: 4) { ForEach(list) { ent in
         let sel = ent.id == selectedId
@@ -113,28 +108,18 @@ struct SendToTargetPanel: View {
 }
 struct SendToButton: View {
   @EnvironmentObject var store: MissionStore; let payload: SendPayload; @State private var open = false
-  var body: some View {
-    let p = StagePalette(theme: store.theme)
-    Button { open = true } label: { Label("发往…", systemImage: "paperplane.fill").stagePill(fg: p.onAccent, bg: p.accent, size: 10, weight: .semibold, hPad: 8, vPad: 3.5) }
-      .buttonStyle(.plain).popover(isPresented: $open, arrowEdge: .leading) { SendToTargetPanel(payload: payload, onDone: { open = false }).environmentObject(store) }
-  }
+  var body: some View { let p = StagePalette(theme: store.theme); Button { open = true } label: { Label("发往…", systemImage: "paperplane.fill").stagePill(fg: p.onAccent, bg: p.accent, size: 10, weight: .semibold, hPad: 8, vPad: 3.5) }.buttonStyle(.plain).popover(isPresented: $open, arrowEdge: .leading) { SendToTargetPanel(payload: payload, onDone: { open = false }).environmentObject(store) } }
 }
-
 struct FloatingHUDComposer: View {
-  @EnvironmentObject var store: MissionStore; let entity: StageEntity; var compact: Bool = false; var shortPlaceholder: Bool = false
-  @State private var draftText = ""
+  @EnvironmentObject var store: MissionStore; let entity: StageEntity; var compact: Bool = false; var shortPlaceholder: Bool = false; @State private var draftText = ""
   var body: some View {
-    let p = StagePalette(theme: store.theme), isPureCli = (entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner)
-    let keyStyle = store.sendKeyStyle(for: entity.id), canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let p = StagePalette(theme: store.theme), isPureCli = (entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner), keyStyle = store.sendKeyStyle(for: entity.id), canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let ph = shortPlaceholder ? "发给 \(entity.name)…" : (isPureCli ? "直接向 \(entity.name) CLI 下发指令…" : (compact ? "直发到 \(entity.name) 对话框…" : "向 \(entity.name) 输入并\(keyStyle == .pasteOnly ? "填入" : "发送")…"))
     VStack(spacing: 6) {
-      if isPureCli, let latest = store.messages(for: entity).last, latest.role == "assistant" {
-        HStack(spacing: 8) { Circle().fill(latest.status == "streaming" ? p.accent : p.liveGreen).frame(width: 6, height: 6); Text(latest.text).font(.system(size: 11, design: .monospaced)).foregroundColor(p.textPrimary).lineLimit(2); Spacer() }
-          .padding(.horizontal, 12).padding(.vertical, 7).stageSurface(palette: p, radius: 14, fill: p.cardElevatedBg, material: true)
-      }
+      if isPureCli, let latest = store.messages(for: entity).last, latest.role == "assistant" { HStack(spacing: 8) { Circle().fill(latest.status == "streaming" ? p.accent : p.liveGreen).frame(width: 6, height: 6); Text(latest.text).font(.system(size: 11, design: .monospaced)).foregroundColor(p.textPrimary).lineLimit(2); Spacer() }.padding(.horizontal, 12).padding(.vertical, 7).stageSurface(palette: p, radius: 14, fill: p.cardElevatedBg, material: true) }
       HStack(spacing: 7) {
         RealAppIconView(appPath: entity.appPath, bundleId: entity.bundleId, fallbackName: entity.name, size: compact ? 20 : 22, cornerRadius: 6)
-        TextField(shortPlaceholder ? "发给 \(entity.name)…" : (isPureCli ? "直接向 \(entity.name) CLI 下发指令…" : (compact ? "直发到 \(entity.name) 对话框…" : "向 \(entity.name) 输入并\(keyStyle == .pasteOnly ? "填入" : "发送")…")), text: $draftText)
-          .textFieldStyle(.plain).font(.system(size: compact ? 11.5 : 12.5)).foregroundColor(p.textPrimary).onSubmit { submitDraft() }
+        TextField(ph, text: $draftText).textFieldStyle(.plain).font(.system(size: compact ? 11.5 : 12.5)).foregroundColor(p.textPrimary).onSubmit { submitDraft() }
         if !isPureCli {
           if !store.isAccessibilityAuthorized { Button(compact ? "需辅助权限" : "开启自动发送权限") { store.requestAccessibilityAuth() }.buttonStyle(.plain).stagePill(fg: p.urgentAmber, bg: p.urgentAmber.opacity(0.16), size: 10, weight: .semibold, hPad: 7, vPad: 3.5) }
           Button(keyStyle.shortLabel) { store.cycleSendKeyStyle(for: entity.id) }.buttonStyle(.plain).stagePill(fg: p.textSecondary, bg: p.inputBg, size: 10, design: .monospaced, hPad: 7, vPad: 4).help("切换发送快捷键")
@@ -144,29 +129,21 @@ struct FloatingHUDComposer: View {
       }.padding(.horizontal, compact ? 10 : 12).padding(.vertical, compact ? 6 : 8).stageCapsule(palette: p, fill: p.cardElevatedBg, material: true, border: p.rimHighlight.opacity(0.55))
     }
   }
-  private func submitDraft() {
-    let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines); guard !text.isEmpty else { return }
-    draftText = ""; if let panel = NSApp.keyWindow as? NSPanel { panel.makeFirstResponder(nil); panel.resignKey() }; store.sendMessage(to: entity, text: text)
-  }
+  private func submitDraft() { let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines); guard !text.isEmpty else { return }; draftText = ""; if let panel = NSApp.keyWindow as? NSPanel { panel.makeFirstResponder(nil); panel.resignKey() }; store.sendMessage(to: entity, text: text) }
 }
-
 @MainActor final class ImagePreviewPanel: NSObject, NSWindowDelegate {
   static let shared = ImagePreviewPanel(); private var panel: NSPanel?
   func show(_ image: NSImage, fileURL: URL? = nil) {
-    close()
-    let screen = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    let src = (image.size.width > 1 && image.size.height > 1) ? image.size : CGSize(width: 400, height: 300), barH: CGFloat = 40
-    let scale = min(screen.width * 0.8 / src.width, (screen.height * 0.8 - barH) / src.height, 3), w = max(360, src.width * scale), h = max(240, src.height * scale) + barH
+    close(); let screen = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let src = (image.size.width > 1 && image.size.height > 1) ? image.size : CGSize(width: 400, height: 300), barH: CGFloat = 40, scale = min(screen.width * 0.8 / src.width, (screen.height * 0.8 - barH) / src.height, 3), w = max(360, src.width * scale), h = max(240, src.height * scale) + barH
     let p = PreviewNSPanel(contentRect: NSRect(x: screen.midX - w / 2, y: screen.midY - h / 2, width: w, height: h), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
-    p.titlebarAppearsTransparent = true; p.titleVisibility = .hidden; p.isMovableByWindowBackground = true; p.level = .modalPanel; p.isReleasedWhenClosed = false; p.hidesOnDeactivate = false
-    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; p.delegate = self; p.onCancel = { [weak self] in self?.close() }
+    p.titlebarAppearsTransparent = true; p.titleVisibility = .hidden; p.isMovableByWindowBackground = true; p.level = .modalPanel; p.isReleasedWhenClosed = false; p.hidesOnDeactivate = false; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; p.delegate = self; p.onCancel = { [weak self] in self?.close() }
     p.contentView = NSHostingView(rootView: ImagePreviewContent(image: image, fileURL: fileURL) { [weak self] in self?.close() }); p.orderFrontRegardless(); p.makeKey(); panel = p
   }
   func close() { let t = panel; panel = nil; t?.delegate = nil; t?.contentView = nil; t?.orderOut(nil) }
   func windowWillClose(_ notification: Notification) { close() }
   static func openExternally(_ image: NSImage, fileURL: URL?) {
-    if let fileURL { NSWorkspace.shared.open(fileURL); return }
-    guard let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
+    if let fileURL { NSWorkspace.shared.open(fileURL); return }; guard let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("MacStage-预览-\(Int(Date().timeIntervalSince1970)).png"); if (try? png.write(to: url)) != nil { NSWorkspace.shared.open(url) }
   }
 }
@@ -176,12 +153,7 @@ private struct ImagePreviewContent: View {
   var body: some View {
     VStack(spacing: 0) {
       Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black.opacity(0.88)).onTapGesture(count: 2) { ImagePreviewPanel.openExternally(image, fileURL: fileURL) }
-      HStack(spacing: 8) {
-        Text(fileURL == nil ? "双击用「预览」打开 · Esc 关闭" : "双击打开原文件 · Esc 关闭").font(.system(size: 11)).foregroundColor(.secondary); Spacer()
-        Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }
-        Button(fileURL == nil ? "用预览打开" : "打开原文件") { ImagePreviewPanel.openExternally(image, fileURL: fileURL) }
-        Button("关闭", action: onClose).keyboardShortcut(.cancelAction)
-      }.controlSize(.small).padding(.horizontal, 12).frame(height: 40)
+      HStack(spacing: 8) { Text(fileURL == nil ? "双击用「预览」打开 · Esc 关闭" : "双击打开原文件 · Esc 关闭").font(.system(size: 11)).foregroundColor(.secondary); Spacer(); Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }; Button(fileURL == nil ? "用预览打开" : "打开原文件") { ImagePreviewPanel.openExternally(image, fileURL: fileURL) }; Button("关闭", action: onClose).keyboardShortcut(.cancelAction) }.controlSize(.small).padding(.horizontal, 12).frame(height: 40)
     }
   }
 }

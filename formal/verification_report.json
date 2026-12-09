@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 17.4863,
-  "total_obligations": 99,
-  "total_proved": 99,
-  "proved_baseline": 39,
-  "proved_fixed_and_verified": 60,
+  "elapsed_seconds": 14.6492,
+  "total_obligations": 111,
+  "total_proved": 111,
+  "proved_baseline": 47,
+  "proved_fixed_and_verified": 64,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -2437,6 +2437,317 @@
         "detail": "macOS & Windows keep shell frame, 44pt top bar & 44pt bottom rail completely invariant across Spatial <-> Stage(1/2/3) transitions"
       },
       "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-060a",
+      "title": "5-class `WindowClass` total mutually-exclusive partition, reachability & deterministic `legacyRole` projection",
+      "module": "WindowCapabilities.swift / core/src/capability.rs / windows-app/src/platform/windows.rs",
+      "method": "Z3 SMT (QF_LIA over all 2^24 feature vectors: totality/exclusivity UNSAT + 5/5 non-vacuous reachability SAT)",
+      "status": "PROVED",
+      "summary": "Proved across all 2^24 boolean feature combinations of `classifyWindowClass` that every window maps to exactly one of the 5 `WindowClass` variants (sum of indicators == 1, pairwise disjoint), all 5 classes are non-vacuously reachable (5/5 SAT witnesses), and `legacyRole` deterministically projects {AdaptiveMain, FixedConstraintMain}->Main, MediaLightbox->Popup, {TransientMenu, SystemOverlay}->Utility.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:11-15,236-250 & core/src/capability.rs:2317-2378,2772-2891",
+      "details": {
+        "reachable_classes": {
+          "adaptiveMain": 0,
+          "fixedConstraintMain": 1,
+          "mediaLightbox": 2,
+          "transientMenuOrPopover": 3,
+          "systemOverlayOrNotification": 4
+        }
+      },
+      "live_conformance": {
+        "inv_id": "INV-060a",
+        "passed": true,
+        "detail": "Swift WindowCapabilities, Rust core/capability.rs & Windows platform/windows.rs implement the 5-class WindowClass partition and deterministic legacyRole projection"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-060b",
+      "title": "5-class absorption safety laws: transient/system 0-entity/0-adopt/0-mutate & lightbox 0-entity/0-main-col",
+      "module": "WindowCapabilities.swift / EntityMerger.swift / PerimeterStageController.swift / core/src/capability.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_LIA over all 5 classes x all 2^16 ForegroundActivationInput states, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R5 admitted untitled Chrome 1290x178 dropdowns & WeChat 700x640 media previews into EntityMerger, creating `#win-<wid>` ghost entities and hijacking main columns via `.adoptNewOrExternalApp`. Fixed 5-class dispatch proved UNSAT across both Swift & Rust/Windows for any entity emission, auto-adoption, or frame mutation on transient/system classes and for any entity emission or main-column theft on `mediaLightbox`.",
+      "counterexample": {
+        "chrome_omnibox_dropdown": {
+          "bounds": [
+            0,
+            0,
+            1290,
+            178
+          ],
+          "title": "",
+          "old_emits_entity": true,
+          "old_adopts": true
+        },
+        "wechat_media_preview": {
+          "bounds": [
+            0,
+            0,
+            700,
+            640
+          ],
+          "title": "图片查看",
+          "old_emits_entity": true,
+          "old_steals_main_col": true
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:346-354, EntityMerger.swift:34-48, PerimeterStageController.swift:257-271,367 & core/src/capability.rs:2898-2911",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-060b",
+        "passed": true,
+        "detail": "Swift, Rust core & Windows enforce strict absorption laws: transient/system 0-entity/0-adopt/0-mutate & mediaLightbox 0-entity/0-main-col"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-061a",
+      "title": "`clampMediaLightboxRect` containment, exact identity inside `safeRect` & pure 2D size-preserving translation",
+      "module": "StageLayout.swift / core/src/layout.rs",
+      "method": "Z3 SMT (QF_LRA universal over all positive Reals safeRect x rect, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved universally in Z3 QF_LRA for ALL positive `safeRect` and fitting `rect` (`w <= safe.w && h <= safe.h`): (1) output is strictly contained in `safeRect`; (2) when `rect ⊆ safeRect`, output equals `rect` identically (0 move, 0 resize); (3) when overflowing an edge, output performs pure 2D translation with exact `out.w == rect.w` and `out.h == rect.h`; (4) exact idempotence `clamp(clamp(r)) == clamp(r)`.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:86-96 & core/src/layout.rs:618-666",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-061a",
+        "passed": true,
+        "detail": "Swift StageLayout/PerimeterStageController, Rust core/layout.rs & Windows tiler enforce identity-in-safeRect and size-preserving 2D lightbox translation"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-061b",
+      "title": "`clampMediaLightboxRect` proportional downscale (`scale < 1`), exact real aspect & integer-rounding bound + idempotence",
+      "module": "StageLayout.swift / core/src/layout.rs",
+      "method": "Z3 SMT (QF_NRA universal nonlinear Real proof, SAT pre-fix witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R5 `clampPopupRect` independently clamped width and height (`1600x900` into `800x800` -> `800x800`, cross error `560,000 >> 1,600`), squashing image/video previews. Fixed `clampMediaLightboxRect` proved UNSAT in Z3 QF_NRA across ALL oversized positive Reals for any upscaling (`scale < 1`), any real-field aspect drift (`rawW*rh == rawH*rw`), any pixel-rounding cross error `>= max(rw, rh)`, any `safeRect` escape, or any idempotence failure `clamp(clamp(r)) != clamp(r)`.",
+      "counterexample": {
+        "rect": [
+          0,
+          0,
+          1600,
+          900
+        ],
+        "safe_rect": [
+          0,
+          44,
+          800,
+          800
+        ],
+        "old_clampPopupRect_output": [
+          800,
+          800
+        ],
+        "old_cross_error": 560000.0,
+        "fixed_clampMediaLightboxRect_output": [
+          800,
+          450
+        ],
+        "fixed_cross_error": 0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:97-104 & core/src/layout.rs:668-707",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-061b",
+        "passed": true,
+        "detail": "Both Swift StageLayout & Rust core/layout.rs enforce strict proportional downscale (scale < 1) with floor pixel rounding and exact aspect preservation"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-062a",
+      "title": "O(1) Pre-AX pruning soundness: 100% 0-AX-IPC rejection across all 7 noise classes",
+      "module": "WindowCapabilities.swift / SystemService.swift / PerimeterStageController.swift / core/src/capability.rs",
+      "method": "Z3 SMT (QF_LIRA + QF_NRA division equivalence over all 7 noise classes, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R5 admitted `sharingState == 0`, untitled Chrome `1290x178` flat strips, and offscreen untitled `800x600` ghosts into `RunningApp.windows` and AX scans (`25-73ms/PID`). Fixed O(1) `preAXClassify` / `pre_classify_window` proved UNSAT for any of the 7 noise classes (non-L0 non-QL/PiP, `alpha <= 0.01`, `sharingState == 0`, system overlays, `<120x80`, untitled flat strips, offscreen untitled ghosts) leaking past Pre-AX.",
+      "counterexample": {
+        "chrome_untitled_flat_strip": {
+          "w": 1290,
+          "h": 178,
+          "aspect": 7.25,
+          "title": "",
+          "old_passed": true
+        },
+        "claude_offscreen_ghost": {
+          "w": 800,
+          "h": 600,
+          "title": "",
+          "isOnscreen": false,
+          "old_passed": true
+        },
+        "unsharable_window": {
+          "w": 500,
+          "h": 400,
+          "sharingState": 0,
+          "old_passed": true
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:222-230, SystemService.swift:51-59 & core/src/capability.rs:2669-2729",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-062a",
+        "passed": true,
+        "detail": "Swift WindowCapabilities/SystemService/AXWindowGateway & Rust core/capability.rs enforce O(1) Pre-AX pruning with 0 AX IPC across all 7 noise classes"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-062b",
+      "title": "O(1) Pre-AX zero false-kill on all standard on-screen main windows (incl. 160x110 & single-window untitled apps)",
+      "module": "WindowCapabilities.swift / SystemService.swift / core/src/capability.rs",
+      "method": "Z3 SMT (QF_LIRA over all w >= 160, h >= 110, alpha > 0.01 regular windows, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved universally in Z3 QF_LIRA that EVERY standard on-screen Layer-0 regular main window (`w >= 160, h >= 110, alpha > 0.01, sharingState != 0`, non-media-preview titled) AND EVERY single-window untitled stranger app (`!hasMainSibling`, non-flat-strip) ALWAYS survives Pre-AX as `.needsAXOrMain` / `None` and passes `SystemService.parseCGWindowInfo` with 0% false kills.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:222-230, SystemService.swift:51-59 & core/src/capability.rs:2669-2729",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-062b",
+        "passed": true,
+        "detail": "Swift & Rust Pre-AX filters preserve all standard on-screen regular main windows (incl. 160x110 tools & single-window untitled stranger apps)"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-063",
+      "title": "Hosted media lightbox Z-order exemption, protected `anchorBelow` (`z <= min(targets U lightboxes)`) & foreign suppression",
+      "module": "WindowCapabilities.swift / PerimeterStageController.swift / core/src/capability.rs",
+      "method": "Exhaustive Permutation BMC (1,128 permutations across 1/2-col + lightbox + transient + foreign + BD) + Z3 SMT (QF_LIA, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R5 treated hosted media lightboxes above a tiled host (`[Lightbox, Target, BD]`) as foreign windows and hoisted `StageBackdropWindow` over both. Verified across all 1,128 permutations AND symbolically in Z3 QF_LIA: (1) hosted lightboxes and transient menus NEVER trigger false backdrop hoisting (`NoOp`); (2) `anchorBelow(a)` always satisfies `z(a) <= min(z(targets U hostedLightboxes))` and `z(a) > max(z(foreign))`; (3) any genuine on-stage foreign window above targets ALWAYS triggers backdrop suppression and reaches fixed-point `NoOp` in 1 step.",
+      "counterexample": {
+        "stack": [
+          "Lightbox(30)",
+          "Target(10)",
+          "Backdrop(99)"
+        ],
+        "old_action": "hoistBackdropThenRaiseTargets",
+        "fixed_action": "noOp"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:367-386, PerimeterStageController.swift:225-244 & core/src/capability.rs:2914-3059",
+      "details": {
+        "exhaustive_permutations_checked": 1128
+      },
+      "live_conformance": {
+        "inv_id": "INV-063",
+        "passed": true,
+        "detail": "Swift WindowCapabilities/PerimeterStageController & Rust core/capability.rs exempt hosted lightboxes & transient menus from backdrop hoisting while anchoring below targets U lightboxes"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-064a",
+      "title": "NotificationInbox bounded memory (`<= 64`), unread conservation, UUID LRU (`<= 256`), dual dedup (`>= 3s`), self-loop guard & field caps (`160/400`)",
+      "module": "AgentActivityFeed.swift / core/src/feed.rs",
+      "method": "Z3 Inductive BMC (QF_LIA 8-step x 9 ops + QF_LRA dedup + QF_LIA truncation, UNSAT) + 300-Op Trace BMC",
+      "status": "PROVED",
+      "summary": "Proved inductively via 8-step Z3 BMC across all 9 inbox operations (ingest/dup-UUID/dup-content/self-loop/markRead/markAllRead/dismiss/clearAll/shutdown) + 300-op adversarial trace: `len(items) <= 64`, `unreadCount == count(!isRead) <= len(items)`, `seenUUIDCount <= 256`, `effDedupWindow >= 3.0s` (immune to NaN/negative), self-loop rejection leaves state unchanged, field lengths strictly `<= 160`/`400`, and shutdown purges to 0.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AgentActivityFeed.swift:177-237 & core/src/feed.rs:1563-1992",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-064a",
+        "passed": true,
+        "detail": "Swift AgentActivityFeed & Rust core/feed.rs enforce NotificationInbox cap=64, UUID LRU=256, dedup>=3s, self-loop rejection, field caps 160/400 & unread conservation"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-064b",
+      "title": "Notification zero-disk privacy projection (`Persisted ∩ Payload == ∅`) & bounded AX timeout (`<= 0.2s`)",
+      "module": "AgentActivityFeed.swift / MissionStore+AgentFeed.swift / StorageService.swift / windows-app/src/app.rs",
+      "method": "Z3 SMT (QF_LIRA set-disjointness + timeout bound, UNSAT) + Live Cross-File Privacy Audit",
+      "status": "PROVED",
+      "summary": "Proved in Z3 QF_LIRA and verified directly on live Swift & Rust sources: persisted notification settings are strictly restricted to 4 Boolean preference keys (`notif_takeover_enabled`, `notif_auto_dismiss_banner`, `notif_dnd_enabled`, `notif_merge_marquee`) with empty intersection against notification payloads; Swift `SystemNotificationItem` is non-`Codable`/`Encodable`; `StorageService` has zero notification tables; `shutdown()`/`Quit` purge memory; and `SystemNotificationMonitor.axTimeoutSeconds == 0.2 <= 0.2s`.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AgentActivityFeed.swift:177, MissionStore+AgentFeed.swift:9,184-209, StorageService.swift & windows-app/src/app.rs:1006",
+      "details": {
+        "persisted_bool_keys": [
+          "notif_auto_dismiss_banner",
+          "notif_dnd_enabled",
+          "notif_merge_marquee",
+          "notif_takeover_enabled"
+        ],
+        "ax_timeout_seconds": 0.2
+      },
+      "live_conformance": {
+        "inv_id": "INV-064b",
+        "passed": true,
+        "detail": "Swift & Windows guarantee zero-disk notification payload persistence (non-Codable item, 4 bool settings only, purge on shutdown/Quit) and bounded 0.2s AX timeout"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-065a",
+      "title": "Notification UI `44pt <-> 44pt` & `INV-059` zero-drift + Swift/Rust `TopBarPartition` non-overflow across `[660, 5120]pt`",
+      "module": "StageViews.swift / AmbientHeaderView.swift / StageLayout.swift / core/src/layout.rs / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LRA across all 5 Swift tiers & 5 Rust densities x Stage/Spatial x 1/2-col x multiDisplay, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved universally in Z3 QF_LRA that adding the compact notification bell & unread badge to `workspaceDock` preserves exact `44pt <-> 44pt` top/bottom chrome, `INV-059` shell & `leftInfoWidth` invariance (0pt shift), strict pairwise disjointness & zero overflow across `[660, 5120]pt` in BOTH Swift (`min feedW = 160pt` at `W=660pt` multi-display 1-col Stage) and Rust/Windows (`min centerW >= 200pt`).",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageViews.swift:41-58, AmbientHeaderView.swift:110-137 & core/src/layout.rs:1108-1228",
+      "details": {
+        "swift_min_feed_width_at_660pt": 160
+      },
+      "live_conformance": {
+        "inv_id": "INV-065a",
+        "passed": true,
+        "detail": "Swift & Rust/Windows add notification bell/popover/banner while keeping 44pt <-> 44pt chrome, INV-059 leftInfoWidth invariance & [660,5120]pt non-overflow"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-065b",
+      "title": "7-modal `ExclusiveModal` (incl. `.notifications`) mutual exclusion (`sum <= 1`) & DND/blocking-modal banner suppression gate",
+      "module": "MissionStore.swift / AgentActivityFeed.swift / MissionStore+AgentFeed.swift / core/src/feed.rs / windows-app/src/app.rs",
+      "method": "Z3 Bounded Model Checking (QF_LIA, 8-step inductive BMC over 7 flags x 14 transitions + DND/modal banner gate, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved inductively via 8-step Z3 BMC over all 7 modal/popover flags (`agentRegistry`, `commandPalette`, `settings`, `downloads`, `notifications`, `dockCustomize`, `cropEditor`) and all 14 transitions: `sum(openModals) <= 1`, `hasBlockingModal == (sum >= 1)`, and `shouldPresentBanner(dnd, hasBlockingModal)` is strictly False (and active floating banner is dismissed) whenever DND or any blocking modal is active.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore.swift:14,71,166-176, AgentActivityFeed.swift:186 & core/src/feed.rs:1935",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-065b",
+        "passed": true,
+        "detail": "Swift MissionStore/AgentActivityFeed/MacStageApp & Rust core/Windows enforce 7-modal ExclusiveModal (sum <= 1) and DND/blocking-modal banner suppression gate"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-065c",
+      "title": "`com.apple.notificationcenterui` 3-point zero interference (EntityMerger/adoption/Z-order) & zero-idle wakeup proof",
+      "module": "WindowCapabilities.swift / EntityMerger.swift / SystemService.swift / MissionStore.swift / MissionStore+AgentFeed.swift / core/src/capability.rs",
+      "method": "Z3 SMT (QF_LIRA over 3-layer isolation & monitor/calibration wakeup gating, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved in Z3 QF_LIRA: (1) `com.apple.notificationcenterui` (bundle overlay + `.accessory` + Layer 21) has provably 0 entity emission in `EntityMerger`/`SystemService`, 0 auto-adoption in `classifyForegroundActivation`, and 0 Z-order foreign interference in `computeBackdropZOrderAction`; (2) whenever `!notificationTakeoverEnabled || isScreenAsleep || !AXIsProcessTrusted()`, `SystemNotificationMonitor.stop()` tears down the RunLoop source and calibration is gated off, yielding strictly `0` wakeups.",
+      "counterexample": null,
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:198, EntityMerger.swift:21,63, MissionStore.swift:145, MissionStore+AgentFeed.swift:26-38 & core/src/capability.rs:2393",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-065c",
+        "passed": true,
+        "detail": "Swift & Rust enforce 3-point com.apple.notificationcenterui isolation (EntityMerger/adoption/Z-order) and strict 0-wakeup teardown when disabled, asleep, or unauthorized"
+      },
+      "final_status": "PROVED"
     }
   ]
 }

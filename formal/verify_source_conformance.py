@@ -1,9 +1,9 @@
 """
 Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
-For every Round 1, Round 2, Round 3 & Round 4 counterexample and structural guard (`INV-001b`..`INV-058b`),
+For every Round 1, Round 2, Round 3, Round 4 & Round 5 counterexample and structural guard (`INV-001b`..`INV-065c`),
 checks that the live production source files actually implement the proved fixed specification (and do not
-contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-4 source files.
+contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-5 source files.
 """
 from __future__ import annotations
 
@@ -59,6 +59,7 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     dd = _read(repo, "macos-app/Sources/DockAndDrawers.swift")
     tb = _read(repo, "macos-app/Sources/ThemeAndBackground.swift")
     ss = _read(repo, "macos-app/Sources/SystemService.swift")
+    stor = _read(repo, "macos-app/Sources/StorageService.swift")
     wsp = _read(repo, "macos-app/Sources/WindowStreamPool.swift")
     win_dpi = _read(repo, "windows-app/src/platform/dpi.rs")
     win_tiler = _read(repo, "windows-app/src/engine/tiler.rs")
@@ -801,6 +802,157 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         "macOS & Windows keep shell frame, 44pt top bar & 44pt bottom rail completely invariant across Spatial <-> Stage(1/2/3) transitions",
     )
     record("INV-059", ok_059, det_059)
+
+    # =========================================================================
+    # Round 5 Live Conformance Checks (INV-060a..INV-065c)
+    # =========================================================================
+
+    # INV-060a: 5-class WindowClass total partition & deterministic legacyRole across Swift, Rust core & Windows
+    ok_060a, det_060a = _fmt(
+        [
+            ("swift.WindowClass_5variants", "enum WindowClass:" in wc and "case adaptiveMain, fixedConstraintMain, mediaLightbox, transientMenuOrPopover, systemOverlayOrNotification" in wc),
+            ("swift.legacyRole_and_classify", "var legacyRole: WindowRole" in wc and "func classifyWindowClass(" in wc),
+            ("core.WindowClass_5variants", "pub enum WindowClass" in core_cap and "AdaptiveMain," in core_cap and "FixedConstraintMain," in core_cap and "MediaLightbox," in core_cap and "TransientMenuOrPopover," in core_cap and "SystemOverlayOrNotification," in core_cap),
+            ("core.legacy_role_and_classify", "pub const fn legacy_role(self) -> WindowRole" in core_cap and "pub fn classify_window_class(" in core_cap),
+            ("win.classify_win32_window_class", "pub fn classify_win32_window_class(" in win_win and "pub fn classify_discovered_windows(" in win_win),
+        ],
+        "Swift WindowCapabilities, Rust core/capability.rs & Windows platform/windows.rs implement the 5-class WindowClass partition and deterministic legacyRole projection",
+    )
+    record("INV-060a", ok_060a, det_060a)
+
+    # INV-060b: 5-class absorption safety laws (transient/system 0-entity/0-adopt/0-mutate; lightbox 0-entity/0-main-col)
+    ok_060b, det_060b = _fmt(
+        [
+            ("swift.adopt_blocks_non_main_class", "if let wc = input.windowClass, !wc.isManageableMain { return .ignoreNonManageable }" in wc),
+            ("swift.EntityMerger_filters_non_main", "filterManageableWindows(" in em and "== .needsAXOrMain" in em),
+            ("swift.lightbox_only_mutates_mediaLightbox", "guard cls == .mediaLightbox else { return }" in ps),
+            ("core.classify_activation_with_class", "pub fn classify_foreground_activation_with_class(" in core_cap and "if window_class.is_ignored()" in core_cap and "pub const fn creates_stage_entity(" in core_cap and "pub const fn is_tileable_main(" in core_cap),
+            ("win.windows_to_running_apps_uses_creates_stage_entity", "WindowClass::creates_stage_entity" in win_win),
+            ("win.tiler_guardian_ignores_transient_and_system", "if win_class.is_ignored()" in win_tiler and "pub fn process_event_with_class(" in win_tiler and "if window_class.is_ignored() || !self.stage_active" in win_tiler),
+        ],
+        "Swift, Rust core & Windows enforce strict absorption laws: transient/system 0-entity/0-adopt/0-mutate & mediaLightbox 0-entity/0-main-col",
+    )
+    record("INV-060b", ok_060b, det_060b)
+
+    # INV-061a: clampMediaLightboxRect containment, exact identity in safeRect & pure 2D translation
+    ok_061a, det_061a = _fmt(
+        [
+            ("swift.clampMediaLightboxRect", "static func clampMediaLightboxRect(_ rect: CGRect, safeRect: CGRect) -> CGRect" in sl),
+            ("swift.identity_and_pure_2d_translate", "if r.minX >= safe.minX && r.maxX <= safe.maxX && r.minY >= safe.minY && r.maxY <= safe.maxY { return r }" in sl and "if r.width <= safe.width && r.height <= safe.height {" in sl),
+            ("swift.controller_position_only_when_fitting", "StageLayout.clampMediaLightboxRect(" in ps and "AXWindowGateway.setPosition(" in ps),
+            ("core.clamp_media_lightbox_rect", "pub fn clamp_media_lightbox_rect(rect: Rect, safe_rect: Rect) -> Rect" in core_layout and "if r.width <= safe.width && r.height <= safe.height {" in core_layout),
+            ("win.tiler_uses_clamp_media_lightbox", "StageLayout::clamp_media_lightbox_rect(" in win_tiler and "pub fn clamp_media_lightbox_into_safe_zone(" in win_tiler),
+        ],
+        "Swift StageLayout/PerimeterStageController, Rust core/layout.rs & Windows tiler enforce identity-in-safeRect and size-preserving 2D lightbox translation",
+    )
+    record("INV-061a", ok_061a, det_061a)
+
+    # INV-061b: clampMediaLightboxRect proportional downscale (scale < 1), exact aspect & floor rounding
+    ok_061b, det_061b = _fmt(
+        [
+            ("swift.proportional_downscale_floor", "let scale = min(safe.width / r.width, safe.height / r.height)" in sl and "rawW >= 1 ? floor(rawW)" in sl),
+            ("core.proportional_downscale_floor", "let scale = scale_w.min(scale_h).min(1.0);" in core_layout and "raw_w.floor()" in core_layout and "raw_h.floor()" in core_layout),
+        ],
+        "Both Swift StageLayout & Rust core/layout.rs enforce strict proportional downscale (scale < 1) with floor pixel rounding and exact aspect preservation",
+    )
+    record("INV-061b", ok_061b, det_061b)
+
+    # INV-062a: O(1) Pre-AX pruning soundness (0 AX IPC on all 7 noise classes + bounded WindowClass cache)
+    ok_062a, det_062a = _fmt(
+        [
+            ("swift.preAXClassify_guards", "func preAXClassify(" in wc and "alpha > 0.01, sharingState != 0" in wc and "layer != 0 || !isRegularApp || isTransientSystemOverlayBundleId(bundleId)" in wc and "r.width < WindowCapabilities.minPopupWidth || r.height < WindowCapabilities.minPopupHeight" in wc and "(!isOnscreen || r.height < 64 || r.width < 90 || (r.height < 220 && (r.width / r.height) > 5.0))" in wc),
+            ("swift.SystemService_uses_preAX", "preAXClassify(layer: layer, alpha: alpha, sharingState: sharing" in ss),
+            ("swift.AXGateway_classCache_256_30s", "classCache = AXWindowHandleCache<WindowClass>(capacity: 256, ttlSeconds: 30.0)" in ax and "static func batchInspect(" in ax),
+            ("core.pre_classify_window_guards", "pub fn pre_classify_window(input: &PreClassifyInput) -> Option<WindowClass>" in core_cap and "input.alpha <= 0.01" in core_cap and "input.sharing_state == 0" in core_cap and "input.rect.height < 220.0 && aspect > 5.0" in core_cap and "if !input.is_on_screen" in core_cap),
+        ],
+        "Swift WindowCapabilities/SystemService/AXWindowGateway & Rust core/capability.rs enforce O(1) Pre-AX pruning with 0 AX IPC across all 7 noise classes",
+    )
+    record("INV-062a", ok_062a, det_062a)
+
+    # INV-062b: O(1) Pre-AX zero false-kill on standard on-screen main windows & single-window untitled apps
+    ok_062b, det_062b = _fmt(
+        [
+            ("swift.preAX_preserves_main_and_single_untitled", "? .candidateMediaLightbox : .needsAXOrMain" in wc),
+            ("swift.SystemService_only_drops_untitled_when_hasMainSibling", "!(hasMainSibling && trimmed.isEmpty)" in ss),
+            ("core.pre_classify_preserves_main_and_single_untitled", "if input.has_main_sibling && is_media_lightbox_title(&input.title)" in core_cap),
+        ],
+        "Swift & Rust Pre-AX filters preserve all standard on-screen regular main windows (incl. 160x110 tools & single-window untitled stranger apps)",
+    )
+    record("INV-062b", ok_062b, det_062b)
+
+    # INV-063: Hosted media lightbox Z-order exemption & protected anchorBelow
+    ok_063, det_063 = _fmt(
+        [
+            ("swift.ZOrderWindowEntry_isHostedLightbox", "isHostedLightbox: Bool" in wc and "else if e.isHostedLightbox {" in wc),
+            ("swift.controller_tracks_hostedLightboxWindowIds", "hostedLightboxWindowIds" in ps and "isHostedLightbox: hosted" in ps),
+            ("core.ZOrderWindowEntry_and_action", "pub is_hosted_lightbox: bool" in core_cap and "pub is_transient_ignored: bool" in core_cap and "pub fn compute_backdrop_z_order_action(" in core_cap and "else if entry.is_hosted_lightbox {" in core_cap),
+        ],
+        "Swift WindowCapabilities/PerimeterStageController & Rust core/capability.rs exempt hosted lightboxes & transient menus from backdrop hoisting while anchoring below targets U lightboxes",
+    )
+    record("INV-063", ok_063, det_063)
+
+    # INV-064a: NotificationInbox bounded memory (<=64), unread conservation, UUID LRU (<=256), dedup (>=3s), self-loop & field caps (160/400)
+    ok_064a, det_064a = _fmt(
+        [
+            ("swift.NotificationInbox_bounds", "struct NotificationInbox:" in af and "maxItems = 64, maxUUIDHistory = 256, maxTitleLength = 160, maxBodyLength = 400, minDedupWindow: Double = 3.0" in af),
+            ("swift.unread_dedup_selfloop", "var unreadCount: Int { items.reduce(0)" in af and "isSelfLoopNotification(" in af and "max(Self.minDedupWindow, dedupWindow)" in af),
+            ("core.NotificationInbox_bounds", "pub struct NotificationInbox" in core_feed and "pub const MAX_ITEMS: usize = 64;" in core_feed and "pub const MIN_DEDUP_WINDOW_SECS: f64 = 3.0;" in core_feed and "pub const MAX_SEEN_UUIDS: usize = 256;" in core_feed and "pub const MAX_TITLE_CHARS: usize = 160;" in core_feed and "pub const MAX_BODY_CHARS: usize = 400;" in core_feed and "pub fn is_self_notification_source(" in core_feed),
+        ],
+        "Swift AgentActivityFeed & Rust core/feed.rs enforce NotificationInbox cap=64, UUID LRU=256, dedup>=3s, self-loop rejection, field caps 160/400 & unread conservation",
+    )
+    record("INV-064a", ok_064a, det_064a)
+
+    # INV-064b: Notification zero-disk privacy projection & bounded AX timeout <= 0.2s
+    swift_item_header = af.split("struct SystemNotificationItem")[1].split("{")[0] if "struct SystemNotificationItem" in af else ""
+    ok_064b, det_064b = _fmt(
+        [
+            ("swift.SystemNotificationItem_not_Codable", "Identifiable" in swift_item_header and "Codable" not in swift_item_header and "Encodable" not in swift_item_header),
+            ("swift.StorageService_zero_notification_tables", "notification" not in stor.lower()),
+            ("swift.only_4_bool_prefs_persisted", '"notif_takeover_enabled"' in ma and '"notif_auto_dismiss_banner"' in ma and '"notif_dnd_enabled"' in ma and '"notif_merge_marquee"' in ma),
+            ("swift.shutdown_purges_inbox", "stopNotificationTakeoverAndPurge()" in ms and "notificationInbox.clearAll(resetHistory: true)" in ma),
+            ("swift.axTimeoutSeconds_0_2", "axTimeoutSeconds: Float = 0.2" in ma),
+            ("win.in_memory_only_and_quit_clear", "pub notification_inbox: NotificationInbox" in win_app and "self.notification_inbox.clear_all();" in win_app),
+        ],
+        "Swift & Windows guarantee zero-disk notification payload persistence (non-Codable item, 4 bool settings only, purge on shutdown/Quit) and bounded 0.2s AX timeout",
+    )
+    record("INV-064b", ok_064b, det_064b)
+
+    # INV-065a: Notification UI 44pt <-> 44pt & INV-059 zero-drift + Swift/Rust TopBarPartition
+    ok_065a, det_065a = _fmt(
+        [
+            ("swift.topBarPartition_notif_budget_zero_drift", "desiredDock = [178.0, 232.0, 278.0, 332.0][tier]" in sv and "let leftInfoWidth = min(tier < 2 ? 100.0 : 132.0, floor(innerW * 0.30))" in sv and "desiredUtility = tier == 0 ? 88.0 : 102.0" in sv and "safeW >= 1640.0" in sv),
+            ("swift.header_44pt_bell_and_popover", ".frame(height: 44)" in ah and "notificationBellButton(" in ah and "NotificationsPopoverView" in ah and "NotificationBannerCardView" in ah),
+            ("core.TopBarPartition_notif_budget", "TopBarDensity::Regular => 262.0" in core_layout and "TopBarDensity::Compact => 192.0" in core_layout and "TopBarDensity::UltraCompact => 154.0" in core_layout),
+            ("win.chrome_notif_controls_and_popover", "pub notification_button_rect: Rect" in win_chrome and "pub struct NotificationPopoverLayout" in win_chrome and "ToggleNotificationCenter" in win_chrome and "ToggleNotificationDnd" in win_chrome and "ClearNotifications" in win_chrome and "ActivateNotificationSource(" in win_chrome),
+        ],
+        "Swift & Rust/Windows add notification bell/popover/banner while keeping 44pt <-> 44pt chrome, INV-059 leftInfoWidth invariance & [660,5120]pt non-overflow",
+    )
+    record("INV-065a", ok_065a, det_065a)
+
+    # INV-065b: 7-modal ExclusiveModal (incl. .notifications) & DND/blocking-modal banner gate
+    ok_065b, det_065b = _fmt(
+        [
+            ("swift.ExclusiveModal_has_notifications", "case agentRegistry, commandPalette, settings, downloads, notifications" in ms and "notificationsPopoverOpen != (modal == .notifications)" in ms and "|| notificationsPopoverOpen" in ms and "if modal != nil { dismissActiveNotificationBanner() }" in ms),
+            ("swift.shouldPresentBanner_gate", "static func shouldPresentBanner(dndEnabled: Bool, hasBlockingModal: Bool) -> Bool { !dndEnabled && !hasBlockingModal }" in af and "NotificationInbox.shouldPresentBanner(dndEnabled:" in ma and "NotificationInbox.shouldPresentBanner(dndEnabled:" in app),
+            ("core_win.should_present_banner_gate", "pub fn should_present_banner(&self, dnd: bool, has_blocking_modal: bool) -> bool" in core_feed and "should_present_banner(" in win_app),
+        ],
+        "Swift MissionStore/AgentActivityFeed/MacStageApp & Rust core/Windows enforce 7-modal ExclusiveModal (sum <= 1) and DND/blocking-modal banner suppression gate",
+    )
+    record("INV-065b", ok_065b, det_065b)
+
+    # INV-065c: com.apple.notificationcenterui 3-point zero interference & zero-idle wakeup
+    ok_065c, det_065c = _fmt(
+        [
+            ("swift.ncui_in_overlay_bundles", '"com.apple.notificationcenterui"' in wc),
+            ("swift.SystemService_and_EntityMerger_exclude_overlays", "isTransientSystemOverlayBundleId(bid)" in ss and "isTransientSystemOverlayBundleId(app.bundleId)" in em and "isTransientSystemOverlayBundleId(a.bundleId)" in em),
+            ("swift.controller_excludes_overlays_and_layerZeroOnly", "isTransientSystemOverlayBundleId(frontBid)" in ps and "captureOnScreen(layerZeroOnly: true)" in ps),
+            ("swift.monitor_zero_idle_stop", "guard enabled && !isScreenAsleep && AXIsProcessTrusted() else { stop(); return }" in ma and "CFRunLoopStop(rl)" in ma),
+            ("swift.calibration_zero_idle_gate", "self.notificationTakeoverEnabled, self.isAccessibilityAuthorized, !self.isScreenAsleep, !StageActivity.isIdle" in ms),
+            ("core.ncui_in_overlay_bundles", '"com.apple.notificationcenterui"' in core_cap),
+        ],
+        "Swift & Rust enforce 3-point com.apple.notificationcenterui isolation (EntityMerger/adoption/Z-order) and strict 0-wakeup teardown when disabled, asleep, or unauthorized",
+    )
+    record("INV-065c", ok_065c, det_065c)
 
     return checks
 

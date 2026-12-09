@@ -21,7 +21,7 @@ fileprivate enum StagePanelKind { case backdrop, topBar, toast, rightDrawer, rib
 
 @MainActor
 final class PerimeterStageController: ObservableObject {
-  private struct PopupClampRecord { var firstSeenAt: CFAbsoluteTime; var lastSize: CGSize; var attempts: Int; var lastAttemptAt: CFAbsoluteTime }
+  private struct LightboxClampRecord { var firstSeenAt: CFAbsoluteTime; var lastSize: CGSize; var attempts: Int; var lastAttemptAt: CFAbsoluteTime }
   private unowned let store: MissionStore
   @Published private(set) var isActive = false
   @Published var activeWellRectsInBackdrop: [CGRect] = []; @Published var activeWellRectsInTopBar: [CGRect] = []; @Published var wellEntityIds: [String] = []
@@ -29,10 +29,10 @@ final class PerimeterStageController: ObservableObject {
   @Published var isToastVisible = false; @Published var isModalVisible = false; @Published var isCenterFallbackVisible = false
   private(set) var lastRibbonSlotRect: CGRect = .zero, autoAdoptedCount = 0, lastAdoptedEntityId: String? = nil, activeColumnIndex: Int? = nil
   private var tiledPids: Set<pid_t> = [], tiledAppPathPrefixes: [String] = [], tiledOwnerNames: Set<String> = [], tiledBundleIds: Set<String> = [], cachedRelatedPids: Set<pid_t> = [], relatedPidsDirty = true, isScreenAsleep = false
-  private var handledPopupWindowIds: Set<Int> = [], popupClampRecords: [Int: PopupClampRecord] = [:], inFlightPopupWids: Set<Int> = [], handledOffScreenAXPopupKeys: Set<String> = [], topBarYieldedForPopup = false, bottomBarYieldedForPopup = false
+  private var popupClampRecords: [Int: LightboxClampRecord] = [:], inFlightPopupWids: Set<Int> = [], hostedLightboxWindowIds: Set<Int> = [], topBarYieldedForPopup = false, bottomBarYieldedForPopup = false
   private var lastStageSlotRect: NSRect = .zero, lastTiledWellRects: [NSRect] = [], lastTiledEntityRectById: [String: NSRect] = [:], lastTiledColumnWidths: [CGFloat] = [], lastTiledEntityIds: Set<String> = [], lastLayoutSignature = "", lastRibbonFitNote = "", lastTiledColumnCount: Int?
   private var pinnedStageScreen: NSScreen?, pinnedStageDisplayID: CGDirectDisplayID?, backdropWindow: StageBackdropWindow?, panels: [StagePanelKind: StageFloatingPanel] = [:]
-  private var veilGeneration = 0, veilDismissStartedGen = -1, wheelAccumDelta: CGFloat = 0, lastWheelStepAt: CFAbsoluteTime = 0, lastAXPopupScanAt: CFAbsoluteTime = 0, isRescuingAXPopups = false
+  private var veilGeneration = 0, veilDismissStartedGen = -1, wheelAccumDelta: CGFloat = 0, lastWheelStepAt: CFAbsoluteTime = 0
   private var lastSandwichedHealAt: CFAbsoluteTime = 0, lastProgrammaticSwitchAt: CFAbsoluteTime = 0, lastExternalAdoptionAt: CFAbsoluteTime = 0, lastWindowReplacementAt: CFAbsoluteTime = 0, lastOutOfSlotHealAt: CFAbsoluteTime = 0
   private var outOfSlotHealCountForSig: [String: Int] = [:], replacementAttemptsByKey: [String: Int] = [:]
   nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?, workspaceObservers: [NSObjectProtocol] = [], ribbonWheelMonitor: Any?
@@ -43,17 +43,12 @@ final class PerimeterStageController: ObservableObject {
   nonisolated static func selectForegroundCGWindow(candidates: [(wid: Int, rect: CGRect)], belongsToTiledApp: Bool, mainWindowIds: Set<Int>, stageBounds: CGRect?) -> (wid: Int, rect: CGRect)? {
     let valid = candidates.filter { $0.wid > 0 && StageLayout.isFiniteRect($0.rect) && $0.rect.width >= 60 && $0.rect.height >= 20 }; guard let first = valid.first else { return nil }
     if belongsToTiledApp { return valid.first { mainWindowIds.contains($0.wid) || ($0.rect.width >= WindowCapabilities.minPopupWidth && $0.rect.height >= WindowCapabilities.minPopupHeight) } ?? first }
-    let m = valid.filter { StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height) }
-    return stageBounds.flatMap { sq in m.first { StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: sq) } } ?? m.first ?? first
+    let m = valid.filter { StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height) }; return stageBounds.flatMap { sq in m.first { StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: sq) } } ?? m.first ?? first
   }
-  nonisolated static func isInProgrammaticSwitchGrace(now: CFAbsoluteTime, lastSwitchAt: CFAbsoluteTime, graceSeconds: TimeInterval, isTilingInFlight: Bool) -> Bool {
-    if isTilingInFlight { return true }; guard now.isFinite, lastSwitchAt.isFinite, graceSeconds.isFinite, lastSwitchAt > 0, graceSeconds > 0 else { return false }; let dt = now - lastSwitchAt; return dt >= 0 && dt < graceSeconds
-  }
+  nonisolated static func isInProgrammaticSwitchGrace(now: CFAbsoluteTime, lastSwitchAt: CFAbsoluteTime, graceSeconds: TimeInterval, isTilingInFlight: Bool) -> Bool { if isTilingInFlight { return true }; guard now.isFinite, lastSwitchAt.isFinite, graceSeconds.isFinite, lastSwitchAt > 0, graceSeconds > 0 else { return false }; let dt = now - lastSwitchAt; return dt >= 0 && dt < graceSeconds }
   nonisolated static func detectTiledWindowReplacement(cgWindows: [(wid: Int, pid: pid_t, rect: CGRect)], tiledWindowIds: Set<Int>, tiledPids: Set<pid_t>, stageBounds: CGRect?) -> (pid: pid_t, newWid: Int, newRect: CGRect)? {
     guard !tiledWindowIds.isEmpty, !tiledPids.isEmpty else { return nil }; let alive = Set(cgWindows.compactMap { tiledWindowIds.contains($0.wid) ? $0.pid : nil })
-    for pid in tiledPids.sorted() where pid > 0 && !alive.contains(pid) {
-      if let best = cgWindows.filter({ $0.pid == pid && $0.wid > 0 && StageLayout.isFiniteRect($0.rect) && StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height) && (stageBounds == nil || StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: stageBounds)) }).max(by: { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) }) { return (pid, best.wid, best.rect) }
-    }; return nil
+    for pid in tiledPids.sorted() where pid > 0 && !alive.contains(pid) { if let best = cgWindows.filter({ $0.pid == pid && $0.wid > 0 && StageLayout.isFiniteRect($0.rect) && StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height) && (stageBounds == nil || StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: stageBounds)) }).max(by: { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) }) { return (pid, best.wid, best.rect) } }; return nil
   }
   nonisolated static func detectOutOfSlotMainWindow(cgWindows: [(wid: Int, pid: pid_t, rect: CGRect)], tiledWindowIds: Set<Int>, stageSlotQuartz: CGRect?, margin: CGFloat = 10, columnSlotRects: [pid_t: CGRect] = [:]) -> (wid: Int, pid: pid_t, rect: CGRect)? {
     guard !tiledWindowIds.isEmpty, let slot = stageSlotQuartz, StageLayout.isFiniteRect(slot), slot.width > 0, slot.height > 0 else { return nil }
@@ -65,10 +60,7 @@ final class PerimeterStageController: ObservableObject {
   }
   nonisolated static func fallbackDisplayID(index: Int) -> UInt32 { 0xFFFF_0000 | UInt32(index & 0xFFFF) }
   nonisolated static func isSyntheticDisplayID(_ id: UInt32) -> Bool { (id & 0xFFFF_0000) == 0xFFFF_0000 }
-  nonisolated static func backdropAnchorWindowID(lowestMainWid: UInt32?, lowestMainZIndex: Int?, frontPopupWid: UInt32?, frontPopupZIndex: Int?) -> UInt32? {
-    guard let m = lowestMainWid, let p = frontPopupWid else { return lowestMainWid ?? frontPopupWid }
-    return (lowestMainZIndex != nil && frontPopupZIndex != nil && frontPopupZIndex! < lowestMainZIndex!) ? p : m
-  }
+  nonisolated static func backdropAnchorWindowID(lowestMainWid: UInt32?, lowestMainZIndex: Int?, frontPopupWid: UInt32?, frontPopupZIndex: Int?) -> UInt32? { guard let m = lowestMainWid, let p = frontPopupWid else { return lowestMainWid ?? frontPopupWid }; return (lowestMainZIndex != nil && frontPopupZIndex != nil && frontPopupZIndex! < lowestMainZIndex!) ? p : m }
   nonisolated static func isMainWindowCandidate(windowId: Int?, knownMainWindowIds: Set<Int>, matchesAXIdentity: Bool, rect: CGRect, mainRects: [CGRect], tolerance: CGFloat = 18, isSheet: Bool = false, isDialogOrFloating: Bool = false) -> Bool {
     if isSheet || isDialogOrFloating { return false }; if matchesAXIdentity || (windowId.map { knownMainWindowIds.contains($0) } ?? false) { return true }
     return mainRects.contains { abs(rect.minX - $0.minX) < tolerance && abs(rect.minY - $0.minY) < tolerance && abs(rect.width - $0.width) < tolerance && abs(rect.height - $0.height) < tolerance }
@@ -82,10 +74,7 @@ final class PerimeterStageController: ObservableObject {
     let f = StageLayout.isFiniteRect, r = rect.standardized, safe = safe.standardized
     return !f(rect) || !f(safe) || r.minX < safe.minX - 3 || r.maxX > safe.maxX + 3 || r.minY < safe.minY - 3 || r.maxY > safe.maxY + 3 || (f(stage) && !stage.standardized.contains(CGPoint(x: r.midX, y: r.midY)))
   }
-  nonisolated static func shouldTreatCGWindowAsPopup(wid: Int, mainTiledWids: Set<Int>, siblingDocumentWids: Set<Int>, belongsToTiledApp: Bool, isQuickLook: Bool, rect: CGRect) -> Bool {
-    guard wid > 0, StageLayout.isFiniteRect(rect), !mainTiledWids.contains(wid), !siblingDocumentWids.contains(wid), belongsToTiledApp || isQuickLook else { return false }
-    return rect.standardized.width >= WindowCapabilities.minPopupWidth && rect.standardized.height >= WindowCapabilities.minPopupHeight
-  }
+  nonisolated static func shouldTreatCGWindowAsPopup(wid: Int, mainTiledWids: Set<Int>, siblingDocumentWids: Set<Int>, belongsToTiledApp: Bool, isQuickLook: Bool, rect: CGRect) -> Bool { guard wid > 0, StageLayout.isFiniteRect(rect), !mainTiledWids.contains(wid), !siblingDocumentWids.contains(wid), belongsToTiledApp || isQuickLook else { return false }; return rect.standardized.width >= WindowCapabilities.minPopupWidth && rect.standardized.height >= WindowCapabilities.minPopupHeight }
   nonisolated static func reconcileHandledPopupKeys(previous: Set<String>, seen: Set<String>?, maxEntries: Int = 64) -> Set<String> { guard let seen, !seen.isEmpty else { return [] }; let cap = max(1, maxEntries); return seen.count <= cap ? seen : Set(seen.sorted().prefix(cap)) }
 
   private static func toQuartz(_ r: CGRect, primaryH: CGFloat) -> CGRect { CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height) }
@@ -94,8 +83,7 @@ final class PerimeterStageController: ObservableObject {
   static func currentDisplayDescriptors(from screens: [NSScreen] = NSScreen.screens) -> [StageDisplayDescriptor] {
     var totals: [String: Int] = [:], seen: [String: Int] = [:]; for s in screens { totals[s.localizedName, default: 0] += 1 }
     return screens.enumerated().map { idx, s in
-      let raw = s.localizedName, name = (totals[raw] ?? 0) > 1 ? { seen[raw, default: 0] += 1; return "\(raw) #\(seen[raw]!)" }() : raw
-      let real = displayID(for: s), did = real ?? fallbackDisplayID(index: idx), ser: UInt32 = real.map { CGDisplaySerialNumber($0) } ?? 0
+      let raw = s.localizedName, name = (totals[raw] ?? 0) > 1 ? { seen[raw, default: 0] += 1; return "\(raw) #\(seen[raw]!)" }() : raw, real = displayID(for: s), did = real ?? fallbackDisplayID(index: idx), ser: UInt32 = real.map { CGDisplaySerialNumber($0) } ?? 0
       return StageDisplayDescriptor(id: did, name: name, rawName: raw, hardwareKey: (real != nil && ser != 0) ? "\(CGDisplayVendorNumber(did)):\(CGDisplayModelNumber(did)):\(ser)" : "", widthPt: Int(round(s.frame.width)), heightPt: Int(round(s.frame.height)), isPrimary: idx == 0)
     }
   }
@@ -108,10 +96,8 @@ final class PerimeterStageController: ObservableObject {
     pinnedStageScreen = chosen; pinnedStageDisplayID = Self.displayID(for: chosen); return chosen
   }
   private func resetCrossScreenTransitionState() {
-    lastLayoutSignature = ""; lastStageSlotRect = .zero; lastTiledWellRects = []; lastTiledEntityRectById = [:]; lastTiledColumnWidths = []; lastRibbonFitNote = ""
-    veilGeneration &+= 1; veilDismissStartedGen = veilGeneration; veilWellRects = []; veilWellEntityIds = []
-    panels[.transitionVeil]?.orderOut(nil); panels[.transitionVeil]?.alphaValue = 1; handledPopupWindowIds = []; popupClampRecords.removeAll(); inFlightPopupWids.removeAll()
-    updateBarLevelsForUnresizablePopup(yieldTop: false, yieldBottom: false, belowWid: nil)
+    lastLayoutSignature = ""; lastStageSlotRect = .zero; lastTiledWellRects = []; lastTiledEntityRectById = [:]; lastTiledColumnWidths = []; lastRibbonFitNote = ""; veilGeneration &+= 1; veilDismissStartedGen = veilGeneration; veilWellRects = []; veilWellEntityIds = []
+    panels[.transitionVeil]?.orderOut(nil); panels[.transitionVeil]?.alphaValue = 1; popupClampRecords.removeAll(); inFlightPopupWids.removeAll(); hostedLightboxWindowIds.removeAll(); updateBarLevelsForUnresizablePopup(yieldTop: false, yieldBottom: false, belowWid: nil)
   }
   func markProgrammaticSwitch() { lastProgrammaticSwitchAt = CFAbsoluteTimeGetCurrent() }
   func recordExternalAdoption(entityId: String) { autoAdoptedCount &+= 1; lastAdoptedEntityId = entityId; lastExternalAdoptionAt = CFAbsoluteTimeGetCurrent(); markProgrammaticSwitch() }
@@ -146,8 +132,7 @@ final class PerimeterStageController: ObservableObject {
     guard isActive else {
       if let mainWin = store.tilingEngine.mainMacStageWindow(), mainWin.isVisible, !mainWin.styleMask.contains(.fullScreen), let vis = (mainWin.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
         let target = StageLayout.unifiedShellFrame(for: vis); if target.width > 0, mainWin.frame != target { mainWin.setFrame(target, display: true, animate: false) }
-      }
-      return
+      }; return
     }
     if let p = pinnedStageScreen, !NSScreen.screens.contains(where: { $0 === p }) { pinnedStageScreen = pinnedStageDisplayID.flatMap { id in NSScreen.screens.first { Self.displayID(for: $0) == id } } }
     if pinnedStageScreen == nil || (!store.stageDisplayPreferenceKey.isEmpty && StageLayout.resolveStageDisplayID(available: Self.currentDisplayDescriptors(), preferredKey: store.stageDisplayPreferenceKey, preferredNameFallback: store.stageDisplayPreferenceName, pinnedDisplayID: pinnedStageDisplayID, mainWindowDisplayID: nil, activeMainDisplayID: nil) != pinnedStageDisplayID) { pinnedStageScreen = nil; pinnedStageDisplayID = nil }
@@ -173,26 +158,19 @@ final class PerimeterStageController: ObservableObject {
     }
     let shellFrame = StageLayout.unifiedShellFrame(for: visible)
     if let mainWin, mainWin.isVisible {
-      if entering {
-        animateFade(mainWin, to: 0, duration: Self.transitionOut) { [weak self, weak mainWin] in
-          if self?.isActive == true { mainWin?.orderOut(nil); if let mainWin, shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }
-          mainWin?.alphaValue = 1
-        }
-      } else { mainWin.orderOut(nil); if shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }
+      if entering { animateFade(mainWin, to: 0, duration: Self.transitionOut) { [weak self, weak mainWin] in if self?.isActive == true { mainWin?.orderOut(nil); if let mainWin, shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }; mainWin?.alphaValue = 1 } }
+      else { mainWin.orderOut(nil); if shellFrame.width > 0, mainWin.frame != shellFrame { mainWin.setFrame(shellFrame, display: false, animate: false) } }
     }
     let hasRightDrawer = store.shouldShowRightDrawerNow, topBarH = StageLayout.effectiveTopBarHeight(showQuota: store.showQuotaStrip, showMarquee: store.showActivityMarquee)
     let layout = StageLayout.compute(visible: visible, hasRightDrawer: hasRightDrawer, topBarHeight: topBarH), stageSlotRect = layout.stageSlot, prevStageSlotRect = lastStageSlotRect; lastStageSlotRect = stageSlotRect
     syncPanel(.topBar, show: true, frame: layout.topBar); setIfChanged(&isToastVisible, store.toastMessage != nil)
     syncPanel(.toast, show: isToastVisible, frame: NSRect(x: visible.midX - 240, y: visible.minY + (layout.showsRibbonScrollBar ? 60 : 18), width: 480, height: 36), interactive: false)
     syncPanel(.ribbonBar, show: layout.showsRibbonScrollBar, frame: layout.ribbonScrollBar); if layout.showsRibbonScrollBar { installRibbonWheelMonitorIfNeeded() }
-    if let dp = panels[.rightDrawer] {
-      let wasVis = dp.isVisible
-      if hasRightDrawer { syncPanel(.rightDrawer, show: true, frame: layout.rightDrawer); if !wasVis && !entering { animateIn(dp) } } else if wasVis { if entering { dp.orderOut(nil) } else { animateOut(dp) { [weak self] in self?.store.shouldShowRightDrawerNow == true } } }
-    }
+    if let dp = panels[.rightDrawer] { let wasVis = dp.isVisible; if hasRightDrawer { syncPanel(.rightDrawer, show: true, frame: layout.rightDrawer); if !wasVis && !entering { animateIn(dp) } } else if wasVis { if entering { dp.orderOut(nil) } else { animateOut(dp) { [weak self] in self?.store.shouldShowRightDrawerNow == true } } } }
     if entering, hasRightDrawer { animateIn(panels[.rightDrawer]) }
-    let hasModal = store.hasBlockingModal; setIfChanged(&isModalVisible, hasModal)
-    let mSz = store.commandPaletteOpen ? NSSize(width: 560, height: 440) : (store.settingsOpen ? NSSize(width: 500, height: 470) : (store.agentRegistryOpen ? NSSize(width: 660, height: 490) : NSSize(width: 680, height: 520)))
-    syncPanel(.modal, show: hasModal, frame: NSRect(x: visible.midX - mSz.width * 0.5, y: visible.midY - mSz.height * 0.5, width: mSz.width, height: mSz.height), makeKey: true)
+    let hasCenterModal = store.commandPaletteOpen || store.settingsOpen || store.agentRegistryOpen || store.cropEditorEntityId != nil; setIfChanged(&isModalVisible, hasCenterModal)
+    let mSz: NSSize = store.commandPaletteOpen ? NSSize(width: 560, height: 440) : (store.settingsOpen ? NSSize(width: 500, height: 470) : (store.agentRegistryOpen ? NSSize(width: 660, height: 490) : NSSize(width: 680, height: 520)))
+    syncPanel(.modal, show: hasCenterModal, frame: NSRect(x: visible.midX - mSz.width * 0.5, y: visible.midY - mSz.height * 0.5, width: mSz.width, height: mSz.height), makeKey: true)
 
     lastRibbonSlotRect = stageSlotRect; let maxCols = max(1, min(3, store.ribbonMaxColumns))
     let fitted = (precomputedFit != nil && prevStageSlotRect == stageSlotRect && prevStageSlotRect.width > 0 ? precomputedFit : nil) ?? store.ribbonFittedLayout(slot: stageSlotRect, offset: store.ribbonOffset, currentCap: max(1, min(maxCols, store.ribbonEffectiveColumns)), anchorId: store.ribbonAnchorEntityId ?? store.activeEntityId)
@@ -224,13 +202,12 @@ final class PerimeterStageController: ObservableObject {
     guard !targetSlots.isEmpty else { if showCliFallback { panels[.centerFallback]?.orderFrontRegardless() }; return }
     tiledPids = Set(targetSlots.map { pid_t($0.entity.pid) }); tiledOwnerNames = Set(targetSlots.map(\.entity.name)); tiledBundleIds = Set(targetSlots.compactMap { $0.entity.bundleId.isEmpty ? nil : $0.entity.bundleId })
     tiledAppPathPrefixes = targetSlots.compactMap { $0.entity.appPath.flatMap { $0.hasSuffix(".app") ? $0 + "/" : nil } }; relatedPidsDirty = true
-    let targetRects = targetSlots.map(\.appKitRect)
-    let activeVeilGen: Int? = needsVeil ? beginMorphVeil(prevSlot: prevStageSlotRect, layout: layout, slots: targetSlots, toRects: targetRects, entityIds: wellIds) : { if panels[.transitionVeil]?.isVisible == true { dismissMorphVeil(generation: veilGeneration, delay: 0) }; return nil }()
+    let targetRects = targetSlots.map(\.appKitRect), activeVeilGen: Int? = needsVeil ? beginMorphVeil(prevSlot: prevStageSlotRect, layout: layout, slots: targetSlots, toRects: targetRects, entityIds: wellIds) : { if panels[.transitionVeil]?.isVisible == true { dismissMorphVeil(generation: veilGeneration, delay: 0) }; return nil }()
     let incoming = needsVeil ? incomingSet : incomingSet.subtracting(lastTiledEntityIds); lastTiledEntityIds = incomingSet; lastTiledWellRects = targetRects; lastTiledColumnWidths = newWidths
     lastTiledEntityRectById = Dictionary(targetSlots.map { ($0.entity.id, $0.appKitRect) }, uniquingKeysWith: { a, _ in a })
     pendingWellIds = incoming; if !incoming.isEmpty { DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in if self?.lastLayoutSignature == sig { self?.pendingWellIds = [] } } }; markProgrammaticSwitch()
     let stageQuartz = Self.toQuartz(screen.frame, primaryH: NSScreen.screens.first?.frame.height ?? 900), prewarmList = RibbonStrip.neighborPrewarmIds(viewport: vp).compactMap { byId[$0] }
-    store.tilingEngine.tileRealWindows(slots: targetSlots, activeEntityId: store.activeEntityId, activateTargetApp: !hasModal, backdropWindowNumber: backdropWindow?.windowNumber, stageQuartzBounds: stageQuartz) { [weak self] finalIds, minWChanged in
+    store.tilingEngine.tileRealWindows(slots: targetSlots, activeEntityId: store.activeEntityId, activateTargetApp: !store.hasBlockingModal, backdropWindowNumber: backdropWindow?.windowNumber, stageQuartzBounds: stageQuartz) { [weak self] finalIds, minWChanged in
       guard let self else { return }; self.markProgrammaticSwitch(); self.pendingWellIds = []
       let zFixed = self.anchorBackdropBelowTiledWindows(finalIds); if let g = activeVeilGen { self.dismissMorphVeil(generation: g, delay: isWidening ? 0.08 : 0.03) }
       for d in (zFixed ? StageTiming.backdropDirtyRecheckDelays : [StageTiming.backdropRecheckDelaySeconds]) { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in guard let self, self.lastLayoutSignature == sig else { return }; _ = self.anchorBackdropBelowTiledWindows(finalIds.isEmpty ? self.store.tilingEngine.tiledWindowIds : finalIds) } }
@@ -246,13 +223,16 @@ final class PerimeterStageController: ObservableObject {
     }
   }
   @discardableResult private func anchorBackdropBelowTiledWindows(_ tiledIds: [Int]) -> Bool {
-    guard isActive, let bd = backdropWindow, !tiledIds.isEmpty else { return false }
-    let snaps = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true); guard !snaps.isEmpty else { return false }
-    let bdWid = bd.windowNumber, targetSet = Set(tiledIds), ownPid = ProcessInfo.processInfo.processIdentifier
+    guard isActive, let bd = backdropWindow, !tiledIds.isEmpty else { return false }; let snaps = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true); guard !snaps.isEmpty else { return false }
+    let bdWid = bd.windowNumber, targetSet = Set(tiledIds), ownPid = ProcessInfo.processInfo.processIdentifier, relatedPids = currentRelatedTiledPids()
     let stack: [ZOrderWindowEntry] = snaps.compactMap { w in
       let wid = Int(w.wid); if wid == bdWid { return ZOrderWindowEntry(windowId: wid, bounds: w.bounds, isOwnStageWindow: true) }
-      guard w.alpha > 0.01 else { return nil }; let isOwn = (w.pid == ownPid)
-      return (!targetSet.contains(wid) && !isOwn && (w.bounds.width < 40 || w.bounds.height < 20)) ? nil : ZOrderWindowEntry(windowId: wid, bounds: w.bounds, isOwnStageWindow: isOwn)
+      guard w.alpha > 0.01 else { return nil }; let isOwn = (w.pid == ownPid); if isOwn || targetSet.contains(wid) { return ZOrderWindowEntry(windowId: wid, bounds: w.bounds, isOwnStageWindow: isOwn) }
+      let v = preAXClassify(layer: w.layer, alpha: w.alpha, sharingState: w.sharingState, bounds: w.bounds, title: w.title, ownerName: w.ownerName, isOwnApp: false, isRegularApp: true, isOnscreen: w.isOnscreen, hasMainSibling: relatedPids.contains(w.pid))
+      if v == .rejectSystemOverlay || v == .rejectTransientMenu { return nil }
+      let cached = AXWindowGateway.cachedWindowClass(wid: w.wid, pid: w.pid); if cached == .transientMenuOrPopover || cached == .systemOverlayOrNotification { return nil }
+      let hosted = hostedLightboxWindowIds.contains(wid) || (cached == .mediaLightbox && relatedPids.contains(w.pid)) || (v == .candidateMediaLightbox && (relatedPids.contains(w.pid) || isQuickLookOrPiP(ownerName: w.ownerName, title: w.title)))
+      return ZOrderWindowEntry(windowId: wid, bounds: w.bounds, isOwnStageWindow: false, isHostedLightbox: hosted)
     }
     switch computeBackdropZOrderAction(stack: stack, backdropWindowId: bdWid, targetWindowIds: tiledIds, stageBounds: activeStageQuartzBounds) {
     case .noOp: return false
@@ -262,18 +242,27 @@ final class PerimeterStageController: ObservableObject {
       if !refs.isEmpty || !pids.isEmpty { raiseInBackground(refs: refs, raiseSet: Set(wids), fallbackPids: pids) { if let a = lowest { $0.backdropWindow?.order(.below, relativeTo: a) } } }; return true
     }
   }
+
   private func evaluateForegroundActivationAndAdopt(frontApp: NSRunningApplication?, snapshots: [CGWindowSnapshot], relatedPids: Set<pid_t>, mainSet: Set<Int>) -> Bool {
     let ownPid = ProcessInfo.processInfo.processIdentifier, frontPid = frontApp?.processIdentifier ?? 0, frontBid = frontApp?.bundleIdentifier ?? ""
     guard isActive, !isScreenAsleep, frontPid > 0 else { return false }
-    let now = CFAbsoluteTimeGetCurrent(), stageQ = activeStageQuartzBounds, frontRelated = relatedPids.contains(frontPid) || (!frontBid.isEmpty && tiledBundleIds.contains(frontBid))
-    let cands: [(wid: Int, rect: CGRect)] = snapshots.compactMap { ($0.alpha > 0.01 && $0.pid == frontPid && $0.bounds.width >= 60 && $0.bounds.height >= 20) ? (Int($0.wid), $0.bounds) : nil }
-    let sel = Self.selectForegroundCGWindow(candidates: cands, belongsToTiledApp: frontRelated, mainWindowIds: mainSet, stageBounds: stageQ), frontWid = sel?.wid, frontRect = sel?.rect
+    let isRegular = frontApp?.activationPolicy == .regular, now = CFAbsoluteTimeGetCurrent(), stageQ = activeStageQuartzBounds, frontRelated = relatedPids.contains(frontPid) || (!frontBid.isEmpty && tiledBundleIds.contains(frontBid))
+    let frontSnaps = snapshots.filter { $0.pid == frontPid && $0.alpha > 0.01 }
+    let cands: [(wid: Int, rect: CGRect)] = frontSnaps.compactMap { s in let v = preAXClassify(layer: s.layer, alpha: s.alpha, sharingState: s.sharingState, bounds: s.bounds, title: s.title, ownerName: s.ownerName, bundleId: frontBid, isOwnApp: frontPid == ownPid, isRegularApp: isRegular, isOnscreen: s.isOnscreen, hasMainSibling: frontRelated); return (v == .rejectSystemOverlay || v == .rejectTransientMenu) ? nil : (Int(s.wid), s.bounds) }
+    let sel = Self.selectForegroundCGWindow(candidates: cands, belongsToTiledApp: frontRelated, mainWindowIds: mainSet, stageBounds: stageQ), frontWid = sel?.wid, frontRect = sel?.rect, frontSnap = frontWid.flatMap { wid in frontSnaps.first { Int($0.wid) == wid } }
     let isOnStage = frontRect.flatMap { r in stageQ.map { StageLayout.isForeignWindowInStage(windowRect: r, stageBounds: $0) } } ?? (NSScreen.screens.count <= 1 || Self.displayID(for: NSScreen.main) == pinnedStageDisplayID)
     let windowed = store.ribbonWindowedEntities()
     let matchedId = (frontWid.flatMap { wid in windowed.first { $0.windowId == wid } } ?? windowed.first { $0.pid == Int(frontPid) && (store.ribbonDisplayedIds.contains($0.id) || lastTiledEntityIds.contains($0.id)) } ?? windowed.first { $0.pid == Int(frontPid) } ?? (!frontBid.isEmpty ? windowed.first { $0.bundleId.caseInsensitiveCompare(frontBid) == .orderedSame } : nil))?.id
     let isVis = matchedId.map { store.ribbonDisplayedIds.contains($0) || lastTiledEntityIds.contains($0) } ?? false
-    let role: WindowRole = (frontWid.map { mainSet.contains($0) } == true) ? .main : (frontRelated ? ((frontWid.map { wid in store.entities.contains { $0.windowId == wid } } == true) ? .main : (frontRect.map { classifyWindowRole(isMainCandidate: false, hasOwner: true, isDialogOrFloating: false, isSheet: false, rect: $0, parentRect: stageQ) } ?? .main)) : (frontRect.map { StageLayout.isManageableWindowSize(width: $0.width, height: $0.height) ? .main : .utility } ?? .main))
-    let input = ForegroundActivationInput(frontPid: frontPid, frontBundleId: frontBid, isOwnApp: frontPid == ownPid, isRegularActivationPolicy: frontApp?.activationPolicy == .regular, isTransientSystemOverlay: isTransientSystemOverlayBundleId(frontBid), hasBlockingModal: store.hasBlockingModal, isInProgrammaticGraceWindow: Self.isInProgrammaticSwitchGrace(now: now, lastSwitchAt: lastProgrammaticSwitchAt, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: store.tilingEngine.isTilingInFlight), isWithinAntiThrashCooldown: (now - lastExternalAdoptionAt) < StageTiming.externalAdoptionCooldownSeconds, isOnStageDisplay: isOnStage, belongsToTiledApp: frontRelated, windowRole: role, frontWindowId: frontWid, matchedEntityId: matchedId, isVisibleInCurrentRibbon: isVis, stageActive: isActive, isNativeFullScreen: false, isUtilityPalette: role == .utility)
+    let winClass: WindowClass
+    if frontPid == ownPid || !isRegular || isTransientSystemOverlayBundleId(frontBid) { winClass = .systemOverlayOrNotification }
+    else if let wid = frontWid, mainSet.contains(wid) { winClass = .adaptiveMain }
+    else if let wid = frontWid, let cached = AXWindowGateway.cachedWindowClass(wid: CGWindowID(wid), pid: frontPid) { winClass = cached }
+    else if let s = frontSnap {
+      let trimmed = s.title.trimmingCharacters(in: .whitespacesAndNewlines), siblingDoc = frontRelated && !trimmed.isEmpty && !isMediaPreviewTitle(trimmed, bundleId: frontBid, ownerName: s.ownerName) && windowed.contains { $0.windowId == Int(s.wid) }
+      winClass = classifyWindowClass(role: "AXWindow", subrole: (!frontRelated || siblingDoc) ? "AXStandardWindow" : "", title: s.title, rect: s.bounds, isMain: !frontRelated || siblingDoc, hasParentWindow: frontRelated && !siblingDoc, hasMainSibling: frontRelated, bundleId: frontBid, ownerName: s.ownerName, isRegularApp: isRegular, layer: s.layer)
+    } else { winClass = frontSnaps.isEmpty ? .adaptiveMain : .transientMenuOrPopover }
+    let input = ForegroundActivationInput(frontPid: frontPid, frontBundleId: frontBid, isOwnApp: frontPid == ownPid, isRegularActivationPolicy: isRegular, isTransientSystemOverlay: isTransientSystemOverlayBundleId(frontBid), hasBlockingModal: store.hasBlockingModal, isInProgrammaticGraceWindow: Self.isInProgrammaticSwitchGrace(now: now, lastSwitchAt: lastProgrammaticSwitchAt, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: store.tilingEngine.isTilingInFlight), isWithinAntiThrashCooldown: (now - lastExternalAdoptionAt) < StageTiming.externalAdoptionCooldownSeconds, isOnStageDisplay: isOnStage, belongsToTiledApp: frontRelated, windowRole: winClass.legacyRole, frontWindowId: frontWid, matchedEntityId: matchedId, isVisibleInCurrentRibbon: isVis, stageActive: isActive, isNativeFullScreen: false, isUtilityPalette: winClass.legacyRole == .utility, windowClass: winClass)
     switch classifyForegroundActivation(input) {
     case .alreadyTiledVisible(let eid): setIfChanged(&store.activeEntityId, eid); activeColumnIndex = wellEntityIds.firstIndex(of: eid); return false
     case .adoptNewOrExternalApp(let entityId, let pid, let bundleId):
@@ -294,42 +283,44 @@ final class PerimeterStageController: ObservableObject {
 
     let primaryH = NSScreen.screens.first?.frame.height ?? 900, stageQ = activeStageQuartzBounds, bdWid = bd.windowNumber, now = CFAbsoluteTimeGetCurrent(), total = snapshots.count
     let safeQ = stageQ.map { Self.computePopupSafeQuartzRect(stageSlotAppKit: lastStageSlotRect, stageQuartz: $0, primaryH: primaryH) }, siblingDocWids = Set(store.entities.compactMap(\.windowId).filter { $0 > 0 && !mainSet.contains($0) })
-    let l0Snapshots: [(wid: Int, pid: pid_t, rect: CGRect)] = snapshots.compactMap { ($0.alpha > 0.01 && Int($0.wid) != bdWid) ? (Int($0.wid), $0.pid, $0.bounds) : nil }
-    let liveMainPids = Set(l0Snapshots.compactMap { mainSet.contains($0.wid) ? $0.pid : nil })
+    let l0Snapshots: [(wid: Int, pid: pid_t, rect: CGRect)] = snapshots.compactMap { ($0.alpha > 0.01 && Int($0.wid) != bdWid) ? (Int($0.wid), $0.pid, $0.bounds) : nil }, liveMainPids = Set(l0Snapshots.compactMap { mainSet.contains($0.wid) ? $0.pid : nil })
     if !store.tilingEngine.isTilingInFlight, now - lastWindowReplacementAt >= StageTiming.windowReplacementDebounceSeconds, let rep = Self.detectTiledWindowReplacement(cgWindows: l0Snapshots, tiledWindowIds: mainSet, tiledPids: tiledPids, stageBounds: stageQ) {
       let repKey = "\(rep.pid):\(rep.newWid)", count = replacementAttemptsByKey[repKey, default: 0]
       if Self.canAttemptWindowReplacement(attempts: count) { replacementAttemptsByKey[repKey] = count + 1; lastWindowReplacementAt = now; store.handleTiledAppWindowReplacement(pid: rep.pid, newWindowId: rep.newWid, newRect: rep.newRect); return }
     }
     var seenBd = false, lowestMainWid: UInt32?, lowestMainZ: Int?, frontPopupWid: UInt32?, frontPopupZ: Int?, anyMainBelow = false, anyPopupBelow = false, foreignBelow = false, foreignBetween = false
-    var sandwichedPids: [pid_t] = [], activePopups: Set<Int> = [], newPopups: [(wid: Int, pid: pid_t, qRect: CGRect, shouldRaise: Bool)] = [], yieldTop = false, yieldBottom = false, yieldWid: Int?
+    var sandwichedPids: [pid_t] = [], activeLightboxes: Set<Int> = [], toHandle: [(wid: Int, pid: pid_t, qRect: CGRect, title: String, owner: String)] = [], yieldTop = false, yieldBottom = false, yieldWid: Int?
     for (idx, w) in snapshots.enumerated() {
       let wid = Int(w.wid); if wid == bdWid { seenBd = true; continue }
-      let z = total - idx, ownerPid = w.pid, r = w.bounds, isQL = w.ownerName.localizedCaseInsensitiveContains("QuickLook"), belongs = relatedPids.contains(ownerPid) || (!w.ownerName.isEmpty && tiledOwnerNames.contains(w.ownerName))
+      let z = total - idx, ownerPid = w.pid, r = w.bounds, isQL = isQuickLookOrPiP(ownerName: w.ownerName, title: w.title), belongs = relatedPids.contains(ownerPid) || (!w.ownerName.isEmpty && tiledOwnerNames.contains(w.ownerName))
       if mainSet.contains(wid) {
         if foreignBelow { foreignBetween = true; if ownerPid > 0 && ownerPid != frontPid && !sandwichedPids.contains(ownerPid) { sandwichedPids.append(ownerPid) } }
         lowestMainWid = w.wid; lowestMainZ = z; foreignBelow = false; if seenBd { anyMainBelow = true }; continue
       }
-      if (isQL || liveMainPids.contains(ownerPid)), Self.shouldTreatCGWindowAsPopup(wid: wid, mainTiledWids: mainSet, siblingDocumentWids: siblingDocWids, belongsToTiledApp: belongs, isQuickLook: isQL && ownerPid == frontPid, rect: r) {
-        activePopups.insert(wid); let oob = stageQ.flatMap { sq in safeQ.map { Self.isPopupOutOfSafeZone(r, stage: sq, safe: $0) } } ?? false
+      let pre = preAXClassify(layer: w.layer, alpha: w.alpha, sharingState: w.sharingState, bounds: r, title: w.title, ownerName: w.ownerName, isOwnApp: ownerPid == ownPid, isRegularApp: true, isOnscreen: w.isOnscreen, hasMainSibling: liveMainPids.contains(ownerPid))
+      if pre == .rejectSystemOverlay || pre == .rejectTransientMenu { continue }
+      let cached = AXWindowGateway.cachedWindowClass(wid: w.wid, pid: ownerPid); if cached == .transientMenuOrPopover || cached == .systemOverlayOrNotification { continue }
+      if (isQL || liveMainPids.contains(ownerPid)), (cached == nil || cached == .mediaLightbox), Self.shouldTreatCGWindowAsPopup(wid: wid, mainTiledWids: mainSet, siblingDocumentWids: siblingDocWids, belongsToTiledApp: belongs, isQuickLook: isQL && ownerPid == frontPid, rect: r) {
+        activeLightboxes.insert(wid); let oob = stageQ.flatMap { sq in safeQ.map { Self.isPopupOutOfSafeZone(r, stage: sq, safe: $0) } } ?? false
+        if frontRelated && ownerPid == frontPid { frontPopupWid = w.wid; frontPopupZ = z; if seenBd { anyPopupBelow = true } }
+        guard oob else { popupClampRecords[wid]?.lastSize = r.size; continue }
         let markYield = { if let safe = safeQ { if r.minY < safe.minY - 3 { yieldTop = true }; if r.maxY > safe.maxY + 3 { yieldBottom = true }; yieldWid = yieldWid ?? wid } }
-        if isQL { if oob { markYield() } } else if var rec = popupClampRecords[wid] {
-          if !oob { popupClampRecords[wid]?.lastSize = r.size }
-          else if abs(r.width - rec.lastSize.width) > 8 || abs(r.height - rec.lastSize.height) > 8 { popupClampRecords[wid] = PopupClampRecord(firstSeenAt: now, lastSize: r.size, attempts: 1, lastAttemptAt: now); newPopups.append((wid, ownerPid, r, false)) }
-          else if now - rec.firstSeenAt <= 3.5 && rec.attempts < 3 && now - rec.lastAttemptAt >= 0.45 { rec.attempts += 1; rec.lastAttemptAt = now; rec.lastSize = r.size; popupClampRecords[wid] = rec; newPopups.append((wid, ownerPid, r, false)) }
+        if isQL { markYield() } else if var rec = popupClampRecords[wid] {
+          if abs(r.width - rec.lastSize.width) > 8 || abs(r.height - rec.lastSize.height) > 8 { popupClampRecords[wid] = LightboxClampRecord(firstSeenAt: now, lastSize: r.size, attempts: 1, lastAttemptAt: now); toHandle.append((wid, ownerPid, r, w.title, w.ownerName)) }
+          else if now - rec.firstSeenAt <= 3.5 && rec.attempts < 3 && now - rec.lastAttemptAt >= 0.45 { rec.attempts += 1; rec.lastAttemptAt = now; rec.lastSize = r.size; popupClampRecords[wid] = rec; toHandle.append((wid, ownerPid, r, w.title, w.ownerName)) }
           else if rec.attempts >= 2 && ownerPid == frontPid { markYield() }
-        } else { popupClampRecords[wid] = PopupClampRecord(firstSeenAt: now, lastSize: r.size, attempts: 1, lastAttemptAt: now); newPopups.append((wid, ownerPid, r, !handledPopupWindowIds.contains(wid))) }
-        if frontRelated && ownerPid == frontPid { frontPopupWid = w.wid; frontPopupZ = z; if seenBd { anyPopupBelow = true } }; continue
+        } else { popupClampRecords[wid] = LightboxClampRecord(firstSeenAt: now, lastSize: r.size, attempts: 1, lastAttemptAt: now); toHandle.append((wid, ownerPid, r, w.title, w.ownerName)) }
+        continue
       }
       if belongs && !siblingDocWids.contains(wid) { continue }
       if !isQL && r.width >= 60 && r.height >= 20 && lowestMainWid != nil && !seenBd && StageLayout.isForeignWindowInStage(windowRect: r, stageBounds: stageQ) { foreignBelow = true }
     }
-    handledPopupWindowIds.formIntersection(activePopups); popupClampRecords = popupClampRecords.filter { activePopups.contains($0.key) }; updateBarLevelsForUnresizablePopup(yieldTop: yieldTop, yieldBottom: yieldBottom, belowWid: yieldWid)
+    hostedLightboxWindowIds = activeLightboxes; popupClampRecords = popupClampRecords.filter { activeLightboxes.contains($0.key) }; updateBarLevelsForUnresizablePopup(yieldTop: yieldTop, yieldBottom: yieldBottom, belowWid: yieldWid)
     if (frontRelated || frontPid == ownPid), (anyMainBelow || anyPopupBelow || foreignBelow), let anchor = Self.backdropAnchorWindowID(lowestMainWid: lowestMainWid, lowestMainZIndex: lowestMainZ, frontPopupWid: frontPopupWid, frontPopupZIndex: frontPopupZ) { bd.order(.below, relativeTo: Int(anchor)) }
     if foreignBetween, frontRelated, !sandwichedPids.isEmpty, panels[.transitionVeil]?.isVisible != true, AXIsProcessTrusted(), now - lastSandwichedHealAt >= 1.2 {
       lastSandwichedHealAt = now; raiseInBackground(fallbackPids: Array(sandwichedPids.reversed()) + [frontPid]) { $0.anchorBackdropBelowTiledWindows($0.store.tilingEngine.tiledWindowIds) }
     }
-    for pop in newPopups { handledPopupWindowIds.insert(pop.wid); relocateStagePopupIfObscuredOrOffScreen(wid: pop.wid, pid: pop.pid, quartzRect: pop.qRect, shouldRaise: pop.shouldRaise) }
-    if frontRelated, let sq = stageQ, now - lastAXPopupScanAt >= 0.7 { lastAXPopupScanAt = now; rescueOffScreenAXPopupsIfNeeded(pid: frontPid, stageQuartz: sq, primaryH: primaryH) }
+    for lb in toHandle { handleStageLightboxIfNeeded(wid: lb.wid, pid: lb.pid, quartzRect: lb.qRect, title: lb.title, ownerName: lb.owner) }
     if NSEvent.pressedMouseButtons == 0, !store.tilingEngine.isTilingInFlight, panels[.transitionVeil]?.isVisible != true, !Self.isInProgrammaticSwitchGrace(now: now, lastSwitchAt: lastProgrammaticSwitchAt, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false) {
       var colSlotsQ: [pid_t: CGRect] = [:], dupPids = Set<pid_t>()
       if lastTiledEntityRectById.count >= 2 {
@@ -338,15 +329,12 @@ final class PerimeterStageController: ObservableObject {
         for dp in dupPids { colSlotsQ.removeValue(forKey: dp) }
       }
       if Self.detectOutOfSlotMainWindow(cgWindows: l0Snapshots, tiledWindowIds: mainSet, stageSlotQuartz: lastStageSlotQuartzRect, columnSlotRects: colSlotsQ) != nil {
-        if now - lastOutOfSlotHealAt >= StageTiming.outOfSlotSelfHealCooldownSeconds, outOfSlotHealCountForSig[lastLayoutSignature, default: 0] < 2 {
-          if outOfSlotHealCountForSig.count > 16 { outOfSlotHealCountForSig.removeAll() }; outOfSlotHealCountForSig[lastLayoutSignature, default: 0] += 1; lastOutOfSlotHealAt = now; syncStageLayout(forceRetile: true)
-        }
+        if now - lastOutOfSlotHealAt >= StageTiming.outOfSlotSelfHealCooldownSeconds, outOfSlotHealCountForSig[lastLayoutSignature, default: 0] < 2 { if outOfSlotHealCountForSig.count > 16 { outOfSlotHealCountForSig.removeAll() }; outOfSlotHealCountForSig[lastLayoutSignature, default: 0] += 1; lastOutOfSlotHealAt = now; syncStageLayout(forceRetile: true) }
       } else if !liveMainPids.isEmpty && !replacementAttemptsByKey.isEmpty { replacementAttemptsByKey = replacementAttemptsByKey.filter { key, _ in !liveMainPids.contains(where: { key.hasPrefix("\($0):") }) } }
     }
   }
 
   private nonisolated static func copyAppWindows(pid: pid_t, timeout: Float) -> [AXUIElement]? { let app = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(app, seconds: timeout); var ref: CFTypeRef?; return (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &ref) == .success) ? (ref as? [AXUIElement]) : nil }
-  private nonisolated static func raiseAXWindow(_ win: AXUIElement) { AXWindowGateway.setBool(win, attribute: kAXMainAttribute as CFString, value: true); _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
   private nonisolated static func raisePrimaryWindowsSync(pid: pid_t) { guard let wins = copyAppWindows(pid: pid, timeout: 0.3) else { return }; for w in wins.prefix(3) { AXWindowGateway.applyTimeout(w, seconds: 0.3); if !AXWindowGateway.isMinimized(of: w), let sz = AXWindowGateway.size(of: w), sz.width >= 200, sz.height >= 140 { _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString); break } } }
   private func updateBarLevelsForUnresizablePopup(yieldTop: Bool, yieldBottom: Bool, belowWid: Int?) {
     func apply(_ role: StagePanelKind, yield: Bool, state: inout Bool) { guard let p = panels[role] else { return }; if yield, let wid = belowWid { if !state { p.level = .normal; state = true }; p.order(.below, relativeTo: wid) } else if state { p.level = .floating; p.orderFrontRegardless(); state = false } }
@@ -357,42 +345,30 @@ final class PerimeterStageController: ObservableObject {
     if !tiledAppPathPrefixes.isEmpty { for app in NSWorkspace.shared.runningApplications where tiledAppPathPrefixes.contains(where: { (app.bundleURL?.path ?? app.executableURL?.path ?? "").hasPrefix($0) }) { pids.insert(app.processIdentifier) } }
     cachedRelatedPids = pids; return pids
   }
-  private func popupContext(primaryH: CGFloat, stageQ: CGRect) -> (safe: CGRect, refs: [AXUIElement], wids: Set<Int>, rects: [CGRect]) { (Self.computePopupSafeQuartzRect(stageSlotAppKit: lastStageSlotRect, stageQuartz: stageQ, primaryH: primaryH), store.tilingEngine.borrowedWindowAXRefs(), Set(store.tilingEngine.tiledWindowIds).union(store.entities.compactMap(\.windowId).filter { $0 > 0 }), store.tilingEngine.parkedWindowScreenRects.values.map { Self.toQuartz($0, primaryH: primaryH) }) }
-  private nonisolated static func popupAXWindows(pid: pid_t, minCount: Int, ctx: (safe: CGRect, refs: [AXUIElement], wids: Set<Int>, rects: [CGRect])) -> [(win: AXUIElement, wid: Int?, rect: CGRect)]? {
-    guard let wins = copyAppWindows(pid: pid, timeout: 0.4), wins.count >= minCount else { return nil }; let parentMain = ctx.rects.max { ($0.width * $0.height) < ($1.width * $1.height) }
-    return wins.compactMap { w in
-      AXWindowGateway.applyTimeout(w, seconds: 0.4); guard !AXWindowGateway.isMinimized(of: w), let r = AXWindowGateway.readFrame(of: w), r.width >= WindowCapabilities.minPopupWidth, r.height >= WindowCapabilities.minPopupHeight else { return nil }
-      let meta = AXWindowGateway.inspectWindow(w), axWid = meta.windowId.map(Int.init)
-      guard !isMainWindowCandidate(windowId: axWid, knownMainWindowIds: ctx.wids, matchesAXIdentity: ctx.refs.contains { CFEqual($0, w) }, rect: r, mainRects: ctx.rects, isSheet: meta.isSheet, isDialogOrFloating: meta.isDialogOrFloating) else { return nil }
-      let role = classifyWindowRole(isMainCandidate: meta.isMainCandidate, hasOwner: meta.hasParentWindow, isDialogOrFloating: meta.isDialogOrFloating, isSheet: meta.isSheet, rect: r, parentRect: meta.isMainCandidate ? nil : parentMain, isUtilityPalette: meta.isUtilityPalette)
-      return (role == .popup || role == .sheet) ? (w, axWid, r) : nil
-    }
-  }
-  private nonisolated static func clampAndApplyPopupAX(_ win: AXUIElement, pid: pid_t, rect: CGRect, safeRect: CGRect, stageQuartz: CGRect, shouldRaise: Bool) -> CGRect {
-    let target = StageLayout.clampPopupRect(rect, into: safeRect, stageBounds: stageQuartz)
-    _ = AXWindowGateway.applyFrame(of: win, pid: pid, position: target.origin, size: target.size, knownPos: rect.origin, knownSize: rect.size, retryDelayMicros: 25_000, timeoutSeconds: 0.6); if shouldRaise { raiseAXWindow(win) }; return target
-  }
-  private func rescueOffScreenAXPopupsIfNeeded(pid: pid_t, stageQuartz: CGRect, primaryH: CGFloat) {
-    guard AXIsProcessTrusted(), lastStageSlotRect.width > 300, !isRescuingAXPopups else { return }; isRescuingAXPopups = true
-    let ctx = popupContext(primaryH: primaryH, stageQ: stageQuartz), known = handledOffScreenAXPopupKeys
-    Task { @MainActor [weak self] in
-      let seenKeys: Set<String>? = await Task.detached(priority: .utility) {
-        guard let pops = Self.popupAXWindows(pid: pid, minCount: 2, ctx: ctx) else { return nil }; var seen: Set<String> = []
-        for (w, _, r) in pops { let tag = AXWindowGateway.title(of: w) ?? "", key = "\(pid):\(tag):\(Int(r.width))x\(Int(r.height))"; seen.insert(key); if Self.isPopupOutOfSafeZone(r, stage: stageQuartz, safe: ctx.safe) && !known.contains(key) { let t = Self.clampAndApplyPopupAX(w, pid: pid, rect: r, safeRect: ctx.safe, stageQuartz: stageQuartz, shouldRaise: true); seen.insert("\(pid):\(tag):\(Int(t.width))x\(Int(t.height))") } }
-        return seen
-      }.value
-      guard let self else { return }; self.isRescuingAXPopups = false; self.handledOffScreenAXPopupKeys = Self.reconcileHandledPopupKeys(previous: self.handledOffScreenAXPopupKeys, seen: seenKeys)
-    }
-  }
-  private func relocateStagePopupIfObscuredOrOffScreen(wid: Int, pid: pid_t, quartzRect: CGRect, shouldRaise: Bool) {
+  /// Unified on-demand lightbox handler: single 14-attr batch AX + 30s cache, zero-touch on menus/popovers, position-only translation when fitting, proportional `clampMediaLightboxRect` when oversized.
+  private func handleStageLightboxIfNeeded(wid: Int, pid: pid_t, quartzRect: CGRect, title: String, ownerName: String) {
     guard AXIsProcessTrusted(), lastStageSlotRect.width > 300, !inFlightPopupWids.contains(wid), let primaryH = NSScreen.screens.first?.frame.height else { return }
-    let stageQ = activeStageQuartzBounds ?? lastStageSlotQuartzRect, ctx = popupContext(primaryH: primaryH, stageQ: stageQ), needsClamp = Self.isPopupOutOfSafeZone(quartzRect, stage: stageQ, safe: ctx.safe)
-    guard needsClamp || shouldRaise else { return }; inFlightPopupWids.insert(wid)
+    let stageQ = activeStageQuartzBounds ?? lastStageSlotQuartzRect, safeQ = Self.computePopupSafeQuartzRect(stageSlotAppKit: lastStageSlotRect, stageQuartz: stageQ, primaryH: primaryH)
+    guard Self.isPopupOutOfSafeZone(quartzRect, stage: stageQ, safe: safeQ) else { return }
+    let knownWids = Set(store.tilingEngine.tiledWindowIds).union(store.entities.compactMap(\.windowId).filter { $0 > 0 }), mainRefs = store.tilingEngine.borrowedWindowAXRefs()
+    let mainRects = store.tilingEngine.parkedWindowScreenRects.values.map { Self.toQuartz($0, primaryH: primaryH) }, bundleId = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+    inFlightPopupWids.insert(wid)
     Task.detached(priority: .userInitiated) { [weak self] in
       defer { Task { @MainActor [weak self] in self?.inFlightPopupWids.remove(wid) } }
-      guard let cands = Self.popupAXWindows(pid: pid, minCount: 1, ctx: ctx),
-            let axWin = (cands.first { $0.wid == wid } ?? cands.first { abs($0.rect.minX - quartzRect.minX) < 28 && abs($0.rect.minY - quartzRect.minY) < 28 && abs($0.rect.width - quartzRect.width) < 28 } ?? cands.first { $0.rect.width >= WindowCapabilities.minPopupWidth && $0.rect.height >= WindowCapabilities.minPopupHeight && abs($0.rect.width - quartzRect.width) < 40 && abs($0.rect.height - quartzRect.height) < 40 })?.win else { return }
-      if needsClamp { _ = Self.clampAndApplyPopupAX(axWin, pid: pid, rect: quartzRect, safeRect: ctx.safe, stageQuartz: stageQ, shouldRaise: shouldRaise) } else if shouldRaise { Self.raiseAXWindow(axWin) }
+      guard let wins = Self.copyAppWindows(pid: pid, timeout: 0.4), !wins.isEmpty else { return }
+      var match: (win: AXUIElement, meta: AXWindowGateway.WindowAXMetadata, rect: CGRect)?
+      for w in wins {
+        let meta = AXWindowGateway.batchInspect(w, pid: pid, includeSettable: false); guard !meta.isMinimized, let r = meta.frame else { continue }
+        if meta.windowId == CGWindowID(wid) { match = (w, meta, r); break }
+        if match == nil && abs(r.minX - quartzRect.minX) < 28 && abs(r.minY - quartzRect.minY) < 28 && abs(r.width - quartzRect.width) < 28 { match = (w, meta, r) }
+      }
+      guard let hit = match else { return }
+      let cls = classifyWindowClass(role: hit.meta.role, subrole: hit.meta.subrole, title: hit.meta.title.isEmpty ? title : hit.meta.title, rect: hit.rect, isModal: hit.meta.isModal, isMain: hit.meta.isMainCandidate, hasParentWindow: hit.meta.hasParentWindow, hasCloseButton: hit.meta.hasCloseButton, hasZoomButton: hit.meta.hasZoomButton, hasMinimizeButton: hit.meta.hasMinimizeButton, hasFullScreenButton: hit.meta.hasFullScreenButton, sizeSettable: hit.meta.sizeSettable, hasMainSibling: true, bundleId: bundleId, ownerName: ownerName)
+      AXWindowGateway.cacheWindowClass(cls, wid: CGWindowID(wid), pid: pid); guard cls == .mediaLightbox else { return }
+      guard !Self.isMainWindowCandidate(windowId: hit.meta.windowId.map(Int.init) ?? wid, knownMainWindowIds: knownWids, matchesAXIdentity: mainRefs.contains { CFEqual($0, hit.win) }, rect: hit.rect, mainRects: mainRects, isSheet: hit.meta.isSheet, isDialogOrFloating: hit.meta.isDialogOrFloating), Self.isPopupOutOfSafeZone(hit.rect, stage: stageQ, safe: safeQ) else { return }
+      let target = StageLayout.clampMediaLightboxRect(hit.rect, safeRect: safeQ)
+      if abs(target.width - hit.rect.width) <= 1 && abs(target.height - hit.rect.height) <= 1 { AXWindowGateway.withEnhancedUIDisabled(pid: pid) { _ = AXWindowGateway.setPosition(of: hit.win, to: target.origin) } }
+      else { _ = AXWindowGateway.applyFrame(of: hit.win, pid: pid, position: target.origin, size: target.size, knownPos: hit.rect.origin, knownSize: hit.rect.size, retryDelayMicros: 20_000, timeoutSeconds: 0.6) }
     }
   }
 
@@ -412,11 +388,10 @@ final class PerimeterStageController: ObservableObject {
   }
   func deactivateIfNeeded(reactivateMainWindow: Bool, restoreWindows: Bool = false, waitTimeoutSeconds: Double = 0) {
     guard isActive || backdropWindow?.isVisible == true || panels[.topBar]?.isVisible == true else { if restoreWindows { store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: true, waitTimeoutSeconds: waitTimeoutSeconds) }; return }
-    let targetScreen = pinnedStageScreen ?? backdropWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
-    let shellFrame = targetScreen.map { StageLayout.unifiedShellFrame(for: $0.visibleFrame) }
+    let targetScreen = pinnedStageScreen ?? backdropWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first, shellFrame = targetScreen.map { StageLayout.unifiedShellFrame(for: $0.visibleFrame) }
     isActive = false; isToastVisible = false; isModalVisible = false; isCenterFallbackVisible = false; lastTiledColumnCount = nil; pinnedStageScreen = nil; pinnedStageDisplayID = nil; activeColumnIndex = nil
     setIfChanged(&store.activeStageDisplayID, nil); activeWellRectsInBackdrop = []; activeWellRectsInTopBar = []; wellEntityIds = []; pendingWellIds = []; resetCrossScreenTransitionState()
-    tiledPids = []; tiledAppPathPrefixes = []; tiledOwnerNames = []; tiledBundleIds = []; cachedRelatedPids = []; relatedPidsDirty = true; handledOffScreenAXPopupKeys = []; lastTiledEntityIds = []; outOfSlotHealCountForSig.removeAll(); replacementAttemptsByKey.removeAll()
+    tiledPids = []; tiledAppPathPrefixes = []; tiledOwnerNames = []; tiledBundleIds = []; cachedRelatedPids = []; relatedPidsDirty = true; lastTiledEntityIds = []; outOfSlotHealCountForSig.removeAll(); replacementAttemptsByKey.removeAll()
     if !store.ribbonDisplayedIds.isEmpty { store.ribbonDisplayedIds = [] }; store.ribbonEffectiveColumns = store.ribbonMaxColumns; store.ribbonAnchorEntityId = nil; store.tilingEngine.isPerimeterModeActive = false
     let mainWin = reactivateMainWindow ? store.tilingEngine.mainMacStageWindow() : nil
     if let mainWin {
@@ -424,28 +399,16 @@ final class PerimeterStageController: ObservableObject {
       mainWin.ignoresMouseEvents = false; mainWin.level = .normal; mainWin.alphaValue = 1
       if let bd = backdropWindow, bd.isVisible { mainWin.order(.below, relativeTo: bd.windowNumber) } else { mainWin.makeKeyAndOrderFront(nil) }
     }
-    let finishChromeHandoff: @MainActor @Sendable () -> Void = { [weak self, weak mainWin] in
-      guard let self, !self.isActive else { return }
-      self.panels[.topBar]?.orderOut(nil); self.panels[.ribbonBar]?.orderOut(nil)
-      if let mainWin { mainWin.makeKeyAndOrderFront(nil) }
-    }
-    if let bd = backdropWindow, bd.isVisible, mainWin != nil {
-      if let rp = panels[.rightDrawer], rp.isVisible { animateOut(rp) }
-      animateOut(bd)
-      DispatchQueue.main.asyncAfter(deadline: .now() + Self.transitionOut + 0.02, execute: finishChromeHandoff)
-    } else {
-      finishChromeHandoff()
-      for case let w? in ([panels[.rightDrawer], backdropWindow] as [NSWindow?]) { animateOut(w) }
-    }
+    let finishChromeHandoff: @MainActor @Sendable () -> Void = { [weak self, weak mainWin] in guard let self, !self.isActive else { return }; self.panels[.topBar]?.orderOut(nil); self.panels[.ribbonBar]?.orderOut(nil); mainWin?.makeKeyAndOrderFront(nil) }
+    if let bd = backdropWindow, bd.isVisible, mainWin != nil { if let rp = panels[.rightDrawer], rp.isVisible { animateOut(rp) }; animateOut(bd); DispatchQueue.main.asyncAfter(deadline: .now() + Self.transitionOut + 0.02, execute: finishChromeHandoff) }
+    else { finishChromeHandoff(); for case let w? in ([panels[.rightDrawer], backdropWindow] as [NSWindow?]) { animateOut(w) } }
     for role: StagePanelKind in [.toast, .centerFallback, .modal] { panels[role]?.orderOut(nil) }; removeRibbonWheelMonitor()
-    store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: restoreWindows, waitTimeoutSeconds: waitTimeoutSeconds)
-    if mainWin != nil { NSApp.activate(ignoringOtherApps: true) }
+    store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: restoreWindows, waitTimeoutSeconds: waitTimeoutSeconds); if mainWin != nil { NSApp.activate(ignoringOtherApps: true) }
   }
   func shutdown(waitTimeoutSeconds: Double = 0) {
     deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true, waitTimeoutSeconds: waitTimeoutSeconds)
     if let o = screenParamsObserver { NotificationCenter.default.removeObserver(o); screenParamsObserver = nil }
-    for o in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }; workspaceObservers.removeAll(); removeRibbonWheelMonitor()
-    for p in panels.values { p.close() }; panels.removeAll(); backdropWindow?.close(); backdropWindow = nil
+    for o in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }; workspaceObservers.removeAll(); removeRibbonWheelMonitor(); for p in panels.values { p.close() }; panels.removeAll(); backdropWindow?.close(); backdropWindow = nil
   }
 
   private func animateFade(_ window: NSWindow, to alpha: CGFloat, duration: TimeInterval, completion: (@MainActor @Sendable () -> Void)? = nil) { NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = duration; ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1.0); window.animator().alphaValue = alpha }, completionHandler: completion.map { cb in { @Sendable in MainActor.assumeIsolated { cb() } } }) }
@@ -462,10 +425,8 @@ final class PerimeterStageController: ObservableObject {
     let fromRects = slots.enumerated().map { i, s in lastTiledEntityRectById[s.entity.id] ?? (i < lastTiledWellRects.count ? lastTiledWellRects[i] : (lastTiledWellRects.last ?? (prevSlot.width > 0 ? prevSlot : layout.stageSlot))) }
     let fromLocal = StageLayout.backdropLocalRects(fromRects, in: veilFrame), toLocal = StageLayout.backdropLocalRects(toRects, in: veilFrame)
     panel.setFrame(veilFrame, display: false); var noAnim = Transaction(); noAnim.disablesAnimations = true; withTransaction(noAnim) { veilWellEntityIds = entityIds; veilWellRects = fromLocal }
-    let wasVis = panel.isVisible; if !wasVis { panel.alphaValue = 0 }
-    if let tp = panels[.topBar], tp.isVisible { panel.order(.below, relativeTo: tp.windowNumber) } else { panel.orderFrontRegardless() }
-    if let rp = panels[.rightDrawer], rp.isVisible { panel.order(.below, relativeTo: rp.windowNumber) }
-    if !wasVis { animateFade(panel, to: 1, duration: 0.10) } else { panel.alphaValue = 1 }
+    let wasVis = panel.isVisible; if !wasVis { panel.alphaValue = 0 }; if let tp = panels[.topBar], tp.isVisible { panel.order(.below, relativeTo: tp.windowNumber) } else { panel.orderFrontRegardless() }
+    if let rp = panels[.rightDrawer], rp.isVisible { panel.order(.below, relativeTo: rp.windowNumber) }; if !wasVis { animateFade(panel, to: 1, duration: 0.10) } else { panel.alphaValue = 1 }
     DispatchQueue.main.async { [weak self] in if let self, self.isActive, self.veilGeneration == gen { self.veilWellRects = toLocal } }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in if let self, self.veilGeneration == gen, self.veilDismissStartedGen != gen { self.dismissMorphVeil(generation: gen, delay: 0) } }; return gen
   }
@@ -475,16 +436,14 @@ final class PerimeterStageController: ObservableObject {
       guard let panel = self.panels[.transitionVeil], panel.isVisible else { self.veilWellRects = []; self.veilWellEntityIds = []; return }
       let finish: @MainActor @Sendable () -> Void = { [weak self, weak panel] in guard let self, let panel, self.veilGeneration == gen else { return }; panel.orderOut(nil); panel.alphaValue = 1; self.veilWellRects = []; self.veilWellEntityIds = [] }
       self.animateFade(panel, to: 0, duration: 0.20, completion: finish); DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { finish() }
-    }
-    if delay > 0.005 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { startFade() } } else { startFade() }
+    }; if delay > 0.005 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { startFade() } } else { startFade() }
   }
   private func makeHostView<V: View>(_ rootView: V, allowsKey: Bool = false) -> NSView { let hv = FirstMouseHostingView(rootView: rootView, allowsKey: allowsKey); hv.sizingOptions = []; return hv }
   private func ensureWindowsCreated(visible: NSRect) {
     let topH = StageLayout.effectiveTopBarHeight(showQuota: store.showQuotaStrip, showMarquee: store.showActivityMarquee)
     if backdropWindow == nil { let bd = StageBackdropWindow(contentRect: visible); bd.contentView = makeHostView(PerimeterPanelHostView(kind: .backdrop, controller: self).environmentObject(store)); backdropWindow = bd }
     let table: [(StagePanelKind, NSRect, NSWindow.Level, Bool, Bool, Bool, Bool, NSSize?)] = [
-      (.topBar, NSRect(x: visible.minX, y: visible.maxY - topH, width: visible.width, height: topH), .floating, true, false, false, true, nil),
-      (.toast, NSRect(x: visible.midX - 240, y: visible.minY + 18, width: 480, height: 36), .floating, false, true, false, true, nil),
+      (.topBar, NSRect(x: visible.minX, y: visible.maxY - topH, width: visible.width, height: topH), .floating, true, false, false, true, nil), (.toast, NSRect(x: visible.midX - 240, y: visible.minY + 18, width: 480, height: 36), .floating, false, true, false, true, nil),
       (.rightDrawer, NSRect(x: visible.maxX - StageLayout.rightDrawerWidth, y: visible.minY + StageLayout.ribbonScrollBarHeight, width: StageLayout.rightDrawerWidth, height: max(200, visible.height - topH - StageLayout.ribbonScrollBarHeight)), .floating, true, false, false, true, nil),
       (.ribbonBar, NSRect(x: visible.minX, y: visible.minY, width: visible.width, height: StageLayout.ribbonScrollBarHeight), .floating, false, false, false, true, NSSize(width: 200, height: StageLayout.ribbonScrollBarHeight)),
       (.transitionVeil, visible, .floating, false, true, false, true, nil), (.centerFallback, NSRect(x: visible.minX + 96, y: visible.minY + 12, width: 700, height: 500), .normal, false, false, true, false, nil), (.modal, NSRect(x: visible.midX - 300, y: visible.midY - 220, width: 600, height: 440), .modalPanel, true, false, true, true, nil),
@@ -510,7 +469,7 @@ final class PerimeterStageController: ObservableObject {
 private struct PerimeterPanelHostView: View {
   @EnvironmentObject var store: MissionStore; let kind: StagePanelKind; @ObservedObject var controller: PerimeterStageController
   var body: some View {
-    let palette = StagePalette(theme: store.theme)
+    let p = StagePalette(theme: store.theme)
     Group {
       switch kind {
       case .backdrop:
@@ -518,12 +477,12 @@ private struct PerimeterPanelHostView: View {
         ZStack(alignment: .topLeading) {
           AmbientNatureBackgroundView(theme: store.theme, animated: false)
           ForEach(Array(controller.activeWellRectsInBackdrop.enumerated()), id: \.offset) { idx, well in
-            let eid = idx < controller.wellEntityIds.count ? controller.wellEntityIds[idx] : "", isActive = !eid.isEmpty && eid == store.activeEntityId, pendingEnt = controller.pendingWellIds.contains(eid) ? store.entities.first(where: { $0.id == eid }) : nil
-            Rectangle().fill(palette.cardBg.opacity(isActive ? (palette.isDark ? 0.34 : 0.40) : (palette.isDark ? 0.48 : 0.56))).overlay { if let ent = pendingEnt { StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: palette, iconSize: 42, snapshotOpacity: 0.72, useBehindBlur: false).transition(.opacity.combined(with: .scale(scale: 0.96))) } }.frame(width: well.width, height: well.height).offset(x: well.minX, y: well.minY)
+            let eid = idx < controller.wellEntityIds.count ? controller.wellEntityIds[idx] : "", isAct = !eid.isEmpty && eid == store.activeEntityId, pendingEnt = controller.pendingWellIds.contains(eid) ? store.entities.first(where: { $0.id == eid }) : nil
+            Rectangle().fill(p.cardBg.opacity(isAct ? (p.isDark ? 0.34 : 0.40) : (p.isDark ? 0.48 : 0.56))).overlay { if let ent = pendingEnt { StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: p, iconSize: 42, snapshotOpacity: 0.72, useBehindBlur: false).transition(.opacity.combined(with: .scale(scale: 0.96))) } }.frame(width: well.width, height: well.height).offset(x: well.minX, y: well.minY)
           }
           ForEach(Array(gutterSpecs.enumerated()), id: \.offset) { _, spec in
             if let fw = controller.activeWellRectsInBackdrop.first, fw.height > 48 {
-              let iy = min(22, fw.height * 0.08), edge = palette.rimBorder.opacity(palette.isDark ? 0.22 : 0.14)
+              let iy = min(22, fw.height * 0.08), edge = p.rimBorder.opacity(p.isDark ? 0.22 : 0.14)
               Rectangle().fill(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: edge, location: 0.14), .init(color: edge, location: 0.86), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)).frame(width: 0.5, height: max(1, fw.height - iy * 2)).offset(x: CGFloat(spec.hairlineX) - 0.25, y: fw.minY + iy)
             }
           }
@@ -532,31 +491,31 @@ private struct PerimeterPanelHostView: View {
       case .topBar:
         AmbientHeaderView().frame(maxWidth: .infinity, maxHeight: .infinity).background {
           ZStack {
-            if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
+            if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .top) } else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(p.panelBg)) }
             // BUG-100: Borderless spring-gliding ambient spotlight inside the top bar (GPU-native RadialGradient).
             GeometryReader { geo in
               if controller.activeWellRectsInTopBar.count >= 2, let seg = StageViewMath.activeColumnIndicatorSegment(wells: controller.activeWellRectsInTopBar, wellEntityIds: controller.wellEntityIds, activeEntityId: store.activeEntityId, topBarWidth: Double(geo.size.width)), seg.width > 0 {
-                let aura = (!store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)) ? palette.ribbonPinTint : (palette.isDark ? Color.white : palette.accent), auraW = min(max(120, seg.width * 0.56), seg.width), auraH = max(24, geo.size.height * 0.84)
+                let aura = (!store.activeEntityId.isEmpty && store.ribbonPinnedIds.contains(store.activeEntityId)) ? p.ribbonPinTint : (p.isDark ? Color.white : p.accent), auraW = min(max(120, seg.width * 0.56), seg.width), auraH = max(24, geo.size.height * 0.84)
                 ZStack(alignment: .top) {
-                  Ellipse().fill(RadialGradient(stops: [.init(color: aura.opacity(palette.isDark ? 0.14 : 0.11), location: 0), .init(color: aura.opacity(palette.isDark ? 0.05 : 0.04), location: 0.55), .init(color: .clear, location: 1)], center: .center, startRadius: 2, endRadius: auraW * 0.5))
-                  Capsule().fill(LinearGradient(colors: [.clear, aura.opacity(palette.isDark ? 0.22 : 0.16), .clear], startPoint: .leading, endPoint: .trailing)).frame(width: auraW * 0.62, height: 1.5).padding(.top, 1)
+                  Ellipse().fill(RadialGradient(stops: [.init(color: aura.opacity(p.isDark ? 0.14 : 0.11), location: 0), .init(color: aura.opacity(p.isDark ? 0.05 : 0.04), location: 0.55), .init(color: .clear, location: 1)], center: .center, startRadius: 2, endRadius: auraW * 0.5))
+                  Capsule().fill(LinearGradient(colors: [.clear, aura.opacity(p.isDark ? 0.22 : 0.16), .clear], startPoint: .leading, endPoint: .trailing)).frame(width: auraW * 0.62, height: 1.5).padding(.top, 1)
                 }.frame(width: auraW, height: auraH).offset(x: seg.minX + (seg.width - auraW) * 0.5, y: (geo.size.height - auraH) * 0.5).animation(.spring(response: 0.42, dampingFraction: 0.84), value: seg)
               }
             }.clipped().allowsHitTesting(false)
           }
-        }.overlay(alignment: .bottom) { Rectangle().fill(palette.rimBorder.opacity(0.42)).frame(height: 0.5).allowsHitTesting(false) }
-      case .toast: if controller.isToastVisible, let toast = store.toastMessage { Text(toast).font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary).padding(.horizontal, 14).padding(.vertical, 6).background(.ultraThinMaterial, in: Capsule()).background(palette.cardElevatedBg, in: Capsule()).overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)) } else { Color.clear }
+        }.overlay(alignment: .bottom) { Rectangle().fill(p.rimBorder.opacity(0.42)).frame(height: 0.5).allowsHitTesting(false) }
+      case .toast: if controller.isToastVisible, let toast = store.toastMessage { Text(toast).font(.system(size: 11.5, weight: .medium)).foregroundColor(p.textPrimary).padding(.horizontal, 14).padding(.vertical, 6).background(.ultraThinMaterial, in: Capsule()).background(p.cardElevatedBg, in: Capsule()).overlay(Capsule().strokeBorder(p.accent.opacity(0.45), lineWidth: 1)) } else { Color.clear }
       case .rightDrawer:
         let active = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.focusOrderedEntities(freezeOrder: true).first
         if store.todosOpen { TaskDrawerView(width: StageLayout.rightDrawerWidth) } else if store.activeWorkbenchId != nil { CompanionDrawerView(width: StageLayout.rightDrawerWidth) } else if let active { FocusClipboardShelfView(shelf: store.shelfService, targetEntity: active) }
-      case .centerFallback: if controller.isCenterFallbackVisible, let active = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.entities.first { EntityCardContentView(entity: active, hideExpandButton: true, onTap: {}).overlay(Rectangle().strokeBorder(palette.rimBorder.opacity(0.65), lineWidth: 0.5)) } else { Color.clear }
+      case .centerFallback: if controller.isCenterFallbackVisible, let active = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.entities.first { EntityCardContentView(entity: active, hideExpandButton: true, onTap: {}).overlay(Rectangle().strokeBorder(p.rimBorder.opacity(0.65), lineWidth: 0.5)) } else { Color.clear }
       case .transitionVeil:
         if !controller.veilWellRects.isEmpty {
           let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
           ZStack(alignment: .topLeading) {
             ForEach(Array(controller.veilWellRects.enumerated()), id: \.offset) { idx, well in
               let eid = idx < controller.veilWellEntityIds.count ? controller.veilWellEntityIds[idx] : "", ent = store.entities.first(where: { $0.id == eid })
-              StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: palette, iconSize: 34, snapshotOpacity: 0.26, useBehindBlur: true).clipShape(shape).shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 14, y: 4).frame(width: max(40, well.width), height: max(40, well.height)).offset(x: well.minX, y: well.minY)
+              StageWellProxyOverlay(entity: ent, snapshotHost: cachedSnapshotHost(eid, store: store), palette: p, iconSize: 34, snapshotOpacity: 0.26, useBehindBlur: true).clipShape(shape).shadow(color: Color.black.opacity(p.isDark ? 0.22 : 0.08), radius: 14, y: 4).frame(width: max(40, well.width), height: max(40, well.height)).offset(x: well.minX, y: well.minY)
             }
           }.animation(.spring(response: 0.34, dampingFraction: 0.88), value: controller.veilWellRects)
         } else { Color.clear }
@@ -566,7 +525,7 @@ private struct PerimeterPanelHostView: View {
           Group {
             if store.commandPaletteOpen { CommandPaletteModalView() } else if store.settingsOpen { QuickSettingsModalView() } else if store.agentRegistryOpen { AgentRegistryModalView() }
             else if let cid = store.cropEditorEntityId, let ent = store.entities.first(where: { $0.id == cid }) { ROICropEditorSheet(entity: ent) } else { Color.clear }
-          }.background(.ultraThinMaterial, in: shape).background(palette.panelBg, in: shape).overlay(shape.strokeBorder(palette.rimBorder, lineWidth: 1)).shadow(color: Color.black.opacity(0.32), radius: 24, y: 10)
+          }.background(.ultraThinMaterial, in: shape).background(p.panelBg, in: shape).overlay(shape.strokeBorder(p.rimBorder, lineWidth: 1)).shadow(color: Color.black.opacity(0.32), radius: 24, y: 10)
         } else { Color.clear }
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity).preferredColorScheme(store.theme == .dusk ? .dark : .light)
@@ -580,12 +539,7 @@ private struct StageWellProxyOverlay: View {
     ZStack {
       if useBehindBlur { BehindWindowBlurView(isDark: palette.isDark); Rectangle().fill(palette.cardBg.opacity(palette.isDark ? 0.56 : 0.60)) }
       if let snapshotHost { IOSurfaceLayerNSView(host: snapshotHost, contentsGravity: .resizeAspectFill, contentsRect: CGRect(x: 0, y: 0, width: 1, height: 1)).opacity(snapshotOpacity).overlay(useBehindBlur ? Color.clear : palette.cardBg.opacity(palette.isDark ? 0.44 : 0.48)).clipped() }
-      if let ent = entity {
-        VStack(spacing: useBehindBlur ? 7 : 8) {
-          RealAppIconView(appPath: ent.appPath, bundleId: ent.bundleId, fallbackName: ent.name, size: iconSize, cornerRadius: useBehindBlur ? 8 : 10)
-          Text(ent.windowBadge ?? ent.name).font(.system(size: useBehindBlur ? 11.5 : 12, weight: .semibold)).foregroundColor(palette.textPrimary).lineLimit(1)
-        }.padding(.horizontal, useBehindBlur ? 14 : 16).padding(.vertical, useBehindBlur ? 9 : 12).background(.ultraThinMaterial, in: badge).background(palette.cardElevatedBg.opacity(0.70), in: badge).overlay(badge.strokeBorder(palette.rimBorder.opacity(0.8), lineWidth: 0.8))
-      }
+      if let ent = entity { VStack(spacing: useBehindBlur ? 7 : 8) { RealAppIconView(appPath: ent.appPath, bundleId: ent.bundleId, fallbackName: ent.name, size: iconSize, cornerRadius: useBehindBlur ? 8 : 10); Text(ent.windowBadge ?? ent.name).font(.system(size: useBehindBlur ? 11.5 : 12, weight: .semibold)).foregroundColor(palette.textPrimary).lineLimit(1) }.padding(.horizontal, useBehindBlur ? 14 : 16).padding(.vertical, useBehindBlur ? 9 : 12).background(.ultraThinMaterial, in: badge).background(palette.cardElevatedBg.opacity(0.70), in: badge).overlay(badge.strokeBorder(palette.rimBorder.opacity(0.8), lineWidth: 0.8)) }
     }
   }
 }

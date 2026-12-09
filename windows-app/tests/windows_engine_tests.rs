@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use macstage_core::capability::{
-    CapabilityCacheKey, CapabilityStore, WindowCapabilities, WindowRole,
+    CapabilityCacheKey, CapabilityStore, WindowCapabilities, WindowClass, WindowRole,
 };
+use macstage_core::feed::SystemNotificationItem;
 use macstage_core::journal::JournalEntry;
 use macstage_core::layout::{BottomRailPartition, DwmBorderInsets, StageLayout};
 use macstage_core::model::{CropRoi, Point, Rect, Size, ThemeTone, ViewMode};
@@ -29,15 +30,16 @@ use stage_win::platform::monitors::{
     stable_display_id, WinMonitor,
 };
 use stage_win::platform::windows::{
-    canonical_bundle_id, classify_runtime_kind, process_stem_from_path, should_manage_window,
+    canonical_bundle_id, classify_discovered_windows, classify_runtime_kind,
+    classify_win32_window_class, process_stem_from_path, should_manage_window,
     windows_to_running_apps, DiscoveredWindow, WindowRuntimeKind, WindowStyleProbe,
 };
 use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::chrome::{
     bottom_rail_visible_in_mode, spatial_window_rect, top_bar_visible_in_mode, BackdropColumnFrame,
-    BottomRailState,
-    ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState, ShelfItemKind,
-    TopBarLayout, UnifiedMode, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
+    BottomRailState, ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState,
+    NotificationPopoverLayout, ShelfItemKind, TopBarLayout, UnifiedMode, MAX_SHELF_HISTORY,
+    NON_ACTIVATING_PANEL_EX_STYLE,
 };
 use stage_win::ui::spatial::{
     compute_spatial_grid, compute_thumbnail_projection, hit_test_card, DwmThumbnailBackend,
@@ -2926,6 +2928,437 @@ fn prop_round4_bug101_live_window_reconciliation_and_safe_quit_entity() {
     // Re-quitting already-closed entity is an idempotent no-op.
     app.handle_action(ChromeAction::QuitEntity(qq_eid), 106.0);
     assert_eq!(app.tiler.ops.closed_hwnds.len(), 1);
+
+    let _ = std::fs::remove_file(&jpath);
+}
+
+// ============================================================================
+// 19. Round 5: Win32 5-Class Smart Filtering, Media Lightbox & Notification Center
+// (`BUG-111..118`, `INV-060..065`)
+// ============================================================================
+
+#[test]
+fn prop_round5_bug111_to_115_win32_5class_filtering_lightbox_tiler_and_guardian() {
+    let jpath = temp_journal("r5-win32-5class");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let phys_layout = mon.compute_physical_stage_layout(false);
+    let safe = phys_layout.stage_slot;
+
+    let chrome_main = DiscoveredWindow::simulated(
+        4001,
+        400,
+        "chrome",
+        "GitHub - Google Chrome",
+        "Chrome_WidgetWin_1",
+        Rect::new(40.0, 80.0, 1280.0, 800.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::standard_resizable(),
+        false,
+    );
+    let chrome_menu = DiscoveredWindow::simulated(
+        4002,
+        400,
+        "chrome",
+        "Chrome Menu",
+        "Chrome_WidgetWin_2",
+        Rect::new(900.0, 90.0, 280.0, 360.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::transient_menu(),
+        false,
+    );
+    let win32_menu = DiscoveredWindow::simulated(
+        4003,
+        400,
+        "chrome",
+        "Context",
+        "#32768",
+        Rect::new(500.0, 200.0, 220.0, 240.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::transient_menu(),
+        false,
+    );
+    let chrome_untitled_popup = DiscoveredWindow::simulated(
+        4004,
+        400,
+        "chrome",
+        "",
+        "Chrome_WidgetWin_1",
+        Rect::new(100.0, 90.0, 1100.0, 160.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::from_raw(
+            stage_win::platform::windows::STYLE_WS_POPUP,
+            0,
+            None,
+        ),
+        false,
+    );
+    let toast_overlay = DiscoveredWindow::simulated(
+        4005,
+        500,
+        "ShellExperienceHost",
+        "New Notification",
+        "Windows.UI.Notifications.Toast",
+        Rect::new(1500.0, 860.0, 360.0, 110.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::floating_overlay(None),
+        false,
+    );
+    let wechat_main = DiscoveredWindow::simulated(
+        4010,
+        410,
+        "WeChat",
+        "WeChat",
+        "WeChatMainWndForPC",
+        Rect::new(100.0, 100.0, 960.0, 680.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::standard_resizable(),
+        false,
+    );
+    let wechat_img_lightbox = DiscoveredWindow::simulated(
+        4011,
+        410,
+        "WeChat",
+        "图片查看 - screenshot.png",
+        "ImagePreviewWnd",
+        Rect::new(-60.0, 10.0, 720.0, 540.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::media_lightbox(Some(4010)),
+        false,
+    );
+    let wechat_close_only_video = DiscoveredWindow::simulated(
+        4012,
+        410,
+        "WeChat",
+        "Attachment",
+        "VideoPlayerWnd",
+        Rect::new(200.0, 120.0, 2600.0, 1500.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::media_lightbox(None),
+        false,
+    );
+    let calc_fixed = DiscoveredWindow::simulated(
+        4020,
+        420,
+        "Calculator",
+        "Calculator",
+        "CalcFrame",
+        Rect::new(300.0, 200.0, 320.0, 480.0),
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+        WindowStyleProbe::fixed_size_window(),
+        false,
+    );
+
+    let all = vec![
+        chrome_main.clone(),
+        chrome_menu.clone(),
+        win32_menu.clone(),
+        chrome_untitled_popup.clone(),
+        toast_overlay.clone(),
+        wechat_main.clone(),
+        wechat_img_lightbox.clone(),
+        wechat_close_only_video.clone(),
+        calc_fixed.clone(),
+    ];
+
+    let classes = classify_discovered_windows(&all, 9999);
+    assert_eq!(classes[&4001], WindowClass::AdaptiveMain);
+    assert_eq!(classes[&4002], WindowClass::TransientMenuOrPopover);
+    assert_eq!(classes[&4003], WindowClass::TransientMenuOrPopover);
+    assert_eq!(classes[&4004], WindowClass::TransientMenuOrPopover);
+    assert_eq!(classes[&4005], WindowClass::SystemOverlayOrNotification);
+    assert_eq!(classes[&4010], WindowClass::AdaptiveMain);
+    assert_eq!(classes[&4011], WindowClass::MediaLightbox);
+    assert_eq!(classes[&4012], WindowClass::MediaLightbox);
+    assert_eq!(classes[&4020], WindowClass::FixedConstraintMain);
+
+    assert!(!should_manage_window(&chrome_menu, 9999));
+    assert!(!should_manage_window(&win32_menu, 9999));
+    assert!(!should_manage_window(&chrome_untitled_popup, 9999));
+    assert!(!should_manage_window(&toast_overlay, 9999));
+    assert_eq!(
+        classify_win32_window_class(&wechat_close_only_video, 9999, true, Some(wechat_main.visible_rect)),
+        WindowClass::MediaLightbox
+    );
+
+    // `windows_to_running_apps` emits ONLY the 3 real main windows (zero menus, overlays, or lightboxes!)
+    let running = windows_to_running_apps(&all, 9999, Some(4001));
+    let emitted_hwnds: HashSet<u64> = running
+        .iter()
+        .flat_map(|a| a.windows.iter().flatten().map(|w| w.window_id))
+        .collect();
+    assert_eq!(emitted_hwnds, HashSet::from([4001, 4010, 4020]));
+
+    // Tiler + Guardian 5-class scheduling:
+    let mut ops = MockWin32Ops::default();
+    for w in &all {
+        let mut st = MockWindowState::new(w.hwnd, w.visible_rect, DwmBorderInsets::ZERO);
+        st.style_probe = w.style_probe;
+        ops.insert(st);
+    }
+    let mut tiler = StageTiler::new(ops, jpath.clone());
+    let synced_classes = tiler.update_discovered_windows(&all, 9999);
+
+    // 1. Transient menu & system overlay: completely untouched (0 Win32 moves!)
+    assert!(tiler
+        .clamp_media_lightbox_into_safe_zone(4002, WindowClass::TransientMenuOrPopover, &mon, false, 44.0)
+        .is_none());
+    assert!(tiler
+        .clamp_media_lightbox_into_safe_zone(4005, WindowClass::SystemOverlayOrNotification, &mon, false, 44.0)
+        .is_none());
+    assert_eq!(tiler.ops.windows[&4002].move_count, 0);
+    assert_eq!(tiler.ops.windows[&4005].move_count, 0);
+
+    // 2. MediaLightbox out of bounds (720x540 at -60, 10) -> pure 2D translation preserving natural size!
+    let lb1 = tiler
+        .clamp_media_lightbox_into_safe_zone(4011, WindowClass::MediaLightbox, &mon, false, 44.0)
+        .expect("lightbox clamp");
+    assert!(lb1.moved && !lb1.resized);
+    assert!(safe.contains_rect(lb1.after_visible));
+    assert_eq!(lb1.after_visible.width.to_bits(), 720.0_f64.to_bits());
+    assert_eq!(lb1.after_visible.height.to_bits(), 540.0_f64.to_bits());
+    // Already inside safe -> 0 additional Win32 moves!
+    let lb1_again = tiler
+        .clamp_media_lightbox_into_safe_zone(4011, WindowClass::MediaLightbox, &mon, false, 44.0)
+        .expect("idempotent");
+    assert!(!lb1_again.moved && !lb1_again.resized);
+    assert_eq!(tiler.ops.windows[&4011].move_count, 1);
+
+    // 3. Oversized MediaLightbox (2600x1500) -> proportional downscale preserving aspect ratio (<= 1pt)!
+    let lb2 = tiler
+        .clamp_media_lightbox_into_safe_zone(4012, WindowClass::MediaLightbox, &mon, false, 44.0)
+        .expect("oversized lightbox clamp");
+    assert!(lb2.moved && lb2.resized);
+    assert!(safe.contains_rect(lb2.after_visible));
+    assert!(lb2.after_visible.width < 2600.0 && lb2.after_visible.height < 1500.0);
+    let cross = (lb2.after_visible.width * 1500.0 - lb2.after_visible.height * 2600.0).abs();
+    assert!(cross <= 2600.0 + 1e-6);
+
+    // 4. Guardian 5-class rules: menus/overlays -> None, hosted lightbox -> ClampPopup only when OOB, never Adopt!
+    let mut g = WinEventGuardian::new(9999);
+    g.update_active_sets(true, [4001, 4010], []);
+    g.update_adoption_context(
+        HashMap::from([(4001, "chrome".to_string()), (4010, "wechat".to_string())]),
+        vec!["chrome".to_string(), "wechat".to_string()],
+        vec![400, 410],
+    );
+    g.update_window_classes(synced_classes);
+    assert_eq!(
+        g.process_event_with_class(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 4002, pid: 400 },
+            WindowClass::TransientMenuOrPopover,
+            Some(chrome_menu.visible_rect),
+            Some(mon.work_area),
+            Some(safe),
+            100.0,
+        ),
+        WinEventAction::None
+    );
+    assert_eq!(
+        g.process_event_with_class(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 4005, pid: 500 },
+            WindowClass::SystemOverlayOrNotification,
+            Some(toast_overlay.visible_rect),
+            Some(mon.work_area),
+            Some(safe),
+            100.0,
+        ),
+        WinEventAction::None
+    );
+    // Lightbox already inside safe -> None (0 touch)
+    assert_eq!(
+        g.process_event_with_class(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 4011, pid: 410 },
+            WindowClass::MediaLightbox,
+            Some(Rect::new(300.0, 120.0, 720.0, 540.0)),
+            Some(mon.work_area),
+            Some(safe),
+            100.0,
+        ),
+        WinEventAction::None
+    );
+    // Lightbox OOB -> ClampPopup (NEVER AdoptExternalWindow!)
+    assert_eq!(
+        g.process_event_with_class(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 4011, pid: 410 },
+            WindowClass::MediaLightbox,
+            Some(Rect::new(-40.0, 10.0, 720.0, 540.0)),
+            Some(mon.work_area),
+            Some(safe),
+            100.0,
+        ),
+        WinEventAction::ClampPopup { hwnd: 4011 }
+    );
+
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_round5_bug116_to_118_windows_notification_center_topbar_and_app_flow() {
+    // 1. TopBarLayout `[660, 5120]pt` includes ToggleNotificationCenter strictly inside right_group_rect
+    //    with zero overlap across all 4 Quota/Marquee states!
+    for &w in &[660.0, 740.0, 900.0, 1240.0, 1440.0, 1920.0, 5120.0] {
+        for (q, m) in [(true, true), (true, false), (false, true), (false, false)] {
+            let tb = TopBarLayout::compute(w, 44.0, q, m);
+            let acts = tb.static_control_actions();
+            assert!(
+                acts.iter().any(|(_, a)| matches!(a, ChromeAction::ToggleNotificationCenter)),
+                "missing notification bell control at w={}",
+                w
+            );
+            assert!(tb.right_group_rect.contains_rect(tb.notification_button_rect));
+            for i in 0..acts.len() {
+                for j in (i + 1)..acts.len() {
+                    assert!(
+                        !acts[i].0.overlaps_strictly(acts[j].0),
+                        "top bar controls overlapped at w={}: {:?} vs {:?}",
+                        w,
+                        acts[i].1,
+                        acts[j].1
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. StageApp NotificationInbox + ChromeAction end-to-end flow
+    let jpath = temp_journal("r5-win-notifs");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let wechat_rect = Rect::new(80.0, 80.0, 900.0, 640.0);
+    ops.insert(MockWindowState::new(5001, wechat_rect, DwmBorderInsets::ZERO));
+    let dw_wechat = make_discovered(5001, 501, "WeChat", "WeChat", "WeChatMainWndForPC", wechat_rect, DwmBorderInsets::ZERO, mon.dpi);
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon.clone()]);
+    app.refresh_windows(&[dw_wechat], None, 1000.0);
+    let wechat_eid = app.entities[0].id.clone();
+
+    // Self-loop notification rejected
+    assert!(!app.ingest_system_notification(
+        SystemNotificationItem {
+            id: String::new(),
+            ax_identifier: Some("SELF-1".to_string()),
+            app_name: "Stage".to_string(),
+            bundle_id: Some("com.macstage.app".to_string()),
+            app_path: None,
+            title: "Loop".to_string(),
+            subtitle: String::new(),
+            body: "Should drop".to_string(),
+            received_at: 1001.0,
+            is_read: false,
+            repeat_count: 1,
+        },
+        1001.0,
+    ));
+    assert_eq!(app.notification_inbox.len(), 0);
+
+    // Valid WeChat notification accepted, surfaces banner + marquee chip
+    assert!(app.ingest_system_notification(
+        SystemNotificationItem {
+            id: String::new(),
+            ax_identifier: Some("WC-1".to_string()),
+            app_name: "WeChat".to_string(),
+            bundle_id: Some("com.tencent.xinWeChat".to_string()),
+            app_path: None,
+            title: "Alice".to_string(),
+            subtitle: String::new(),
+            body: "Design review at 3pm".to_string(),
+            received_at: 1002.0,
+            is_read: false,
+            repeat_count: 1,
+        },
+        1002.0,
+    ));
+    assert_eq!(app.notification_inbox.unread_count(), 1);
+    assert!(app.active_notification_banner.is_some());
+    let notif_id = app.notification_inbox.items()[0].id.clone();
+
+    // Popover layout containment & hit testing
+    let phys_layout = mon.compute_physical_stage_layout(false);
+    let pop = NotificationPopoverLayout::compute_popover(
+        mon.work_area,
+        phys_layout.top_bar,
+        app.notification_inbox.items(),
+    );
+    assert!(mon.work_area.contains_rect(pop.panel_rect));
+    assert!(pop.panel_rect.min_y() >= phys_layout.top_bar.max_y());
+    assert_eq!(
+        pop.hit_test(Point::new(pop.dnd_button_rect.mid_x(), pop.dnd_button_rect.mid_y())),
+        Some(ChromeAction::ToggleNotificationDnd)
+    );
+    assert_eq!(
+        pop.hit_test(Point::new(pop.clear_button_rect.mid_x(), pop.clear_button_rect.mid_y())),
+        Some(ChromeAction::ClearNotifications)
+    );
+    let first_row = &pop.item_rects[0];
+    assert_eq!(
+        pop.hit_test(Point::new(first_row.1.mid_x(), first_row.1.mid_y())),
+        Some(ChromeAction::ActivateNotificationSource(notif_id.clone()))
+    );
+
+    // ToggleNotificationCenter opens popover & hides transient banner
+    app.handle_action(ChromeAction::ToggleNotificationCenter, 1003.0);
+    assert!(app.notifications_open);
+    assert!(app.active_notification_banner.is_none());
+
+    // ActivateNotificationSource marks read, closes popover, and focuses WeChat entity!
+    app.handle_action(ChromeAction::ActivateNotificationSource(notif_id), 1004.0);
+    assert!(!app.notifications_open);
+    assert_eq!(app.notification_inbox.unread_count(), 0);
+    assert_eq!(app.active_entity_id.as_deref(), Some(wechat_eid.as_str()));
+    assert_eq!(app.tiler.ops.foreground_hwnd, Some(5001));
+
+    // ToggleNotificationDnd silences future banners while still ingesting silently
+    app.handle_action(ChromeAction::ToggleNotificationDnd, 1005.0);
+    assert!(app.notification_dnd);
+    assert!(app.ingest_system_notification(
+        SystemNotificationItem {
+            id: String::new(),
+            ax_identifier: Some("WC-2".to_string()),
+            app_name: "WeChat".to_string(),
+            bundle_id: Some("com.tencent.xinWeChat".to_string()),
+            app_path: None,
+            title: "Bob".to_string(),
+            subtitle: String::new(),
+            body: "Ping during DND".to_string(),
+            received_at: 1010.0,
+            is_read: false,
+            repeat_count: 1,
+        },
+        1010.0,
+    ));
+    assert_eq!(app.notification_inbox.unread_count(), 1);
+    assert!(app.active_notification_banner.is_none(), "DND must suppress banner!");
+
+    // ClearNotifications wipes in-memory inbox cleanly
+    app.handle_action(ChromeAction::ClearNotifications, 1011.0);
+    assert!(app.notification_inbox.is_empty());
+    assert_eq!(app.render_snapshot().unread_notification_count, 0);
+
+    // Quit wipes any remaining notifications
+    app.handle_action(ChromeAction::Quit, 1012.0);
+    assert!(app.should_quit && app.notification_inbox.is_empty());
 
     let _ = std::fs::remove_file(&jpath);
 }

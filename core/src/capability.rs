@@ -2302,3 +2302,758 @@ impl AdoptionGuard {
         self.last_adopted_entity_id = None;
     }
 }
+
+// ===========================================================================
+// Round 5: 5-Class Smart Window Classification, O(1) Pre-Filter & Z-Order
+// (`BUG-111..115`, `INV-060..063`)
+// ===========================================================================
+
+/// Cross-platform 5-class smart window classification (`INV-060`, `BUG-111..115`).
+///
+/// Maps deterministically onto legacy [`WindowRole`] via [`WindowClass::legacy_role`] without
+/// altering any existing Round 1–4 `WindowRole` / `classify_window_role` / `AdoptionDecision` APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowClass {
+    /// Freely resizable primary workspace window -> enters `EntityMerger`, tiles smoothly in 1/2/3 cols.
+    AdaptiveMain,
+    /// Fixed-size, aspect-locked, or wide-min-width primary window -> enters `EntityMerger`,
+    /// centered via `fit_window_in_slot` with automatic 3->2->1 column degradation.
+    FixedConstraintMain,
+    /// Secondary image/video preview, QuickLook, PiP, modal Sheet/Dialog, or media lightbox ->
+    /// NEVER creates a Stage entity (`#win-<id>`), NEVER occupies a main column, NEVER triggers
+    /// external auto-adoption; gently handled via `StageLayout::clamp_media_lightbox_rect`.
+    MediaLightbox,
+    /// Transient menu, browser extension popup, omnibox dropdown, tooltip, or borderless floating bar ->
+    /// 100% ignored (0 entities, 0 auto-adoption, 0 move/resize/raise).
+    TransientMenuOrPopover,
+    /// OS system overlay, Notification Center, Spotlight, Control Center, IME, ScreenCapture, or
+    /// non-regular layer != 0 chrome -> 100% isolated (0 entities, 0 auto-adoption, 0 interference).
+    SystemOverlayOrNotification,
+}
+
+impl WindowClass {
+    /// Deterministic compatibility projection onto legacy [`WindowRole`] (`INV-060`).
+    #[inline]
+    pub const fn legacy_role(self) -> WindowRole {
+        match self {
+            Self::AdaptiveMain | Self::FixedConstraintMain => WindowRole::Main,
+            Self::MediaLightbox => WindowRole::Popup,
+            Self::TransientMenuOrPopover | Self::SystemOverlayOrNotification => WindowRole::Utility,
+        }
+    }
+
+    /// True iff this window class is allowed to materialize a Stage ribbon/spatial entity.
+    #[inline]
+    pub const fn creates_stage_entity(self) -> bool {
+        matches!(self, Self::AdaptiveMain | Self::FixedConstraintMain)
+    }
+
+    /// True iff this window class may occupy a primary Stage tiling column.
+    #[inline]
+    pub const fn is_tileable_main(self) -> bool {
+        matches!(self, Self::AdaptiveMain | Self::FixedConstraintMain)
+    }
+
+    /// True iff this window class is a hosted secondary media lightbox / modal sheet/dialog.
+    #[inline]
+    pub const fn is_media_lightbox(self) -> bool {
+        matches!(self, Self::MediaLightbox)
+    }
+
+    /// True iff this window class must be completely untouched (zero entity, zero adopt, zero move/resize).
+    #[inline]
+    pub const fn is_ignored(self) -> bool {
+        matches!(
+            self,
+            Self::TransientMenuOrPopover | Self::SystemOverlayOrNotification
+        )
+    }
+
+    /// True iff foreground activation of this window class may ever trigger external auto-adoption.
+    #[inline]
+    pub const fn can_auto_adopt(self) -> bool {
+        matches!(self, Self::AdaptiveMain | Self::FixedConstraintMain)
+    }
+}
+
+/// Returns `true` for macOS & Windows transient system overlay / launcher / notification / IME
+/// bundle identifiers and executable stems (`BUG-111`, `BUG-113`, `BUG-118`, `INV-062`, `INV-065`).
+pub fn is_transient_system_overlay_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "com.apple.spotlight",
+        "com.raycast.macos",
+        "com.runningwithcrayons.alfred",
+        "at.obdev.launchbar",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.loginwindow",
+        "com.apple.screensaver.engine",
+        "com.apple.usernotificationcenter",
+        "com.apple.dock",
+        "com.apple.systemuiserver",
+        "com.apple.windowmanager",
+        "com.apple.textinputmenuagent",
+        "com.apple.textinputswitcher",
+        "com.apple.characterpaletteim",
+        "com.apple.emojipicker",
+        "com.apple.securityagent",
+        "com.apple.universalaccessauthwarn",
+        "com.apple.coreservices.uiagent",
+        "com.apple.coreservices.cuaservice",
+        "com.apple.siri",
+        "com.apple.siri.launcher",
+        "com.apple.screencaptureui",
+        "com.apple.cursoruiviewservice",
+        "com.apple.safariplatformsupport.helper",
+        "com.apple.appkit.xpc.openandsavepanelservice",
+        "com.apple.autofillpanelservice",
+        "com.apple.campo",
+        // Windows shell overlays / Start / Search / IME / Notification host stems
+        "searchhost",
+        "searchapp",
+        "startmenuexperiencehost",
+        "shellexperiencehost",
+        "textinputhost",
+        "lockapp",
+        "screenclippinghost",
+        "win32.searchhost",
+        "win32.searchapp",
+        "win32.startmenuexperiencehost",
+        "win32.shellexperiencehost",
+        "win32.textinputhost",
+        "win32.lockapp",
+        "win32.screenclippinghost",
+    ];
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.contains(".inputmethod.")
+        || lower.starts_with("com.apple.inputmethod")
+        || lower.starts_with("com.apple.textinput")
+        || lower.starts_with("com.apple.screencapture")
+        || lower.contains("notificationcenter")
+        || lower.contains("controlcenter")
+        || lower.contains("screensaver")
+        || lower.contains("cursoruiviewservice")
+        || lower.contains("openandsavepanelservice")
+        || lower.contains("autofillpanel")
+        || lower.contains("siri.launcher")
+}
+
+/// Returns `true` if the window owner/bundle/title identifies QuickLook or Picture-in-Picture (`BUG-112`).
+pub fn is_quicklook_or_pip_owner(bundle_id: &str, owner_name: &str, title: &str) -> bool {
+    let bid = bundle_id.trim().to_ascii_lowercase();
+    let owner = owner_name.trim().to_ascii_lowercase();
+    let ttl = title.trim().to_ascii_lowercase();
+    bid == "com.apple.quicklook.uiservice"
+        || bid.contains("quicklook")
+        || bid == "com.apple.pipagent"
+        || bid.contains("pipagent")
+        || owner == "qlmanage"
+        || owner.contains("quick look")
+        || owner.contains("quicklook")
+        || owner == "picture in picture"
+        || owner == "pipagent"
+        || ttl == "picture in picture"
+        || ttl == "picture-in-picture"
+        || ttl == "画中画"
+}
+
+/// Returns `true` for media lightbox / image-or-video preview titles and pure media file names (`BUG-112`).
+pub fn is_media_lightbox_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "图片查看",
+        "图片预览",
+        "视频播放",
+        "视频预览",
+        "媒体预览",
+        "媒体查看",
+        "画中画",
+        "quick look",
+        "quicklook",
+        "image preview",
+        "image viewer",
+        "photo viewer",
+        "media viewer",
+        "media preview",
+        "video preview",
+        "video player",
+        "picture in picture",
+        "picture-in-picture",
+    ];
+    if KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    const MEDIA_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp", ".avif", ".mp4", ".mov",
+        ".mkv", ".webm", ".m4v", ".avi",
+    ];
+    // Strip optional trailing dimension annotation like `photo.png (1920×1080)` or `clip.mp4 - 100%`.
+    let candidate = lower
+        .split(" (")
+        .next()
+        .unwrap_or(lower.as_str())
+        .trim_end();
+    MEDIA_EXTS.iter().any(|ext| candidate.ends_with(ext))
+}
+
+/// Returns `true` for known Win32 / cross-platform transient menu, dropdown, or tooltip class names.
+pub fn is_transient_menu_window_class_name(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const EXACT: &[&str] = &[
+        "#32768",
+        "chrome_widgetwin_2",
+        "tooltips_class32",
+        "tooltip",
+        "sysshadow",
+        "combolbox",
+        "dropdown",
+        "popuphost",
+        "net ui tool window",
+        "xaml_windowedpopupclass",
+        "mozilladropshadowwindowclass",
+        "qt5qwindowpopupdropshadowsavebits",
+        "qt6qwindowpopupdropshadowsavebits",
+        "qt5qwindowtooltipdropshadowsavebits",
+        "qt6qwindowtooltipdropshadowsavebits",
+    ];
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.contains("tooltip") || lower.contains("dropdown")
+}
+
+/// Returns `true` for OS shell/system overlay window class names (Win32 taskbar, IME, toast, Stage chrome).
+pub fn is_system_overlay_window_class_name(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const EXACT: &[&str] = &[
+        "progman",
+        "workerw",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "notifyiconoverflowwindow",
+        "toplevelwindowforoverflowxamlisland",
+        "windows.ui.core.corewindow",
+        "windows.ui.input.inputsite.windowclass",
+        "windows.ui.notifications.toast",
+        "shell_inputswitchtoplevelwindow",
+        "ime",
+        "msctfime ui",
+        "tasklistthumbnailwnd",
+        "taskswitcherwnd",
+        "taskswitcheroverlaywnd",
+        "multitaskingviewframe",
+        "foregroundstaging",
+        "applicationmanager_desktopshellwindow",
+        "xamlexplorerhostislandwindow",
+        "edgeuiinputtopwndclass",
+        "applicationframeinputsinkwindow",
+        "notifyiconwindow",
+        "shell_dim",
+        "stagebackdropwnd",
+        "stagetopbarwnd",
+        "stagebottomrailwnd",
+        "stageshelfwnd",
+        "stagespatialwnd",
+        "stagenotificationwnd",
+    ];
+    EXACT.contains(&lower.as_str())
+}
+
+/// O(1) pre-filter input snapshot populated strictly from lightweight window metadata
+/// (`CGWindowList` on macOS or Win32 `GWL_STYLE`/class/title on Windows) with ZERO AX IPC (`INV-062`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreClassifyInput {
+    #[serde(default)]
+    pub is_own_app: bool,
+    #[serde(default = "default_true_bool")]
+    pub is_regular_app: bool,
+    #[serde(default = "default_true_bool")]
+    pub is_on_screen: bool,
+    #[serde(default)]
+    pub layer: i32,
+    #[serde(default = "default_one_f64")]
+    pub alpha: f64,
+    #[serde(default = "default_one_i32")]
+    pub sharing_state: i32,
+    pub rect: Rect,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub has_main_sibling: bool,
+    #[serde(default)]
+    pub is_quicklook_or_pip: bool,
+    /// Optional OS window class name (e.g. Win32 `#32768`, `Chrome_WidgetWin_2`, `Shell_TrayWnd`).
+    #[serde(default)]
+    pub window_class_name: String,
+    /// True when Win32/OS marks the window as `WS_EX_TOOLWINDOW` / `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW`.
+    #[serde(default)]
+    pub is_tool_or_no_activate: bool,
+    /// True when OS marks the window cloaked (`DWMWA_CLOAKED != 0`).
+    #[serde(default)]
+    pub is_cloaked: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_one_i32() -> i32 {
+    1
+}
+
+impl Default for PreClassifyInput {
+    fn default() -> Self {
+        Self {
+            is_own_app: false,
+            is_regular_app: true,
+            is_on_screen: true,
+            layer: 0,
+            alpha: 1.0,
+            sharing_state: 1,
+            rect: Rect::ZERO,
+            title: String::new(),
+            bundle_id: String::new(),
+            owner_name: String::new(),
+            has_main_sibling: false,
+            is_quicklook_or_pip: false,
+            window_class_name: String::new(),
+            is_tool_or_no_activate: false,
+            is_cloaked: false,
+        }
+    }
+}
+
+/// O(1) Pre-AX / Pre-IPC fast window filter (`BUG-113`, `INV-062`).
+///
+/// Returns `Some(WindowClass)` when the window can be decisively classified in O(1) without any
+/// expensive AX IPC, or `None` when the window is an ambiguous on-screen `layer == 0` regular
+/// candidate that proceeds to [`classify_window_class`].
+///
+/// Guarantees:
+/// - 100% rejects own app, non-finite/non-positive bounds, `alpha <= 0.01`, `sharing_state == 0`,
+///   cloaked windows, transient system overlay bundle IDs/classes, non-zero layers (except QuickLook/PiP),
+///   and non-regular processes (except QuickLook/PiP) as `SystemOverlayOrNotification`.
+/// - 100% rejects `< 120x80` tiny windows, Win32 transient menu classes (`#32768`, `Chrome_WidgetWin_2`),
+///   tool/no-activate overlays, untitled flat strips (e.g. Chrome `1290x178` omnibox dropdown), and
+///   offscreen untitled ghost windows as `TransientMenuOrPopover`.
+/// - Zero false kills on standard on-screen `layer == 0` regular main windows (including compact
+///   `160x110` tools and single-window untitled stranger apps).
+pub fn pre_classify_window(input: &PreClassifyInput) -> Option<WindowClass> {
+    if input.is_own_app
+        || input.is_cloaked
+        || !input.rect.is_valid_finite()
+        || input.rect.width <= 0.0
+        || input.rect.height <= 0.0
+        || !input.alpha.is_finite()
+        || input.alpha <= 0.01
+        || input.sharing_state == 0
+        || is_system_overlay_window_class_name(&input.window_class_name)
+    {
+        return Some(WindowClass::SystemOverlayOrNotification);
+    }
+
+    let is_ql_pip = input.is_quicklook_or_pip
+        || is_quicklook_or_pip_owner(&input.bundle_id, &input.owner_name, &input.title);
+
+    if !is_ql_pip
+        && (is_transient_system_overlay_bundle_id(&input.bundle_id)
+            || input.layer != 0
+            || !input.is_regular_app)
+    {
+        return Some(WindowClass::SystemOverlayOrNotification);
+    }
+
+    if is_ql_pip {
+        return if input.rect.width >= MIN_POPUP_WIDTH && input.rect.height >= MIN_POPUP_HEIGHT {
+            Some(WindowClass::MediaLightbox)
+        } else {
+            Some(WindowClass::TransientMenuOrPopover)
+        };
+    }
+
+    if input.is_tool_or_no_activate
+        || is_transient_menu_window_class_name(&input.window_class_name)
+        || input.rect.width < MIN_POPUP_WIDTH
+        || input.rect.height < MIN_POPUP_HEIGHT
+    {
+        return Some(WindowClass::TransientMenuOrPopover);
+    }
+
+    let title_empty = input.title.trim().is_empty();
+    if title_empty {
+        if !input.is_on_screen {
+            return Some(WindowClass::TransientMenuOrPopover);
+        }
+        let aspect = input.rect.width / input.rect.height.max(1.0);
+        if input.rect.height < 64.0
+            || input.rect.width < 90.0
+            || (input.rect.height < 220.0 && aspect > 5.0)
+        {
+            return Some(WindowClass::TransientMenuOrPopover);
+        }
+    }
+
+    if input.has_main_sibling && is_media_lightbox_title(&input.title) {
+        return Some(WindowClass::MediaLightbox);
+    }
+
+    None
+}
+
+/// Full input snapshot for [`classify_window_class`] combining O(1) pre-filter metadata with
+/// single-batch AX / Win32 window chrome and capability attributes (`INV-060`, `BUG-111..115`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowClassInput {
+    pub pre: PreClassifyInput,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub subrole: String,
+    #[serde(default)]
+    pub is_modal: bool,
+    #[serde(default)]
+    pub is_sheet: bool,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub has_owner: bool,
+    #[serde(default)]
+    pub is_dialog_or_floating: bool,
+    #[serde(default)]
+    pub is_utility_palette: bool,
+    #[serde(default)]
+    pub is_native_fullscreen: bool,
+    #[serde(default)]
+    pub has_close_button: bool,
+    #[serde(default)]
+    pub has_zoom_button: bool,
+    #[serde(default)]
+    pub has_minimize_button: bool,
+    #[serde(default)]
+    pub has_fullscreen_button: bool,
+    #[serde(default)]
+    pub size_settable: Option<bool>,
+    #[serde(default)]
+    pub parent_rect: Option<Rect>,
+    #[serde(default)]
+    pub learned_caps: Option<WindowCapabilities>,
+}
+
+/// Complete 5-class smart window classifier unifying macOS AX and Windows Win32 (`INV-060`, `BUG-111..115`).
+pub fn classify_window_class(input: &WindowClassInput) -> WindowClass {
+    if let Some(fast) = pre_classify_window(&input.pre) {
+        return fast;
+    }
+    if input.is_native_fullscreen {
+        return WindowClass::SystemOverlayOrNotification;
+    }
+
+    let role = input.role.trim();
+    let subrole = input.subrole.trim();
+    let is_sheet = input.is_sheet || role == "AXSheet" || subrole == "AXSheet";
+    let is_standard = subrole == "AXStandardWindow";
+    let title_empty = input.pre.title.trim().is_empty();
+    let any_button = input.has_close_button
+        || input.has_zoom_button
+        || input.has_minimize_button
+        || input.has_fullscreen_button;
+
+    // 1. Transient menus, popovers, Chrome extension popups, tooltips, and utility palettes.
+    if matches!(
+        role,
+        "AXMenu" | "AXPopover" | "AXHelpTag" | "AXMenuBar" | "AXMenuBarItem"
+    ) || subrole == "AXPopover"
+        || input.is_utility_palette
+    {
+        return WindowClass::TransientMenuOrPopover;
+    }
+
+    let is_manageable_size = input.pre.rect.width >= MIN_COMPACT_MANAGEABLE_WIDTH
+        && input.pre.rect.height >= MIN_COMPACT_MANAGEABLE_HEIGHT;
+
+    let hidden_owner = input.has_owner
+        && input
+            .parent_rect
+            .map(|pr| !pr.is_valid_finite() || pr.width < MIN_POPUP_WIDTH || pr.height < MIN_POPUP_HEIGHT)
+            .unwrap_or(false);
+    let real_owner = input.has_owner && !hidden_owner;
+
+    // Non-modal, non-sheet, non-standard, buttonless secondary/floating/untitled bubbles
+    // (e.g. Chrome extension popups, dropdown menus, permission bubbles).
+    if !input.is_modal && !is_sheet && !any_button && !input.is_main && !is_standard {
+        let is_buttonless_transient = input.pre.has_main_sibling
+            || real_owner
+            || input.is_dialog_or_floating
+            || title_empty
+            || !is_manageable_size
+            || subrole == "AXDialog"
+            || subrole == "AXSystemDialog";
+        if is_buttonless_transient {
+            return WindowClass::TransientMenuOrPopover;
+        }
+    }
+
+    // 2. Media lightboxes, secondary close-only image/video previews, QuickLook/PiP, modal sheets & dialogs.
+    if is_sheet {
+        return WindowClass::MediaLightbox;
+    }
+
+    let is_close_only_secondary = input.pre.has_main_sibling
+        && input.has_close_button
+        && !input.has_minimize_button
+        && !input.has_zoom_button
+        && !input.has_fullscreen_button;
+    if is_close_only_secondary {
+        return WindowClass::MediaLightbox;
+    }
+
+    if input.is_modal || input.is_dialog_or_floating || real_owner {
+        return WindowClass::MediaLightbox;
+    }
+
+    if !is_manageable_size {
+        return WindowClass::TransientMenuOrPopover;
+    }
+
+    // Non-standard secondary sibling without main flag: classify smaller/titled/close-button siblings
+    // as MediaLightbox, and untitled buttonless siblings as TransientMenuOrPopover.
+    if input.pre.has_main_sibling && !input.is_main && !is_standard {
+        if input.has_close_button {
+            return WindowClass::MediaLightbox;
+        }
+        if title_empty {
+            return WindowClass::TransientMenuOrPopover;
+        }
+        if let Some(pr) = input
+            .parent_rect
+            .filter(|p| p.is_valid_finite() && p.width > 0.0 && p.height > 0.0)
+        {
+            let my_area = input.pre.rect.width * input.pre.rect.height;
+            let parent_area = pr.width * pr.height;
+            if my_area.is_finite() && parent_area.is_finite() && my_area < parent_area * 0.65 {
+                return WindowClass::MediaLightbox;
+            }
+        }
+    }
+
+    // 3. Primary workspace windows: split FixedConstraintMain vs AdaptiveMain.
+    let size_locked = input.size_settable == Some(false);
+    let no_zoom_or_fs = any_button && !input.has_zoom_button && !input.has_fullscreen_button;
+    let caps_constrained = input
+        .learned_caps
+        .as_ref()
+        .map(|caps| {
+            let s = caps.sanitized();
+            !s.resizable_w
+                || !s.resizable_h
+                || s.fixed_w.is_some()
+                || s.fixed_h.is_some()
+                || s.aspect_ratio.is_some()
+                || s.min_w
+                    .is_some_and(|mw| mw > StageLayout::MIN_RIBBON_COLUMN_WIDTH)
+        })
+        .unwrap_or(false);
+
+    if size_locked || no_zoom_or_fs || caps_constrained {
+        WindowClass::FixedConstraintMain
+    } else {
+        WindowClass::AdaptiveMain
+    }
+}
+
+/// 5-class aware wrapper over [`classify_foreground_activation`] (`INV-060`, `BUG-111`, `BUG-112`):
+/// - `TransientMenuOrPopover` and `SystemOverlayOrNotification` ALWAYS return `IgnoreNonManageable`.
+/// - `MediaLightbox` NEVER adopts as a main app; at most returns `ClampTransientPopup` if owned by
+///   an already-tiled visible app.
+/// - `AdaptiveMain` / `FixedConstraintMain` delegate directly to [`classify_foreground_activation`].
+pub fn classify_foreground_activation_with_class(
+    input: &ForegroundActivationInput,
+    window_class: WindowClass,
+) -> AdoptionDecision {
+    if window_class.is_ignored() {
+        return AdoptionDecision::IgnoreNonManageable;
+    }
+    let mut adjusted = input.clone();
+    adjusted.window_role = window_class.legacy_role();
+    if window_class.is_media_lightbox() {
+        adjusted.is_manageable_regular_window = false;
+    }
+    classify_foreground_activation(&adjusted)
+}
+
+/// One front-to-back window entry in the Stage Z-order stack (`BUG-114`, `INV-063`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZOrderWindowEntry {
+    pub window_id: u64,
+    #[serde(default)]
+    pub bounds: Option<Rect>,
+    #[serde(default)]
+    pub is_own_stage_window: bool,
+    /// True when this window is a hosted media lightbox / secondary preview belonging to an active
+    /// tiled app: exempt from triggering backdrop hoisting and protected from being pushed behind backdrop.
+    #[serde(default)]
+    pub is_hosted_lightbox: bool,
+    /// True when this window is a transient menu/popover/system overlay ignored by Z-order hoisting.
+    #[serde(default)]
+    pub is_transient_ignored: bool,
+}
+
+impl ZOrderWindowEntry {
+    pub fn new(window_id: u64, bounds: Option<Rect>, is_own_stage_window: bool) -> Self {
+        Self {
+            window_id,
+            bounds,
+            is_own_stage_window,
+            is_hosted_lightbox: false,
+            is_transient_ignored: false,
+        }
+    }
+
+    pub fn hosted_lightbox(window_id: u64, bounds: Option<Rect>) -> Self {
+        Self {
+            window_id,
+            bounds,
+            is_own_stage_window: false,
+            is_hosted_lightbox: true,
+            is_transient_ignored: false,
+        }
+    }
+
+    pub fn transient_ignored(window_id: u64, bounds: Option<Rect>) -> Self {
+        Self {
+            window_id,
+            bounds,
+            is_own_stage_window: false,
+            is_hosted_lightbox: false,
+            is_transient_ignored: true,
+        }
+    }
+}
+
+/// Deterministic Z-order action computed for `StageBackdropWindow` (`BUG-083`, `BUG-114`, `INV-063`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BackdropZOrderAction {
+    NoOp,
+    AnchorBelow {
+        #[serde(rename = "windowId")]
+        window_id: u64,
+    },
+    HoistBackdropThenRaiseTargets {
+        #[serde(rename = "targetWindowIds")]
+        target_window_ids: Vec<u64>,
+    },
+}
+
+/// Computes deterministic Stage backdrop Z-order action (`BUG-083`, `BUG-114`, `INV-063`):
+/// - Hosted media lightboxes (`is_hosted_lightbox == true`) NEVER trigger backdrop hoisting and
+///   are included in the protected anchor set so `AnchorBelow` places the backdrop strictly below
+///   ALL `targets ∪ hosted_lightboxes`.
+/// - Transient menus/popovers (`is_transient_ignored == true`) and own Stage chrome windows are
+///   exempt from triggering backdrop hoisting.
+/// - Genuine unrelated foreign windows on the Stage display above the backdrop are 100% sunk behind it.
+pub fn compute_backdrop_z_order_action(
+    stack: &[ZOrderWindowEntry],
+    backdrop_window_id: u64,
+    target_window_ids: &[u64],
+    stage_bounds: Option<Rect>,
+) -> BackdropZOrderAction {
+    let mut ordered = Vec::new();
+    let mut target_set = HashSet::new();
+    for &wid in target_window_ids {
+        if wid != 0 && target_set.insert(wid) {
+            ordered.push(wid);
+        }
+    }
+    if backdrop_window_id == 0 || ordered.is_empty() {
+        return BackdropZOrderAction::NoOp;
+    }
+
+    let mut bd_idx: Option<usize> = None;
+    let mut seen_targets: HashSet<u64> = HashSet::new();
+    let mut lowest_protected_wid: Option<u64> = None;
+    let mut lowest_protected_idx: Option<usize> = None;
+    let mut any_protected_below_bd = false;
+    let mut min_foreign_idx: Option<usize> = None;
+    let mut any_foreign_above_bd = false;
+
+    for (i, entry) in stack.iter().enumerate() {
+        if entry.window_id == backdrop_window_id {
+            if bd_idx.is_none() {
+                bd_idx = Some(i);
+            }
+            continue;
+        }
+        if entry.is_own_stage_window || entry.is_transient_ignored {
+            continue;
+        }
+        if target_set.contains(&entry.window_id) {
+            seen_targets.insert(entry.window_id);
+            lowest_protected_wid = Some(entry.window_id);
+            lowest_protected_idx = Some(i);
+            if bd_idx.is_some() {
+                any_protected_below_bd = true;
+            }
+        } else if entry.is_hosted_lightbox {
+            if entry.window_id != 0 {
+                lowest_protected_wid = Some(entry.window_id);
+                lowest_protected_idx = Some(i);
+                if bd_idx.is_some() {
+                    any_protected_below_bd = true;
+                }
+            }
+        } else if StageLayout::is_foreign_window_in_stage(entry.bounds, stage_bounds) {
+            if min_foreign_idx.is_none() {
+                min_foreign_idx = Some(i);
+            }
+            if bd_idx.is_none() {
+                any_foreign_above_bd = true;
+            }
+        }
+    }
+
+    let all_present = seen_targets.len() == target_set.len();
+    if bd_idx.is_some() && !any_protected_below_bd && !any_foreign_above_bd && all_present {
+        return BackdropZOrderAction::NoOp;
+    }
+    if all_present {
+        if let (Some(low_wid), Some(low_idx)) = (lowest_protected_wid, lowest_protected_idx) {
+            if min_foreign_idx.is_none_or(|f_idx| low_idx < f_idx) {
+                return BackdropZOrderAction::AnchorBelow { window_id: low_wid };
+            }
+        }
+    }
+    BackdropZOrderAction::HoistBackdropThenRaiseTargets {
+        target_window_ids: ordered,
+    }
+}

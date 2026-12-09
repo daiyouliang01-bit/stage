@@ -2,12 +2,10 @@ import Cocoa
 
 struct AXWindowHandleCache<Handle> {
   private struct Entry { let pid: pid_t; let handle: Handle; let storedAt: Double; var lastUsed: Double }
-  let capacity: Int, ttlSeconds: Double; private var entries: [CGWindowID: Entry] = [:]
-  var count: Int { entries.count }
+  let capacity: Int, ttlSeconds: Double; private var entries: [CGWindowID: Entry] = [:]; var count: Int { entries.count }
   init(capacity: Int = 256, ttlSeconds: Double = 120.0) { self.capacity = max(1, capacity); self.ttlSeconds = max(1.0, ttlSeconds) }
   mutating func get(wid: CGWindowID, expectedPid: pid_t, now: Double) -> Handle? {
-    guard var e = entries[wid] else { return nil }
-    if e.pid != expectedPid || (now - e.storedAt) > ttlSeconds || (now - e.storedAt) < 0 { entries.removeValue(forKey: wid); return nil }
+    guard var e = entries[wid] else { return nil }; if e.pid != expectedPid || (now - e.storedAt) > ttlSeconds || (now - e.storedAt) < 0 { entries.removeValue(forKey: wid); return nil }
     e.lastUsed = now; entries[wid] = e; return e.handle
   }
   mutating func put(wid: CGWindowID, pid: pid_t, handle: Handle, now: Double) {
@@ -21,13 +19,11 @@ struct AXWindowHandleCache<Handle> {
 
 enum AXWindowGateway {
   enum FrameWriteOrder: Equatable, Sendable { case sizeFirst, positionFirst }
-  struct FrameApplyResult {
-    var sizeBefore: CGSize?, actualPos: CGPoint?, actualSize: CGSize?
-    var sizeSettable: Bool, positionSettable = true, posErr: AXError, sizeErr: AXError, skippedSettled = false, skippedFullScreen = false
-  }
+  struct FrameApplyResult { var sizeBefore: CGSize?, actualPos: CGPoint?, actualSize: CGSize?; var sizeSettable: Bool, positionSettable = true, posErr: AXError, sizeErr: AXError, skippedSettled = false, skippedFullScreen = false }
   struct WindowAXMetadata: Equatable, Sendable {
-    var windowId: CGWindowID?, role: String, subrole: String
-    var isModal: Bool, isSheet: Bool, isDialogOrFloating: Bool, hasParentWindow: Bool, isMainCandidate: Bool, sizeSettable: Bool, positionSettable: Bool, isUtilityPalette = false
+    var windowId: CGWindowID?, role: String, subrole: String, title: String = "", frame: CGRect? = nil
+    var isModal: Bool, isSheet: Bool, isDialogOrFloating: Bool, hasParentWindow: Bool, isMainCandidate: Bool
+    var hasCloseButton = false, hasZoomButton = false, hasMinimizeButton = false, hasFullScreenButton = false, isMinimized = false, isFullScreen = false, sizeSettable: Bool, positionSettable: Bool, isUtilityPalette = false
   }
   private struct AXAttrBag {
     let elem: AXUIElement, map: [CFString: AnyObject]?
@@ -37,18 +33,19 @@ enum AXWindowGateway {
     func val<T>(_ k: CFString, _ t: AXValueType, _ z: T) -> T? { unpackAXValue(raw(k), t, z) }
   }
   private typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-  private static let axGetWindowFn: AXGetWindowFn? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow").map { unsafeBitCast($0, to: AXGetWindowFn.self) }
-  private static let cacheLock = NSLock()
+  private static let axGetWindowFn: AXGetWindowFn? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow").map { unsafeBitCast($0, to: AXGetWindowFn.self) }, cacheLock = NSLock()
   private static var handleCache = AXWindowHandleCache<AXUIElement>(), settableCache = AXWindowHandleCache<(size: Bool, pos: Bool)>(capacity: 256, ttlSeconds: 30.0)
-  private static var bundleElectronCache: [String: Bool] = [:], pidEnhancedUICache: [pid_t: Bool] = [:]
+  private static var classCache = AXWindowHandleCache<WindowClass>(capacity: 256, ttlSeconds: 30.0), bundleElectronCache: [String: Bool] = [:], pidEnhancedUICache: [pid_t: Bool] = [:]
+  private static let inspectAttrKeys: [CFString] = [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute, kAXMainAttribute, kAXTitleAttribute, kAXSizeAttribute, kAXPositionAttribute, kAXParentAttribute, kAXCloseButtonAttribute, kAXZoomButtonAttribute, kAXMinimizeButtonAttribute, "AXFullScreenButton", kAXMinimizedAttribute, "AXFullScreen"].map { $0 as CFString }
   private static let chromiumBrowserBundleIds: Set<String> = ["com.google.chrome", "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser", "com.vivaldi.vivaldi", "com.operasoftware.opera", "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.vscodium", "com.openai.atlas"]
   private static let electronFrameworkNames = ["Electron Framework.framework", "Chromium Embedded Framework.framework", "nwjs Framework.framework", "CEF.framework"]
-  static let fastSkipPositionTolerance: CGFloat = 1.5
-  static var hasPrivateWindowIDSymbol: Bool { axGetWindowFn != nil }
+  static let fastSkipPositionTolerance: CGFloat = 1.5; static var hasPrivateWindowIDSymbol: Bool { axGetWindowFn != nil }
 
   static func windowID(of win: AXUIElement) -> CGWindowID? { guard let fn = axGetWindowFn else { return nil }; var wid: CGWindowID = 0; return (fn(win, &wid) == .success && wid != 0) ? wid : nil }
-  static func invalidateCache(forPid pid: pid_t) { cacheLock.withLock { handleCache.invalidate(pid: pid); settableCache.invalidate(pid: pid); pidEnhancedUICache.removeValue(forKey: pid) } }
-  static func clearWindowCache() { cacheLock.withLock { handleCache.clear(); settableCache.clear(); pidEnhancedUICache.removeAll(); bundleElectronCache.removeAll() } }
+  static func cachedWindowClass(wid: CGWindowID, pid: pid_t, now: Double = CFAbsoluteTimeGetCurrent()) -> WindowClass? { cacheLock.withLock { classCache.get(wid: wid, expectedPid: pid, now: now) } }
+  static func cacheWindowClass(_ cls: WindowClass, wid: CGWindowID, pid: pid_t, now: Double = CFAbsoluteTimeGetCurrent()) { cacheLock.withLock { classCache.put(wid: wid, pid: pid, handle: cls, now: now) } }
+  static func invalidateCache(forPid pid: pid_t) { cacheLock.withLock { handleCache.invalidate(pid: pid); settableCache.invalidate(pid: pid); classCache.invalidate(pid: pid); pidEnhancedUICache.removeValue(forKey: pid) } }
+  static func clearWindowCache() { cacheLock.withLock { handleCache.clear(); settableCache.clear(); classCache.clear(); pidEnhancedUICache.removeAll(); bundleElectronCache.removeAll() } }
   static func applyTimeout(_ elem: AXUIElement, seconds: Float = 0.6) { _ = AXUIElementSetMessagingTimeout(elem, seconds) }
   static func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? { guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }; return unsafeBitCast(ref, to: AXUIElement.self) }
   static func frameWriteOrder(shrinking: Bool, crossDisplay: Bool) -> FrameWriteOrder { _ = crossDisplay; return shrinking ? .sizeFirst : .positionFirst }
@@ -58,13 +55,11 @@ enum AXWindowGateway {
 
   private static func axAttr<T>(_ elem: AXUIElement, _ attr: CFString) -> T? { var val: CFTypeRef?; return AXUIElementCopyAttributeValue(elem, attr, &val) == .success ? (val as? T) : nil }
   private static func batchAttrs(_ elem: AXUIElement, _ attrs: [CFString]) -> AXAttrBag {
-    var out: CFArray?
-    guard AXUIElementCopyMultipleAttributeValues(elem, attrs as CFArray, [], &out) == .success, let arr = out as? [AnyObject], arr.count == attrs.count else { return AXAttrBag(elem: elem, map: nil) }
+    var out: CFArray?; guard AXUIElementCopyMultipleAttributeValues(elem, attrs as CFArray, [], &out) == .success, let arr = out as? [AnyObject], arr.count == attrs.count else { return AXAttrBag(elem: elem, map: nil) }
     return AXAttrBag(elem: elem, map: Dictionary(uniqueKeysWithValues: zip(attrs, arr)))
   }
   private static func unpackAXValue<T>(_ ref: AnyObject?, _ type: AXValueType, _ initial: T) -> T? {
-    guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
-    let ax = unsafeBitCast(ref, to: AXValue.self); guard AXValueGetType(ax) == type else { return nil }
+    guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }; let ax = unsafeBitCast(ref, to: AXValue.self); guard AXValueGetType(ax) == type else { return nil }
     var out = initial; return withUnsafeMutableBytes(of: &out) { AXValueGetValue(ax, type, $0.baseAddress!) } ? out : nil
   }
   private static func isSettable(_ el: AXUIElement, _ attr: CFString) -> Bool { var ok: DarwinBoolean = false; return AXUIElementIsAttributeSettable(el, attr, &ok) == .success && ok.boolValue }
@@ -81,35 +76,40 @@ enum AXWindowGateway {
   @discardableResult static func setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt) }
   @discardableResult static func setSize(of win: AXUIElement, to size: CGSize) -> AXError { setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size) }
   static func setBool(_ elem: AXUIElement, attribute: CFString, value: Bool) { _ = AXUIElementSetAttributeValue(elem, attribute, value ? kCFBooleanTrue : kCFBooleanFalse) }
-  static func readFrame(of element: AXUIElement) -> CGRect? {
-    let b = batchAttrs(element, [kAXPositionAttribute as CFString, kAXSizeAttribute as CFString])
-    return b.val(kAXPositionAttribute as CFString, .cgPoint, CGPoint.zero).flatMap { p in b.val(kAXSizeAttribute as CFString, .cgSize, CGSize.zero).map { CGRect(origin: p, size: $0) } }
+  static func readFrame(of element: AXUIElement) -> CGRect? { let b = batchAttrs(element, [kAXPositionAttribute as CFString, kAXSizeAttribute as CFString]); return b.val(kAXPositionAttribute as CFString, .cgPoint, CGPoint.zero).flatMap { p in b.val(kAXSizeAttribute as CFString, .cgSize, CGSize.zero).map { CGRect(origin: p, size: $0) } } }
+
+  /// Single-call 14-attribute AX inspection with cached settable probe & `AXWindow` role guard.
+  static func batchInspect(_ win: AXUIElement, pid: pid_t = 0, includeSettable: Bool = true) -> WindowAXMetadata {
+    applyTimeout(win, seconds: 0.4); let b = batchAttrs(win, inspectAttrKeys)
+    let role = b.str(kAXRoleAttribute as CFString) ?? "", sub = b.str(kAXSubroleAttribute as CFString) ?? "", isModal = b.bool(kAXModalAttribute as CFString) == true, isMain = b.bool(kAXMainAttribute as CFString) == true
+    let title = b.str(kAXTitleAttribute as CFString) ?? "", sz = b.val(kAXSizeAttribute as CFString, .cgSize, CGSize.zero), pos = b.val(kAXPositionAttribute as CFString, .cgPoint, CGPoint.zero)
+    let frame = (pos != nil && sz != nil) ? CGRect(origin: pos!, size: sz!) : nil, effSz = sz ?? CGSize(width: 240, height: 240)
+    let hasParent = (sub != "AXStandardWindow") && (asAXElement(b.raw(kAXParentAttribute as CFString)).flatMap { string(of: $0, attribute: kAXRoleAttribute as CFString) } == (kAXWindowRole as String))
+    let isSheet = (sub == "AXSheet" || role == "AXSheet"), pal = isUtilityPalette(subrole: sub, role: role, isModal: isModal, isMain: isMain, hasTitle: !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, size: effSz)
+    let isDlg = !pal && (isModal || ["AXDialog", "AXSystemDialog", "AXFloatingWindow", "AXSystemFloatingWindow"].contains(sub) || role == "AXPopover")
+    var rPid = pid; if rPid <= 0 { _ = AXUIElementGetPid(win, &rPid) }; let probed = includeSettable ? probeSettable(of: win, pid: rPid) : (true, true, windowID(of: win))
+    let isMainCand = !isSheet && !isDlg && !pal && (sub == "AXStandardWindow" || (role == (kAXWindowRole as String) && sub.isEmpty))
+    return WindowAXMetadata(windowId: probed.2, role: role, subrole: sub, title: title, frame: frame, isModal: isModal, isSheet: isSheet, isDialogOrFloating: isDlg, hasParentWindow: hasParent, isMainCandidate: isMainCand, hasCloseButton: asAXElement(b.raw(kAXCloseButtonAttribute as CFString)) != nil, hasZoomButton: asAXElement(b.raw(kAXZoomButtonAttribute as CFString)) != nil, hasMinimizeButton: asAXElement(b.raw(kAXMinimizeButtonAttribute as CFString)) != nil, hasFullScreenButton: asAXElement(b.raw("AXFullScreenButton" as CFString)) != nil, isMinimized: b.bool(kAXMinimizedAttribute as CFString) == true, isFullScreen: b.bool("AXFullScreen" as CFString) == true, sizeSettable: probed.0, positionSettable: probed.1, isUtilityPalette: pal)
   }
-  static func readWindowState(of win: AXUIElement) -> (isMinimized: Bool, isFullScreen: Bool, isMain: Bool, subrole: String?) {
-    applyTimeout(win, seconds: 0.4); let b = batchAttrs(win, [kAXMinimizedAttribute as CFString, "AXFullScreen" as CFString, kAXMainAttribute as CFString, kAXSubroleAttribute as CFString])
-    return (b.bool(kAXMinimizedAttribute as CFString) == true, b.bool("AXFullScreen" as CFString) == true, b.bool(kAXMainAttribute as CFString) == true, b.str(kAXSubroleAttribute as CFString))
-  }
+  static func inspectWindow(_ win: AXUIElement) -> WindowAXMetadata { batchInspect(win) }
 
   static func findWindow(pid: pid_t, windowTitle: String? = nil, boundsHint: CGRect? = nil, windowId: Int? = nil, excluding: [AXUIElement] = []) -> AXUIElement? {
     let isExcluded: (AXUIElement) -> Bool = { el in excluding.contains { CFEqual($0, el) } }, now = CFAbsoluteTimeGetCurrent()
     if let wid = windowId, wid > 0, let c = cacheLock.withLock({ handleCache.get(wid: CGWindowID(wid), expectedPid: pid, now: now) }), !isExcluded(c) {
       applyTimeout(c, seconds: 0.5); if position(of: c) != nil, (windowID(of: c) ?? CGWindowID(wid)) == CGWindowID(wid) { return c }
-      cacheLock.withLock { handleCache.remove(wid: CGWindowID(wid)); settableCache.remove(wid: CGWindowID(wid)) }
+      cacheLock.withLock { handleCache.remove(wid: CGWindowID(wid)); settableCache.remove(wid: CGWindowID(wid)); classCache.remove(wid: CGWindowID(wid)) }
     }
-    let app = AXUIElementCreateApplication(pid); applyTimeout(app, seconds: 0.6)
-    guard let wins: [AXUIElement] = axAttr(app, kAXWindowsAttribute as CFString), !wins.isEmpty else { return nil }
+    let app = AXUIElementCreateApplication(pid); applyTimeout(app, seconds: 0.6); guard let wins: [AXUIElement] = axAttr(app, kAXWindowsAttribute as CFString), !wins.isEmpty else { return nil }
     var pairs: [(AXUIElement, CGWindowID?)] = wins.map { win in applyTimeout(win, seconds: 0.5); let w = windowID(of: win); if let w { cacheLock.withLock { handleCache.put(wid: w, pid: pid, handle: win, now: now) } }; return (win, w) }
     if let tw = windowId, tw > 0, let idx = pairs.firstIndex(where: { $0.1 == CGWindowID(tw) }), idx > 0 { pairs.insert(pairs.remove(at: idx), at: 0) }
-    let needPos = boundsHint != nil, attrs: [CFString] = [kAXSubroleAttribute, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute, kAXMainAttribute].map { $0 as CFString } + (needPos ? [kAXPositionAttribute as CFString] : [])
     var exactPal: AXUIElement?, buckets = [[(win: AXUIElement, subrole: String, title: String, frame: CGRect)]](repeating: [], count: 4)
     for (win, wid) in pairs where !isExcluded(win) {
-      let b = batchAttrs(win, attrs), sub = b.str(kAXSubroleAttribute as CFString) ?? ""; guard sub != "AXDesktop", let sz = b.val(kAXSizeAttribute as CFString, .cgSize, CGSize.zero) else { continue }
-      let wt = b.str(kAXTitleAttribute as CFString) ?? "", pal = isUtilityPalette(subrole: sub, role: b.str(kAXRoleAttribute as CFString) ?? "", isModal: false, isMain: b.bool(kAXMainAttribute as CFString) == true, hasTitle: !wt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, size: sz) && (bool(of: win, attribute: kAXModalAttribute as CFString) != true)
-      if let tw = windowId, tw > 0, wid == CGWindowID(tw) { if !pal { return win }; exactPal = win; continue }
-      let entry = (win, sub, wt, CGRect(origin: needPos ? (b.val(kAXPositionAttribute as CFString, .cgPoint, .zero) ?? .zero) : .zero, size: sz))
-      if StageLayout.isManageableWindowSize(width: sz.width, height: sz.height), !(wt == "Window" && hasSharingIndicatorChild(win)) {
-        buckets[(pal || ["AXDialog", "AXSystemDialog", "AXSheet"].contains(sub)) ? 2 : (sub == "AXStandardWindow" ? 0 : 1)].append(entry)
-      } else if needPos { buckets[3].append(entry) }
+      let m = batchInspect(win, pid: pid, includeSettable: false); guard m.subrole != "AXDesktop", m.role.isEmpty || m.role == (kAXWindowRole as String), let frame = m.frame else { continue }
+      if let tw = windowId, tw > 0, wid == CGWindowID(tw) { if !m.isUtilityPalette { return win }; exactPal = win; continue }
+      let entry = (win, m.subrole, m.title, frame)
+      if StageLayout.isManageableWindowSize(width: frame.width, height: frame.height), !(m.title == "Window" && hasSharingIndicatorChild(win)) {
+        buckets[(m.isUtilityPalette || m.isDialogOrFloating || m.isSheet) ? 2 : (m.subrole == "AXStandardWindow" ? 0 : 1)].append(entry)
+      } else if boundsHint != nil { buckets[3].append(entry) }
     }
     if let exact = exactPal, buckets[0].isEmpty && buckets[1].isEmpty { return exact }
     guard let pool = buckets.first(where: { !$0.isEmpty }) else { return nil }
@@ -118,25 +118,15 @@ enum AXWindowGateway {
     }
     return boundsHint.flatMap { bh in pool.min { rectDist($0.frame, bh) < rectDist($1.frame, bh) }?.win } ?? (pool.first { $0.subrole == "AXStandardWindow" } ?? pool.first)?.win
   }
-  static func inspectWindow(_ win: AXUIElement) -> WindowAXMetadata {
-    applyTimeout(win, seconds: 0.4); let b = batchAttrs(win, [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute, kAXMainAttribute, kAXTitleAttribute, kAXSizeAttribute, kAXParentAttribute].map { $0 as CFString })
-    let role = b.str(kAXRoleAttribute as CFString) ?? "", sub = b.str(kAXSubroleAttribute as CFString) ?? "", isModal = b.bool(kAXModalAttribute as CFString) == true, isMain = b.bool(kAXMainAttribute as CFString) == true
-    let hasTitle = !(b.str(kAXTitleAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true), sz = b.val(kAXSizeAttribute as CFString, .cgSize, .zero) ?? CGSize(width: 240, height: 240)
-    let hasParent = asAXElement(b.raw(kAXParentAttribute as CFString)).flatMap { string(of: $0, attribute: kAXRoleAttribute as CFString) } == (kAXWindowRole as String), isSheet = (sub == "AXSheet" || role == "AXSheet")
-    let pal = isUtilityPalette(subrole: sub, role: role, isModal: isModal, isMain: isMain, hasTitle: hasTitle, size: sz), isDlg = !pal && (isModal || ["AXDialog", "AXSystemDialog", "AXFloatingWindow", "AXSystemFloatingWindow"].contains(sub) || role == "AXPopover")
-    return WindowAXMetadata(windowId: windowID(of: win), role: role, subrole: sub, isModal: isModal, isSheet: isSheet, isDialogOrFloating: isDlg, hasParentWindow: hasParent, isMainCandidate: !isSheet && !isDlg && !pal && (sub == "AXStandardWindow" || (role == (kAXWindowRole as String) && sub.isEmpty)), sizeSettable: isSizeSettable(of: win), positionSettable: isPositionSettable(of: win), isUtilityPalette: pal)
-  }
 
   private static func probeEnhancedUISettable(pid: pid_t, app: AXUIElement) -> Bool {
     if let c = cacheLock.withLock({ pidEnhancedUICache[pid] }) { return c }
-    let ok = isSettable(app, "AXEnhancedUserInterface" as CFString)
-    cacheLock.withLock { if pidEnhancedUICache.count >= 256 { pidEnhancedUICache.removeAll() }; pidEnhancedUICache[pid] = ok }; return ok
+    let ok = isSettable(app, "AXEnhancedUserInterface" as CFString); cacheLock.withLock { if pidEnhancedUICache.count >= 256 { pidEnhancedUICache.removeAll() }; pidEnhancedUICache[pid] = ok }; return ok
   }
   static func prewarmWindowHandle(pid: pid_t, windowId: Int? = nil, windowTitle: String? = nil, boundsHint: CGRect? = nil) {
     guard pid > 0 else { return }; _ = supportsChromiumAXFlags(pid: pid); let app = AXUIElementCreateApplication(pid); applyTimeout(app, seconds: 0.35); _ = probeEnhancedUISettable(pid: pid, app: app)
     if let win = findWindow(pid: pid, windowTitle: windowTitle, boundsHint: boundsHint, windowId: windowId) { applyTimeout(win, seconds: 0.35); _ = probeSettable(of: win, pid: pid) }
   }
-  static func prewarmWindow(pid: pid_t, windowId: Int? = nil, windowTitle: String? = nil, boundsHint: CGRect? = nil) { prewarmWindowHandle(pid: pid, windowId: windowId, windowTitle: windowTitle, boundsHint: boundsHint) }
   static func findMenuItem(root: AXUIElement, maxDepth: Int = 8, predicate: (AXUIElement) -> Bool) -> AXUIElement? {
     guard maxDepth >= 0, let kids: [AXUIElement] = axAttr(root, kAXChildrenAttribute as CFString) else { return nil }
     for c in kids { if predicate(c) { return c }; if let h = findMenuItem(root: c, maxDepth: maxDepth - 1, predicate: predicate) { return h } }; return nil
@@ -170,18 +160,13 @@ enum AXWindowGateway {
   }
   private static func probeSettable(of win: AXUIElement, pid: pid_t) -> (size: Bool, pos: Bool, wid: CGWindowID?) {
     let wid = windowID(of: win), now = CFAbsoluteTimeGetCurrent()
-    if let wid, let c = cacheLock.withLock({ settableCache.get(wid: wid, expectedPid: pid, now: now) }) { return (c.size, c.pos, wid) }
-    let res = (isSizeSettable(of: win), isPositionSettable(of: win)); if let wid { cacheLock.withLock { settableCache.put(wid: wid, pid: pid, handle: res, now: now) } }; return (res.0, res.1, wid)
+    if let wid, pid > 0, let c = cacheLock.withLock({ settableCache.get(wid: wid, expectedPid: pid, now: now) }) { return (c.size, c.pos, wid) }
+    let res = (isSizeSettable(of: win), isPositionSettable(of: win)); if let wid, pid > 0 { cacheLock.withLock { settableCache.put(wid: wid, pid: pid, handle: res, now: now) } }; return (res.0, res.1, wid)
   }
   static func applyFrame(of win: AXUIElement, pid: pid_t, position targetPos: CGPoint, size targetSize: CGSize, knownPos: CGPoint? = nil, knownSize: CGSize? = nil, retryDelayMicros: useconds_t = 14_000, timeoutSeconds: Float = 0.6, toleranceW: CGFloat = 6, toleranceH: CGFloat = 6, readBackAfterWrite: Bool = true) -> FrameApplyResult {
-    if isWithinFastSkipTolerance(knownPos: knownPos, knownSize: knownSize, targetPos: targetPos, targetSize: targetSize, toleranceW: toleranceW, toleranceH: toleranceH) {
-      return FrameApplyResult(sizeBefore: knownSize, actualPos: knownPos, actualSize: knownSize, sizeSettable: true, posErr: .success, sizeErr: .success, skippedSettled: true)
-    }
+    if isWithinFastSkipTolerance(knownPos: knownPos, knownSize: knownSize, targetPos: targetPos, targetSize: targetSize, toleranceW: toleranceW, toleranceH: toleranceH) { return FrameApplyResult(sizeBefore: knownSize, actualPos: knownPos, actualSize: knownSize, sizeSettable: true, posErr: .success, sizeErr: .success, skippedSettled: true) }
     applyTimeout(win, seconds: timeoutSeconds)
-    if isNativeFullScreen(of: win) {
-      let cur = (knownPos != nil && knownSize != nil) ? CGRect(origin: knownPos!, size: knownSize!) : readFrame(of: win)
-      return FrameApplyResult(sizeBefore: cur?.size, actualPos: cur?.origin, actualSize: cur?.size, sizeSettable: false, positionSettable: false, posErr: .cannotComplete, sizeErr: .cannotComplete, skippedFullScreen: true)
-    }
+    if isNativeFullScreen(of: win) { let cur = (knownPos != nil && knownSize != nil) ? CGRect(origin: knownPos!, size: knownSize!) : readFrame(of: win); return FrameApplyResult(sizeBefore: cur?.size, actualPos: cur?.origin, actualSize: cur?.size, sizeSettable: false, positionSettable: false, posErr: .cannotComplete, sizeErr: .cannotComplete, skippedFullScreen: true) }
     return withEnhancedUIDisabled(pid: pid) {
       let fb = (knownPos == nil || knownSize == nil) ? readFrame(of: win) : nil, curPos = knownPos ?? fb?.origin, curSize = knownSize ?? fb?.size
       let probed = probeSettable(of: win, pid: pid), settable = probed.size, posSettable = probed.pos, posTol = min(2.0, max(Self.fastSkipPositionTolerance, min(toleranceW, toleranceH)))
@@ -195,8 +180,7 @@ enum AXWindowGateway {
         if order == .sizeFirst { if sz { sizeErr = setSize(of: win, to: targetSize) }; if pos { posErr = setPosition(of: win, to: targetPos) } } else { if pos { posErr = setPosition(of: win, to: targetPos) }; if sz { sizeErr = setSize(of: win, to: targetSize) } }
         if (posErr == .attributeUnsupported || sizeErr == .attributeUnsupported), let wid = probed.wid { cacheLock.withLock { settableCache.remove(wid: wid) } }
       }
-      write(pos: needPos, sz: needSize)
-      if !readBackAfterWrite { return FrameApplyResult(sizeBefore: curSize, actualPos: needPos ? targetPos : curPos, actualSize: needSize ? targetSize : curSize, sizeSettable: settable, positionSettable: posSettable, posErr: posErr, sizeErr: sizeErr) }
+      write(pos: needPos, sz: needSize); if !readBackAfterWrite { return FrameApplyResult(sizeBefore: curSize, actualPos: needPos ? targetPos : curPos, actualSize: needSize ? targetSize : curSize, sizeSettable: settable, positionSettable: posSettable, posErr: posErr, sizeErr: sizeErr) }
       let isPosOff: (CGPoint?) -> Bool = { p in posSettable && (p.map { hypot($0.x - targetPos.x, $0.y - targetPos.y) > posTol } ?? false) }
       let isSizeOff: (CGSize?) -> Bool = { s in settable && (s.map { abs($0.width - targetSize.width) > toleranceW || abs($0.height - targetSize.height) > toleranceH } ?? false) }
       var after = readFrame(of: win)
@@ -221,12 +205,12 @@ enum AXWindowGateway {
 }
 
 struct CGWindowSnapshot: Sendable {
-  let wid: CGWindowID, pid: pid_t, layer: Int, bounds: CGRect, ownerName: String, title: String, alpha: Double, isOnscreen: Bool
+  let wid: CGWindowID, pid: pid_t, layer: Int, bounds: CGRect, ownerName: String, title: String, alpha: Double, isOnscreen: Bool, sharingState: Int
   static func captureOnScreen(layerZeroOnly: Bool = true) -> [CGWindowSnapshot] {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
     return list.compactMap { i in
       let layer = (i[kCGWindowLayer as String] as? Int) ?? 0; guard !layerZeroOnly || layer == 0, let wid = (i[kCGWindowNumber as String] as? NSNumber)?.uint32Value, let pid = (i[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, let b = i[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b) else { return nil }
-      return CGWindowSnapshot(wid: wid, pid: pid, layer: layer, bounds: r, ownerName: (i[kCGWindowOwnerName as String] as? String) ?? "", title: (i[kCGWindowName as String] as? String) ?? "", alpha: (i[kCGWindowAlpha as String] as? Double) ?? 1.0, isOnscreen: (i[kCGWindowIsOnscreen as String] as? Bool) ?? true)
+      return CGWindowSnapshot(wid: wid, pid: pid, layer: layer, bounds: r, ownerName: (i[kCGWindowOwnerName as String] as? String) ?? "", title: (i[kCGWindowName as String] as? String) ?? "", alpha: (i[kCGWindowAlpha as String] as? Double) ?? 1.0, isOnscreen: (i[kCGWindowIsOnscreen as String] as? Bool) ?? true, sharingState: (i[kCGWindowSharingState as String] as? Int) ?? (i[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 1)
     }
   }
 }

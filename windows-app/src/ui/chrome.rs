@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use macstage_core::feed::{compute_marquee_frame, MarqueeFrame};
+use macstage_core::feed::{compute_marquee_frame, MarqueeFrame, SystemNotificationItem};
 use macstage_core::layout::{BottomRailPartition, StageLayout, TopBarDensity, TopBarPartition};
 use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
@@ -37,6 +37,7 @@ pub enum ChromePanelKind {
     BottomRail,
     RightShelf,
     SpatialWall,
+    NotificationPopover,
 }
 
 impl ChromePanelKind {
@@ -47,6 +48,7 @@ impl ChromePanelKind {
             Self::BottomRail => "StageBottomRailWnd",
             Self::RightShelf => "StageShelfWnd",
             Self::SpatialWall => "StageSpatialWnd",
+            Self::NotificationPopover => "StageNotificationWnd",
         }
     }
 
@@ -249,6 +251,14 @@ pub enum ChromeAction {
     ResetAllCapabilities,
     /// Open workspace settings/tray menu from the right-grouped top bar (`INV-046`).
     OpenSettingsMenu,
+    /// Toggle the top-bar Notification Center popover (`BUG-116..118`, `INV-065`).
+    ToggleNotificationCenter,
+    /// Toggle notification Do-Not-Disturb silence mode (`INV-065`).
+    ToggleNotificationDnd,
+    /// Clear all in-memory notifications immediately (`INV-064`).
+    ClearNotifications,
+    /// Mark notification read and focus/activate its originating app in Stage (`INV-065`).
+    ActivateNotificationSource(String),
     RestoreAllWindows,
     Quit,
 }
@@ -399,6 +409,7 @@ pub struct TopBarLayout {
     pub downloads_button_rect: Rect,
     pub quota_toggle_rect: Rect,
     pub feed_toggle_rect: Rect,
+    pub notification_button_rect: Rect,
     pub theme_button_rect: Rect,
     pub settings_button_rect: Rect,
     pub utility_in_right_group: bool,
@@ -474,17 +485,22 @@ impl TopBarLayout {
         let explorer_button_rect = util_parts[0];
         let downloads_button_rect = util_parts[1];
 
-        let (quota_toggle_rect, feed_toggle_rect, theme_button_rect, settings_button_rect) =
-            if partition.contextual_actions_rect.width >= 36.0 {
-                let act_parts = Self::split_horizontal(partition.contextual_actions_rect, 2, 4.0);
-                let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 2, 4.0);
-                (act_parts[0], act_parts[1], dock_parts[0], dock_parts[1])
-            } else {
-                // UltraCompact (< 740pt): fold all 4 compact workspace/action controls cleanly inside
-                // `workspace_dock_rect` right beside `[Explorer | Downloads]` with zero overflow!
-                let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 4, 2.0);
-                (dock_parts[0], dock_parts[1], dock_parts[2], dock_parts[3])
-            };
+        let (
+            quota_toggle_rect,
+            feed_toggle_rect,
+            notification_button_rect,
+            theme_button_rect,
+            settings_button_rect,
+        ) = if partition.contextual_actions_rect.width >= 36.0 {
+            let act_parts = Self::split_horizontal(partition.contextual_actions_rect, 2, 4.0);
+            let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 3, 4.0);
+            (act_parts[0], act_parts[1], dock_parts[0], dock_parts[1], dock_parts[2])
+        } else {
+            // UltraCompact (< 740pt): fold all 5 compact workspace/action controls (including notification bell)
+            // cleanly inside `workspace_dock_rect` right beside `[Explorer | Downloads]` with zero overflow!
+            let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 5, 2.0);
+            (dock_parts[0], dock_parts[1], dock_parts[2], dock_parts[3], dock_parts[4])
+        };
 
         Self {
             partition,
@@ -499,6 +515,7 @@ impl TopBarLayout {
             downloads_button_rect,
             quota_toggle_rect,
             feed_toggle_rect,
+            notification_button_rect,
             theme_button_rect,
             settings_button_rect,
             utility_in_right_group: partition.utility_in_right_group,
@@ -510,7 +527,7 @@ impl TopBarLayout {
     /// Static clickable control buttons hosted by the Top Bar (all grouped on the RIGHT;
     /// NEVER duplicates mode/column switching, which lives exclusively in the `44pt` bottom rail!).
     pub fn static_control_actions(&self) -> Vec<(Rect, ChromeAction)> {
-        let mut actions = Vec::with_capacity(6);
+        let mut actions = Vec::with_capacity(7);
         let mut push_non_empty = |r: Rect, act: ChromeAction| {
             if r.width >= 1.0 && r.height >= 1.0 {
                 actions.push((r, act));
@@ -520,9 +537,102 @@ impl TopBarLayout {
         push_non_empty(self.feed_toggle_rect, ChromeAction::ToggleActivityMarquee);
         push_non_empty(self.explorer_button_rect, ChromeAction::OpenExplorer);
         push_non_empty(self.downloads_button_rect, ChromeAction::OpenDownloads);
+        push_non_empty(
+            self.notification_button_rect,
+            ChromeAction::ToggleNotificationCenter,
+        );
         push_non_empty(self.theme_button_rect, ChromeAction::ToggleTheme);
         push_non_empty(self.settings_button_rect, ChromeAction::OpenSettingsMenu);
         actions
+    }
+}
+
+/// Pure non-overlapping geometry for the top-right Notification Center popover / floating banner
+/// anchored cleanly below the `44pt` top bar (`BUG-116..118`, `INV-065`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotificationPopoverLayout {
+    pub panel_rect: Rect,
+    pub dnd_button_rect: Rect,
+    pub clear_button_rect: Rect,
+    pub item_rects: Vec<(String, Rect)>,
+}
+
+impl NotificationPopoverLayout {
+    pub const POPOVER_WIDTH: f64 = 360.0;
+    pub const MAX_POPOVER_HEIGHT: f64 = 380.0;
+    pub const BANNER_WIDTH: f64 = 344.0;
+    pub const BANNER_HEIGHT: f64 = 82.0;
+
+    /// Computes a monitor-contained Notification Center popover rect positioned below `top_bar` on the right.
+    pub fn compute_popover(
+        work_area: Rect,
+        top_bar: Rect,
+        items: &[SystemNotificationItem],
+    ) -> Self {
+        let wa = work_area.sanitized();
+        let w = Self::POPOVER_WIDTH.min((wa.width - 16.0).max(200.0)).min(wa.width);
+        let row_h = 52.0;
+        let header_h = 40.0;
+        let visible_rows = items.len().clamp(1, 6);
+        let desired_h = header_h + (visible_rows as f64) * row_h + 12.0;
+        let avail_h = (wa.max_y() - top_bar.max_y() - 16.0).max(80.0);
+        let h = desired_h.min(Self::MAX_POPOVER_HEIGHT).min(avail_h);
+        let x = (wa.max_x() - w - 10.0).clamp(wa.min_x(), (wa.max_x() - w).max(wa.min_x()));
+        let y = (top_bar.max_y() + 6.0).clamp(wa.min_y(), (wa.max_y() - h).max(wa.min_y()));
+        let panel_rect = Rect::new(x, y, w, h);
+
+        // Local coordinates inside `panel_rect` (`0..w`, `0..h`).
+        let clear_w = 56.0;
+        let dnd_w = 56.0;
+        let clear_x = (w - clear_w - 10.0).max(10.0);
+        let dnd_x = (clear_x - dnd_w - 6.0).max(10.0);
+        let dnd_button_rect = Rect::new(dnd_x, 8.0, dnd_w, 24.0);
+        let clear_button_rect = Rect::new(clear_x, 8.0, clear_w, 24.0);
+
+        let mut item_rects = Vec::with_capacity(items.len().min(6));
+        for (idx, it) in items.iter().take(6).enumerate() {
+            let iy = header_h + (idx as f64) * row_h;
+            if iy + row_h > h - 4.0 {
+                break;
+            }
+            item_rects.push((
+                it.id.clone(),
+                Rect::new(10.0, iy, (w - 20.0).max(1.0), row_h - 6.0),
+            ));
+        }
+
+        Self {
+            panel_rect,
+            dnd_button_rect,
+            clear_button_rect,
+            item_rects,
+        }
+    }
+
+    /// Computes a non-blocking floating banner card rect directly beneath the `44pt` top bar on the right.
+    pub fn compute_banner(work_area: Rect, top_bar: Rect) -> Rect {
+        let wa = work_area.sanitized();
+        let w = Self::BANNER_WIDTH.min((wa.width - 16.0).max(200.0)).min(wa.width);
+        let h = Self::BANNER_HEIGHT.min((wa.max_y() - top_bar.max_y() - 12.0).max(48.0));
+        let x = (wa.max_x() - w - 10.0).clamp(wa.min_x(), (wa.max_x() - w).max(wa.min_x()));
+        let y = (top_bar.max_y() + 8.0).clamp(wa.min_y(), (wa.max_y() - h).max(wa.min_y()));
+        Rect::new(x, y, w, h)
+    }
+
+    /// Hit-tests a local click `(pt)` inside the Notification Center popover.
+    pub fn hit_test(&self, pt: Point) -> Option<ChromeAction> {
+        if self.dnd_button_rect.contains_point(pt) {
+            return Some(ChromeAction::ToggleNotificationDnd);
+        }
+        if self.clear_button_rect.contains_point(pt) {
+            return Some(ChromeAction::ClearNotifications);
+        }
+        for (id, r) in &self.item_rects {
+            if r.contains_point(pt) {
+                return Some(ChromeAction::ActivateNotificationSource(id.clone()));
+            }
+        }
+        None
     }
 }
 
@@ -1226,6 +1336,11 @@ pub struct ChromeRenderSnapshot {
     pub rail_items: Vec<BottomRailItem>,
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_open: bool,
+    pub notifications_open: bool,
+    pub notification_dnd: bool,
+    pub unread_notification_count: usize,
+    pub notification_items: Vec<SystemNotificationItem>,
+    pub active_notification_banner: Option<SystemNotificationItem>,
 }
 
 // ============================================================================
@@ -1314,6 +1429,9 @@ pub mod win32 {
     const MENU_TOGGLE_QUOTA: usize = 2009;
     const MENU_TOGGLE_MARQUEE: usize = 2010;
     const MENU_RESET_ALL_CAPS: usize = 2011;
+    const MENU_TOGGLE_NOTIF_CENTER: usize = 2012;
+    const MENU_TOGGLE_NOTIF_DND: usize = 2013;
+    const MENU_CLEAR_NOTIFS: usize = 2014;
     const MENU_PILL_PIN: usize = 2101;
     const MENU_PILL_RETURN: usize = 2102;
     const MENU_PILL_RESET_CAP: usize = 2103;
@@ -1322,6 +1440,7 @@ pub mod win32 {
     static RENDER_STATE: OnceLock<Mutex<ChromeRenderSnapshot>> = OnceLock::new();
     static PENDING_ACTIONS: OnceLock<Mutex<Vec<ChromeAction>>> = OnceLock::new();
     static TOP_BAR_HIT_CHIPS: OnceLock<Mutex<Vec<(Rect, ChromeAction)>>> = OnceLock::new();
+    static NOTIF_HIT_CHIPS: OnceLock<Mutex<Vec<(Rect, ChromeAction)>>> = OnceLock::new();
     static CONTEXT_MENU_ENTITY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
     fn set_context_menu_entity(entity_id: Option<String>) {
@@ -1345,6 +1464,22 @@ pub mod win32 {
 
     fn hit_test_top_bar_action(pt: Point) -> Option<ChromeAction> {
         let cell = TOP_BAR_HIT_CHIPS.get()?;
+        let guard = cell.lock().ok()?;
+        guard
+            .iter()
+            .find(|(r, _)| r.contains_point(pt))
+            .map(|(_, act)| act.clone())
+    }
+
+    fn update_notif_hit_chips(chips: Vec<(Rect, ChromeAction)>) {
+        let cell = NOTIF_HIT_CHIPS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = chips;
+        }
+    }
+
+    fn hit_test_notif_action(pt: Point) -> Option<ChromeAction> {
+        let cell = NOTIF_HIT_CHIPS.get()?;
         let guard = cell.lock().ok()?;
         guard
             .iter()
@@ -1421,6 +1556,7 @@ pub mod win32 {
         pub bottom_rail_hwnd: HWND,
         pub shelf_hwnd: HWND,
         pub spatial_hwnd: HWND,
+        pub notification_hwnd: HWND,
         tray_added: bool,
         clipboard_listening: bool,
         hotkeys_registered: Vec<HotkeyId>,
@@ -1438,6 +1574,7 @@ pub mod win32 {
                 ChromePanelKind::BottomRail,
                 ChromePanelKind::RightShelf,
                 ChromePanelKind::SpatialWall,
+                ChromePanelKind::NotificationPopover,
             ] {
                 register_panel_class(hinstance, kind);
             }
@@ -1495,12 +1632,21 @@ pub mod win32 {
                 ),
             );
 
-            for hwnd in [top_bar_hwnd, bottom_rail_hwnd, shelf_hwnd] {
+            let notification_hwnd = create_panel(
+                hinstance,
+                ChromePanelKind::NotificationPopover,
+                "Stage Notifications",
+                panel_ex,
+                WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                Rect::new(0.0, 48.0, 360.0, 220.0),
+            );
+
+            for hwnd in [top_bar_hwnd, bottom_rail_hwnd, shelf_hwnd, notification_hwnd] {
                 if !hwnd.is_null() {
                     unsafe {
                         SetLayeredWindowAttributes(hwnd, 0, 246, LWA_ALPHA);
-                        // Zero-edge-gap flush perimeter panels (`DWMWCP_DONOTROUND = 1`).
-                        apply_dwm_chrome_style(hwnd, true, false);
+                        // Zero-edge-gap flush perimeter panels (`DWMWCP_DONOTROUND = 1`), rounded popover.
+                        apply_dwm_chrome_style(hwnd, true, hwnd == notification_hwnd);
                     }
                 }
             }
@@ -1517,6 +1663,7 @@ pub mod win32 {
                 bottom_rail_hwnd,
                 shelf_hwnd,
                 spatial_hwnd,
+                notification_hwnd,
                 tray_added: false,
                 clipboard_listening: false,
                 hotkeys_registered: Vec::new(),
@@ -1669,6 +1816,51 @@ pub mod win32 {
                 if !self.backdrop_hwnd.is_null() {
                     InvalidateRect(self.backdrop_hwnd, null(), 0);
                 }
+                if !self.notification_hwnd.is_null() {
+                    let notif_state = RENDER_STATE.get().and_then(|c| {
+                        c.lock().ok().map(|s| {
+                            (
+                                s.notifications_open,
+                                s.notification_items.clone(),
+                                s.active_notification_banner.is_some(),
+                            )
+                        })
+                    });
+                    if let Some((open, items, has_banner)) = notif_state {
+                        if open {
+                            let pop = super::NotificationPopoverLayout::compute_popover(
+                                work_area,
+                                layout.top_bar,
+                                &items,
+                            );
+                            apply_dwm_chrome_style(self.notification_hwnd, is_dark, true);
+                            position_window(
+                                self.notification_hwnd,
+                                pop.panel_rect,
+                                HWND_TOPMOST,
+                                true,
+                            );
+                            InvalidateRect(self.notification_hwnd, null(), 0);
+                        } else if has_banner {
+                            let brect = super::NotificationPopoverLayout::compute_banner(
+                                work_area,
+                                layout.top_bar,
+                            );
+                            apply_dwm_chrome_style(self.notification_hwnd, is_dark, true);
+                            position_window(
+                                self.notification_hwnd,
+                                brect,
+                                HWND_TOPMOST,
+                                true,
+                            );
+                            InvalidateRect(self.notification_hwnd, null(), 0);
+                        } else {
+                            ShowWindow(self.notification_hwnd, SW_HIDE);
+                        }
+                    } else {
+                        ShowWindow(self.notification_hwnd, SW_HIDE);
+                    }
+                }
             }
         }
 
@@ -1731,6 +1923,7 @@ pub mod win32 {
                     self.bottom_rail_hwnd,
                     self.shelf_hwnd,
                     self.spatial_hwnd,
+                    self.notification_hwnd,
                 ] {
                     if !hwnd.is_null() {
                         DestroyWindow(hwnd);
@@ -2002,6 +2195,9 @@ pub mod win32 {
                     MENU_TOGGLE_QUOTA => push_action(ChromeAction::ToggleQuotaStrip),
                     MENU_TOGGLE_MARQUEE => push_action(ChromeAction::ToggleActivityMarquee),
                     MENU_RESET_ALL_CAPS => push_action(ChromeAction::ResetAllCapabilities),
+                    MENU_TOGGLE_NOTIF_CENTER => push_action(ChromeAction::ToggleNotificationCenter),
+                    MENU_TOGGLE_NOTIF_DND => push_action(ChromeAction::ToggleNotificationDnd),
+                    MENU_CLEAR_NOTIFS => push_action(ChromeAction::ClearNotifications),
                     MENU_PILL_PIN => {
                         if let Some(eid) = take_context_menu_entity() {
                             push_action(ChromeAction::TogglePinEntity(eid));
@@ -2048,6 +2244,12 @@ pub mod win32 {
                             } else {
                                 push_action(act);
                             }
+                        }
+                    }
+                } else if kind_raw == ChromePanelKind::NotificationPopover as isize {
+                    if msg == WM_LBUTTONUP {
+                        if let Some(act) = hit_test_notif_action(Point::new(x, y)) {
+                            push_action(act);
                         }
                     }
                 } else if kind_raw == ChromePanelKind::BottomRail as isize {
@@ -2140,6 +2342,9 @@ pub mod win32 {
         add(MENU_SHELF, "Toggle Clipboard Shelf (Ctrl+Alt+S)");
         add(MENU_TOGGLE_QUOTA, "Toggle Quota Strip (Top Bar)");
         add(MENU_TOGGLE_MARQUEE, "Toggle Activity Marquee (Top Bar)");
+        add(MENU_TOGGLE_NOTIF_CENTER, "Toggle Notification Center");
+        add(MENU_TOGGLE_NOTIF_DND, "Toggle Notification Do-Not-Disturb");
+        add(MENU_CLEAR_NOTIFS, "Clear Notifications");
         add(MENU_RESET_ALL_CAPS, "Reset Learned Window Size Cache");
         add(MENU_RESTORE, "Restore All Borrowed Windows (Ctrl+Alt+R)");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -2363,6 +2568,22 @@ pub mod win32 {
         } else {
             "DL"
         };
+        let notif_label = if snap.notification_dnd {
+            "🔕".to_string()
+        } else if snap.unread_notification_count > 0 {
+            let count_str = if snap.unread_notification_count > 99 {
+                "99+".to_string()
+            } else {
+                snap.unread_notification_count.to_string()
+            };
+            if layout.notification_button_rect.width < 40.0 {
+                count_str
+            } else {
+                format!("🔔 {}", count_str)
+            }
+        } else {
+            "🔔".to_string()
+        };
         let th_label = if layout.theme_button_rect.width < 56.0 {
             if palette.is_dark { "☾" } else { "☀" }
         } else {
@@ -2400,6 +2621,13 @@ pub mod win32 {
             false,
             dl_label,
             ChromeAction::OpenDownloads,
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.notification_button_rect,
+            snap.notifications_open || snap.unread_notification_count > 0,
+            &notif_label,
+            ChromeAction::ToggleNotificationCenter,
             &mut hit_chips,
         );
         draw_toggle(
@@ -2906,6 +3134,130 @@ pub mod win32 {
             }
             SelectObject(hdc, font);
             DeleteObject(small_font);
+        } else if kind_raw == ChromePanelKind::NotificationPopover as isize {
+            let mut hits: Vec<(Rect, ChromeAction)> = Vec::new();
+            let pw = (rc.right - rc.left).max(1) as f64;
+            let ph = (rc.bottom - rc.top).max(1) as f64;
+            if snap.notifications_open {
+                let pop = super::NotificationPopoverLayout::compute_popover(
+                    Rect::new(0.0, 0.0, pw + 20.0, ph + 64.0),
+                    Rect::new(0.0, 0.0, pw + 20.0, 44.0),
+                    &snap.notification_items,
+                );
+                let header = format!(
+                    "Notifications ({}){}",
+                    snap.unread_notification_count,
+                    if snap.notification_dnd { " · DND" } else { "" }
+                );
+                let mut hrc = RECT {
+                    left: 12,
+                    top: 8,
+                    right: (pop.dnd_button_rect.min_x().round() as i32 - 6).max(12),
+                    bottom: 34,
+                };
+                SetTextColor(hdc, palette.accent.to_colorref());
+                let w_hdr = to_wide(&header);
+                DrawTextW(hdc, w_hdr.as_ptr(), -1, &mut hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                for (btn_rect, label, act) in [
+                    (
+                        pop.dnd_button_rect,
+                        if snap.notification_dnd { "DND On" } else { "DND" },
+                        ChromeAction::ToggleNotificationDnd,
+                    ),
+                    (pop.clear_button_rect, "Clear", ChromeAction::ClearNotifications),
+                ] {
+                    let mut tr = RECT {
+                        left: btn_rect.min_x().round() as i32,
+                        top: btn_rect.min_y().round() as i32,
+                        right: btn_rect.max_x().round() as i32,
+                        bottom: btn_rect.max_y().round() as i32,
+                    };
+                    let pen = CreatePen(PS_SOLID, 1, palette.rim_border.to_colorref());
+                    let br = CreateSolidBrush(palette.card_elevated_bg.to_colorref());
+                    let old_p = SelectObject(hdc, pen);
+                    let old_b = SelectObject(hdc, br);
+                    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 6, 6);
+                    SelectObject(hdc, old_p);
+                    SelectObject(hdc, old_b);
+                    DeleteObject(pen);
+                    DeleteObject(br);
+                    SetTextColor(hdc, palette.text_primary.to_colorref());
+                    let w_lbl = to_wide(label);
+                    DrawTextW(hdc, w_lbl.as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    hits.push((btn_rect, act));
+                }
+
+                if snap.notification_items.is_empty() {
+                    let mut empty_rc = RECT {
+                        left: 12,
+                        top: 46,
+                        right: rc.right - 12,
+                        bottom: 84,
+                    };
+                    SetTextColor(hdc, palette.text_muted.to_colorref());
+                    let w_empty = to_wide("No notifications");
+                    DrawTextW(hdc, w_empty.as_ptr(), -1, &mut empty_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    for ((item_id, r), item) in pop.item_rects.iter().zip(snap.notification_items.iter()) {
+                        let pen = CreatePen(
+                            PS_SOLID,
+                            1,
+                            if item.is_read {
+                                palette.rim_border.to_colorref()
+                            } else {
+                                palette.accent.to_colorref()
+                            },
+                        );
+                        let br = CreateSolidBrush(palette.card_bg.to_colorref());
+                        let old_p = SelectObject(hdc, pen);
+                        let old_b = SelectObject(hdc, br);
+                        RoundRect(
+                            hdc,
+                            r.min_x().round() as i32,
+                            r.min_y().round() as i32,
+                            r.max_x().round() as i32,
+                            r.max_y().round() as i32,
+                            8,
+                            8,
+                        );
+                        SelectObject(hdc, old_p);
+                        SelectObject(hdc, old_b);
+                        DeleteObject(pen);
+                        DeleteObject(br);
+
+                        let line = if item.body.is_empty() {
+                            format!("{} · {}", item.app_name, item.title)
+                        } else {
+                            format!("{} · {} — {}", item.app_name, item.title, item.body)
+                        };
+                        let mut tr = RECT {
+                            left: r.min_x().round() as i32 + 8,
+                            top: r.min_y().round() as i32 + 4,
+                            right: r.max_x().round() as i32 - 8,
+                            bottom: r.max_y().round() as i32 - 4,
+                        };
+                        SetTextColor(hdc, palette.text_primary.to_colorref());
+                        let w_line = to_wide(&line);
+                        DrawTextW(hdc, w_line.as_ptr(), -1, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        hits.push((*r, ChromeAction::ActivateNotificationSource(item_id.clone())));
+                    }
+                }
+            } else if let Some(ref banner) = snap.active_notification_banner {
+                let card = Rect::new(4.0, 4.0, (pw - 8.0).max(1.0), (ph - 8.0).max(1.0));
+                let text = format!("{} · {} — {}", banner.app_name, banner.title, banner.body);
+                let mut tr = RECT {
+                    left: 12,
+                    top: 10,
+                    right: rc.right - 12,
+                    bottom: rc.bottom - 10,
+                };
+                SetTextColor(hdc, palette.text_primary.to_colorref());
+                let w_txt = to_wide(&text);
+                DrawTextW(hdc, w_txt.as_ptr(), -1, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                hits.push((card, ChromeAction::ActivateNotificationSource(banner.id.clone())));
+            }
+            update_notif_hit_chips(hits);
         }
 
         SelectObject(hdc, old_font);

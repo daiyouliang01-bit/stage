@@ -9,14 +9,17 @@ use std::ptr;
 use std::slice;
 
 use crate::capability::{
-    classify_foreground_activation, classify_window_role, fit_window_in_slot,
-    neighbor_prewarm_ids, observe_actual_frame, plan_adaptive_columns, CapabilityStore,
-    ForegroundActivationInput, FrameObservationOutcome, ResizableHint, TilingOp, TilingWavePlanner,
-    WindowCapabilities, WindowPrepAction, WindowRole, WindowStateFlags,
+    classify_foreground_activation, classify_window_class, classify_window_role,
+    compute_backdrop_z_order_action, fit_window_in_slot, neighbor_prewarm_ids, observe_actual_frame,
+    plan_adaptive_columns, pre_classify_window, CapabilityStore, ForegroundActivationInput,
+    FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp, TilingWavePlanner,
+    WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction, WindowRole,
+    WindowStateFlags, ZOrderWindowEntry,
 };
 use crate::feed::{
     advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
-    MarqueeFrame, UniversalActivityFeed, UniversalAppSignal,
+    MarqueeFrame, NotificationInbox, SystemNotificationItem, UniversalActivityFeed,
+    UniversalAppSignal,
 };
 use crate::layout::{
     BottomRailPartition, DwmBorderInsets, StageLayout, TopBarDensity, TopBarPartition,
@@ -1284,4 +1287,153 @@ pub unsafe extern "C" fn ms_capability_store_sanitize_json(
         Some(s) => into_c_string(s),
         None => ptr::null_mut(),
     }
+}
+
+// ===========================================================================
+// Round 5 C-ABI: 5-Class Smart Window Classifier, Media Lightbox Clamping,
+// Z-Order Hosted Lightbox Protection & In-Memory NotificationInbox
+// ===========================================================================
+
+/// Gently clamps a media lightbox rect into `safe_rect` without distorting aspect ratio or
+/// upscaling (`BUG-112`, `INV-061`).
+#[no_mangle]
+pub extern "C" fn ms_layout_clamp_media_lightbox(rect: MsRect, safe_rect: MsRect) -> MsRect {
+    StageLayout::clamp_media_lightbox_rect(rect.into(), safe_rect.into()).into()
+}
+
+#[inline]
+fn window_class_to_c_code(class: WindowClass) -> i32 {
+    match class {
+        WindowClass::AdaptiveMain => 0,
+        WindowClass::FixedConstraintMain => 1,
+        WindowClass::MediaLightbox => 2,
+        WindowClass::TransientMenuOrPopover => 3,
+        WindowClass::SystemOverlayOrNotification => 4,
+    }
+}
+
+/// O(1) Pre-AX window filter JSON bridge (`BUG-113`, `INV-062`).
+/// Returns `0..4` matching `WindowClass`, `-1` for ambiguous (`None`), or `-2` on invalid input.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_pre_classify_json(input_json: *const c_char) -> i32 {
+    let Some(raw) = c_str_to_str(input_json) else {
+        return -2;
+    };
+    let Ok(req) = serde_json::from_str::<PreClassifyInput>(raw) else {
+        return -2;
+    };
+    match pre_classify_window(&req) {
+        Some(class) => window_class_to_c_code(class),
+        None => -1,
+    }
+}
+
+/// Complete 5-class smart window classifier JSON bridge (`INV-060`, `BUG-111..115`).
+/// Returns `0`=AdaptiveMain, `1`=FixedConstraintMain, `2`=MediaLightbox,
+/// `3`=TransientMenuOrPopover, `4`=SystemOverlayOrNotification, or `-1` on invalid input.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_classify_class_json(input_json: *const c_char) -> i32 {
+    let Some(raw) = c_str_to_str(input_json) else {
+        return -1;
+    };
+    let Ok(req) = serde_json::from_str::<WindowClassInput>(raw) else {
+        return -1;
+    };
+    window_class_to_c_code(classify_window_class(&req))
+}
+
+/// JSON bridge for `compute_backdrop_z_order_action` with `isHostedLightbox` support (`BUG-114`, `INV-063`).
+/// Input: `{"stack":[...],"backdropWindowId":100,"targetWindowIds":[1,2],"stageBounds":{...}}`.
+/// Caller frees returned JSON string via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_backdrop_z_order_json(
+    input_json: *const c_char,
+) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ZOrderReq {
+        #[serde(default)]
+        stack: Vec<ZOrderWindowEntry>,
+        #[serde(default)]
+        backdrop_window_id: u64,
+        #[serde(default)]
+        target_window_ids: Vec<u64>,
+        #[serde(default)]
+        stage_bounds: Option<Rect>,
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<ZOrderReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let action = compute_backdrop_z_order_action(
+        &req.stack,
+        req.backdrop_window_id,
+        &req.target_window_ids,
+        req.stage_bounds,
+    );
+    serde_json::to_string(&action)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for pure in-memory `NotificationInbox` batch ingestion (`BUG-116`, `INV-064`).
+/// Input: `{"items":[...],"now":1000.0,"dedupWindowSecs":5.0,"baselineUuids":[...]}`.
+/// Returns `{"items":[...],"unreadCount":N}`. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_feed_notification_inbox_ingest_json(
+    input_json: *const c_char,
+) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InboxReq {
+        #[serde(default)]
+        items: Vec<SystemNotificationItem>,
+        #[serde(default)]
+        now: f64,
+        #[serde(default)]
+        dedup_window_secs: Option<f64>,
+        #[serde(default)]
+        baseline_uuids: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InboxResp {
+        items: Vec<SystemNotificationItem>,
+        unread_count: usize,
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<InboxReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let mut inbox = NotificationInbox::with_dedup_window(
+        req.dedup_window_secs
+            .unwrap_or(NotificationInbox::DEFAULT_DEDUP_WINDOW_SECS),
+    );
+    inbox.seed_baseline_uuids(&req.baseline_uuids);
+    for item in req.items {
+        let _ = inbox.ingest(item, req.now);
+    }
+    let resp = InboxResp {
+        items: inbox.items().to_vec(),
+        unread_count: inbox.unread_count(),
+    };
+    serde_json::to_string(&resp)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
 }

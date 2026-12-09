@@ -6,8 +6,7 @@ final class TelemetryService: @unchecked Sendable {
   private let homeDir = FileManager.default.homeDirectoryForCurrentUser.path, cacheLock = NSLock()
   private var lastProxyDelayMs: Int?, lastProxyPingDate: Date = .distantPast
   private var lastCpuTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?, flclashCache: (at: Date, value: FlClashTelemetry)?
-  private static let ioQueue = DispatchQueue(label: "macstage.telemetry.io", qos: .utility, attributes: .concurrent)
-  private static let cachedHostPort: mach_port_t = mach_host_self()
+  private static let ioQueue = DispatchQueue(label: "macstage.telemetry.io", qos: .utility, attributes: .concurrent), cachedHostPort: mach_port_t = mach_host_self()
   private static let pathAllowed: CharacterSet = { var cs = CharacterSet.urlPathAllowed; cs.remove(charactersIn: "/?#%[]"); return cs }()
   static func cpuUsagePercent(prev: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32), curr: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)) -> Double {
     let du = UInt64(curr.user &- prev.user), ds = UInt64(curr.system &- prev.system), di = UInt64(curr.idle &- prev.idle), dn = UInt64(curr.nice &- prev.nice), tot = du + ds + di + dn
@@ -33,8 +32,7 @@ final class TelemetryService: @unchecked Sendable {
   }
   func collectMagpieTelemetry() -> MagpieTelemetry {
     let run = !NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.magpie).isEmpty
-    guard Self.shouldProbeMagpie(isInstalled: AppBundleLocator.isInstalled(bundleId: BundleID.magpie), isRunning: run, configDirExists: FileManager.default.fileExists(atPath: "\(homeDir)/.config/magpie")), run else { return .empty }
-    return MagpieTelemetry(online: true, version: "", todayRequests: 0, rateLimitedCount: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, avgLatencyMs: 0, quotas: [], routes: [])
+    return (run && Self.shouldProbeMagpie(isInstalled: AppBundleLocator.isInstalled(bundleId: BundleID.magpie), isRunning: run, configDirExists: FileManager.default.fileExists(atPath: "\(homeDir)/.config/magpie"))) ? MagpieTelemetry(online: true) : .empty
   }
   func collectFlClashTelemetry(forceFresh: Bool = false, configuredPort: Int = 7890) -> FlClashTelemetry {
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash), running = !apps.isEmpty
@@ -60,8 +58,7 @@ final class TelemetryService: @unchecked Sendable {
       let live = readFlClashMenuMarks(bar: bar, known: Set(groups.map(\.name))); if let m = live.mode { mode = m }
       if !live.selected.isEmpty { groups = groups.map { g in live.selected[g.name].flatMap { $0.isEmpty ? nil : FlClashGroup(name: g.name, type: g.type, proxies: g.proxies, selected: $0) } ?? g } }
     }
-    let tcp = (running || ((1..<65536).contains(configuredPort) && configuredPort != 7890)) ? probeTcpSync(port: mixedPort) : (false, 0)
-    let pref = groups.first { $0.type.lowercased() == "select" } ?? groups.first, pGroup = pref?.name ?? "节点选择"
+    let tcp = (running || ((1..<65536).contains(configuredPort) && configuredPort != 7890)) ? probeTcpSync(port: mixedPort) : (false, 0), pref = groups.first { $0.type.lowercased() == "select" } ?? groups.first, pGroup = pref?.name ?? "节点选择"
     let value = FlClashTelemetry(running: running, mode: mode, mixedPort: mixedPort, tcpLatencyMs: tcp.0 ? tcp.1 : 0, proxyDelayMs: cacheLock.withLock { lastProxyDelayMs }, systemProxy: sysProxy, tunEnabled: tun, profileLabel: profileLabel, primaryGroup: pGroup, primaryNode: pref?.selected ?? selectedMap[pGroup] ?? (running ? "直连/默认" : "离线"), externalController: extCtrl, groups: groups)
     cacheLock.withLock { flclashCache = (Date(), value) }; return value
   }
@@ -78,12 +75,15 @@ final class TelemetryService: @unchecked Sendable {
   }
   private func extrasMenuBar(pid: pid_t) -> AXUIElement? { let el = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(el, seconds: 0.6); var ref: CFTypeRef?; return AXUIElementCopyAttributeValue(el, "AXExtrasMenuBar" as CFString, &ref) == .success ? AXWindowGateway.asAXElement(ref) : nil }
   private func readFlClashMenuMarks(bar: AXUIElement, known: Set<String>) -> (mode: String?, selected: [String: String]) {
-    var mode: String?, sel: [String: String] = [:]
-    func walk(_ el: AXUIElement, _ parent: String?, _ depth: Int) {
-      guard depth <= 4 else { return }; var ref: CFTypeRef?; guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success, let kids = ref as? [AXUIElement] else { return }
-      for c in kids { let t = AXWindowGateway.title(of: c) ?? ""; if !(AXWindowGateway.string(of: c, attribute: kAXMenuItemMarkCharAttribute as CFString) ?? "").isEmpty, !t.isEmpty { let l = t.lowercased(); if l.contains("rule") || l.contains("规则") { mode = "rule" } else if l.contains("global") || l.contains("全局") { mode = "global" } else if l.contains("direct") || l.contains("直连") { mode = "direct" } else if let pt = parent, known.contains(pt) { sel[pt] = t } }; walk(c, t.isEmpty ? parent : t, depth + 1) }
+    var mode: String?, sel: [String: String] = [:], parents: [Int: String] = [:]
+    AXWindowGateway.walkTree(of: bar, maxNodes: 250, maxDepth: 4) { c, _, d in
+      let parent = d > 0 ? parents[d - 1] : nil, t = AXWindowGateway.title(of: c) ?? ""; parents[d] = t.isEmpty ? parent : t
+      if !(AXWindowGateway.string(of: c, attribute: kAXMenuItemMarkCharAttribute as CFString) ?? "").isEmpty, !t.isEmpty {
+        let l = t.lowercased(); if l.contains("rule") || l.contains("规则") { mode = "rule" } else if l.contains("global") || l.contains("全局") { mode = "global" } else if l.contains("direct") || l.contains("直连") { mode = "direct" } else if let pt = parent, known.contains(pt) { sel[pt] = t }
+      }
+      return true
     }
-    walk(bar, nil, 0); return (mode, sel)
+    return (mode, sel)
   }
   private func withFlClashBar(_ body: @escaping @Sendable (AXUIElement, NSRunningApplication) -> (Bool, String)) async -> (Bool, String) {
     await runBlockingIO { [self] in guard AXIsProcessTrusted() else { return (false, "请先授权「辅助功能」以启用静默切换") }; guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: BundleID.flclash).first else { return (false, "FlClash 当前未运行") }; guard let bar = self.extrasMenuBar(pid: app.processIdentifier) else { return (false, "FlClash 状态栏菜单未开启") }; return body(bar, app) }

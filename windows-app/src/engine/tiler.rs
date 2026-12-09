@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use macstage_core::capability::{
-    clamp_role_rect, classify_window_role, fit_window_in_slot, neighbor_prewarm_ids_for_viewport,
-    AdoptionDecision, AdoptionGuard, CapabilityCacheKey, CapabilityRegistry, CapabilityStore,
-    ForegroundActivationInput, ResizableHint, TilingWavePlanner, WindowCapabilities, WindowRole,
+    clamp_role_rect, classify_foreground_activation_with_class, classify_window_role,
+    fit_window_in_slot, neighbor_prewarm_ids_for_viewport, AdoptionDecision, AdoptionGuard,
+    CapabilityCacheKey, CapabilityRegistry, CapabilityStore, ForegroundActivationInput,
+    ResizableHint, TilingWavePlanner, WindowCapabilities, WindowClass, WindowRole,
     WindowStateFlags,
 };
 use macstage_core::journal::JournalEntry;
@@ -23,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::engine::journal::StageJournal;
 use crate::platform::dpi::DpiScale;
 use crate::platform::monitors::WinMonitor;
-use crate::platform::windows::{DiscoveredWindow, RawHwnd, WindowStyleProbe};
+use crate::platform::windows::{
+    classify_discovered_windows, DiscoveredWindow, RawHwnd, WindowStyleProbe,
+};
 
 /// Resolves the canonical persistent Windows capability cache path (`INV-047`):
 /// 1) `STAGE_CAPABILITIES_PATH` env override if set and non-empty,
@@ -125,6 +128,17 @@ pub struct PopupClampOutcome {
     pub hwnd: RawHwnd,
     pub role: WindowRole,
     pub moved: bool,
+    pub before_visible: Rect,
+    pub after_visible: Rect,
+}
+
+/// Outcome of handling a window under the Round 5 5-class strategy (`BUG-111..115`, `INV-060..061`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightboxClampOutcome {
+    pub hwnd: RawHwnd,
+    pub window_class: WindowClass,
+    pub moved: bool,
+    pub resized: bool,
     pub before_visible: Rect,
     pub after_visible: Rect,
 }
@@ -930,6 +944,8 @@ pub struct StageTiler<O: Win32WindowOps> {
     pub capabilities_path: PathBuf,
     pub active_scale_milli: Option<u32>,
     pub style_hints: HashMap<RawHwnd, WindowStyleProbe>,
+    /// Round 5 5-class smart window classification cache per HWND (`BUG-111..115`, `INV-060`).
+    pub window_classes: HashMap<RawHwnd, WindowClass>,
     /// Predictively pre-probed DWM invisible border insets for adjacent ribbon neighbors.
     pub prewarmed_dwm_insets: HashMap<RawHwnd, DwmBorderInsets>,
     pub prewarmed_neighbor_ids: Vec<String>,
@@ -965,6 +981,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             capabilities_path,
             active_scale_milli: None,
             style_hints: HashMap::new(),
+            window_classes: HashMap::new(),
             prewarmed_dwm_insets: HashMap::new(),
             prewarmed_neighbor_ids: Vec::new(),
             uipi_blocked_hwnds: HashSet::new(),
@@ -1165,14 +1182,30 @@ impl<O: Win32WindowOps> StageTiler<O> {
         warmed
     }
 
-    /// Updates cached Win32 style probes and UIPI elevation hints from freshly discovered windows.
+    /// Updates cached Win32 style probes, 5-class window classifications, and UIPI elevation hints
+    /// from freshly discovered windows.
     pub fn update_discovered_styles(&mut self, discovered: &[DiscoveredWindow]) {
+        self.update_discovered_windows(discovered, 0);
+    }
+
+    /// Updates cached Win32 style probes, 5-class window classifications (using `self_pid`), and
+    /// UIPI elevation hints from freshly discovered windows (`BUG-111..115`).
+    pub fn update_discovered_windows(
+        &mut self,
+        discovered: &[DiscoveredWindow],
+        self_pid: u32,
+    ) -> HashMap<RawHwnd, WindowClass> {
+        let classes = classify_discovered_windows(discovered, self_pid);
         for w in discovered {
             self.style_hints.insert(w.hwnd, w.style_probe);
+            if let Some(&cls) = classes.get(&w.hwnd) {
+                self.window_classes.insert(w.hwnd, cls);
+            }
             if w.is_elevated {
                 self.uipi_blocked_hwnds.insert(w.hwnd);
             }
         }
+        classes
     }
 
     fn resizable_hint_for(&self, hwnd: RawHwnd) -> ResizableHint {
@@ -2084,6 +2117,47 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let phys_layout =
             monitor.compute_physical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
         let safe_rect = phys_layout.stage_slot;
+
+        // Round 5 5-class dispatch when the HWND has a known classification:
+        // - TransientMenuOrPopover / SystemOverlayOrNotification -> NEVER touch (0 Win32 calls!).
+        // - MediaLightbox -> preserve natural size; gently 2D-clamp / proportional-downscale via `clamp_media_lightbox_rect`.
+        if let Some(&win_class) = self.window_classes.get(&hwnd) {
+            if win_class.is_ignored() {
+                return Some(PopupClampOutcome {
+                    hwnd,
+                    role: WindowRole::Utility,
+                    moved: false,
+                    before_visible: visible,
+                    after_visible: visible,
+                });
+            }
+            if win_class.is_media_lightbox() {
+                let clamped_visible = StageLayout::clamp_media_lightbox_rect(visible, safe_rect);
+                let needs_move = (clamped_visible.x - visible.x).abs() > 1.0
+                    || (clamped_visible.y - visible.y).abs() > 1.0
+                    || (clamped_visible.width - visible.width).abs() > 1.0
+                    || (clamped_visible.height - visible.height).abs() > 1.0;
+                let moved = if needs_move {
+                    let target_outer = insets.compensate_target(clamped_visible);
+                    if self.ops.set_window_rect_single(hwnd, target_outer, true) {
+                        true
+                    } else {
+                        self.uipi_blocked_hwnds.insert(hwnd);
+                        false
+                    }
+                } else {
+                    false
+                };
+                return Some(PopupClampOutcome {
+                    hwnd,
+                    role: WindowRole::Popup,
+                    moved,
+                    before_visible: visible,
+                    after_visible: if moved { clamped_visible } else { visible },
+                });
+            }
+        }
+
         let clamped_visible = clamp_role_rect(role, visible, safe_rect, monitor.work_area)
             .unwrap_or_else(|| StageLayout::clamp_popup_rect(visible, safe_rect, monitor.work_area));
 
@@ -2111,6 +2185,61 @@ impl<O: Win32WindowOps> StageTiler<O> {
             moved,
             before_visible: visible,
             after_visible: if moved { clamped_visible } else { visible },
+        })
+    }
+
+    /// Round 5 5-class scheduling entry point for non-tiled / auxiliary windows (`BUG-111..115`):
+    /// - `TransientMenuOrPopover` / `SystemOverlayOrNotification` -> completely untouched (`None`, 0 Win32 calls).
+    /// - `MediaLightbox` -> NEVER occupies a main column; stays untouched if already inside `safe_rect`,
+    ///   pure 2D translation if `<= safe_rect`, proportional downscale (`< 1`) only if strictly larger.
+    /// - `AdaptiveMain` / `FixedConstraintMain` -> returns `None` here (handled by 1/2/3-col tiling).
+    pub fn clamp_media_lightbox_into_safe_zone(
+        &mut self,
+        hwnd: RawHwnd,
+        window_class: WindowClass,
+        monitor: &WinMonitor,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+    ) -> Option<LightboxClampOutcome> {
+        if !window_class.is_media_lightbox()
+            || !self.ops.is_window(hwnd)
+            || self.uipi_blocked_hwnds.contains(&hwnd)
+        {
+            return None;
+        }
+        let outer = self.ops.get_window_rect(hwnd)?;
+        let visible = self
+            .ops
+            .get_dwm_extended_frame_bounds(hwnd)
+            .unwrap_or(outer);
+        let insets = DwmBorderInsets::from_outer_and_visible(outer, visible);
+        let phys_layout =
+            monitor.compute_physical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
+        let safe_rect = phys_layout.stage_slot;
+        let clamped = StageLayout::clamp_media_lightbox_rect(visible, safe_rect);
+
+        let moved_xy = (clamped.x - visible.x).abs() > 0.5 || (clamped.y - visible.y).abs() > 0.5;
+        let resized = (clamped.width - visible.width).abs() > 0.5
+            || (clamped.height - visible.height).abs() > 0.5;
+        let moved = if moved_xy || resized {
+            let target_outer = insets.compensate_target(clamped);
+            if self.ops.set_window_rect_single(hwnd, target_outer, true) {
+                true
+            } else {
+                self.uipi_blocked_hwnds.insert(hwnd);
+                false
+            }
+        } else {
+            false
+        };
+
+        Some(LightboxClampOutcome {
+            hwnd,
+            window_class,
+            moved,
+            resized: moved && resized,
+            before_visible: visible,
+            after_visible: if moved { clamped } else { visible },
         })
     }
 
@@ -2220,6 +2349,8 @@ pub struct WinEventGuardian {
     pub entity_by_hwnd: HashMap<RawHwnd, String>,
     pub visible_tiled_entity_ids: Vec<String>,
     pub visible_tiled_pids: Vec<u32>,
+    /// Round 5 5-class smart window classification cache per HWND (`BUG-111..115`).
+    pub window_classes: HashMap<RawHwnd, WindowClass>,
     pub adoption_guard: AdoptionGuard,
     pub last_foreground: Option<RawHwnd>,
 }
@@ -2234,9 +2365,15 @@ impl WinEventGuardian {
             entity_by_hwnd: HashMap::new(),
             visible_tiled_entity_ids: Vec::new(),
             visible_tiled_pids: Vec::new(),
+            window_classes: HashMap::new(),
             adoption_guard: AdoptionGuard::new(),
             last_foreground: None,
         }
+    }
+
+    /// Updates cached 5-class smart classifications for live Win32 windows (`BUG-111..115`).
+    pub fn update_window_classes(&mut self, classes: HashMap<RawHwnd, WindowClass>) {
+        self.window_classes = classes;
     }
 
     pub fn update_active_sets(
@@ -2291,6 +2428,24 @@ impl WinEventGuardian {
         if event.hwnd == 0 || event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd)
         {
             return WinEventAction::None;
+        }
+        if let Some(&win_class) = self.window_classes.get(&event.hwnd) {
+            if win_class.is_ignored() {
+                return WinEventAction::None;
+            }
+            if win_class.is_media_lightbox() && event.kind != WinEventKind::Destroy {
+                if !self.stage_active {
+                    return WinEventAction::None;
+                }
+                let hosted_by_tiled = event.pid != 0 && self.visible_tiled_pids.contains(&event.pid);
+                return if hosted_by_tiled
+                    && Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect)
+                {
+                    WinEventAction::ClampPopup { hwnd: event.hwnd }
+                } else {
+                    WinEventAction::None
+                };
+            }
         }
         if event.kind != WinEventKind::Foreground {
             return self.process_event_with_role(
@@ -2382,6 +2537,105 @@ impl WinEventGuardian {
         }
     }
 
+    /// Round 5 explicit 5-class WinEvent evaluator (`BUG-111..115`, `INV-060`):
+    /// - `TransientMenuOrPopover` / `SystemOverlayOrNotification` -> ALWAYS `WinEventAction::None`.
+    /// - `MediaLightbox` -> NEVER auto-adopts; clamps gently ONLY when hosted by a tiled PID AND out of `safe_rect`.
+    /// - `AdaptiveMain` / `FixedConstraintMain` -> syncs Z-order if visible, or auto-adopts cleanly.
+    pub fn process_event_with_class(
+        &mut self,
+        event: WinEvent,
+        window_class: WindowClass,
+        window_rect: Option<Rect>,
+        stage_bounds: Option<Rect>,
+        safe_rect: Option<Rect>,
+        now_secs: f64,
+    ) -> WinEventAction {
+        if event.hwnd == 0 || event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd)
+        {
+            return WinEventAction::None;
+        }
+        if event.kind == WinEventKind::Destroy {
+            return if self.tiled_hwnds.remove(&event.hwnd) {
+                WinEventAction::PruneDestroyed { hwnd: event.hwnd }
+            } else {
+                WinEventAction::None
+            };
+        }
+        if window_class.is_ignored() || !self.stage_active {
+            return WinEventAction::None;
+        }
+        if self.tiled_hwnds.contains(&event.hwnd) {
+            return if event.kind == WinEventKind::Foreground {
+                WinEventAction::SyncZOrder {
+                    foreground_hwnd: event.hwnd,
+                }
+            } else {
+                WinEventAction::None
+            };
+        }
+        if window_class.is_media_lightbox() {
+            let hosted = event.pid != 0 && self.visible_tiled_pids.contains(&event.pid);
+            return if hosted && Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect) {
+                WinEventAction::ClampPopup { hwnd: event.hwnd }
+            } else {
+                WinEventAction::None
+            };
+        }
+        if event.kind != WinEventKind::Foreground {
+            return WinEventAction::None;
+        }
+        self.last_foreground = Some(event.hwnd);
+        let is_on_stage_display = StageLayout::is_foreign_window_in_stage(window_rect, stage_bounds);
+        let known_eid = self.entity_by_hwnd.get(&event.hwnd).cloned();
+        let guard_eid = known_eid
+            .clone()
+            .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)));
+        let input = ForegroundActivationInput {
+            stage_active: self.stage_active,
+            is_own_stage_app: false,
+            is_accessory_or_overlay: false,
+            is_on_stage_display,
+            within_programmatic_grace: self.adoption_guard.is_within_programmatic_grace(now_secs),
+            is_manageable_regular_window: window_class.can_auto_adopt(),
+            window_role: window_class.legacy_role(),
+            state_flags: WindowStateFlags::default(),
+            entity_id: guard_eid,
+            window_id: event.hwnd,
+            visible_tiled_entity_ids: self.visible_tiled_entity_ids.clone(),
+            visible_tiled_pids: self.visible_tiled_pids.clone(),
+            foreground_pid: event.pid,
+        };
+        let decision = classify_foreground_activation_with_class(&input, window_class);
+        match decision {
+            AdoptionDecision::AlreadyTiledVisible { .. } => WinEventAction::SyncZOrder {
+                foreground_hwnd: event.hwnd,
+            },
+            AdoptionDecision::AdoptNewOrExternalApp { .. } => {
+                match self.adoption_guard.evaluate(input, now_secs) {
+                    AdoptionDecision::AdoptNewOrExternalApp { .. } => {
+                        WinEventAction::AdoptExternalWindow {
+                            hwnd: event.hwnd,
+                            pid: event.pid,
+                            entity_id: known_eid,
+                        }
+                    }
+                    AdoptionDecision::AlreadyTiledVisible { .. } => WinEventAction::SyncZOrder {
+                        foreground_hwnd: event.hwnd,
+                    },
+                    _ => WinEventAction::None,
+                }
+            }
+            AdoptionDecision::ClampTransientPopup { window_id } => {
+                if Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect) {
+                    WinEventAction::ClampPopup { hwnd: window_id }
+                } else {
+                    WinEventAction::None
+                }
+            }
+            AdoptionDecision::IgnoreNonManageable => WinEventAction::None,
+        }
+    }
+
     /// Processes a single WinEvent using default popup semantics (never hijacks unclassified
     /// unrelated foreground main windows — `INV-038a`).
     pub fn process_event(
@@ -2410,6 +2664,11 @@ impl WinEventGuardian {
         if event.hwnd == 0 || event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd)
         {
             return WinEventAction::None;
+        }
+        if let Some(&win_class) = self.window_classes.get(&event.hwnd) {
+            if win_class.is_ignored() {
+                return WinEventAction::None;
+            }
         }
 
         let is_clampable_role = |for_foreground: bool| -> bool {

@@ -15,8 +15,7 @@ extension MissionStore {
   ]
   nonisolated static func canExecuteShortcut(_ action: StageShortcutAction, globalShortcutsEnabled: Bool, isStageActive: Bool, isOneColStage: Bool, hasBlockingModal: Bool, fromMenuCommand: Bool = false) -> Bool {
     if !globalShortcutsEnabled { guard fromMenuCommand && (action == .toggleCommandPalette || action == .toggleSettings) else { return false } }
-    if action == .toggleRightShelf { return isOneColStage }
-    return (action == .ribbonLeft || action == .ribbonRight || action == .ribbonFront) ? (isStageActive && !hasBlockingModal) : true
+    if action == .toggleRightShelf { return isOneColStage }; return (action == .ribbonLeft || action == .ribbonRight || action == .ribbonFront) ? (isStageActive && !hasBlockingModal) : true
   }
 
   var unifiedWorkspaceMode: UnifiedWorkspaceMode { viewMode == .spatial ? .spatial : .stage(ribbonMaxColumns) }
@@ -39,18 +38,13 @@ extension MissionStore {
     Task { [weak self] in try? await Task.sleep(nanoseconds: 350_000_000); guard let self, !self.hasShutDown else { return }; await self.refreshEntities(); if self.viewMode == .stage && self.perimeterStage.isActive { self.perimeterStage.syncStageLayout(forceRetile: true) } }
   }
 
-  private func windowedEntityMap() -> (ordered: [StageEntity], byId: [String: StageEntity]) {
-    let alive = entities.filter { $0.windowCount > 0 && $0.pid > 0 }, byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    return (RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: alive.map(\.id)).compactMap { byId[$0] }, byId)
-  }
+  private func windowedEntityMap() -> (ordered: [StageEntity], byId: [String: StageEntity]) { let alive = entities.filter { $0.windowCount > 0 && $0.pid > 0 }, byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }); return (RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: alive.map(\.id)).compactMap { byId[$0] }, byId) }
   func ribbonWindowedEntities() -> [StageEntity] { windowedEntityMap().ordered }
   func ribbonVisibleEntities() -> [StageEntity] { let byId = windowedEntityMap().byId; return ribbonViewport().visibleIds.compactMap { byId[$0] } }
   func ribbonViewport(offset overrideOffset: Int? = nil) -> RibbonStrip.Viewport {
-    let desired = max(1, min(3, ribbonMaxColumns)), cap = (viewMode == .stage && perimeterStage.isActive) ? max(1, min(desired, ribbonEffectiveColumns)) : desired
-    let off = overrideOffset ?? ribbonOffset, allIds = windowedEntityMap().ordered.map(\.id)
+    let desired = max(1, min(3, ribbonMaxColumns)), cap = (viewMode == .stage && perimeterStage.isActive) ? max(1, min(desired, ribbonEffectiveColumns)) : desired, off = overrideOffset ?? ribbonOffset, allIds = windowedEntityMap().ordered.map(\.id)
     if overrideOffset == nil {
-      let key = "\(cap)|\(off)|\(ribbonPinnedIds.joined(separator: ","))|\(allIds.joined(separator: ","))"
-      if key == cachedRibbonViewportKey, let c = cachedRibbonViewport { return c }
+      let key = "\(cap)|\(off)|\(ribbonPinnedIds.joined(separator: ","))|\(allIds.joined(separator: ","))"; if key == cachedRibbonViewportKey, let c = cachedRibbonViewport { return c }
       let vp = RibbonStrip.viewport(allIds: allIds, pinnedIds: ribbonPinnedIds, cap: cap, offset: off); cachedRibbonViewportKey = key; cachedRibbonViewport = vp; return vp
     }
     return RibbonStrip.viewport(allIds: allIds, pinnedIds: ribbonPinnedIds, cap: cap, offset: off)
@@ -59,27 +53,19 @@ extension MissionStore {
     let (win, byId) = windowedEntityMap()
     return RibbonStrip.fitViewport(allIds: win.map(\.id), pinnedIds: ribbonPinnedIds, desiredCap: max(1, min(3, ribbonMaxColumns)), currentCap: currentCap, offset: offset ?? ribbonOffset, anchorId: anchorId, slot: slot ?? perimeterStage.lastRibbonSlotRect, minWidthForId: { [weak self] id in guard let self, let e = byId[id] else { return 0 }; return self.tilingEngine.knownMinWidth(for: e) })
   }
-  private func applyFittedRibbon(_ f: RibbonStrip.FittedViewport) {
-    if ribbonEffectiveColumns != f.viewport.cap { ribbonEffectiveColumns = f.viewport.cap }; if ribbonOffset != f.viewport.offset { ribbonOffset = f.viewport.offset }; if ribbonIds != f.viewport.visibleIds { ribbonIds = f.viewport.visibleIds }
-  }
+  private func applyFittedRibbon(_ f: RibbonStrip.FittedViewport) { if ribbonEffectiveColumns != f.viewport.cap { ribbonEffectiveColumns = f.viewport.cap }; if ribbonOffset != f.viewport.offset { ribbonOffset = f.viewport.offset }; if ribbonIds != f.viewport.visibleIds { ribbonIds = f.viewport.visibleIds } }
   @discardableResult private func commitRibbonChange(anchorId: String?, offset: Int? = nil, currentCap: Int? = nil, syncCapture: Bool = true) -> RibbonStrip.FittedViewport {
     let fitted = ribbonFittedLayout(offset: offset, currentCap: currentCap ?? max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: anchorId); applyFittedRibbon(fitted)
-    if viewMode == .stage { perimeterStage.markProgrammaticSwitch(); perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted) }
-    if syncCapture { syncCaptureTargets() }; return fitted
+    if viewMode == .stage { perimeterStage.markProgrammaticSwitch(); perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted) }; if syncCapture { syncCaptureTargets() }; return fitted
   }
   func ribbonOrderedEntities() -> [StageEntity] {
     let (win, byId) = windowedEntityMap(), vp = ribbonViewport(), fresh = vp.orderedIds.compactMap { byId[$0] }, key = vp.orderedIds.joined(separator: ",") + "#\(win.count)"
-    if key != cachedRibbonOrderedKey || !fresh.elementsEqual(cachedRibbonOrdered, by: { $0.isVisuallyEquivalent(to: $1) }) { cachedRibbonOrderedKey = key; cachedRibbonOrdered = fresh }
-    return cachedRibbonOrdered
+    if key != cachedRibbonOrderedKey || !fresh.elementsEqual(cachedRibbonOrdered, by: { $0.isVisuallyEquivalent(to: $1) }) { cachedRibbonOrderedKey = key; cachedRibbonOrdered = fresh }; return cachedRibbonOrdered
   }
   func selectEntity(_ id: String) {
     activeEntityId = id; recordEntityUse(id)
-    if viewMode == .stage {
-      lastManualFocusSelectAt = Date(); ribbonAnchorEntityId = id; perimeterStage.markProgrammaticSwitch()
-      let fitted = ribbonFittedLayout(currentCap: max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: id); applyFittedRibbon(fitted); bringToFront(id)
-      perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted)
-    } else { bringToFront(id) }
-    syncCaptureTargets()
+    if viewMode == .stage { lastManualFocusSelectAt = Date(); ribbonAnchorEntityId = id; perimeterStage.markProgrammaticSwitch(); let fitted = ribbonFittedLayout(currentCap: max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: id); applyFittedRibbon(fitted); bringToFront(id); perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted) }
+    else { bringToFront(id) }; syncCaptureTargets()
   }
   func enterTrueWindowStage(_ entityId: String) { recordEntityUse(entityId); activeEntityId = entityId; ribbonAnchorEntityId = entityId; bringToFront(entityId); selectUnifiedMode(.stage(1)) }
   func syncPerimeterIfActive() { if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: false) } }
@@ -98,19 +84,9 @@ extension MissionStore {
     focusUsageSaveTask = Task.detached(priority: .utility) { try? await Task.sleep(nanoseconds: UInt64(StageTiming.focusUsageSaveDebounceSeconds * 1_000_000_000)); if !Task.isCancelled, let d = try? JSONEncoder().encode(snap) { UserDefaults.standard.set(d, forKey: key) } }
   }
   func setWindowAlias(_ entityId: String, alias: String) { let t = alias.trimmingCharacters(in: .whitespacesAndNewlines); windowAliases[entityId] = t.isEmpty ? nil : t; recomputeEntities(); storage.saveSetting(key: "window_aliases", value: windowAliases); showToast(t.isEmpty ? "已清除窗口备注名" : "已标注窗口名：\(t)") }
-  func setViewMode(_ mode: ViewMode) {
-    guard viewMode != mode else { return }; pendingDeminiaturizeMode = nil; if mode != .spatial { closeSpatialPeek(restoreWindow: false) }
-    viewMode = mode; appCardService.isScanningAllowed = (mode == .spatial); syncCaptureTargets(); perimeterStage.syncStageLayout(forceRetile: mode == .stage); storage.saveSetting(key: "view_mode", value: mode.rawValue)
-  }
-  func setRibbonMaxColumns(_ cols: Int) {
-    let c = max(1, min(3, cols)); if viewMode != .stage { selectUnifiedMode(.stage(c)); return }; guard ribbonMaxColumns != c else { return }
-    ribbonMaxColumns = c; commitRibbonChange(anchorId: ribbonAnchorEntityId ?? activeEntityId, currentCap: ribbonEffectiveColumns); storage.saveSetting(key: "ribbon_max_columns", value: c)
-  }
-  func reorderRibbonEntity(id: String, toIndex: Int) {
-    let r = RibbonStrip.reorder(orderedIds: ribbonViewport().orderedIds, pinnedIds: ribbonPinnedIds, fromId: id, toIndex: toIndex); guard r.baseOrderIds != ribbonBaseOrderIds || r.pinnedIds != ribbonPinnedIds else { return }
-    ribbonBaseOrderIds = r.baseOrderIds; if r.pinnedIds != ribbonPinnedIds { ribbonPinnedIds = r.pinnedIds; storage.saveSetting(key: "ribbon_pinned_ids", value: ribbonPinnedIds) }
-    storage.saveSetting(key: "ribbon_base_order_ids", value: ribbonBaseOrderIds); ribbonAnchorEntityId = id; commitRibbonChange(anchorId: id)
-  }
+  func setViewMode(_ mode: ViewMode) { guard viewMode != mode else { return }; pendingDeminiaturizeMode = nil; if mode != .spatial { closeSpatialPeek(restoreWindow: false) }; viewMode = mode; appCardService.isScanningAllowed = (mode == .spatial); syncCaptureTargets(); perimeterStage.syncStageLayout(forceRetile: mode == .stage); storage.saveSetting(key: "view_mode", value: mode.rawValue) }
+  func setRibbonMaxColumns(_ cols: Int) { let c = max(1, min(3, cols)); if viewMode != .stage { selectUnifiedMode(.stage(c)); return }; guard ribbonMaxColumns != c else { return }; ribbonMaxColumns = c; commitRibbonChange(anchorId: ribbonAnchorEntityId ?? activeEntityId, currentCap: ribbonEffectiveColumns); storage.saveSetting(key: "ribbon_max_columns", value: c) }
+  func reorderRibbonEntity(id: String, toIndex: Int) { let r = RibbonStrip.reorder(orderedIds: ribbonViewport().orderedIds, pinnedIds: ribbonPinnedIds, fromId: id, toIndex: toIndex); guard r.baseOrderIds != ribbonBaseOrderIds || r.pinnedIds != ribbonPinnedIds else { return }; ribbonBaseOrderIds = r.baseOrderIds; if r.pinnedIds != ribbonPinnedIds { ribbonPinnedIds = r.pinnedIds; storage.saveSetting(key: "ribbon_pinned_ids", value: ribbonPinnedIds) }; storage.saveSetting(key: "ribbon_base_order_ids", value: ribbonBaseOrderIds); ribbonAnchorEntityId = id; commitRibbonChange(anchorId: id) }
   func restoreAllBorrowedWindowsNow() {
     let n = tilingEngine.activeJournalCount; guard n > 0 else { showToast("当前没有待归还的舞台窗口"); return }
     if viewMode == .stage { perimeterStage.deactivateIfNeeded(reactivateMainWindow: true, restoreWindows: true); viewMode = .spatial; syncCaptureTargets(); storage.saveSetting(key: "view_mode", value: ViewMode.spatial.rawValue) } else { tilingEngine.undockAndRestore(reactivateMacStage: true, restoreWindows: true) }
@@ -128,17 +104,19 @@ extension MissionStore {
   func scrollRibbonToFront() { setRibbonOffset(0, focusEdge: -1) }
   func focusRibbonEntity(_ entityId: String) { activeEntityId = entityId; ribbonAnchorEntityId = entityId; lastManualFocusSelectAt = Date(); recordEntityUse(entityId); commitRibbonChange(anchorId: entityId) }
   func capabilityBadge(for entity: StageEntity) -> String? { tilingEngine.capabilityBadge(for: entity) }
-  func capabilityBadge(for entityId: String) -> String? { entities.first { $0.id == entityId }.map { tilingEngine.capabilityBadge(for: $0) } ?? tilingEngine.capabilityBadge(for: entityId) }
-  func resetWindowCapabilities(for entity: StageEntity) { tilingEngine.resetCapabilities(for: entity.id, bundleId: entity.bundleId); showToast("已重置「\(entity.windowBadge ?? entity.name)」的窗口适配学习"); if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) } }
-  func resetCapability(for entityId: String) { if let e = entities.first(where: { $0.id == entityId }) { resetWindowCapabilities(for: e) } else { tilingEngine.resetCapabilities(for: entityId, bundleId: ""); showToast("已重置窗口适配学习"); if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) } } }
+  func capabilityBadge(for entityId: String) -> String? { tilingEngine.capabilities(for: entityId, bundleId: entities.first { $0.id == entityId }?.bundleId ?? "").constraintBadgeText }
+  func resetWindowCapabilities(for entity: StageEntity) { resetCapability(for: entity.id, bundleId: entity.bundleId, label: entity.windowBadge ?? entity.name) }
+  func resetCapability(for entityId: String, bundleId: String? = nil, label: String? = nil) {
+    let e = entities.first { $0.id == entityId }, bid = bundleId ?? e?.bundleId ?? "", name = label ?? e.map { $0.windowBadge ?? $0.name }
+    tilingEngine.resetCapabilities(for: entityId, bundleId: bid); showToast(name.map { "已重置「\($0)」的窗口适配学习" } ?? "已重置窗口适配学习"); if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
+  }
   @discardableResult func returnSingleBorrowedWindow(_ entityId: String) -> Bool { let l = entityLabel(entityId); guard tilingEngine.returnSingleWindow(entityId: entityId) else { showToast("「\(l)」当前没有已借出的原位记录"); return false }; showToast("已将「\(l)」归还到原始位置与尺寸"); return true }
   func adoptExternalEntity(_ entityId: String) { guard viewMode == .stage, perimeterStage.isActive, entities.contains(where: { $0.id == entityId && $0.windowCount > 0 && $0.pid > 0 }) else { return }; perimeterStage.markProgrammaticSwitch(); focusRibbonEntity(entityId) }
 
   func handleTiledAppWindowReplacement(pid: pid_t, newWindowId: Int, newRect: CGRect) {
     guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
     Task { [weak self] in
-      guard let self else { return }; await self.refreshEntities(); guard self.viewMode == .stage, self.perimeterStage.isActive else { return }
-      let win = self.ribbonWindowedEntities()
+      guard let self else { return }; await self.refreshEntities(); guard self.viewMode == .stage, self.perimeterStage.isActive else { return }; let win = self.ribbonWindowedEntities()
       if let e = win.first(where: { $0.windowId == newWindowId }) ?? win.first(where: { $0.pid == Int(pid) && self.ribbonDisplayedIds.contains($0.id) }) ?? win.first(where: { $0.pid == Int(pid) }) {
         self.tilingEngine.invalidateWindowAndReconcileCapabilities(pid: pid, entityId: e.id, bundleId: e.bundleId, liveSize: newRect.size); self.perimeterStage.markProgrammaticSwitch()
         if !self.ribbonDisplayedIds.contains(e.id) { self.focusRibbonEntity(e.id) } else { self.perimeterStage.syncStageLayout(forceRetile: true) }
@@ -146,8 +124,7 @@ extension MissionStore {
     }
   }
   func refreshAndAdoptForegroundApp(pid: pid_t, bundleId: String) {
-    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
-    if coldLaunchAdoptPid == pid, let ex = coldLaunchAdoptTask, !ex.isCancelled { return }
+    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }; if coldLaunchAdoptPid == pid, let ex = coldLaunchAdoptTask, !ex.isCancelled { return }
     coldLaunchAdoptTask?.cancel(); coldLaunchAdoptPid = pid
     coldLaunchAdoptTask = Task { [weak self] in
       defer { Task { @MainActor [weak self] in if self?.coldLaunchAdoptPid == pid { self?.coldLaunchAdoptTask = nil; self?.coldLaunchAdoptPid = 0 } } }
@@ -168,11 +145,12 @@ extension MissionStore {
 
   private func entityLabel(_ id: String) -> String { entities.first { $0.id == id }.map { $0.windowBadge ?? $0.name } ?? id }
   private func applyPinnedIds(_ next: [String], anchorId: String?, offset: Int? = nil, syncCapture: Bool = false) -> RibbonStrip.Viewport { ribbonPinnedIds = next; storage.saveSetting(key: "ribbon_pinned_ids", value: next); return commitRibbonChange(anchorId: anchorId, offset: offset, syncCapture: syncCapture).viewport }
-  func togglePinRibbonEntity(_ id: String) { let r = RibbonStrip.togglePin(id, in: ribbonPinnedIds), l = entityLabel(id), vp = applyPinnedIds(r.next, anchorId: r.pinned ? id : (ribbonAnchorEntityId ?? activeEntityId)); showToast(r.pinned ? (vp.orderedIds.count > vp.cap && vp.pinnedCount >= vp.cap ? "已固定「\(l)」（\(vp.cap) 栏锁定前 \(vp.frozenCount) 列常驻，留 1 栏可滚动）" : "已锁定「\(l)」常驻左侧（滑动时不移走）") : "已取消固定「\(l)」") }
+  private func pinCapSuffix(_ vp: RibbonStrip.Viewport, front: Bool) -> String { vp.orderedIds.count > vp.cap && vp.pinnedCount >= vp.cap ? "（\(vp.cap) 栏\(front ? "常驻前 \(vp.frozenCount) 列，双击可取消" : "锁定前 \(vp.frozenCount) 列常驻，留 1 栏可滚动")）" : (front ? "（再次双击取消）" : "常驻左侧（滑动时不移走）") }
+  func togglePinRibbonEntity(_ id: String) { let r = RibbonStrip.togglePin(id, in: ribbonPinnedIds), l = entityLabel(id), vp = applyPinnedIds(r.next, anchorId: r.pinned ? id : (ribbonAnchorEntityId ?? activeEntityId)); showToast(r.pinned ? "已固定「\(l)」\(pinCapSuffix(vp, front: false))" : "已取消固定「\(l)」") }
   func pinRibbonEntityToFront(_ id: String) { ribbonAnchorEntityId = id; activeEntityId = id; _ = applyPinnedIds(RibbonStrip.pinToFirst(id, in: ribbonPinnedIds), anchorId: id, offset: 0); showToast("已将「\(entityLabel(id))」固定到第 1 位") }
   func togglePinToFrontRibbonEntity(_ id: String) {
     let r = RibbonStrip.togglePinToFirst(id, in: ribbonPinnedIds), l = entityLabel(id); activeEntityId = id
-    if r.pinned { ribbonAnchorEntityId = id; recordEntityUse(id); lastManualFocusSelectAt = Date(); let vp = applyPinnedIds(r.next, anchorId: id, offset: 0, syncCapture: true); showToast(vp.orderedIds.count > vp.cap && vp.pinnedCount >= vp.cap ? "已置顶「\(l)」到第 1 位（\(vp.cap) 栏常驻前 \(vp.frozenCount) 列，双击可取消）" : "已置顶「\(l)」到第 1 位（再次双击取消）") } else { _ = applyPinnedIds(r.next, anchorId: id, syncCapture: true); showToast("已取消置顶「\(l)」") }
+    if r.pinned { ribbonAnchorEntityId = id; recordEntityUse(id); lastManualFocusSelectAt = Date(); let vp = applyPinnedIds(r.next, anchorId: id, offset: 0, syncCapture: true); showToast("已置顶「\(l)」到第 1 位\(pinCapSuffix(vp, front: true))") } else { _ = applyPinnedIds(r.next, anchorId: id, syncCapture: true); showToast("已取消置顶「\(l)」") }
   }
   func clearPinnedRibbonEntities() { guard !ribbonPinnedIds.isEmpty else { return }; _ = applyPinnedIds([], anchorId: ribbonAnchorEntityId ?? activeEntityId); showToast("已清空连排前排固定") }
 
@@ -186,8 +164,7 @@ extension MissionStore {
     case .modeSpatial: selectUnifiedMode(.spatial); NSApp.activate(ignoringOtherApps: true)
     case .modeStage1Col: selectUnifiedMode(.stage(1)); case .modeStage2Col: selectUnifiedMode(.stage(2)); case .modeStage3Col: selectUnifiedMode(.stage(3))
     case .cycleTheme: cycleThemePreference(); case .toggleRightShelf: toggleFocusRightShelf(); case .ribbonLeft: scrollRibbon(delta: -1); case .ribbonRight: scrollRibbon(delta: 1); case .ribbonFront: scrollRibbonToFront()
-    }
-    return true
+    }; return true
   }
   func installRibbonShortcutMonitors() {
     guard ribbonGlobalKeyMonitor == nil && ribbonLocalKeyMonitor == nil else { return }
@@ -207,8 +184,7 @@ extension MissionStore {
     for p in ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"] where FileManager.default.fileExists(atPath: p) {
       let c = NSWorkspace.OpenConfiguration(); c.activates = true; c.addsToRecentItems = false
       NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: p), configuration: c) { [weak self] _, e in if e != nil { Task { @MainActor in self?.openApplicationsFolderInFinder() } } }; return
-    }
-    openApplicationsFolderInFinder()
+    }; openApplicationsFolderInFinder()
   }
   func setDockLauncherEnabled(_ enabled: Bool) { guard dockLauncherEnabled != enabled else { return }; dockLauncherEnabled = enabled; storage.saveSetting(key: "dock_launcher_enabled", value: enabled); showToast(enabled ? "已在底栏启用程序坞启动区" : "已隐藏底栏程序坞启动区") }
   func setDockLauncherInlineCount(_ count: Int) { let c = max(0, min(6, count)); guard dockLauncherInlineCount != c else { return }; dockLauncherInlineCount = c; storage.saveSetting(key: "dock_launcher_inline_count", value: c) }
@@ -226,8 +202,7 @@ extension MissionStore {
   func preferredStageDisplayMatch() -> StageDisplayDescriptor? { StageLayout.matchPreferredDisplay(available: availableDisplays, preferredKey: stageDisplayPreferenceKey, preferredNameFallback: stageDisplayPreferenceName) }
   func setStageDisplayPreference(_ display: StageDisplayDescriptor?) {
     let k = display?.persistenceKey ?? "", n = display?.rawName ?? ""
-    if stageDisplayPreferenceKey != k { stageDisplayPreferenceKey = k; storage.saveSetting(key: "stage_display_pref_key", value: k) }
-    if stageDisplayPreferenceName != n { stageDisplayPreferenceName = n; storage.saveSetting(key: "stage_display_pref_name", value: n) }
+    if stageDisplayPreferenceKey != k { stageDisplayPreferenceKey = k; storage.saveSetting(key: "stage_display_pref_key", value: k) }; if stageDisplayPreferenceName != n { stageDisplayPreferenceName = n; storage.saveSetting(key: "stage_display_pref_name", value: n) }
     if viewMode == .stage { perimeterStage.relocateToPreferredScreen() }; showToast(display.map { viewMode == .stage ? "舞台已切换到「\($0.name)」" : "舞台将在「\($0.name)」显示" } ?? "舞台屏幕：已设为跟随空间主窗")
   }
   func cycleStageDisplay() {

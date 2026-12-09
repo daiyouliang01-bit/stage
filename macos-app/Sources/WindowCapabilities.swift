@@ -8,6 +8,12 @@ struct ResizableHint: Equatable, Sendable {
 }
 enum FrameObservationOutcome: String, Codable, Equatable, Sendable { case settled, updated, convergedByBound }
 enum WindowRole: String, Codable, Equatable, Sendable { case main, sheet, popup, utility }
+enum WindowClass: String, Codable, Equatable, Sendable {
+  case adaptiveMain, fixedConstraintMain, mediaLightbox, transientMenuOrPopover, systemOverlayOrNotification
+  var legacyRole: WindowRole { switch self { case .adaptiveMain, .fixedConstraintMain: return .main; case .mediaLightbox: return .popup; case .transientMenuOrPopover, .systemOverlayOrNotification: return .utility } }
+  var isManageableMain: Bool { self == .adaptiveMain || self == .fixedConstraintMain }
+}
+enum PreAXVerdict: Equatable, Sendable { case rejectSystemOverlay, rejectTransientMenu, candidateMediaLightbox, needsAXOrMain }
 struct AdaptiveColumnPlan: Equatable, Sendable {
   let effectiveCols: Int; let degraded: Bool; let columnSlots, fittedRects: [CGRect]
   static let empty = AdaptiveColumnPlan(effectiveCols: 0, degraded: false, columnSlots: [], fittedRects: [])
@@ -15,32 +21,27 @@ struct AdaptiveColumnPlan: Equatable, Sendable {
 
 /// Learned geometric capabilities & Lyapunov-convergent anti-oscillation state (`INV-036/037/047/049`).
 struct WindowCapabilities: Codable, Equatable, Sendable {
-  static let maxUnsettledObservations = 3, defaultSettleTolerance: CGFloat = 6, maxGridStepPx: CGFloat = 32
-  static let minPopupWidth: CGFloat = 120, minPopupHeight: CGFloat = 80, maxSaneDimension: CGFloat = 32_768
+  static let maxUnsettledObservations = 3, defaultSettleTolerance: CGFloat = 6, maxGridStepPx: CGFloat = 32, minPopupWidth: CGFloat = 120, minPopupHeight: CGFloat = 80, maxSaneDimension: CGFloat = 32_768
   var resizableW = true, resizableH = true
   var minW: CGFloat? = nil, minH: CGFloat? = nil, maxW: CGFloat? = nil, maxH: CGFloat? = nil, fixedW: CGFloat? = nil, fixedH: CGFloat? = nil, aspectRatio: CGFloat? = nil
   var gridStepW: CGFloat? = nil, gridStepH: CGFloat? = nil, gridBaseW: CGFloat? = nil, gridBaseH: CGFloat? = nil
-  var settleTolerance: CGFloat = defaultSettleTolerance
-  var consecutiveMismatches = 0, converged = false, observationCount = 0, accessDenied = false
+  var settleTolerance: CGFloat = defaultSettleTolerance, consecutiveMismatches = 0, converged = false, observationCount = 0, accessDenied = false
   private var lastActualW: CGFloat? = nil, lastActualH: CGFloat? = nil, lastRequestedW: CGFloat? = nil, lastRequestedH: CGFloat? = nil
 
   init(resizableW: Bool = true, resizableH: Bool = true, minW: CGFloat? = nil, minH: CGFloat? = nil, maxW: CGFloat? = nil, maxH: CGFloat? = nil, fixedW: CGFloat? = nil, fixedH: CGFloat? = nil, aspectRatio: CGFloat? = nil, gridStepW: CGFloat? = nil, gridStepH: CGFloat? = nil, gridBaseW: CGFloat? = nil, gridBaseH: CGFloat? = nil, settleTolerance: CGFloat = defaultSettleTolerance, consecutiveMismatches: Int = 0, converged: Bool = false, observationCount: Int = 0, accessDenied: Bool = false) {
-    self.resizableW = resizableW; self.resizableH = resizableH; self.minW = minW; self.minH = minH; self.maxW = maxW; self.maxH = maxH
-    self.fixedW = fixedW; self.fixedH = fixedH; self.aspectRatio = aspectRatio; self.gridStepW = gridStepW; self.gridStepH = gridStepH
-    self.gridBaseW = gridBaseW; self.gridBaseH = gridBaseH; self.settleTolerance = settleTolerance
-    self.consecutiveMismatches = consecutiveMismatches; self.converged = converged; self.observationCount = observationCount; self.accessDenied = accessDenied
+    (self.resizableW, self.resizableH, self.minW, self.minH, self.maxW, self.maxH) = (resizableW, resizableH, minW, minH, maxW, maxH)
+    (self.fixedW, self.fixedH, self.aspectRatio, self.gridStepW, self.gridStepH, self.gridBaseW, self.gridBaseH) = (fixedW, fixedH, aspectRatio, gridStepW, gridStepH, gridBaseW, gridBaseH)
+    (self.settleTolerance, self.consecutiveMismatches, self.converged, self.observationCount, self.accessDenied) = (settleTolerance, consecutiveMismatches, converged, observationCount, accessDenied)
   }
   private enum CodingKeys: String, CodingKey { case resizableW, resizableH, minW, minH, maxW, maxH, fixedW, fixedH, aspectRatio, gridStepW, gridStepH, gridBaseW, gridBaseH, settleTolerance, consecutiveMismatches, converged, observationCount, accessDenied, lastActualW, lastActualH, lastRequestedW, lastRequestedH }
   init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: CodingKeys.self)
-    func cg(_ k: CodingKeys) throws -> CGFloat? { try c.decodeIfPresent(CGFloat.self, forKey: k) }
+    let c = try decoder.container(keyedBy: CodingKeys.self); func cg(_ k: CodingKeys) throws -> CGFloat? { try c.decodeIfPresent(CGFloat.self, forKey: k) }
     resizableW = try c.decodeIfPresent(Bool.self, forKey: .resizableW) ?? true; resizableH = try c.decodeIfPresent(Bool.self, forKey: .resizableH) ?? true
-    minW = try cg(.minW); minH = try cg(.minH); maxW = try cg(.maxW); maxH = try cg(.maxH); fixedW = try cg(.fixedW); fixedH = try cg(.fixedH)
-    aspectRatio = try cg(.aspectRatio); gridStepW = try cg(.gridStepW); gridStepH = try cg(.gridStepH); gridBaseW = try cg(.gridBaseW); gridBaseH = try cg(.gridBaseH)
-    settleTolerance = try cg(.settleTolerance) ?? Self.defaultSettleTolerance
-    consecutiveMismatches = try c.decodeIfPresent(Int.self, forKey: .consecutiveMismatches) ?? 0; converged = try c.decodeIfPresent(Bool.self, forKey: .converged) ?? false
-    observationCount = try c.decodeIfPresent(Int.self, forKey: .observationCount) ?? 0; accessDenied = try c.decodeIfPresent(Bool.self, forKey: .accessDenied) ?? false
-    lastActualW = try cg(.lastActualW); lastActualH = try cg(.lastActualH); lastRequestedW = try cg(.lastRequestedW); lastRequestedH = try cg(.lastRequestedH)
+    (minW, minH, maxW, maxH, fixedW, fixedH) = (try cg(.minW), try cg(.minH), try cg(.maxW), try cg(.maxH), try cg(.fixedW), try cg(.fixedH))
+    (aspectRatio, gridStepW, gridStepH, gridBaseW, gridBaseH) = (try cg(.aspectRatio), try cg(.gridStepW), try cg(.gridStepH), try cg(.gridBaseW), try cg(.gridBaseH))
+    settleTolerance = try cg(.settleTolerance) ?? Self.defaultSettleTolerance; consecutiveMismatches = try c.decodeIfPresent(Int.self, forKey: .consecutiveMismatches) ?? 0
+    converged = try c.decodeIfPresent(Bool.self, forKey: .converged) ?? false; observationCount = try c.decodeIfPresent(Int.self, forKey: .observationCount) ?? 0; accessDenied = try c.decodeIfPresent(Bool.self, forKey: .accessDenied) ?? false
+    (lastActualW, lastActualH, lastRequestedW, lastRequestedH) = (try cg(.lastActualW), try cg(.lastActualH), try cg(.lastRequestedW), try cg(.lastRequestedH))
   }
 
   private static func clean(_ v: CGFloat?, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat? { v.flatMap { ($0.isFinite && $0 >= lo && $0 <= hi) ? $0 : nil } }
@@ -49,14 +50,11 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
   private static func cleanAxis(_ fx: CGFloat?, _ mn: CGFloat?, _ mx: CGFloat?, _ res: Bool) -> (Bool, CGFloat?, CGFloat?, CGFloat?) {
     if let f = cleanPos(fx) { return (false, f, f, f) }; let lo = cleanPos(mn), hi = cleanPos(mx); return (res, lo, (lo != nil && hi != nil && lo! > hi!) ? lo : hi, nil)
   }
-  fileprivate static func positiveMod(_ a: CGFloat, _ step: CGFloat) -> CGFloat {
-    guard a.isFinite, step.isFinite, step > 0 else { return 0 }; let r = a.truncatingRemainder(dividingBy: step), p = r < 0 ? r + step : r; return (p.isFinite && p < step) ? p : 0
-  }
+  fileprivate static func positiveMod(_ a: CGFloat, _ step: CGFloat) -> CGFloat { guard a.isFinite, step.isFinite, step > 0 else { return 0 }; let r = a.truncatingRemainder(dividingBy: step), p = r < 0 ? r + step : r; return (p.isFinite && p < step) ? p : 0 }
   fileprivate static func clampSpanInside(origin: CGFloat, span: CGFloat, maxEdge: CGFloat) -> CGFloat {
     guard span.isFinite, span > 0 else { return 0 }; if (origin + span).isFinite && origin + span <= maxEdge { return span }
     var s = min(max(0, span), max(0, maxEdge - origin)); guard s.isFinite, s > 0 else { return 0 }
-    for _ in 0..<4 { if origin + s <= maxEdge { return s }; s = s.nextDown; if !s.isFinite || s <= 0 { return 0 } }
-    return (origin + s <= maxEdge) ? s : 0
+    for _ in 0..<4 { if origin + s <= maxEdge { return s }; s = s.nextDown; if !s.isFinite || s <= 0 { return 0 } }; return (origin + s <= maxEdge) ? s : 0
   }
   fileprivate static func snapGrid(limit: CGFloat, lb: CGFloat, base: CGFloat, step: CGFloat) -> CGFloat {
     guard limit.isFinite, limit > 0, step.isFinite, step >= 2 else { return limit }
@@ -70,47 +68,34 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
   var isPersistentlyValid: Bool {
     guard !accessDenied, settleTolerance.isFinite, settleTolerance >= 1, settleTolerance <= 64 else { return false }
     let ok: (CGFloat?, CGFloat, CGFloat, Bool) -> Bool = { v, lo, hi, s in v.map { $0.isFinite && (s ? $0 > lo : $0 >= lo) && $0 <= hi } ?? true }
-    return [minW, minH, maxW, maxH, fixedW, fixedH].allSatisfy { ok($0, 0, Self.maxSaneDimension, true) }
-      && ok(aspectRatio, 0.05, 20, false) && ok(gridStepW, 2, 64, false) && ok(gridStepH, 2, 64, false) && ok(gridBaseW, 0, 4096, false) && ok(gridBaseH, 0, 4096, false)
+    return [minW, minH, maxW, maxH, fixedW, fixedH].allSatisfy { ok($0, 0, Self.maxSaneDimension, true) } && ok(aspectRatio, 0.05, 20, false) && ok(gridStepW, 2, 64, false) && ok(gridStepH, 2, 64, false) && ok(gridBaseW, 0, 4096, false) && ok(gridBaseH, 0, 4096, false)
   }
-
   func reconciledWithLiveWindowSize(_ liveSize: CGSize) -> WindowCapabilities {
     guard liveSize.width.isFinite, liveSize.height.isFinite, liveSize.width >= StageLayout.minManageableWindowWidth, liveSize.height >= StageLayout.minManageableWindowHeight else { return self }
     if accessDenied { return WindowCapabilities() }
-    func bad(_ live: CGFloat, _ fx: CGFloat?, _ mn: CGFloat?, _ mx: CGFloat?, _ tol: CGFloat) -> Bool {
-      (fx.map { abs(live - $0) > tol } ?? false) || (mn.map { live < $0 - tol } ?? false) || (mx.map { live > $0 + tol } ?? false)
-    }
+    func bad(_ live: CGFloat, _ fx: CGFloat?, _ mn: CGFloat?, _ mx: CGFloat?, _ tol: CGFloat) -> Bool { (fx.map { abs(live - $0) > tol } ?? false) || (mn.map { live < $0 - tol } ?? false) || (mx.map { live > $0 + tol } ?? false) }
     let badAR = aspectRatio.map { c in let r = liveSize.width / liveSize.height; return !r.isFinite || abs(r - c) / max(c, 0.05) > 0.15 } ?? false
     return (bad(liveSize.width, fixedW, minW, maxW, max(24, effectiveToleranceW * 2)) || bad(liveSize.height, fixedH, minH, maxH, max(24, effectiveToleranceH * 2)) || badAR) ? WindowCapabilities() : self
   }
-
   func sanitized() -> WindowCapabilities {
     let (rW, mnW, mxW, fw) = Self.cleanAxis(fixedW, minW, maxW, resizableW), (rH, mnH, mxH, fh) = Self.cleanAxis(fixedH, minH, maxH, resizableH)
     let gsW = Self.clean(gridStepW, 2, 64), gsH = Self.clean(gridStepH, 2, 64), cm = min(Self.maxUnsettledObservations, max(0, consecutiveMismatches))
     var out = WindowCapabilities(resizableW: rW, resizableH: rH, minW: mnW, minH: mnH, maxW: mxW, maxH: mxH, fixedW: fw, fixedH: fh, aspectRatio: Self.clean(aspectRatio, 0.05, 20), gridStepW: gsW, gridStepH: gsH, gridBaseW: gsW != nil ? Self.clean(gridBaseW, 0, 4096) : nil, gridBaseH: gsH != nil ? Self.clean(gridBaseH, 0, 4096) : nil, settleTolerance: Self.cleanTol(settleTolerance), consecutiveMismatches: cm, converged: converged || cm >= Self.maxUnsettledObservations || accessDenied, observationCount: max(0, observationCount), accessDenied: accessDenied)
-    out.lastActualW = Self.cleanPos(lastActualW); out.lastActualH = Self.cleanPos(lastActualH); out.lastRequestedW = Self.cleanPos(lastRequestedW); out.lastRequestedH = Self.cleanPos(lastRequestedH)
-    return out
+    (out.lastActualW, out.lastActualH, out.lastRequestedW, out.lastRequestedH) = (Self.cleanPos(lastActualW), Self.cleanPos(lastActualH), Self.cleanPos(lastRequestedW), Self.cleanPos(lastRequestedH)); return out
   }
 
   var effectiveMinWidth: CGFloat { let s = sanitized(); return s.fixedW ?? s.minW ?? 0 }
   var effectiveMinHeight: CGFloat { let s = sanitized(); return s.fixedH ?? s.minH ?? 0 }
   var effectiveToleranceW: CGFloat { let t = Self.cleanTol(settleTolerance); return Self.clean(gridStepW, 2, 64).map { max(t, $0 + 1) } ?? t }
   var effectiveToleranceH: CGFloat { let t = Self.cleanTol(settleTolerance); return Self.clean(gridStepH, 2, 64).map { max(t, $0 + 1) } ?? t }
-  var constraintBadgeLabel: String? {
-    let s = sanitized()
-    return (s.fixedW != nil || s.fixedH != nil) ? "固定尺寸" : (s.aspectRatio != nil ? "比例锁定" : ((s.gridStepW != nil || s.gridStepH != nil) ? "网格对齐" : ((s.minW.map { $0 > StageLayout.minRibbonColumnWidth } ?? false) ? "宽窗" : nil)))
-  }
+  var hasFixedOrAspectOrWideMin: Bool { let s = sanitized(); return !s.resizableW || !s.resizableH || s.fixedW != nil || s.fixedH != nil || s.aspectRatio != nil || (s.minW.map { $0 > StageLayout.minRibbonColumnWidth } ?? false) }
+  var constraintBadgeLabel: String? { let s = sanitized(); if s.fixedW != nil || s.fixedH != nil { return "固定尺寸" }; if s.aspectRatio != nil { return "比例锁定" }; if s.gridStepW != nil || s.gridStepH != nil { return "网格对齐" }; return (s.minW.map { $0 > StageLayout.minRibbonColumnWidth } ?? false) ? "宽窗" : nil }
   var constraintBadgeText: String? {
     let s = sanitized(), px: (CGFloat) -> Int = { Int(min(999_999.0, max(0.0, Double($0).rounded()))) }
-    if let fw = s.fixedW, let fh = s.fixedH { return "固定尺寸 \(px(fw))×\(px(fh))" }
-    if let fw = s.fixedW { return "固定宽 \(px(fw))pt" }; if let fh = s.fixedH { return "固定高 \(px(fh))pt" }
-    if let ar = s.aspectRatio {
-      let ps: [(CGFloat, String)] = [(16 / 9, "16:9"), (4 / 3, "4:3"), (1, "1:1"), (9 / 16, "9:16"), (16 / 10, "16:10"), (21 / 9, "21:9")]
-      return "比例锁定 \(ps.first { abs(ar - $0.0) / $0.0 <= 0.03 }?.1 ?? String(format: "%.2f", Double(ar)))"
-    }
-    if let gw = s.gridStepW, let gh = s.gridStepH { return "网格对齐 \(px(gw))×\(px(gh))" }
-    if let g = s.gridStepW ?? s.gridStepH { return "网格对齐 \(px(g))pt" }
-    return (s.minW.flatMap { $0 > StageLayout.minRibbonColumnWidth ? "最小宽 \(px($0))pt" : nil })
+    if let fw = s.fixedW, let fh = s.fixedH { return "固定尺寸 \(px(fw))×\(px(fh))" }; if let fw = s.fixedW { return "固定宽 \(px(fw))pt" }; if let fh = s.fixedH { return "固定高 \(px(fh))pt" }
+    if let ar = s.aspectRatio { let ps: [(CGFloat, String)] = [(16 / 9, "16:9"), (4 / 3, "4:3"), (1, "1:1"), (9 / 16, "9:16"), (16 / 10, "16:10"), (21 / 9, "21:9")]; return "比例锁定 \(ps.first { abs(ar - $0.0) / $0.0 <= 0.03 }?.1 ?? String(format: "%.2f", Double(ar)))" }
+    if let gw = s.gridStepW, let gh = s.gridStepH { return "网格对齐 \(px(gw))×\(px(gh))" }; if let g = s.gridStepW ?? s.gridStepH { return "网格对齐 \(px(g))pt" }
+    return s.minW.flatMap { $0 > StageLayout.minRibbonColumnWidth ? "最小宽 \(px($0))pt" : nil }
   }
   func isSettledFor(current: CGRect, target: CGRect) -> Bool {
     if accessDenied { return true }; guard StageLayout.isFiniteRect(current), StageLayout.isFiniteRect(target) else { return false }
@@ -125,27 +110,23 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
     let validAct = StageLayout.isFiniteRect(actual) && actual.width > 0 && actual.height > 0, aRect = validAct ? actual.standardized : .zero
     if hint.accessDenied {
       accessDenied = true; resizableW = false; resizableH = false
-      if validAct { fixedW = aRect.width; minW = aRect.width; maxW = aRect.width; lastActualW = aRect.width; fixedH = aRect.height; minH = aRect.height; maxH = aRect.height; lastActualH = aRect.height }
+      if validAct { (fixedW, minW, maxW, lastActualW) = (aRect.width, aRect.width, aRect.width, aRect.width); (fixedH, minH, maxH, lastActualH) = (aRect.height, aRect.height, aRect.height, aRect.height) }
       consecutiveMismatches = 0; converged = true; return .settled
     }
     func applyHint(_ hMn: CGFloat?, _ hMx: CGFloat?, _ hRes: Bool?, _ act: CGFloat, _ res: inout Bool, _ mn: inout CGFloat?, _ mx: inout CGFloat?, _ fx: inout CGFloat?) {
-      if let v = Self.cleanPos(hMn) { mn = v }; if let v = Self.cleanPos(hMx) { mx = v }
-      if hRes == false { res = false; if validAct { fx = act; mn = act; mx = act } }
-      if let lo = mn, let hi = mx, abs(hi - lo) <= tol || lo > hi { let f = validAct ? min(max(act, min(lo, hi)), max(lo, hi)) : lo; fx = f; res = false; mn = f; mx = f }
+      if let v = Self.cleanPos(hMn) { mn = v }; if let v = Self.cleanPos(hMx) { mx = v }; if hRes == false { res = false; if validAct { (fx, mn, mx) = (act, act, act) } }
+      if let lo = mn, let hi = mx, abs(hi - lo) <= tol || lo > hi { let f = validAct ? min(max(act, min(lo, hi)), max(lo, hi)) : lo; (fx, res, mn, mx) = (f, false, f, f) }
     }
-    applyHint(hint.minW, hint.maxW, hint.resizableW, aRect.width, &resizableW, &minW, &maxW, &fixedW)
-    applyHint(hint.minH, hint.maxH, hint.resizableH, aRect.height, &resizableH, &minH, &maxH, &fixedH)
+    applyHint(hint.minW, hint.maxW, hint.resizableW, aRect.width, &resizableW, &minW, &maxW, &fixedW); applyHint(hint.minH, hint.maxH, hint.resizableH, aRect.height, &resizableH, &minH, &maxH, &fixedH)
     guard validAct, StageLayout.isFiniteRect(requested), requested.width > 0, requested.height > 0 else {
       if converged { return consecutiveMismatches >= Self.maxUnsettledObservations ? .convergedByBound : .settled }
-      consecutiveMismatches = min(Self.maxUnsettledObservations, consecutiveMismatches + 1); converged = consecutiveMismatches >= Self.maxUnsettledObservations
-      return converged ? .convergedByBound : .updated
+      consecutiveMismatches = min(Self.maxUnsettledObservations, consecutiveMismatches + 1); converged = consecutiveMismatches >= Self.maxUnsettledObservations; return converged ? .convergedByBound : .updated
     }
-    let rRect = requested.standardized, effTolW = effectiveToleranceW, effTolH = effectiveToleranceH
-    let wOk = abs(aRect.width - rRect.width) <= effTolW, hOk = abs(aRect.height - rRect.height) <= effTolH
+    let rRect = requested.standardized, effTolW = effectiveToleranceW, effTolH = effectiveToleranceH, wOk = abs(aRect.width - rRect.width) <= effTolW, hOk = abs(aRect.height - rRect.height) <= effTolH
     if wOk && hOk {
       if fixedW == nil { if let lo = minW, aRect.width + tol < lo { minW = nil }; if let hi = maxW, aRect.width > hi + tol { maxW = nil } }
       if fixedH == nil { if let lo = minH, aRect.height + tol < lo { minH = nil }; if let hi = maxH, aRect.height > hi + tol { maxH = nil } }
-      lastActualW = aRect.width; lastActualH = aRect.height; lastRequestedW = rRect.width; lastRequestedH = rRect.height; consecutiveMismatches = 0; converged = true; return .settled
+      (lastActualW, lastActualH, lastRequestedW, lastRequestedH) = (aRect.width, aRect.height, rRect.width, rRect.height); consecutiveMismatches = 0; converged = true; return .settled
     }
     let sameReq = lastRequestedW.map { abs(rRect.width - $0) <= tol } == true && lastRequestedH.map { abs(rRect.height - $0) <= tol } == true
     if converged && (consecutiveMismatches >= Self.maxUnsettledObservations || (fixedW != nil && fixedH != nil) || sameReq) { return .convergedByBound }
@@ -161,49 +142,35 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
       if !wOk { Self.learnAxis(aRect.width, rRect.width, effTolW, tol, Self.minPopupWidth, lastActualW, lastRequestedW, aspectRatio != nil, &resizableW, &minW, &maxW, &fixedW, &gridStepW, &gridBaseW) }
       if !hOk { Self.learnAxis(aRect.height, rRect.height, effTolH, tol, Self.minPopupHeight, lastActualH, lastRequestedH, aspectRatio != nil, &resizableH, &minH, &maxH, &fixedH, &gridStepH, &gridBaseH) }
     }
-    lastActualW = aRect.width; lastActualH = aRect.height; lastRequestedW = rRect.width; lastRequestedH = rRect.height
+    (lastActualW, lastActualH, lastRequestedW, lastRequestedH) = (aRect.width, aRect.height, rRect.width, rRect.height)
     if consecutiveMismatches >= Self.maxUnsettledObservations {
       func bound(_ ok: Bool, _ req: CGFloat, _ act: CGFloat, _ res: inout Bool, _ mn: inout CGFloat?, _ mx: inout CGFloat?, _ fx: inout CGFloat?, _ gs: inout CGFloat?) {
         guard !ok else { return }; let sf = req - act
-        if gs != nil && res && fx == nil && sf > 0 && sf <= Self.maxGridStepPx { gs = min(Self.maxGridStepPx, max(2, max(gs ?? sf, sf))) } else { fx = act; res = false; mn = act; mx = act }
+        if gs != nil && res && fx == nil && sf > 0 && sf <= Self.maxGridStepPx { gs = min(Self.maxGridStepPx, max(2, max(gs ?? sf, sf))) } else { (fx, res, mn, mx) = (act, false, act, act) }
       }
-      bound(wOk, rRect.width, aRect.width, &resizableW, &minW, &maxW, &fixedW, &gridStepW); bound(hOk, rRect.height, aRect.height, &resizableH, &minH, &maxH, &fixedH, &gridStepH)
-      converged = true; return .convergedByBound
+      bound(wOk, rRect.width, aRect.width, &resizableW, &minW, &maxW, &fixedW, &gridStepW); bound(hOk, rRect.height, aRect.height, &resizableH, &minH, &maxH, &fixedH, &gridStepH); converged = true; return .convergedByBound
     }
     converged = false; return .updated
   }
-
   private static func learnAxis(_ act: CGFloat, _ req: CGFloat, _ effTol: CGFloat, _ tol: CGFloat, _ floorMin: CGFloat, _ prevAct: CGFloat?, _ prevReq: CGFloat?, _ hasAR: Bool, _ res: inout Bool, _ mn: inout CGFloat?, _ mx: inout CGFloat?, _ fx: inout CGFloat?, _ gs: inout CGFloat?, _ gb: inout CGFloat?) {
-    if act - req > effTol {
-      let nextMin = max(mn ?? 0, act); mn = nextMin; if let hi = mx, hi <= nextMin + tol { fx = nextMin; res = false; mn = nextMin; mx = nextMin }
-    } else {
-      let sf = req - act, stuck = prevAct.map { abs(act - $0) <= 1.5 } == true && prevReq.map { abs(req - $0) > tol } == true
-      if stuck && sf > maxGridStepPx { fx = act; res = false; mn = act; mx = act }
-      else if sf <= maxGridStepPx && act >= floorMin && res && fx == nil {
-        let d = prevAct.map { abs(act - $0) }, cand = (d != nil && d! >= 2 && d! <= maxGridStepPx) ? max(sf, d!) : sf
-        let step = min(maxGridStepPx, max(2, max(gs ?? cand, cand))); gs = step; gb = positiveMod(act, step)
-      } else if !hasAR { mx = act; if let lo = mn, lo >= act - tol { fx = act; res = false; mn = act; mx = act } }
-    }
+    if act - req > effTol { let nextMin = max(mn ?? 0, act); mn = nextMin; if let hi = mx, hi <= nextMin + tol { (fx, res, mn, mx) = (nextMin, false, nextMin, nextMin) }; return }
+    let sf = req - act, stuck = prevAct.map { abs(act - $0) <= 1.5 } == true && prevReq.map { abs(req - $0) > tol } == true
+    if stuck && sf > maxGridStepPx { (fx, res, mn, mx) = (act, false, act, act) }
+    else if sf <= maxGridStepPx && act >= floorMin && res && fx == nil {
+      let d = prevAct.map { abs(act - $0) }, cand = (d != nil && d! >= 2 && d! <= maxGridStepPx) ? max(sf, d!) : sf, step = min(maxGridStepPx, max(2, max(gs ?? cand, cand))); gs = step; gb = positiveMod(act, step)
+    } else if !hasAR { mx = act; if let lo = mn, lo >= act - tol { (fx, res, mn, mx) = (act, false, act, act) } }
   }
 }
-
-@discardableResult func observeActualFrame(_ caps: inout WindowCapabilities, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome {
-  caps.observeActualFrame(requested: requested, actual: actual, hint: hint)
-}
+@discardableResult func observeActualFrame(_ caps: inout WindowCapabilities, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { caps.observeActualFrame(requested: requested, actual: actual, hint: hint) }
 
 func fitWindowInSlot(slot: CGRect, capabilities: WindowCapabilities) -> CGRect {
-  guard StageLayout.isFiniteRect(slot) else { return .zero }
-  let s = slot.standardized; guard s.width > 0, s.height > 0 else { return CGRect(origin: s.origin, size: .zero) }
-  let c = capabilities.sanitized()
-  let ubW = (c.fixedW ?? c.maxW).map { min($0, s.width) } ?? s.width, ubH = (c.fixedH ?? c.maxH).map { min($0, s.height) } ?? s.height
-  let lbW = (c.fixedW ?? c.minW).map { min($0, ubW) } ?? 0, lbH = (c.fixedH ?? c.minH).map { min($0, ubH) } ?? 0
-  var w = min(s.width, max(lbW, ubW)), h = min(s.height, max(lbH, ubH))
+  guard StageLayout.isFiniteRect(slot) else { return .zero }; let s = slot.standardized; guard s.width > 0, s.height > 0 else { return CGRect(origin: s.origin, size: .zero) }
+  let c = capabilities.sanitized(), ubW = (c.fixedW ?? c.maxW).map { min($0, s.width) } ?? s.width, ubH = (c.fixedH ?? c.maxH).map { min($0, s.height) } ?? s.height
+  let lbW = (c.fixedW ?? c.minW).map { min($0, ubW) } ?? 0, lbH = (c.fixedH ?? c.minH).map { min($0, ubH) } ?? 0; var w = min(s.width, max(lbW, ubW)), h = min(s.height, max(lbH, ubH))
   if let ar = c.aspectRatio {
     if c.fixedW != nil && c.fixedH == nil { h = min(ubH, max(lbH, w / ar)) }
     else if c.fixedH != nil && c.fixedW == nil { w = min(ubW, max(lbW, h * ar)) }
-    else if c.fixedW == nil && c.fixedH == nil {
-      let tw = h * ar, sc = max(1, max(w, tw)); if abs(w - tw) > 1e-9 * sc { if w > tw { w = min(s.width, max(0, tw)) } else { h = min(s.height, max(0, w / ar)) } }
-    }
+    else if c.fixedW == nil && c.fixedH == nil { let tw = h * ar, sc = max(1, max(w, tw)); if abs(w - tw) > 1e-9 * sc { if w > tw { w = min(s.width, max(0, tw)) } else { h = min(s.height, max(0, w / ar)) } } }
   } else {
     if c.resizableW && c.fixedW == nil, let step = c.gridStepW { w = WindowCapabilities.snapGrid(limit: w, lb: lbW, base: c.gridBaseW ?? 0, step: step) }
     if c.resizableH && c.fixedH == nil, let step = c.gridStepH { h = WindowCapabilities.snapGrid(limit: h, lb: lbH, base: c.gridBaseH ?? 0, step: step) }
@@ -213,7 +180,6 @@ func fitWindowInSlot(slot: CGRect, capabilities: WindowCapabilities) -> CGRect {
   let out = CGRect(x: x, y: y, width: WindowCapabilities.clampSpanInside(origin: x, span: w, maxEdge: s.maxX), height: WindowCapabilities.clampSpanInside(origin: y, span: h, maxEdge: s.maxY))
   return StageLayout.isFiniteRect(out) ? out : CGRect(origin: s.origin, size: .zero)
 }
-
 func planAdaptiveColumns(stageSlot: CGRect, capabilities: [WindowCapabilities], desiredCols: Int, minColumnWidth: CGFloat = StageLayout.minRibbonColumnWidth) -> AdaptiveColumnPlan {
   guard StageLayout.isFiniteRect(stageSlot) else { return .empty }
   let slot = stageSlot.standardized, maxCols = min(max(0, desiredCols), capabilities.count); guard maxCols > 0, slot.width > 0, slot.height > 0 else { return .empty }
@@ -226,34 +192,76 @@ func planAdaptiveColumns(stageSlot: CGRect, capabilities: [WindowCapabilities], 
   return AdaptiveColumnPlan(effectiveCols: 1, degraded: maxCols > 1, columnSlots: [slot], fittedRects: [fitWindowInSlot(slot: slot, capabilities: capabilities[0])])
 }
 
+// MARK: - 5-Class Smart Window Classifier & O(1) Pre-AX Filter (`INV-038/060/062`)
+
+private let transientOverlayBundles: Set<String> = [
+  "com.apple.spotlight", "com.raycast.macos", "com.runningwithcrayons.alfred", "at.obdev.launchbar", "com.apple.controlcenter", "com.apple.notificationcenterui", "com.apple.loginwindow",
+  "com.apple.screensaver.engine", "com.apple.usernotificationcenter", "com.apple.dock", "com.apple.systemuiserver", "com.apple.windowmanager", "com.apple.textinputmenuagent", "com.apple.textinputswitcher",
+  "com.apple.characterpaletteim", "com.apple.emojipicker", "com.apple.securityagent", "com.apple.universalaccessauthwarn", "com.apple.coreservices.uiagent", "com.apple.quicklook.uiservice",
+  "com.apple.screencaptureui", "com.apple.siri", "com.apple.siri.launcher", "com.apple.cursoruiviewservice", "com.apple.appkit.xpc.openandsavepanelservice", "com.apple.safariplatformsupport.helper", "com.apple.autofillpanelservice", "com.apple.cuaservice",
+]
+private let overlaySubstrings = [".inputmethod.", "notificationcenter", "controlcenter", "screensaver", "screencapture", "textinput", "cursoruiviewservice", "openandsavepanelservice", "safariplatformsupport.helper", "autofillpanelservice"]
+private let mediaPreviewKeywords = ["图片查看", "视频播放", "图片预览", "媒体预览", "视频查看", "查看图片", "quick look", "image preview", "media viewer", "picture in picture", "画中画", "photo viewer", "video player"]
+private let mediaFileExts = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".mp4", ".mov", ".mkv", ".webm"]
+private let chatOrBrowserHosts = ["wechat", "xinwechat", "tencent.qq", "lark", "feishu", "dingtalk", "slack", "discord", "telegram", "chrome", "safari", "firefox", "edgemac", "brave", "thebrowser", "vivaldi", "opera", "whatsapp", "mobilesms", "wework", "wxwork"]
+
+func isTransientSystemOverlayBundleId(_ bundleId: String) -> Bool {
+  let l = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !l.isEmpty else { return false }
+  return transientOverlayBundles.contains(l) || l.hasPrefix("com.apple.inputmethod") || l.hasPrefix("com.apple.siri.") || overlaySubstrings.contains { l.contains($0) }
+}
+func isQuickLookOrPiP(bundleId: String = "", ownerName: String = "", title: String = "") -> Bool {
+  let s = "\(bundleId.lowercased())|\(ownerName.lowercased())|\(title.lowercased())"
+  return ["quicklook", "quick look", "pipagent", "pictureinpicture", "picture in picture", "pipview", "画中画"].contains { s.contains($0) }
+}
+func isMediaPreviewTitle(_ title: String, bundleId: String = "", ownerName: String = "") -> Bool {
+  let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !t.isEmpty else { return false }
+  if mediaPreviewKeywords.contains(where: { t.contains($0) }) { return true }
+  let host = "\(bundleId.lowercased()) \(ownerName.lowercased())"
+  return chatOrBrowserHosts.contains(where: { host.contains($0) }) && mediaFileExts.contains(where: { t.hasSuffix($0) })
+}
+func preAXClassify(layer: Int, alpha: Double, sharingState: Int = 1, bounds: CGRect, title: String, ownerName: String = "", bundleId: String = "", isOwnApp: Bool = false, isRegularApp: Bool = true, isOnscreen: Bool = true, hasMainSibling: Bool = false) -> PreAXVerdict {
+  guard !isOwnApp, StageLayout.isFiniteRect(bounds), alpha.isFinite, alpha > 0.01, sharingState != 0 else { return .rejectSystemOverlay }
+  let r = bounds.standardized; guard r.width > 0, r.height > 0 else { return .rejectSystemOverlay }; let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+  if isQuickLookOrPiP(bundleId: bundleId, ownerName: ownerName, title: trimmed) { return (r.width >= WindowCapabilities.minPopupWidth && r.height >= WindowCapabilities.minPopupHeight) ? .candidateMediaLightbox : .rejectTransientMenu }
+  if layer != 0 || !isRegularApp || isTransientSystemOverlayBundleId(bundleId) { return .rejectSystemOverlay }
+  if r.width < WindowCapabilities.minPopupWidth || r.height < WindowCapabilities.minPopupHeight { return .rejectTransientMenu }
+  if trimmed.isEmpty && (!isOnscreen || r.height < 64 || r.width < 90 || (r.height < 220 && (r.width / r.height) > 5.0)) { return .rejectTransientMenu }
+  return (hasMainSibling && isMediaPreviewTitle(trimmed, bundleId: bundleId, ownerName: ownerName)) ? .candidateMediaLightbox : .needsAXOrMain
+}
 func isUtilityPalette(subrole: String, role: String = "", isModal: Bool = false, isMain: Bool = false, hasTitle: Bool = true, size: CGSize = CGSize(width: 240, height: 400)) -> Bool {
   if isModal || subrole == "AXSheet" || role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" { return false }
   if ["AXFloatingWindow", "AXSystemFloatingWindow", "AXInspector", "AXUtility", "AXDrawer"].contains(subrole) || role == "AXPopover" { return true }
   return !isMain && !hasTitle && !StageLayout.isManageableWindowSize(width: size.width, height: size.height)
 }
-
+func classifyWindowClass(role: String, subrole: String, title: String = "", rect: CGRect, isModal: Bool = false, isMain: Bool = false, hasParentWindow: Bool = false, hasCloseButton: Bool = false, hasZoomButton: Bool = false, hasMinimizeButton: Bool = false, hasFullScreenButton: Bool = false, sizeSettable: Bool = true, hasMainSibling: Bool = false, bundleId: String = "", ownerName: String = "", isRegularApp: Bool = true, layer: Int = 0, capabilities: WindowCapabilities? = nil) -> WindowClass {
+  guard StageLayout.isFiniteRect(rect) else { return .systemOverlayOrNotification }; let r = rect.standardized; guard r.width > 0, r.height > 0 else { return .systemOverlayOrNotification }
+  let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines), qlPip = isQuickLookOrPiP(bundleId: bundleId, ownerName: ownerName, title: trimmed)
+  if !qlPip && (layer != 0 || !isRegularApp || isTransientSystemOverlayBundleId(bundleId)) { return .systemOverlayOrNotification }
+  if r.width < WindowCapabilities.minPopupWidth || r.height < WindowCapabilities.minPopupHeight || ["AXMenu", "AXPopover", "AXHelpTag", "AXMenuBar", "AXMenuItem", "AXScrollArea"].contains(role) { return .transientMenuOrPopover }
+  if qlPip { return .mediaLightbox }
+  let isSheet = (subrole == "AXSheet" || role == "AXSheet"), hasAnyBtn = hasCloseButton || hasZoomButton || hasMinimizeButton || hasFullScreenButton
+  if isUtilityPalette(subrole: subrole, role: role, isModal: isModal, isMain: isMain, hasTitle: !trimmed.isEmpty, size: r.size) || (trimmed.isEmpty && r.height < 220 && (r.width / r.height) > 5.0) { return .transientMenuOrPopover }
+  if !isModal && !isSheet && !hasAnyBtn && ((!isMain && subrole != "AXStandardWindow") || (hasParentWindow && !isMediaPreviewTitle(trimmed, bundleId: bundleId, ownerName: ownerName))) { return .transientMenuOrPopover }
+  if (hasMainSibling && isMediaPreviewTitle(trimmed, bundleId: bundleId, ownerName: ownerName)) || ((hasMainSibling || hasParentWindow) && hasCloseButton && !hasMinimizeButton && !hasZoomButton) { return .mediaLightbox }
+  if isModal || isSheet || subrole == "AXDialog" || subrole == "AXSystemDialog" || (hasParentWindow && subrole != "AXStandardWindow") { return .mediaLightbox }
+  if !StageLayout.isManageableWindowSize(width: r.width, height: r.height) { return hasCloseButton ? .mediaLightbox : .transientMenuOrPopover }
+  let constrained = !sizeSettable || (hasAnyBtn && !hasZoomButton && !hasFullScreenButton) || (capabilities?.hasFixedOrAspectOrWideMin == true)
+  return constrained ? .fixedConstraintMain : .adaptiveMain
+}
 func classifyWindowRole(isMainCandidate: Bool, hasOwner: Bool, isDialogOrFloating: Bool, isSheet: Bool, rect: CGRect, parentRect: CGRect? = nil, isUtilityPalette: Bool = false) -> WindowRole {
   guard StageLayout.isFiniteRect(rect) else { return .utility }; let r = rect.standardized; guard r.width > 0, r.height > 0 else { return .utility }
-  if isSheet { return .sheet }; if isUtilityPalette || r.width < WindowCapabilities.minPopupWidth || r.height < WindowCapabilities.minPopupHeight { return .utility }
-  if isDialogOrFloating { return .popup }
+  if isSheet { return .sheet }; if isUtilityPalette || r.width < WindowCapabilities.minPopupWidth || r.height < WindowCapabilities.minPopupHeight { return .utility }; if isDialogOrFloating { return .popup }
   if hasOwner { let hid = parentRect.map { !StageLayout.isFiniteRect($0) || $0.standardized.width < WindowCapabilities.minPopupWidth || $0.standardized.height < WindowCapabilities.minPopupHeight } ?? false; return (isMainCandidate && hid) ? .main : .popup }
   if isMainCandidate { return .main }; guard StageLayout.isManageableWindowSize(width: r.width, height: r.height) else { return .utility }
-  if let p = parentRect, StageLayout.isFiniteRect(p) { let sp = p.standardized; if sp.width > 0, sp.height > 0, (r.width * r.height) < (sp.width * sp.height) * 0.65 { return .popup } }
-  return .main
+  if let p = parentRect, StageLayout.isFiniteRect(p) { let sp = p.standardized; if sp.width > 0, sp.height > 0, (r.width * r.height) < (sp.width * sp.height) * 0.65 { return .popup } }; return .main
 }
-
-func clampRoleRect(role: WindowRole, rect: CGRect, safeRect: CGRect, stageBounds: CGRect) -> CGRect? {
-  (role == .popup || role == .sheet) ? StageLayout.clampPopupRect(rect, into: safeRect, stageBounds: stageBounds) : nil
-}
+func clampRoleRect(role: WindowRole, rect: CGRect, safeRect: CGRect, stageBounds: CGRect) -> CGRect? { (role == .popup || role == .sheet) ? StageLayout.clampPopupRect(rect, into: safeRect, stageBounds: stageBounds) : nil }
 
 struct CapabilityRegistry: Equatable, Sendable {
-  private var byKey: [String: WindowCapabilities] = [:]
-  var count: Int { byKey.count }; var isEmpty: Bool { byKey.isEmpty }
+  private var byKey: [String: WindowCapabilities] = [:]; var count: Int { byKey.count }; var isEmpty: Bool { byKey.isEmpty }
   func get(_ key: String) -> WindowCapabilities? { byKey[key] }; func getOrDefault(_ key: String) -> WindowCapabilities { byKey[key] ?? WindowCapabilities() }
   mutating func set(_ key: String, _ caps: WindowCapabilities) { byKey[key] = caps.sanitized() }
-  @discardableResult mutating func observe(key: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome {
-    var e = byKey[key] ?? WindowCapabilities(); let o = e.observeActualFrame(requested: requested, actual: actual, hint: hint); byKey[key] = e; return o
-  }
+  @discardableResult mutating func observe(key: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { var e = byKey[key] ?? WindowCapabilities(); let o = e.observeActualFrame(requested: requested, actual: actual, hint: hint); byKey[key] = e; return o }
   func fit(key: String, in slot: CGRect) -> CGRect { fitWindowInSlot(slot: slot, capabilities: getOrDefault(key)) }
   mutating func remove(_ key: String) { byKey.removeValue(forKey: key) }; mutating func removeAll() { byKey.removeAll() }
 }
@@ -262,12 +270,7 @@ struct CapabilityRegistry: Equatable, Sendable {
 
 struct PersistedCapabilityRecord: Codable, Equatable, Sendable {
   var key: String; var scaleMilli: Int; var capabilities: WindowCapabilities; var updatedAt: Double; var confidence: Int; var ttlSeconds: Double; var lruSeq: UInt64
-  init(key: String, scaleMilli: Int, capabilities: WindowCapabilities, updatedAt: Double, confidence: Int = 1, ttlSeconds: Double = CapabilityStore.defaultTTLSeconds, lruSeq: UInt64 = 0) {
-    self.key = key; self.scaleMilli = scaleMilli; self.capabilities = capabilities; self.updatedAt = updatedAt; self.confidence = confidence; self.ttlSeconds = ttlSeconds; self.lruSeq = lruSeq
-  }
-  init(capabilities: WindowCapabilities, scaleMilli: Int, updatedAt: Double, confidence: Int = 1, ttlSeconds: Double = CapabilityStore.defaultTTLSeconds) {
-    self.init(key: "", scaleMilli: scaleMilli, capabilities: capabilities, updatedAt: updatedAt, confidence: confidence, ttlSeconds: ttlSeconds, lruSeq: 0)
-  }
+  init(key: String, scaleMilli: Int, capabilities: WindowCapabilities, updatedAt: Double, confidence: Int = 1, ttlSeconds: Double = CapabilityStore.defaultTTLSeconds, lruSeq: UInt64 = 0) { (self.key, self.scaleMilli, self.capabilities, self.updatedAt, self.confidence, self.ttlSeconds, self.lruSeq) = (key, scaleMilli, capabilities, updatedAt, confidence, ttlSeconds, lruSeq) }
   private enum CodingKeys: String, CodingKey { case key, scaleMilli, capabilities, updatedAt, confidence, ttlSeconds, lruSeq }
   private enum LegacyKeys: String, CodingKey { case appKey, displayScaleMilli }
   init(from decoder: Decoder) throws {
@@ -280,10 +283,7 @@ struct PersistedCapabilityRecord: Codable, Equatable, Sendable {
     ttlSeconds = try c.decodeIfPresent(Double.self, forKey: .ttlSeconds) ?? CapabilityStore.defaultTTLSeconds; lruSeq = try c.decodeIfPresent(UInt64.self, forKey: .lruSeq) ?? 0
   }
   var isValid: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && CapabilityStore.isValidScaleMilli(scaleMilli) && updatedAt.isFinite && updatedAt >= 0 && ttlSeconds.isFinite && ttlSeconds > 0 && confidence >= 0 && capabilities.isPersistentlyValid }
-  func isExpired(now: Double, defaultTTL: Double = CapabilityStore.defaultTTLSeconds) -> Bool {
-    guard now.isFinite, now >= 0 else { return true }; let ttl = (ttlSeconds.isFinite && ttlSeconds > 0) ? ttlSeconds : defaultTTL
-    return (ttl.isFinite && ttl > 0) ? (now < updatedAt || (now - updatedAt) > ttl) : false
-  }
+  func isExpired(now: Double, defaultTTL: Double = CapabilityStore.defaultTTLSeconds) -> Bool { guard now.isFinite, now >= 0 else { return true }; let ttl = (ttlSeconds.isFinite && ttlSeconds > 0) ? ttlSeconds : defaultTTL; return (ttl.isFinite && ttl > 0) ? (now < updatedAt || (now - updatedAt) > ttl) : false }
 }
 
 struct CapabilityStore: Codable, Equatable, Sendable {
@@ -291,52 +291,31 @@ struct CapabilityStore: Codable, Equatable, Sendable {
   private struct CacheKey: Hashable, Comparable, Sendable { let key: String; let scaleMilli: Int; static func < (l: Self, r: Self) -> Bool { l.key != r.key ? l.key < r.key : l.scaleMilli < r.scaleMilli } }
   private struct LossyRecord: Decodable { let value: PersistedCapabilityRecord?; init(from d: Decoder) { value = try? PersistedCapabilityRecord(from: d) } }
   private struct RecordsBox: Decodable { let records: [LossyRecord]? }
-
   let maxEntries: Int; let defaultTTLSeconds: Double; private var entries: [CacheKey: PersistedCapabilityRecord] = [:]; private var nextLruSeq: UInt64 = 1
   static func scaleToMilli(_ s: CGFloat) -> Int { guard s.isFinite, s > 0 else { return 1000 }; let v = Double(s) * 1000; return v.isFinite ? Int(min(8000, max(500, v.rounded()))) : 8000 }
   static func isValidScaleMilli(_ scaleMilli: Int) -> Bool { (500...8000).contains(scaleMilli) }
-  init(maxEntries: Int = CapabilityStore.maxEntries, defaultTTLSeconds: Double = CapabilityStore.defaultTTLSeconds) {
-    self.maxEntries = max(1, maxEntries); self.defaultTTLSeconds = (defaultTTLSeconds.isFinite && defaultTTLSeconds > 0) ? defaultTTLSeconds : Self.defaultTTLSeconds
-  }
+  init(maxEntries: Int = CapabilityStore.maxEntries, defaultTTLSeconds: Double = CapabilityStore.defaultTTLSeconds) { self.maxEntries = max(1, maxEntries); self.defaultTTLSeconds = (defaultTTLSeconds.isFinite && defaultTTLSeconds > 0) ? defaultTTLSeconds : Self.defaultTTLSeconds }
   private enum CodingKeys: String, CodingKey { case version, maxEntries, defaultTTLSeconds, records }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     self.init(maxEntries: max(1, (try? c.decodeIfPresent(Int.self, forKey: .maxEntries)) ?? Self.maxEntries), defaultTTLSeconds: (try? c.decodeIfPresent(Double.self, forKey: .defaultTTLSeconds)) ?? Self.defaultTTLSeconds)
     if let lossy = try? c.decodeIfPresent([LossyRecord].self, forKey: .records) { ingestRawRecords(lossy.compactMap(\.value), now: nil) }
   }
-  func encode(to encoder: Encoder) throws {
-    var c = encoder.container(keyedBy: CodingKeys.self)
-    try c.encode(1, forKey: .version); try c.encode(maxEntries, forKey: .maxEntries); try c.encode(defaultTTLSeconds, forKey: .defaultTTLSeconds); try c.encode(allRecords, forKey: .records)
-  }
+  func encode(to encoder: Encoder) throws { var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(1, forKey: .version); try c.encode(maxEntries, forKey: .maxEntries); try c.encode(defaultTTLSeconds, forKey: .defaultTTLSeconds); try c.encode(allRecords, forKey: .records) }
   var count: Int { entries.count }; var isEmpty: Bool { entries.isEmpty }
   var allRecords: [PersistedCapabilityRecord] { entries.values.filter(\.isValid).sorted { $0.key != $1.key ? $0.key < $1.key : $0.scaleMilli < $1.scaleMilli } }
-
-  func lookup(key: String, scaleMilli: Int, now: Double) -> WindowCapabilities? {
-    let t = key.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), let rec = entries[CacheKey(key: t, scaleMilli: scaleMilli)], rec.isValid, !rec.isExpired(now: now, defaultTTL: defaultTTLSeconds) else { return nil }
-    return rec.capabilities.sanitized()
-  }
-  func warmFit(key: String, scaleMilli: Int, slot: CGRect, now: Double) -> (rect: CGRect, warmHit: Bool) {
-    lookup(key: key, scaleMilli: scaleMilli, now: now).map { (fitWindowInSlot(slot: slot, capabilities: $0), true) } ?? (fitWindowInSlot(slot: slot, capabilities: WindowCapabilities()), false)
-  }
+  func lookup(key: String, scaleMilli: Int, now: Double) -> WindowCapabilities? { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), let rec = entries[CacheKey(key: t, scaleMilli: scaleMilli)], rec.isValid, !rec.isExpired(now: now, defaultTTL: defaultTTLSeconds) else { return nil }; return rec.capabilities.sanitized() }
+  func warmFit(key: String, scaleMilli: Int, slot: CGRect, now: Double) -> (rect: CGRect, warmHit: Bool) { lookup(key: key, scaleMilli: scaleMilli, now: now).map { (fitWindowInSlot(slot: slot, capabilities: $0), true) } ?? (fitWindowInSlot(slot: slot, capabilities: WindowCapabilities()), false) }
   mutating func upsert(key: String, scaleMilli: Int, capabilities: WindowCapabilities, now: Double, confidence: Int = 1, ttlSeconds: Double? = nil) {
-    let t = key.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), now.isFinite, now >= 0, capabilities.isPersistentlyValid else { return }
+    let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), now.isFinite, now >= 0, capabilities.isPersistentlyValid else { return }
     let effTTL = ttlSeconds.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? defaultTTLSeconds, seq = nextLruSeq; nextLruSeq &+= 1
     entries[CacheKey(key: t, scaleMilli: scaleMilli)] = PersistedCapabilityRecord(key: t, scaleMilli: scaleMilli, capabilities: capabilities.sanitized(), updatedAt: now, confidence: max(0, confidence), ttlSeconds: effTTL, lruSeq: seq)
     let ttl = defaultTTLSeconds; entries = entries.filter { $0.value.isValid && !$0.value.isExpired(now: now, defaultTTL: ttl) }; enforceLRUCap()
   }
-  @discardableResult mutating func resetKey(_ key: String) -> Int {
-    let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return 0 }
-    let before = entries.count; entries = entries.filter { $0.key.key != t }; return before - entries.count
-  }
+  @discardableResult mutating func resetKey(_ key: String) -> Int { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return 0 }; let before = entries.count; entries = entries.filter { $0.key.key != t }; return before - entries.count }
   mutating func reset(key: String) { _ = resetKey(key) }
-  @discardableResult mutating func reset(key: String, scaleMilli: Int) -> Bool {
-    let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli) else { return false }
-    return entries.removeValue(forKey: CacheKey(key: t, scaleMilli: scaleMilli)) != nil
-  }
+  @discardableResult mutating func reset(key: String, scaleMilli: Int) -> Bool { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli) else { return false }; return entries.removeValue(forKey: CacheKey(key: t, scaleMilli: scaleMilli)) != nil }
   mutating func removeAll() { entries.removeAll() }
-  func sanitized(now: Double) -> CapabilityStore { var c = CapabilityStore(maxEntries: maxEntries, defaultTTLSeconds: defaultTTLSeconds); c.ingestRawRecords(Array(entries.values), now: now); return c }
   func encodeJSON() -> Data? { let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]; return try? enc.encode(self) }
   static func decodeJSON(_ data: Data, now: Double, maxEntries: Int = CapabilityStore.maxEntries, defaultTTLSeconds: Double = CapabilityStore.defaultTTLSeconds) -> CapabilityStore {
     var store = CapabilityStore(maxEntries: maxEntries, defaultTTLSeconds: defaultTTLSeconds); guard !data.isEmpty else { return store }
@@ -352,33 +331,20 @@ struct CapabilityStore: Codable, Equatable, Sendable {
     }
     nextLruSeq = max(nextLruSeq, maxSeq &+ 1); enforceLRUCap()
   }
-  private mutating func enforceLRUCap() {
-    while entries.count > maxEntries {
-      guard let victim = entries.min(by: { a, b in a.value.lruSeq != b.value.lruSeq ? a.value.lruSeq < b.value.lruSeq : (a.value.updatedAt != b.value.updatedAt ? a.value.updatedAt < b.value.updatedAt : a.key < b.key) })?.key else { break }
-      entries.removeValue(forKey: victim)
-    }
-  }
+  private mutating func enforceLRUCap() { while entries.count > maxEntries, let v = entries.min(by: { a, b in a.value.lruSeq != b.value.lruSeq ? a.value.lruSeq < b.value.lruSeq : (a.value.updatedAt != b.value.updatedAt ? a.value.updatedAt < b.value.updatedAt : a.key < b.key) })?.key { entries.removeValue(forKey: v) } }
 }
 
-// MARK: - Auto-Adoption FSM, TilingWavePlanner & Z-Order (`INV-048/051`)
+// MARK: - Auto-Adoption FSM, TilingWavePlanner & Z-Order (`INV-048/051/060/063`)
 
 enum AdoptionDecision: Equatable, Sendable { case alreadyTiledVisible(entityId: String), adoptNewOrExternalApp(entityId: String?, pid: pid_t, bundleId: String), clampTransientPopup(windowId: Int), ignoreNonManageable }
 struct ForegroundActivationInput: Equatable, Sendable {
   var frontPid: pid_t; var frontBundleId: String; var isOwnApp, isRegularActivationPolicy, isTransientSystemOverlay, hasBlockingModal: Bool
   var isInProgrammaticGraceWindow, isWithinAntiThrashCooldown, isOnStageDisplay, belongsToTiledApp: Bool
   var windowRole: WindowRole; var frontWindowId: Int?; var matchedEntityId: String?; var isVisibleInCurrentRibbon: Bool
-  var stageActive: Bool = true, isNativeFullScreen: Bool = false, isUtilityPalette: Bool = false
-}
-private let transientOverlayBundles: Set<String> = [
-  "com.apple.spotlight", "com.raycast.macos", "com.runningwithcrayons.alfred", "at.obdev.launchbar", "com.apple.controlcenter", "com.apple.notificationcenterui", "com.apple.loginwindow",
-  "com.apple.screensaver.engine", "com.apple.usernotificationcenter", "com.apple.dock", "com.apple.systemuiserver", "com.apple.windowmanager", "com.apple.textinputmenuagent",
-  "com.apple.textinputswitcher", "com.apple.characterpaletteim", "com.apple.emojipicker", "com.apple.securityagent", "com.apple.universalaccessauthwarn", "com.apple.coreservices.uiagent", "com.apple.quicklook.uiservice",
-]
-func isTransientSystemOverlayBundleId(_ bundleId: String) -> Bool {
-  let l = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !l.isEmpty else { return false }
-  return transientOverlayBundles.contains(l) || l.contains(".inputmethod.") || l.hasPrefix("com.apple.inputmethod") || l.contains("notificationcenter") || l.contains("controlcenter") || l.contains("screensaver")
+  var stageActive: Bool = true, isNativeFullScreen: Bool = false, isUtilityPalette: Bool = false, windowClass: WindowClass? = nil
 }
 func classifyForegroundActivation(_ input: ForegroundActivationInput) -> AdoptionDecision {
+  if let wc = input.windowClass, !wc.isManageableMain { return .ignoreNonManageable }
   if !input.stageActive || input.isOwnApp || !input.isRegularActivationPolicy || input.isTransientSystemOverlay || isTransientSystemOverlayBundleId(input.frontBundleId) || input.hasBlockingModal || input.isNativeFullScreen || input.isUtilityPalette || input.windowRole == .utility { return .ignoreNonManageable }
   if input.belongsToTiledApp && (input.windowRole == .popup || input.windowRole == .sheet) { return (input.frontWindowId.map { $0 > 0 } == true) ? .clampTransientPopup(windowId: input.frontWindowId!) : .ignoreNonManageable }
   let cleanEid = input.matchedEntityId.flatMap { let t = $0.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : t }
@@ -388,46 +354,33 @@ func classifyForegroundActivation(_ input: ForegroundActivationInput) -> Adoptio
 }
 
 enum TilingWavePlanner {
-  static func groupByPid<T>(_ items: [T], pidOf: (T) -> pid_t) -> [[T]] {
-    var order: [pid_t] = [], byPid: [pid_t: [T]] = [:]
-    for x in items { let k = pidOf(x) > 0 ? pidOf(x) : 0; if byPid[k] == nil { order.append(k) }; byPid[k, default: []].append(x) }; return order.compactMap { byPid[$0] }
-  }
+  static func groupByPid<T>(_ items: [T], pidOf: (T) -> pid_t) -> [[T]] { var order: [pid_t] = [], byPid: [pid_t: [T]] = [:]; for x in items { let k = pidOf(x) > 0 ? pidOf(x) : 0; if byPid[k] == nil { order.append(k) }; byPid[k, default: []].append(x) }; return order.compactMap { byPid[$0] } }
   static func planWaves<T>(_ items: [T], pidOf: (T) -> pid_t) -> [[T]] {
     var waves: [[T]] = [], nextByPid: [pid_t: Int] = [:], nextZero = 0
-    for x in items {
-      let pid = pidOf(x), idx = pid <= 0 ? { defer { nextZero += 1 }; return nextZero }() : { let i = nextByPid[pid] ?? 0; nextByPid[pid] = i + 1; return i }()
-      while waves.count <= idx { waves.append([]) }; waves[idx].append(x)
-    }
+    for x in items { let pid = pidOf(x), idx = pid <= 0 ? { defer { nextZero += 1 }; return nextZero }() : { let i = nextByPid[pid] ?? 0; nextByPid[pid] = i + 1; return i }(); while waves.count <= idx { waves.append([]) }; waves[idx].append(x) }
     return waves
   }
-  static func displacedEntityIds(prevVisible: [String], nextVisible: [String]) -> [String] {
-    let nextSet = Set(nextVisible); var seen: Set<String> = []
-    return prevVisible.filter { !$0.isEmpty && !nextSet.contains($0) && seen.insert($0).inserted }
-  }
+  static func displacedEntityIds(prevVisible: [String], nextVisible: [String]) -> [String] { let nextSet = Set(nextVisible); var seen: Set<String> = []; return prevVisible.filter { !$0.isEmpty && !nextSet.contains($0) && seen.insert($0).inserted } }
 }
-
-func neighborPrewarmIds(ordered: [String], offset: Int, freeSlots: Int, pinnedCount: Int = 0) -> [String] {
-  RibbonStrip.neighborPrewarmIds(ordered: ordered.filter { !$0.isEmpty }, offset: offset, freeSlots: max(1, freeSlots), pinnedCount: pinnedCount)
-}
+func neighborPrewarmIds(ordered: [String], offset: Int, freeSlots: Int, pinnedCount: Int = 0) -> [String] { RibbonStrip.neighborPrewarmIds(ordered: ordered.filter { !$0.isEmpty }, offset: offset, freeSlots: max(1, freeSlots), pinnedCount: pinnedCount) }
 
 struct ZOrderWindowEntry: Equatable, Sendable {
-  let windowId: Int; let bounds: CGRect?; let isOwnStageWindow: Bool
-  init(windowId: Int, bounds: CGRect? = nil, isOwnStageWindow: Bool = false) { self.windowId = windowId; self.bounds = bounds; self.isOwnStageWindow = isOwnStageWindow }
+  let windowId: Int; let bounds: CGRect?; let isOwnStageWindow, isHostedLightbox: Bool
+  init(windowId: Int, bounds: CGRect? = nil, isOwnStageWindow: Bool = false, isHostedLightbox: Bool = false) { (self.windowId, self.bounds, self.isOwnStageWindow, self.isHostedLightbox) = (windowId, bounds, isOwnStageWindow, isHostedLightbox) }
 }
 enum BackdropZOrderAction: Equatable, Sendable { case noOp, anchorBelow(windowId: Int), hoistBackdropThenRaiseTargets(targetWindowIds: [Int]) }
-
 func computeBackdropZOrderAction(stack: [ZOrderWindowEntry], backdropWindowId: Int, targetWindowIds: [Int], stageBounds: CGRect?) -> BackdropZOrderAction {
-  var ordered: [Int] = [], targetSet: Set<Int> = []
-  for wid in targetWindowIds where wid > 0 && targetSet.insert(wid).inserted { ordered.append(wid) }
+  var ordered: [Int] = [], targetSet: Set<Int> = []; for wid in targetWindowIds where wid > 0 && targetSet.insert(wid).inserted { ordered.append(wid) }
   guard backdropWindowId > 0, !ordered.isEmpty else { return .noOp }
-  var bdIdx: Int?, seen: Set<Int> = [], lowestWid: Int?, lowestIdx = -1, anyTargetBelow = false, minForeignIdx: Int?, anyForeignAbove = false
+  var bdIdx: Int?, seen: Set<Int> = [], hosted: [Int] = [], hostedSet: Set<Int> = [], lowestWid: Int?, lowestIdx = -1, anyTargetBelow = false, minForeignIdx: Int?, anyForeignAbove = false
   for (i, e) in stack.enumerated() {
     if e.windowId == backdropWindowId { if bdIdx == nil { bdIdx = i }; continue }; if e.isOwnStageWindow { continue }
     if targetSet.contains(e.windowId) { seen.insert(e.windowId); lowestWid = e.windowId; lowestIdx = i; if bdIdx != nil { anyTargetBelow = true } }
+    else if e.isHostedLightbox { if e.windowId > 0 && hostedSet.insert(e.windowId).inserted { hosted.append(e.windowId) }; lowestWid = e.windowId; lowestIdx = i; if bdIdx != nil { anyTargetBelow = true } }
     else if StageLayout.isForeignWindowInStage(windowRect: e.bounds, stageBounds: stageBounds) { if minForeignIdx == nil { minForeignIdx = i }; if bdIdx == nil { anyForeignAbove = true } }
   }
   let allPresent = seen.count == targetSet.count
   if bdIdx != nil && !anyTargetBelow && !anyForeignAbove && allPresent { return .noOp }
   if allPresent, let low = lowestWid, (minForeignIdx == nil || lowestIdx < minForeignIdx!) { return .anchorBelow(windowId: low) }
-  return .hoistBackdropThenRaiseTargets(targetWindowIds: ordered)
+  return .hoistBackdropThenRaiseTargets(targetWindowIds: hosted + ordered)
 }

@@ -43,9 +43,9 @@ enum StageViewMath {
     let padX = min(floor(safeW * 0.04), tier == 0 ? 8 : 10), innerMaxX = max(padX, safeW - padX), innerW = max(0, innerMaxX - padX)
     let clusterGap = min(floor(innerW * 0.05), [6.0, 7.0, 8.0, 8.0][tier]), subGap = [4.0, 5.0, 6.0, 6.0][tier]
     let leftInfoWidth = min(tier < 2 ? 100.0 : 132.0, floor(innerW * 0.30)), leftInfoMaxX = padX + leftInfoWidth
-    let desiredUtility = tier == 0 ? 88.0 : 102.0, desiredDock = [166.0, 206.0, 252.0, 306.0][tier] + (hasMultiDisplay ? (tier == 0 ? 24 : 26) : 0)
+    let desiredUtility = tier == 0 ? 88.0 : 102.0, desiredDock = [178.0, 232.0, 278.0, 332.0][tier] + (hasMultiDisplay ? (tier == 0 ? 22 : 26) : 0)
     let desiredComposer: Double = (isStage && safeW >= 1640.0) ? 220.0 : 0.0
-    let desiredCtx: Double = isStage ? (tier == 0 ? (isOneCol ? 84 : 56) : (tier == 1 ? (isOneCol ? 112 : 56) : (tier == 2 ? (isOneCol ? 234 : 124) : (desiredComposer > 0 ? (isOneCol ? desiredComposer + 236 : desiredComposer + 102) : (isOneCol ? 258 : 124))))) : [82.0, 84.0, 206.0, 212.0][tier]
+    let desiredCtx: Double = isStage ? (tier == 0 ? (isOneCol ? 76 : 56) : (tier == 1 ? (isOneCol ? 112 : 56) : (tier == 2 ? (isOneCol ? 234 : 124) : (desiredComposer > 0 ? (isOneCol ? desiredComposer + 236 : desiredComposer + 102) : (isOneCol ? 244 : 124))))) : [76.0, 84.0, 206.0, 212.0][tier]
     let rem = max(0, innerMaxX - leftInfoMaxX), utilW = min(desiredUtility, rem), r1 = max(0, rem - utilW)
     let dockGap = (desiredDock > 0 && r1 > subGap) ? subGap : 0, dockW = min(desiredDock, max(0, r1 - dockGap)), r2 = max(0, r1 - dockGap - dockW)
     let ctxGap = (desiredCtx > 0 && r2 >= subGap + 24) ? subGap : 0, ctxW = ctxGap > 0 ? min(desiredCtx, max(0, r2 - ctxGap)) : 0
@@ -127,10 +127,7 @@ struct SpatialStageView: View {
       }.onAppear { store.spatialContainerWidth = geo.size.width; DispatchQueue.main.async { appeared = true } }.onDisappear { appeared = false }.onChange(of: geo.size.width) { _, w in store.spatialContainerWidth = w }
     }.overlay {
       if let pid = store.spatialPeekEntityId {
-        ZStack(alignment: .bottom) {
-          Color.black.opacity(0.38).contentShape(Rectangle()).onTapGesture { store.closeSpatialPeek() }
-          Text("正在放大 \(store.entities.first(where: { $0.id == pid })?.name ?? "") · 点空白处收回 · 双击卡片进入聚焦").stagePill(fg: .white.opacity(0.92), bg: Color.black.opacity(0.55), size: 11.5, hPad: 14, vPad: 6).padding(.bottom, 18).allowsHitTesting(false)
-        }.transition(.opacity)
+        ZStack(alignment: .bottom) { Color.black.opacity(0.38).contentShape(Rectangle()).onTapGesture { store.closeSpatialPeek() }; Text("正在放大 \(store.entities.first(where: { $0.id == pid })?.name ?? "") · 点空白处收回 · 双击卡片进入聚焦").stagePill(fg: .white.opacity(0.92), bg: Color.black.opacity(0.55), size: 11.5, hPad: 14, vPad: 6).padding(.bottom, 18).allowsHitTesting(false) }.transition(.opacity)
       }
     }.animation(.easeOut(duration: 0.18), value: store.spatialPeekEntityId)
   }
@@ -144,38 +141,28 @@ private struct SpatialFloatingCard: View {
   private func snap(_ v: Double) -> Double { (v * 2).rounded() / 2 }; private func clampW(_ w: Double) -> Double { min(1120, max(300, w)) }
   private var tapGesture: some Gesture { TapGesture(count: 2).onEnded { store.enterTrueWindowStage(entity.id) }.exclusively(before: TapGesture(count: 1).onEnded { store.openSpatialPeek(entity.id) }) }
   var body: some View {
-    let p = StagePalette(theme: store.theme), isSel = store.activeEntityId == entity.id, isLive = store.isSpatialCardLive(entity.id)
-    let roiAspect = store.effectiveROIAspect(for: entity), collapsed = store.spatialCollapsedIds.contains(entity.id)
-    let vpW = snap(clampW(resizeStartW != nil ? (resizeStartW ?? rect.width) + resizeDeltaW : rect.width))
-    let vpH = snap(resizeStartW != nil ? min(740, max(190, (vpW / roiAspect).rounded())) : max(160, rect.height - headerH - composerH))
-    let totalH = collapsed ? headerH : snap(vpH + headerH + composerH), shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    let p = StagePalette(theme: store.theme), isSel = store.activeEntityId == entity.id, isLive = store.isSpatialCardLive(entity.id), roiAspect = store.effectiveROIAspect(for: entity), collapsed = store.spatialCollapsedIds.contains(entity.id)
+    let vpW = snap(clampW(resizeStartW != nil ? (resizeStartW ?? rect.width) + resizeDeltaW : rect.width)), vpH = snap(resizeStartW != nil ? min(740, max(190, (vpW / roiAspect).rounded())) : max(160, rect.height - headerH - composerH)), totalH = collapsed ? headerH : snap(vpH + headerH + composerH), shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
     VStack(spacing: 0) {
       headerBar(p, isLive: isLive, collapsed: collapsed, w: vpW, h: totalH)
       if !collapsed {
         Divider().overlay(p.rimBorder.opacity(0.75))
         ZStack(alignment: .bottomTrailing) {
-          if isLive && entity.windowCount > 0 {
-            ZStack(alignment: .bottomLeading) {
-              LiveWindowSurfaceView(entity: entity, compact: true, cornerRadius: 0).frame(width: vpW, height: vpH)
-              Label("单击放大操作 · 双击进入聚焦", systemImage: "hand.tap.fill").stagePill(fg: .white.opacity(0.92), bg: Color.black.opacity(0.55), size: 9.5, hPad: 8, vPad: 3.5).padding(8).allowsHitTesting(false)
-            }
-          } else { EntityCardContentView(entity: entity, hideExpandButton: false) { store.openSpatialPeek(entity.id) }.frame(width: vpW, height: vpH) }
-          Image(systemName: "arrow.up.left.and.down.right").font(.system(size: 8.5, weight: .bold)).foregroundColor(.white.opacity(0.88)).padding(5)
-            .background(Color.black.opacity(0.55), in: Circle()).overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1)).padding(6).help("拖拽缩放卡片")
+          if isLive && entity.windowCount > 0 { ZStack(alignment: .bottomLeading) { LiveWindowSurfaceView(entity: entity, compact: true, cornerRadius: 0).frame(width: vpW, height: vpH); Label("单击放大操作 · 双击进入聚焦", systemImage: "hand.tap.fill").stagePill(fg: .white.opacity(0.92), bg: Color.black.opacity(0.55), size: 9.5, hPad: 8, vPad: 3.5).padding(8).allowsHitTesting(false) } }
+          else { EntityCardContentView(entity: entity, hideExpandButton: false) { store.openSpatialPeek(entity.id) }.frame(width: vpW, height: vpH) }
+          Image(systemName: "arrow.up.left.and.down.right").font(.system(size: 8.5, weight: .bold)).foregroundColor(.white.opacity(0.88)).padding(5).background(Color.black.opacity(0.55), in: Circle()).overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1)).padding(6).help("拖拽缩放卡片")
             .gesture(DragGesture().onChanged { v in if resizeStartW == nil { store.setCardInteracting(true); store.selectEntity(entity.id); resizeStartW = vpW }; resizeDeltaW = v.translation.width + v.translation.height * 0.45 }
               .onEnded { v in let ew = clampW((resizeStartW ?? vpW) + v.translation.width + v.translation.height * 0.45), eh = min(740, max(190, (ew / roiAspect).rounded())); (resizeStartW, resizeDeltaW) = (nil, 0); store.leaveAutoArrangeForManualEdit(); store.updateSpatialRect(entity.id, rect: SpatialRect(x: rect.x, y: rect.y, width: clampW(eh * roiAspect), height: eh + headerH + composerH), persist: true); store.setCardInteracting(false) })
         }.frame(width: vpW, height: vpH).contentShape(Rectangle()).gesture(tapGesture)
         Divider().overlay(p.rimBorder.opacity(0.65)); SpatialCardInlineComposer(entity: entity).frame(width: vpW, height: composerH)
       }
-    }
-    .frame(width: vpW, height: totalH).clipShape(shape).stageGlass(palette: p, radius: 20, elevated: isSel).overlay(shape.strokeBorder(isSel ? p.accent.opacity(0.75) : .clear, lineWidth: 1.4))
-    .scaleEffect(appeared ? 1 : 0.95).opacity(appeared ? 1 : 0).animation(StageMotion.spring(StageMotion.gentle.delay(min(0.25, appearOrder * 0.02)), reduceMotion: reduceMotion), value: appeared)
-    .offset(x: snap(max(12, rect.x + dragOffset.width)), y: snap(max(12, rect.y + dragOffset.height)))
+    }.frame(width: vpW, height: totalH).clipShape(shape).stageGlass(palette: p, radius: 20, elevated: isSel).overlay(shape.strokeBorder(isSel ? p.accent.opacity(0.75) : .clear, lineWidth: 1.4))
+      .scaleEffect(appeared ? 1 : 0.95).opacity(appeared ? 1 : 0).animation(StageMotion.spring(StageMotion.gentle.delay(min(0.25, appearOrder * 0.02)), reduceMotion: reduceMotion), value: appeared)
+      .offset(x: snap(max(12, rect.x + dragOffset.width)), y: snap(max(12, rect.y + dragOffset.height)))
   }
   private func headerBar(_ p: StagePalette, isLive: Bool, collapsed: Bool, w: Double, h: Double) -> some View {
     HStack(spacing: 6) {
-      TrafficLightsView(spacing: 6.5, canClose: entity.windowCount > 0, minimizeSymbol: collapsed ? "plus" : "minus", closeHelp: "关闭窗口", minimizeHelp: collapsed ? "展开" : "收起", zoomHelp: "进入真窗舞台",
-                        onClose: { store.closeEntityWindow(entity) }, onMinimize: { store.toggleCollapseEntityCard(entity) }, onZoom: { store.enterTrueWindowStage(entity.id) }).padding(.trailing, 2)
+      TrafficLightsView(spacing: 6.5, canClose: entity.windowCount > 0, minimizeSymbol: collapsed ? "plus" : "minus", closeHelp: "关闭窗口", minimizeHelp: collapsed ? "展开" : "收起", zoomHelp: "进入真窗舞台", onClose: { store.closeEntityWindow(entity) }, onMinimize: { store.toggleCollapseEntityCard(entity) }, onZoom: { store.enterTrueWindowStage(entity.id) }).padding(.trailing, 2)
       RealAppIconView(appPath: entity.appPath, bundleId: entity.bundleId, fallbackName: entity.name, size: 17, cornerRadius: 4.5)
       Text(entity.name).font(.system(size: 11.5, weight: .semibold)).foregroundColor(p.textPrimary)
       if let badge = entity.windowBadge, !badge.isEmpty { Text(badge).font(.system(size: 9.5, weight: .medium)).foregroundColor(p.accent).lineLimit(1) }
@@ -191,7 +178,6 @@ private struct SpatialFloatingCard: View {
         .onEnded { v in let o = dragStart ?? CGPoint(x: rect.x, y: rect.y); (dragStart, dragOffset) = (nil, .zero); store.leaveAutoArrangeForManualEdit(); store.updateSpatialRect(entity.id, rect: SpatialRect(x: max(12, o.x + v.translation.width), y: max(12, o.y + v.translation.height), width: w, height: h), persist: true); store.setCardInteracting(false) })
   }
 }
-
 private struct SpatialCardInlineComposer: View {
   @EnvironmentObject var store: MissionStore; let entity: StageEntity; @State private var draft = ""
   var body: some View {
@@ -213,11 +199,9 @@ private struct EntityCardContentInner: View {
   @EnvironmentObject var store: MissionStore; let entity: StageEntity; let hideExpandButton: Bool; let onTap: () -> Void
   @ObservedObject var transcriptService: SessionTranscriptService; @ObservedObject var appCardService: AppCardService; @ObservedObject var digestService: WindowDigestService
   var body: some View {
-    let p = StagePalette(theme: store.theme), sessionSnap = transcriptService.snapshot(for: entity.id), appSnap = appCardService.snapshot(for: entity.id)
-    let digest = digestService.digest(for: entity.id), storedMsgs = store.messages(for: entity), isCli = (entity.kind == .agent && entity.windowCount == 0)
-    let activeSess = sessionSnap?.availableSessions.first(where: { $0.id == sessionSnap?.activeSessionId }) ?? sessionSnap?.availableSessions.first
-    let fallbackTitle = isCli ? "\(entity.name) · 本地终端代理" : entity.summary
-    let headerTitle = activeSess?.title ?? appSnap?.headerTitle ?? digest?.headerTitle ?? fallbackTitle
+    let p = StagePalette(theme: store.theme), sessionSnap = transcriptService.snapshot(for: entity.id), appSnap = appCardService.snapshot(for: entity.id), digest = digestService.digest(for: entity.id)
+    let storedMsgs = store.messages(for: entity), isCli = (entity.kind == .agent && entity.windowCount == 0), activeSess = sessionSnap?.availableSessions.first(where: { $0.id == sessionSnap?.activeSessionId }) ?? sessionSnap?.availableSessions.first
+    let headerTitle = activeSess?.title ?? appSnap?.headerTitle ?? digest?.headerTitle ?? (isCli ? "\(entity.name) · 本地终端代理" : entity.summary)
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 6) {
         Image(systemName: headerIcon(appSnap, isCli)).font(.system(size: 10.5)).foregroundColor(p.accent)
@@ -225,26 +209,16 @@ private struct EntityCardContentInner: View {
           Menu { ForEach(snap.availableSessions) { s in Button { transcriptService.selectSession(for: entity.id, sessionId: s.id) } label: { HStack { Text(s.title); if s.id == snap.activeSessionId { Image(systemName: "checkmark") } } } } } label: { HStack(spacing: 4) { Text(activeSess?.title ?? entity.windowTitle).font(.system(size: 11, weight: .semibold)).foregroundColor(p.textPrimary).lineLimit(1); Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundColor(p.textSecondary) } }.menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
         } else { Text(headerTitle).font(.system(size: 11, weight: .semibold)).foregroundColor(p.textPrimary).lineLimit(1) }
         Spacer(minLength: 4)
-        if let snap = sessionSnap, !snap.turns.isEmpty { Text("\(snap.turns.count) 条").stagePill(fg: p.textMuted, bg: p.inputBg, size: 9.5, design: .monospaced, hPad: 6, vPad: 2) }
-        else if let appSnap, appSnap.flavor == .finder { Text("\(appSnap.files.count) 项").stagePill(fg: p.textMuted, bg: p.inputBg, size: 9.5, design: .monospaced, hPad: 6, vPad: 2) }
-        if !hideExpandButton && entity.windowCount > 0 { Button(action: onTap) { HStack(spacing: 3) { Text("真窗操控"); Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold)) }.stagePill(fg: p.accent, bg: p.accentSoft, size: 9.5, hPad: 7, vPad: 2.5) }.buttonStyle(.plain) }
-        else if isCli { Text("直连就绪").font(.system(size: 9.5, weight: .medium)).foregroundColor(p.liveGreen) }
+        if let snap = sessionSnap, !snap.turns.isEmpty { Text("\(snap.turns.count) 条").stagePill(fg: p.textMuted, bg: p.inputBg, size: 9.5, design: .monospaced, hPad: 6, vPad: 2) } else if let appSnap, appSnap.flavor == .finder { Text("\(appSnap.files.count) 项").stagePill(fg: p.textMuted, bg: p.inputBg, size: 9.5, design: .monospaced, hPad: 6, vPad: 2) }
+        if !hideExpandButton && entity.windowCount > 0 { Button(action: onTap) { HStack(spacing: 3) { Text("真窗操控"); Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold)) }.stagePill(fg: p.accent, bg: p.accentSoft, size: 9.5, hPad: 7, vPad: 2.5) }.buttonStyle(.plain) } else if isCli { Text("直连就绪").font(.system(size: 9.5, weight: .medium)).foregroundColor(p.liveGreen) }
       }.padding(.horizontal, 12).padding(.vertical, 7); Divider().overlay(p.rimBorder.opacity(0.6))
       ScrollViewReader { proxy in
         ScrollView(.vertical, showsIndicators: true) { VStack(alignment: .leading, spacing: 9) {
           if let snap = sessionSnap { if !snap.turns.isEmpty { ForEach(snap.turns.suffix(24)) { sessionTurnView($0, p) } } else { emptyBox(activeSess?.title ?? entity.name, "当前选中会话暂无最终回复记录。", p) } }
           else if let appSnap { nativeAppBody(appSnap, p) }
-          else if let digest, !digest.items.isEmpty {
-            ForEach(digest.items) { digestRow($0, p) }
-            if digest.hasVisualMediaHint, let thumb = digest.previewThumbnail { HStack { Spacer(); previewImg(thumb, maxH: 130, p); Spacer() }.padding(.top, 4) }
-          } else if !storedMsgs.isEmpty && (entity.windowCount == 0 || entity.kind != .agent) {
-            ForEach(storedMsgs.suffix(30)) { m in
-              let mine = (m.role == "user" || m.role == "me")
-              VStack(alignment: mine ? .trailing : .leading, spacing: 2.5) {
-                HStack(spacing: 5) { Text(mine ? "› \(m.author)" : "‹ \(m.author)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(mine ? p.accent : p.liveGreen); Text(m.timeLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) }
-                bubble(m.text, fg: p.textPrimary, bg: mine ? p.accentSoft : p.inputBg, radius: 10, selectable: true)
-              }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
-            }
+          else if let digest, !digest.items.isEmpty { ForEach(digest.items) { digestRow($0, p) }; if digest.hasVisualMediaHint, let thumb = digest.previewThumbnail { HStack { Spacer(); previewImg(thumb, maxH: 130, p); Spacer() }.padding(.top, 4) } }
+          else if !storedMsgs.isEmpty && (entity.windowCount == 0 || entity.kind != .agent) {
+            ForEach(storedMsgs.suffix(30)) { m in let mine = (m.role == "user" || m.role == "me"); VStack(alignment: mine ? .trailing : .leading, spacing: 2.5) { HStack(spacing: 5) { Text(mine ? "› \(m.author)" : "‹ \(m.author)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(mine ? p.accent : p.liveGreen); Text(m.timeLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) }; bubble(m.text, fg: p.textPrimary, bg: mine ? p.accentSoft : p.inputBg, radius: 10, selectable: true) }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading) }
           } else if let thumb = digest?.previewThumbnail { previewImg(thumb, maxH: nil, p) }
           else { emptyBox(entity.windowTitle.isEmpty ? "\(entity.name) 就绪" : entity.windowTitle, entity.windowCount > 0 ? "正在装载内容，或点击右上「真窗操控」。" : "本地终端直连就绪。", p) }
           Color.clear.frame(height: 1).id("bottom-anchor")
@@ -254,32 +228,19 @@ private struct EntityCardContentInner: View {
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity).background(p.cardBg)
   }
-  private func headerIcon(_ s: AppCardSnapshot?, _ cli: Bool) -> String {
-    guard let s else { return cli ? "terminal.fill" : (entity.kind == .agent ? "sparkles" : "bubble.left.and.bubble.right.fill") }
-    switch s.flavor { case .finder: return "folder.fill"; case .terminal: return "terminal.fill"; case .systemSettings: return "gearshape.fill"; case .notes: return "note.text"; case .flclash: return "bolt.shield.fill"; case .genericApp: return "macwindow" }
-  }
-  private func bubble(_ text: String, fg: Color, bg: Color, radius: CGFloat = 11, selectable: Bool = false) -> some View {
-    let t = Text(text).font(.system(size: 11.5)).foregroundColor(fg).padding(.horizontal, 10).padding(.vertical, 6.5).background(bg, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-    return Group { if selectable { t.textSelection(.enabled) } else { t } }
-  }
+  private func headerIcon(_ s: AppCardSnapshot?, _ cli: Bool) -> String { guard let s else { return cli ? "terminal.fill" : (entity.kind == .agent ? "sparkles" : "bubble.left.and.bubble.right.fill") }; switch s.flavor { case .finder: return "folder.fill"; case .terminal: return "terminal.fill"; case .systemSettings: return "gearshape.fill"; case .notes: return "note.text"; case .flclash: return "bolt.shield.fill"; case .genericApp: return "macwindow" } }
+  private func bubble(_ text: String, fg: Color, bg: Color, radius: CGFloat = 11, selectable: Bool = false) -> some View { let t = Text(text).font(.system(size: 11.5)).foregroundColor(fg).padding(.horizontal, 10).padding(.vertical, 6.5).background(bg, in: RoundedRectangle(cornerRadius: radius, style: .continuous)); return Group { if selectable { t.textSelection(.enabled) } else { t } } }
   private func emptyBox(_ title: String, _ body: String, _ p: StagePalette) -> some View { VStack(alignment: .leading, spacing: 6) { Text(title).font(.system(size: 12, weight: .medium)).foregroundColor(p.textPrimary); Text(body).font(.system(size: 11)).foregroundColor(p.textSecondary) }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 10)) }
   private func previewImg(_ img: NSImage, maxW: CGFloat? = nil, maxH: CGFloat?, _ p: StagePalette) -> some View { Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: maxW, maxHeight: maxH).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.rimBorder, lineWidth: 1)).contentShape(Rectangle()).highPriorityGesture(TapGesture().onEnded { ImagePreviewPanel.shared.show(img) }).help("点击放大") }
   @ViewBuilder private func nativeAppBody(_ s: AppCardSnapshot, _ p: StagePalette) -> some View {
     switch s.flavor {
     case .finder:
-      let home = FileManager.default.homeDirectoryForCurrentUser.path, root = AppPaths.projectRoot
-      let dirs = [("下载", "\(home)/Downloads"), ("桌面", "\(home)/Desktop"), ("文稿", "\(home)/Documents"), ("主目录", home)] + ((root != home && !URL(fileURLWithPath: root).lastPathComponent.isEmpty) ? [(URL(fileURLWithPath: root).lastPathComponent, root)] : [])
+      let home = FileManager.default.homeDirectoryForCurrentUser.path, root = AppPaths.projectRoot, dirs = [("下载", "\(home)/Downloads"), ("桌面", "\(home)/Desktop"), ("文稿", "\(home)/Documents"), ("主目录", home)] + ((root != home && !URL(fileURLWithPath: root).lastPathComponent.isEmpty) ? [(URL(fileURLWithPath: root).lastPathComponent, root)] : [])
       VStack(alignment: .leading, spacing: 7) {
-        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 5) { ForEach(dirs, id: \.1) { l, path in
-          let cur = appCardService.finderFolderOverrideByEntityId[entity.id] == path || (appCardService.finderFolderOverrideByEntityId[entity.id] == nil && s.subtitle.hasSuffix(URL(fileURLWithPath: path).lastPathComponent))
-          Button(l) { appCardService.setFinderDirectory(path, for: entity.id) }.buttonStyle(.plain).stagePill(fg: cur ? p.accent : p.textSecondary, bg: cur ? p.accentSoft : p.inputBg, size: 10, weight: cur ? .semibold : .medium, hPad: 8, vPad: 3.5)
-        } } }
+        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 5) { ForEach(dirs, id: \.1) { l, path in let cur = appCardService.finderFolderOverrideByEntityId[entity.id] == path || (appCardService.finderFolderOverrideByEntityId[entity.id] == nil && s.subtitle.hasSuffix(URL(fileURLWithPath: path).lastPathComponent)); Button(l) { appCardService.setFinderDirectory(path, for: entity.id) }.buttonStyle(.plain).stagePill(fg: cur ? p.accent : p.textSecondary, bg: cur ? p.accentSoft : p.inputBg, size: 10, weight: cur ? .semibold : .medium, hPad: 8, vPad: 3.5) } } }
         Text(s.subtitle).font(.system(size: 9.5, design: .monospaced)).foregroundColor(p.textMuted).lineLimit(1)
-        if s.files.isEmpty { Text("当前目录为空").font(.system(size: 11)).foregroundColor(p.textSecondary).padding(8) }
-        else { ForEach(s.files.prefix(16)) { f in
-          HStack(spacing: 8) { Image(nsImage: FinderFileIconCache.icon(for: f.path, isDirectory: f.isDirectory)).resizable().frame(width: 18, height: 18); Text(f.name).font(.system(size: 11, weight: .medium)).foregroundColor(p.textPrimary).lineLimit(1); Spacer(); Text(f.sizeText).font(.system(size: 9.5, design: .monospaced)).foregroundColor(p.textMuted) }
-            .padding(.horizontal, 8).padding(.vertical, 5).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)).contentShape(Rectangle())
-            .onDrag { NSItemProvider(object: URL(fileURLWithPath: f.path) as NSURL) }.onTapGesture(count: 2) { if f.isDirectory { appCardService.setFinderDirectory(f.path, for: entity.id) } else { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f.path)]) } }
+        if s.files.isEmpty { Text("当前目录为空").font(.system(size: 11)).foregroundColor(p.textSecondary).padding(8) } else { ForEach(s.files.prefix(16)) { f in
+          HStack(spacing: 8) { Image(nsImage: FinderFileIconCache.icon(for: f.path, isDirectory: f.isDirectory)).resizable().frame(width: 18, height: 18); Text(f.name).font(.system(size: 11, weight: .medium)).foregroundColor(p.textPrimary).lineLimit(1); Spacer(); Text(f.sizeText).font(.system(size: 9.5, design: .monospaced)).foregroundColor(p.textMuted) }.padding(.horizontal, 8).padding(.vertical, 5).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)).contentShape(Rectangle()).onDrag { NSItemProvider(object: URL(fileURLWithPath: f.path) as NSURL) }.onTapGesture(count: 2) { if f.isDirectory { appCardService.setFinderDirectory(f.path, for: entity.id) } else { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f.path)]) } }
         } }
       }
     case .terminal: Text(s.monospacedBody ?? "终端待命中…").font(.system(size: 10.5, design: .monospaced)).foregroundColor(p.textPrimary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(9).background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -287,8 +248,7 @@ private struct EntityCardContentInner: View {
     case .systemSettings, .notes, .genericApp:
       VStack(alignment: .leading, spacing: 6) {
         Text(s.subtitle).font(.system(size: 10, weight: .medium)).foregroundColor(p.textMuted)
-        if s.items.isEmpty { emptyBox(entity.name, "已就绪，点击右上「真窗操控」进入 \(entity.name) 原生窗口操作。", p) }
-        else { ForEach(Array(s.items.enumerated()), id: \.offset) { _, line in Text(line).font(.system(size: 11)).foregroundColor(p.textPrimary).textSelection(.enabled).padding(.horizontal, 9).padding(.vertical, 5.5).frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)) } }
+        if s.items.isEmpty { emptyBox(entity.name, "已就绪，点击右上「真窗操控」进入 \(entity.name) 原生窗口操作。", p) } else { ForEach(Array(s.items.enumerated()), id: \.offset) { _, line in Text(line).font(.system(size: 11)).foregroundColor(p.textPrimary).textSelection(.enabled).padding(.horizontal, 9).padding(.vertical, 5.5).frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)) } }
       }
     }
   }
@@ -297,16 +257,8 @@ private struct EntityCardContentInner: View {
     case .user: VStack(alignment: .trailing, spacing: 3) { HStack(spacing: 5) { if !turn.timestampLabel.isEmpty { Text(turn.timestampLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) }; Text("› \(turn.author)").font(.system(size: 9.5, weight: .semibold, design: .monospaced)).foregroundColor(p.accent) }; bubble(turn.text, fg: p.textPrimary, bg: p.accentSoft, radius: 12, selectable: true) }.frame(maxWidth: .infinity, alignment: .trailing)
     case .assistant:
       VStack(alignment: .leading, spacing: 5) {
-        HStack(spacing: 6) {
-          Text("‹ \(turn.author)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(p.liveGreen)
-          if let m = turn.modelLabel, !m.isEmpty { Text(m).stagePill(fg: p.textSecondary, bg: p.cardBg, size: 9, design: .monospaced, hPad: 5, vPad: 1) }
-          if turn.toolCount > 0 { Text("工具 ×\(turn.toolCount)").stagePill(fg: p.accent, bg: p.accentSoft, size: 9, design: .monospaced, hPad: 5, vPad: 1) }
-          Spacer(); if !turn.timestampLabel.isEmpty { Text(turn.timestampLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) }
-        }
-        VStack(alignment: .leading, spacing: 6) { ForEach(Array(MarkdownLite.codeBlocks(turn.text).enumerated()), id: \.offset) { _, seg in
-          if seg.isCode { ScrollView(.horizontal, showsIndicators: false) { Text(seg.content).font(.system(size: 10.5, design: .monospaced)).foregroundColor(p.textPrimary).textSelection(.enabled).padding(8) }.frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)) }
-          else { Text(MarkdownLite.render(seg.content)).font(.system(size: 11.5)).lineSpacing(3.2).foregroundColor(p.textPrimary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-        } }
+        HStack(spacing: 6) { Text("‹ \(turn.author)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(p.liveGreen); if let m = turn.modelLabel, !m.isEmpty { Text(m).stagePill(fg: p.textSecondary, bg: p.cardBg, size: 9, design: .monospaced, hPad: 5, vPad: 1) }; if turn.toolCount > 0 { Text("工具 ×\(turn.toolCount)").stagePill(fg: p.accent, bg: p.accentSoft, size: 9, design: .monospaced, hPad: 5, vPad: 1) }; Spacer(); if !turn.timestampLabel.isEmpty { Text(turn.timestampLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) } }
+        VStack(alignment: .leading, spacing: 6) { ForEach(Array(MarkdownLite.codeBlocks(turn.text).enumerated()), id: \.offset) { _, seg in if seg.isCode { ScrollView(.horizontal, showsIndicators: false) { Text(seg.content).font(.system(size: 10.5, design: .monospaced)).foregroundColor(p.textPrimary).textSelection(.enabled).padding(8) }.frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous)) } else { Text(MarkdownLite.render(seg.content)).font(.system(size: 11.5)).lineSpacing(3.2).foregroundColor(p.textPrimary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } } }
       }.padding(9).frame(maxWidth: .infinity, alignment: .leading).background(p.inputBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     case .status: HStack(spacing: 6) { Circle().fill(p.accent).frame(width: 5, height: 5); Text(turn.text).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(p.accent); if !turn.timestampLabel.isEmpty { Spacer(); Text(turn.timestampLabel).font(.system(size: 9, design: .monospaced)).foregroundColor(p.textMuted) } }.padding(.horizontal, 9).padding(.vertical, 4.5).background(p.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
@@ -321,7 +273,6 @@ private struct EntityCardContentInner: View {
     }
   }
 }
-
 private struct FlClashCardBodyView: View {
   @EnvironmentObject var store: MissionStore; @ObservedObject var telemetryState: TelemetryStoreState; let palette: StagePalette
   var body: some View {
@@ -329,14 +280,10 @@ private struct FlClashCardBodyView: View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) { Circle().fill(fc.running ? palette.liveGreen : palette.urgentAmber).frame(width: 7, height: 7); Text(fc.primaryNode).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.textPrimary); Spacer(); if let d = fc.proxyDelayMs { Text("\(d)ms").font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(d > 600 ? palette.urgentAmber : palette.liveGreen) } }.padding(9).background(palette.inputBg, in: RoundedRectangle(cornerRadius: 10))
       HStack(spacing: 6) { ForEach(modes, id: \.0) { k, t in StagePillButton(title: t, active: fc.mode.lowercased() == k, palette: palette) { store.selectFlClashMode(k) } } }
-      if let grp = fc.groups.first(where: { $0.name == fc.primaryGroup }) ?? fc.groups.first { ForEach(grp.proxies.prefix(10), id: \.self) { px in
-        let sel = (px == grp.selected)
-        Button { store.selectFlClashProxy(groupName: grp.name, proxyName: px) } label: { HStack { Text(px).font(.system(size: 11, weight: sel ? .semibold : .regular)).foregroundColor(sel ? palette.accent : palette.textPrimary).lineLimit(1); Spacer(); if sel { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundColor(palette.accent) } }.padding(.horizontal, 9).padding(.vertical, 5).background(sel ? palette.accentSoft : palette.inputBg, in: RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain)
-      } }
+      if let grp = fc.groups.first(where: { $0.name == fc.primaryGroup }) ?? fc.groups.first { ForEach(grp.proxies.prefix(10), id: \.self) { px in let sel = (px == grp.selected); Button { store.selectFlClashProxy(groupName: grp.name, proxyName: px) } label: { HStack { Text(px).font(.system(size: 11, weight: sel ? .semibold : .regular)).foregroundColor(sel ? palette.accent : palette.textPrimary).lineLimit(1); Spacer(); if sel { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundColor(palette.accent) } }.padding(.horizontal, 9).padding(.vertical, 5).background(sel ? palette.accentSoft : palette.inputBg, in: RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain) } }
     }
   }
 }
-
 enum FinderFileIconCache {
   private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.countLimit = 256; return c }()
   @MainActor static func icon(for path: String, isDirectory: Bool) -> NSImage {
@@ -640,15 +587,10 @@ struct FocusClipboardShelfView: View {
         else { Image(systemName: e.kind == .file ? "doc.fill" : "text.alignleft").font(.system(size: 14)).foregroundColor(p.accent).frame(width: 34, height: 34).background(p.accentSoft, in: RoundedRectangle(cornerRadius: 7)) }
         VStack(alignment: .leading, spacing: 2) { Text(e.title).font(.system(size: 11.5, weight: .medium)).foregroundColor(p.textPrimary).lineLimit(1); Text("\(e.subtitle) · \(e.timestamp)").font(.system(size: 9.5)).foregroundColor(p.textMuted).lineLimit(1) }; Spacer()
       }
-      HStack(spacing: 6) {
-        SendToButton(payload: SendPayload(filePath: e.filePath, image: e.image, text: e.textPayload, title: e.title)); Spacer()
-        StageIconBtn(icon: e.isPinned ? "pin.slash" : "pin", help: e.isPinned ? "移出暂存篮" : "固定到中转篮", palette: p, size: 20, fg: e.isPinned ? p.accent : p.textSecondary, fill: .clear) { shelf.togglePin(e.id) }
-        StageIconBtn(icon: "xmark", help: "移除", palette: p, size: 18, fg: p.textMuted, fill: .clear) { shelf.remove(e.id) }
-      }
+      HStack(spacing: 6) { SendToButton(payload: SendPayload(filePath: e.filePath, image: e.image, text: e.textPayload, title: e.title)); Spacer(); StageIconBtn(icon: e.isPinned ? "pin.slash" : "pin", help: e.isPinned ? "移出暂存篮" : "固定到中转篮", palette: p, size: 20, fg: e.isPinned ? p.accent : p.textSecondary, fill: .clear) { shelf.togglePin(e.id) }; StageIconBtn(icon: "xmark", help: "移除", palette: p, size: 18, fg: p.textMuted, fill: .clear) { shelf.remove(e.id) } }
     }.padding(8).background(p.inputBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous)).onDrag { e.filePath.map { NSItemProvider(object: URL(fileURLWithPath: $0) as NSURL) } ?? NSItemProvider(object: (e.textPayload ?? e.title) as NSString) }
   }
 }
-
 struct PinShimmerBorderView: NSViewRepresentable {
   let tint: Color; let lineWidth: CGFloat; let cornerRadius: CGFloat?; let isPrimary, isDark, animated: Bool
   func makeNSView(context: Context) -> PinShimmerBorderNSView { let v = PinShimmerBorderNSView(); updateNSView(v, context: context); return v }
@@ -659,18 +601,16 @@ final class PinShimmerBorderNSView: NSView {
   private let conicLayer = CAGradientLayer(), maskLayer = CAShapeLayer(); private var lineWidth: CGFloat = 1.4, customCornerRadius: CGFloat? = nil, didSweep = false
   init() { super.init(frame: .zero); wantsLayer = true; layer?.masksToBounds = false; conicLayer.type = .conic; conicLayer.startPoint = CGPoint(x: 0.5, y: 0.5); conicLayer.endPoint = CGPoint(x: 1, y: 0.5); conicLayer.locations = [0, 0.25, 0.44, 0.50, 0.56, 0.75, 1]; layer?.addSublayer(conicLayer); maskLayer.fillColor = nil; maskLayer.strokeColor = NSColor.white.cgColor; layer?.mask = maskLayer }
   @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }; func tearDown() { conicLayer.removeAllAnimations() }
   func configure(tint: NSColor, lineWidth: CGFloat, cornerRadius: CGFloat?, isPrimary: Bool, isDark: Bool, animated: Bool) {
-    (self.lineWidth, self.customCornerRadius) = (lineWidth, cornerRadius)
-    let b = tint.usingColorSpace(.sRGB) ?? tint, lo = b.withAlphaComponent(isDark ? 0.24 : 0.28).cgColor, md = b.withAlphaComponent(isDark ? 0.52 : 0.58).cgColor, hi = NSColor(srgbRed: 1, green: 0.96, blue: 0.84, alpha: isPrimary ? 0.96 : 0.80).cgColor
+    (self.lineWidth, self.customCornerRadius) = (lineWidth, cornerRadius); let b = tint.usingColorSpace(.sRGB) ?? tint, lo = b.withAlphaComponent(isDark ? 0.24 : 0.28).cgColor, md = b.withAlphaComponent(isDark ? 0.52 : 0.58).cgColor, hi = NSColor(srgbRed: 1, green: 0.96, blue: 0.84, alpha: isPrimary ? 0.96 : 0.80).cgColor
     conicLayer.colors = [lo, md, hi, hi, md, lo, lo]; needsLayout = true
     if animated && !didSweep { didSweep = true; let a = CABasicAnimation(keyPath: "transform.rotation.z"); a.fromValue = 0.0; a.toValue = Double.pi * 2.0; a.duration = 1.25; a.repeatCount = 1; a.timingFunction = CAMediaTimingFunction(name: .easeOut); conicLayer.add(a, forKey: "pinTransientSweep") }
   }
-  func tearDown() { conicLayer.removeAllAnimations() }
   override func layout() {
     super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true)
-    let r = bounds.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5), cr = min(customCornerRadius ?? (r.height * 0.5), min(r.width, r.height) * 0.5)
+    let r = bounds.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5), cr = min(customCornerRadius ?? (r.height * 0.5), min(r.width, r.height) * 0.5), s = ceil(hypot(bounds.width, bounds.height)) + 8
     maskLayer.frame = bounds; maskLayer.lineWidth = lineWidth; maskLayer.path = (r.width > 1 && r.height > 1) ? CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil) : nil
-    let s = ceil(hypot(bounds.width, bounds.height)) + 8; conicLayer.bounds = CGRect(x: 0, y: 0, width: s, height: s); conicLayer.position = CGPoint(x: bounds.midX, y: bounds.midY); CATransaction.commit()
+    conicLayer.bounds = CGRect(x: 0, y: 0, width: s, height: s); conicLayer.position = CGPoint(x: bounds.midX, y: bounds.midY); CATransaction.commit()
   }
 }

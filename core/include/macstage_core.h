@@ -263,6 +263,13 @@ MsWindowCapabilities ms_capability_reconcile_live_size(
     double live_w,
     double live_h);
 
+/* Round 5: 5-Class Smart Window Classifier, Media Lightbox Clamping, Z-Order & NotificationInbox */
+MsRect ms_layout_clamp_media_lightbox(MsRect rect, MsRect safe_rect);
+int32_t ms_capability_pre_classify_json(const char *input_json);
+int32_t ms_capability_classify_class_json(const char *input_json);
+char *ms_capability_backdrop_z_order_json(const char *input_json);
+char *ms_feed_notification_inbox_ingest_json(const char *input_json);
+
 #ifdef __cplusplus
 }
 #endif

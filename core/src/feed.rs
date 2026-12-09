@@ -1,8 +1,10 @@
 //! Ambient top-bar agent activity feed & marquee ticker (exact parity with `AgentActivityFeed.swift`).
 
+use std::collections::{HashSet, VecDeque};
+
 use serde::{Deserialize, Serialize};
 
-use crate::model::{FastBuildHasher, FastHashMap};
+use crate::model::{BundleId, FastBuildHasher, FastHashMap};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1550,5 +1552,441 @@ pub fn marquee_hit_test_x(tap_x: f64, frame: &MarqueeFrame) -> Option<f64> {
         Some(pos)
     } else {
         Some(0.0)
+    }
+}
+
+// ===========================================================================
+// Round 5: Cross-Platform In-Memory System Notification Inbox (`BUG-116..118`, `INV-064..065`)
+// ===========================================================================
+
+/// Single captured system notification entry (in-memory only; never persisted to disk, `INV-064`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemNotificationItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub ax_identifier: Option<String>,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub app_path: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub received_at: f64,
+    #[serde(default)]
+    pub is_read: bool,
+    #[serde(default = "default_repeat_count")]
+    pub repeat_count: u32,
+}
+
+fn default_repeat_count() -> u32 {
+    1
+}
+
+/// Truncates a UTF-8 string safely to at most `max_chars` Unicode scalar values after trimming.
+fn truncate_notification_field(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = trimmed.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    collected
+}
+
+/// Self-loop guard rejecting notifications originating from Stage itself or internal self-probes (`INV-064`).
+pub fn is_self_notification_source(bundle_id: Option<&str>, app_name: &str, title: &str) -> bool {
+    if let Some(bid) = bundle_id {
+        let b = bid.trim().to_ascii_lowercase();
+        if b == BundleId::MAC_STAGE.to_ascii_lowercase()
+            || b == "com.macstage.app"
+            || b == "macstage"
+            || b == "stage"
+            || b == "stage-win"
+            || b.starts_with("com.macstage.")
+        {
+            return true;
+        }
+    }
+    let app = app_name.trim().to_ascii_lowercase();
+    if matches!(app.as_str(), "macstage" | "stage" | "stage-win")
+        || app.starts_with("macstage-probe")
+        || app.starts_with("[macstage-probe]")
+    {
+        return true;
+    }
+    let ttl = title.trim().to_ascii_lowercase();
+    ttl.starts_with("[macstage-probe]")
+        || ttl.starts_with("[stage-probe]")
+        || ttl.starts_with("__macstage_probe__")
+        || ttl.starts_with("macstage-probe:")
+}
+
+/// Multi-locale matcher for native macOS notification dismiss/close AXAction names (`BUG-117`).
+pub fn is_dismiss_action_name(action_name: &str) -> bool {
+    let lower = action_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("关闭")
+        || lower.contains("關閉")
+        || lower.contains("清除")
+        || lower.contains("close")
+        || lower.contains("clear")
+        || lower.contains("dismiss")
+        || lower == "axcancel"
+}
+
+/// Extracts the originating application display name from a macOS 27 `AXNotificationCenterBanner`
+/// `AXDescription` string (`"<AppName> <title>, <subtitle>, <body>"` or `"<AppName> <body>"`).
+pub fn extract_source_app_name(description: &str, title: &str, body: &str) -> Option<String> {
+    let desc = description.trim();
+    if desc.is_empty() {
+        return None;
+    }
+    for anchor in [title.trim(), body.trim()] {
+        if !anchor.is_empty() {
+            if let Some(pos) = desc.find(anchor) {
+                let prefix = desc[..pos].trim().trim_end_matches([',', '，', ':', '：', '-', '—']).trim();
+                if !prefix.is_empty() {
+                    return Some(truncate_notification_field(prefix, NotificationInbox::MAX_TITLE_CHARS));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure in-memory bounded ring notification inbox isomorphic with macOS Swift `NotificationInbox`
+/// (`BUG-116..118`, `INV-064..065`).
+///
+/// Guarantees:
+/// - Strictly bounded to `<= MAX_ITEMS` (`64`) items in memory (zero disk persistence!).
+/// - Dual deduplication: bounded UUID LRU (`<= 256`) + content-fingerprint time window (`>= 3.0s`,
+///   default `5.0s`), coalescing duplicates into `repeat_count += 1`.
+/// - Self-loop rejection (`com.macstage.app` / `MacStage` / `Stage` / probe prefixes).
+/// - Strict per-field character truncation (`title`/`subtitle <= 160`, `body <= 400`).
+/// - Immune to NaN / Inf / negative / out-of-order timestamps.
+#[derive(Debug, Clone)]
+pub struct NotificationInbox {
+    items: Vec<SystemNotificationItem>,
+    seen_uuids: VecDeque<String>,
+    seen_uuid_set: HashSet<String>,
+    dedup_window_secs: f64,
+    next_seq: u64,
+}
+
+impl Default for NotificationInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotificationInbox {
+    pub const MAX_ITEMS: usize = 64;
+    pub const MIN_DEDUP_WINDOW_SECS: f64 = 3.0;
+    pub const DEFAULT_DEDUP_WINDOW_SECS: f64 = 5.0;
+    pub const MAX_SEEN_UUIDS: usize = 256;
+    pub const MAX_TITLE_CHARS: usize = 160;
+    pub const MAX_SUBTITLE_CHARS: usize = 160;
+    pub const MAX_BODY_CHARS: usize = 400;
+    pub const MARQUEE_TTL_SECS: f64 = 120.0;
+
+    pub fn new() -> Self {
+        Self::with_dedup_window(Self::DEFAULT_DEDUP_WINDOW_SECS)
+    }
+
+    pub fn with_dedup_window(dedup_window_secs: f64) -> Self {
+        let win = if dedup_window_secs.is_finite() {
+            dedup_window_secs.max(Self::MIN_DEDUP_WINDOW_SECS)
+        } else {
+            Self::DEFAULT_DEDUP_WINDOW_SECS
+        };
+        Self {
+            items: Vec::new(),
+            seen_uuids: VecDeque::new(),
+            seen_uuid_set: HashSet::new(),
+            dedup_window_secs: win,
+            next_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub fn dedup_window_secs(&self) -> f64 {
+        self.dedup_window_secs
+    }
+
+    #[inline]
+    pub fn items(&self) -> &[SystemNotificationItem] {
+        &self.items
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn unread_count(&self) -> usize {
+        self.items.iter().filter(|it| !it.is_read).count()
+    }
+
+    #[inline]
+    pub fn seen_uuid_count(&self) -> usize {
+        self.seen_uuids.len()
+    }
+
+    fn record_seen_uuid(&mut self, uuid: &str) {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() || self.seen_uuid_set.contains(trimmed) {
+            return;
+        }
+        while self.seen_uuids.len() >= Self::MAX_SEEN_UUIDS {
+            if let Some(old) = self.seen_uuids.pop_front() {
+                self.seen_uuid_set.remove(&old);
+            } else {
+                break;
+            }
+        }
+        let owned = trimmed.to_string();
+        self.seen_uuid_set.insert(owned.clone());
+        self.seen_uuids.push_back(owned);
+    }
+
+    /// Silently records currently visible banner UUIDs on startup to prevent an initial notification flood.
+    pub fn seed_baseline_uuids<S: AsRef<str>>(&mut self, uuids: &[S]) {
+        for u in uuids {
+            self.record_seen_uuid(u.as_ref());
+        }
+    }
+
+    fn content_fingerprint(item: &SystemNotificationItem) -> (String, String, String, String) {
+        let source_key = item
+            .bundle_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(item.app_name.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        (
+            source_key,
+            item.title.clone(),
+            item.subtitle.clone(),
+            item.body.clone(),
+        )
+    }
+
+    fn sort_and_cap(&mut self) {
+        self.items.sort_by(|a, b| {
+            finite_ts(b.received_at)
+                .total_cmp(&finite_ts(a.received_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        if self.items.len() > Self::MAX_ITEMS {
+            self.items.truncate(Self::MAX_ITEMS);
+        }
+    }
+
+    /// Ingests one captured notification into the bounded in-memory ring buffer.
+    /// Returns `Some(item)` when newly added or coalesced into an existing item, or `None` when
+    /// rejected (self-loop, empty content, duplicate UUID, or evicted as older than all 64 items).
+    pub fn ingest(
+        &mut self,
+        mut item: SystemNotificationItem,
+        now: f64,
+    ) -> Option<SystemNotificationItem> {
+        item.app_name = truncate_notification_field(&item.app_name, Self::MAX_TITLE_CHARS);
+        item.title = truncate_notification_field(&item.title, Self::MAX_TITLE_CHARS);
+        item.subtitle = truncate_notification_field(&item.subtitle, Self::MAX_SUBTITLE_CHARS);
+        item.body = truncate_notification_field(&item.body, Self::MAX_BODY_CHARS);
+        item.ax_identifier = item
+            .ax_identifier
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        item.bundle_id = item
+            .bundle_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        item.app_path = item
+            .app_path
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if item.title.is_empty() && item.subtitle.is_empty() && item.body.is_empty() {
+            return None;
+        }
+        if is_self_notification_source(item.bundle_id.as_deref(), &item.app_name, &item.title) {
+            return None;
+        }
+
+        let safe_now = if now.is_finite() && now >= 0.0 { now } else { 0.0 };
+        let ts = if item.received_at.is_finite() && item.received_at >= 0.0 {
+            item.received_at
+        } else {
+            safe_now
+        };
+        item.received_at = ts;
+        item.repeat_count = item.repeat_count.max(1);
+
+        // 1. UUID deduplication against bounded LRU (`<= 256`).
+        if let Some(ref uuid) = item.ax_identifier {
+            if self.seen_uuid_set.contains(uuid.as_str()) {
+                return None;
+            }
+        }
+
+        // 2. Content-fingerprint deduplication within `dedup_window_secs` (`>= 3.0s`), merging `repeat_count`.
+        let fp = Self::content_fingerprint(&item);
+        let dedup_win = self.dedup_window_secs;
+        if let Some(pos) = self.items.iter().position(|existing| {
+            Self::content_fingerprint(existing) == fp
+                && (ts - existing.received_at).abs() <= dedup_win
+        }) {
+            if let Some(ref uuid) = item.ax_identifier {
+                self.record_seen_uuid(uuid);
+            }
+            let merged_id = {
+                let existing = &mut self.items[pos];
+                existing.repeat_count = existing.repeat_count.saturating_add(item.repeat_count);
+                existing.received_at = existing.received_at.max(ts);
+                existing.is_read = false;
+                if existing.bundle_id.is_none() {
+                    existing.bundle_id = item.bundle_id;
+                }
+                if existing.app_path.is_none() {
+                    existing.app_path = item.app_path;
+                }
+                existing.id.clone()
+            };
+            self.sort_and_cap();
+            return self.items.iter().find(|it| it.id == merged_id).cloned();
+        }
+
+        // 3. Insert as a distinct entry in the bounded ring (`<= 64`).
+        if let Some(ref uuid) = item.ax_identifier {
+            self.record_seen_uuid(uuid);
+        }
+        let clean_id = item.id.trim().to_string();
+        if clean_id.is_empty() || self.items.iter().any(|it| it.id == clean_id) {
+            self.next_seq = self.next_seq.saturating_add(1);
+            item.id = format!("notif-{}", self.next_seq);
+        } else {
+            item.id = clean_id;
+        }
+        let inserted_id = item.id.clone();
+        self.items.push(item);
+        self.sort_and_cap();
+        self.items.iter().find(|it| it.id == inserted_id).cloned()
+    }
+
+    pub fn mark_read(&mut self, id: &str) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
+            if !item.is_read {
+                item.is_read = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_all_read(&mut self) -> usize {
+        let mut changed = 0usize;
+        for item in &mut self.items {
+            if !item.is_read {
+                item.is_read = true;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    pub fn dismiss(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.items.iter().position(|it| it.id == id) {
+            self.items.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately wipes all notification content from memory (`INV-064`).
+    pub fn clear_all(&mut self) {
+        self.items.clear();
+    }
+
+    /// Gate deciding whether a newly captured notification should pop a non-blocking banner card (`INV-065`).
+    #[inline]
+    pub fn should_present_banner(&self, dnd: bool, has_blocking_modal: bool) -> bool {
+        !dnd && !has_blocking_modal
+    }
+
+    /// Projects recent notifications (within `MARQUEE_TTL_SECS = 120s`) into `UniversalFeedItem`s
+    /// at `ActivityPriority::High` for optional merging into the top-bar activity marquee.
+    pub fn to_marquee_items(&self, now: f64, limit: usize) -> Vec<UniversalFeedItem> {
+        if limit == 0 || self.items.is_empty() {
+            return Vec::new();
+        }
+        let safe_now = if now.is_finite() { now } else { 0.0 };
+        let mut out = Vec::with_capacity(limit.min(self.items.len()));
+        for (idx, item) in self.items.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if !item.received_at.is_finite() {
+                continue;
+            }
+            let age = safe_now - item.received_at;
+            if age > Self::MARQUEE_TTL_SECS {
+                continue;
+            }
+            let summary = if !item.title.is_empty() && !item.body.is_empty() && item.title != item.app_name {
+                format!("{}: {}", item.title, item.body)
+            } else if !item.body.is_empty() {
+                item.body.clone()
+            } else if !item.title.is_empty() {
+                item.title.clone()
+            } else {
+                item.subtitle.clone()
+            };
+            let entity_id = item
+                .bundle_id
+                .clone()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| format!("notif-source:{}", item.app_name));
+            let app_name = if item.app_name.is_empty() {
+                "Notification".to_string()
+            } else {
+                item.app_name.clone()
+            };
+            out.push(UniversalFeedItem {
+                id: format!("notif-marquee-{}", item.id),
+                entity_id,
+                app_name,
+                kind: UniversalFeedKind::Unread,
+                priority: ActivityPriority::High,
+                text: truncate_notification_field(&summary, 120),
+                at: item.received_at,
+                seq: (idx as u64) + 1,
+                is_live: false,
+                repeat_count: item.repeat_count,
+            });
+        }
+        out
     }
 }

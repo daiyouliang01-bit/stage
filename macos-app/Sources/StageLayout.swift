@@ -11,17 +11,12 @@ struct StageLayout: Equatable {
   static func isManageableWindowSize(width: CGFloat, height: CGFloat) -> Bool { width.isFinite && height.isFinite && width >= minManageableWindowWidth && height >= minManageableWindowHeight }
   static func effectiveTopBarHeight(showQuota: Bool, showMarquee: Bool) -> CGFloat { _ = (showQuota, showMarquee); return topBarHeight }
   static func unifiedShellFrame(for visible: CGRect) -> CGRect { guard isFiniteRect(visible), visible.width > 0, visible.height > 0 else { return .zero }; return visible.standardized }
-
   var topBar, leftRail, rightDrawer, ribbonScrollBar, stageSlot: CGRect
   var showsLeftRail, showsRightDrawer, showsRibbonScrollBar: Bool
 
-  static func isFiniteRect(_ r: CGRect) -> Bool {
-    !r.isNull && !r.isInfinite && r.origin.x.isFinite && r.origin.y.isFinite && r.size.width.isFinite && r.size.height.isFinite && r.minX.isFinite && r.minY.isFinite && r.maxX.isFinite && r.maxY.isFinite
-  }
-
+  static func isFiniteRect(_ r: CGRect) -> Bool { !r.isNull && !r.isInfinite && r.origin.x.isFinite && r.origin.y.isFinite && r.size.width.isFinite && r.size.height.isFinite && r.minX.isFinite && r.minY.isFinite && r.maxX.isFinite && r.maxY.isFinite }
   private static func trimSpan(_ origin: CGFloat, _ span: CGFloat, limit: CGFloat, minGap: CGFloat, minStep: CGFloat) -> CGFloat {
-    var s = span, k = 0
-    while s > 0 && limit - (origin + s) < minGap && k < 4 { s = max(0, s - max(minStep, max(s.ulp, max(origin.ulp, (origin + s).ulp)))); k += 1 }
+    var s = span, k = 0; while s > 0 && limit - (origin + s) < minGap && k < 4 { s = max(0, s - max(minStep, max(s.ulp, max(origin.ulp, (origin + s).ulp)))); k += 1 }
     return (s > 0 && limit - (origin + s) < minGap) ? 0 : s
   }
 
@@ -44,10 +39,8 @@ struct StageLayout: Equatable {
   static func validColumns(_ cols: [CGRect], in slot: CGRect, minGap: CGFloat = 0) -> [CGRect]? {
     guard !cols.isEmpty, isFiniteRect(slot), slot.size.width > 0, slot.size.height > 0, minGap.isFinite, minGap >= 0,
           cols.allSatisfy({ isFiniteRect($0) && $0.size.width > 0 && $0.size.height > 0 }), cols.first!.minX >= slot.minX, cols.last!.maxX <= slot.maxX else { return nil }
-    for (a, b) in zip(cols, cols.dropFirst()) { let g = b.minX - a.maxX; if !g.isFinite || g < minGap || b.minX <= a.minX { return nil } }
-    return cols
+    for (a, b) in zip(cols, cols.dropFirst()) { let g = b.minX - a.maxX; if !g.isFinite || g < minGap || b.minX <= a.minX { return nil } }; return cols
   }
-
   private static func buildColumns(in slot: CGRect, count: Int, colW: CGFloat, minGap: CGFloat) -> [CGRect]? {
     guard count > 0, isFiniteRect(slot), slot.size.width > 0, slot.size.height > 0, colW.isFinite, colW > 0, minGap.isFinite, minGap >= 0 else { return nil }
     if count == 1 { return validColumns([CGRect(x: slot.minX, y: slot.minY, width: colW, height: slot.size.height)], in: slot, minGap: minGap) }
@@ -61,28 +54,20 @@ struct StageLayout: Equatable {
     }
     return validColumns(cols, in: slot, minGap: minGap)
   }
-
   static func ribbonColumns(in slot: CGRect, count: Int) -> [CGRect] {
     guard count > 0, isFiniteRect(slot), slot.size.width > 0, slot.size.height > 0 else { return [] }
     let totalGaps = columnGap * CGFloat(count - 1); guard totalGaps.isFinite, slot.size.width > totalGaps else { return [] }
     let colW = count == 1 ? (floor(slot.size.width) > 0 ? slot.size.width : 0) : floor((slot.size.width - totalGaps) / CGFloat(count))
-    guard colW.isFinite, colW > 0 else { return [] }
-    return buildColumns(in: slot, count: count, colW: colW, minGap: columnGap) ?? []
+    guard colW.isFinite, colW > 0 else { return [] }; return buildColumns(in: slot, count: count, colW: colW, minGap: columnGap) ?? []
   }
-
   static func ribbonColumns(in slot: CGRect, minWidths: [CGFloat], gap: CGFloat = StageLayout.columnGap, minColumnWidth: CGFloat = StageLayout.minRibbonColumnWidth) -> [CGRect]? {
     guard !minWidths.isEmpty, isFiniteRect(slot), slot.size.width > 0, slot.size.height > 0, gap.isFinite, gap >= 0, minColumnWidth.isFinite, minColumnWidth >= 0, minWidths.allSatisfy(\.isFinite) else { return nil }
     let n = minWidths.count, reqW = max(max(1, minColumnWidth), minWidths.reduce(CGFloat(0)) { max($0, ceil(max(0, $1))) }), totalGaps = gap * CGFloat(n - 1)
     guard totalGaps.isFinite, slot.size.width >= totalGaps else { return nil }
     let colW = n == 1 ? (floor(slot.size.width) > 0 ? slot.size.width : 0) : floor((slot.size.width - totalGaps) / CGFloat(n))
-    guard colW.isFinite, colW >= reqW, colW > 0 else { return nil }
-    return buildColumns(in: slot, count: n, colW: colW, minGap: gap)
+    guard colW.isFinite, colW >= reqW, colW > 0 else { return nil }; return buildColumns(in: slot, count: n, colW: colW, minGap: gap)
   }
-
-  static func fitRibbonColumnsZeroOverlap(in slot: CGRect, minWidths: [CGFloat], minColumnWidth: CGFloat = StageLayout.minRibbonColumnWidth) -> [CGRect]? {
-    ribbonColumns(in: slot, minWidths: minWidths, gap: columnGap, minColumnWidth: minColumnWidth)
-  }
-
+  static func fitRibbonColumnsZeroOverlap(in slot: CGRect, minWidths: [CGFloat], minColumnWidth: CGFloat = StageLayout.minRibbonColumnWidth) -> [CGRect]? { ribbonColumns(in: slot, minWidths: minWidths, gap: columnGap, minColumnWidth: minColumnWidth) }
   static func backdropLocalRects(_ rects: [CGRect], in visible: CGRect) -> [CGRect] {
     guard isFiniteRect(visible) else { return [] }; let v = visible.standardized
     return rects.map { let s = isFiniteRect($0) ? $0.standardized : .zero; return CGRect(x: s.minX - v.minX, y: v.maxY - s.maxY, width: s.width, height: s.height) }
@@ -97,30 +82,45 @@ struct StageLayout: Equatable {
     return CGRect(x: max(safe.minX, min(max(safe.minX, safe.maxX - tw), r.minX)), y: r.height > safe.height ? safe.minY : max(safe.minY, min(max(safe.minY, safe.maxY - th), r.minY)), width: tw, height: th)
   }
 
+  /// Aspect-preserving media lightbox clamp (`INV-061`): identity in `safeRect`, pure 2D translation when fitting, proportional downscale (`scale < 1`) when larger.
+  static func clampMediaLightboxRect(_ rect: CGRect, safeRect: CGRect) -> CGRect {
+    let validR = isFiniteRect(rect), fb = validR ? rect.standardized : .zero; guard isFiniteRect(safeRect) else { return fb }
+    let safe = safeRect.standardized; guard safe.width > 0, safe.height > 0 else { return validR ? fb : CGRect(origin: safe.origin, size: .zero) }
+    guard validR else { return CGRect(origin: safe.origin, size: .zero) }; let r = fb
+    if r.width <= 0 || r.height <= 0 { return CGRect(x: max(safe.minX, min(safe.maxX, r.minX)), y: max(safe.minY, min(safe.maxY, r.minY)), width: 0, height: 0) }
+    if r.minX >= safe.minX && r.maxX <= safe.maxX && r.minY >= safe.minY && r.maxY <= safe.maxY { return r }
+    if r.width <= safe.width && r.height <= safe.height {
+      var x = max(safe.minX, min(max(safe.minX, safe.maxX - r.width), r.minX)), y = max(safe.minY, min(max(safe.minY, safe.maxY - r.height), r.minY))
+      if x + r.width > safe.maxX && x > safe.minX { x = max(safe.minX, x.nextDown) }; if y + r.height > safe.maxY && y > safe.minY { y = max(safe.minY, y.nextDown) }
+      return CGRect(x: x, y: y, width: r.width, height: r.height)
+    }
+    let scale = min(safe.width / r.width, safe.height / r.height), rawW = r.width * scale, rawH = r.height * scale
+    var w = min(safe.width, rawW >= 1 ? floor(rawW) : max(0, rawW)), h = min(safe.height, rawH >= 1 ? floor(rawH) : max(0, rawH))
+    var x = max(safe.minX, min(max(safe.minX, safe.maxX - w), safe.minX + floor(max(0, (safe.width - w) * 0.5))))
+    var y = max(safe.minY, min(max(safe.minY, safe.maxY - h), safe.minY + floor(max(0, (safe.height - h) * 0.5))))
+    if x + w > safe.maxX { if x > safe.minX { x = max(safe.minX, x.nextDown) }; if x + w > safe.maxX { w = max(0, safe.maxX - x) } }
+    if y + h > safe.maxY { if y > safe.minY { y = max(safe.minY, y.nextDown) }; if y + h > safe.maxY { h = max(0, safe.maxY - y) } }
+    let out = CGRect(x: x, y: y, width: w, height: h); return isFiniteRect(out) ? out : CGRect(origin: safe.origin, size: .zero)
+  }
+
   static func resolveStageDisplayID(available: [StageDisplayDescriptor], preferredKey: String, preferredNameFallback: String = "", pinnedDisplayID: UInt32?, mainWindowDisplayID: UInt32?, activeMainDisplayID: UInt32?) -> UInt32? {
     guard !available.isEmpty else { return nil }
     if let m = matchPreferredDisplay(available: available, preferredKey: preferredKey, preferredNameFallback: preferredNameFallback) { return m.id }
     return [pinnedDisplayID, mainWindowDisplayID, activeMainDisplayID].compactMap { $0 }.first { id in available.contains { $0.id == id } } ?? available.first?.id
   }
-
   static func matchPreferredDisplay(available: [StageDisplayDescriptor], preferredKey: String, preferredNameFallback: String = "") -> StageDisplayDescriptor? {
     guard !preferredKey.isEmpty, !available.isEmpty else { return nil }
     if let exact = available.first(where: { $0.persistenceKey == preferredKey }) { return exact }
     if preferredKey.hasPrefix("id:"), let rawId = UInt32(preferredKey.dropFirst(3)), let byId = available.first(where: { $0.id == rawId }) { return byId }
-    if !preferredNameFallback.isEmpty { let m = available.filter { $0.rawName == preferredNameFallback }; if m.count == 1 { return m[0] } }
-    return nil
+    if !preferredNameFallback.isEmpty { let m = available.filter { $0.rawName == preferredNameFallback }; if m.count == 1 { return m[0] } }; return nil
   }
-
   static func nextStageDisplayID(available: [StageDisplayDescriptor], currentDisplayID: UInt32?) -> UInt32? {
-    guard available.count >= 2 else { return nil }
-    return currentDisplayID.flatMap { c in available.firstIndex { $0.id == c } }.map { available[($0 + 1) % available.count].id } ?? available.first?.id
+    guard available.count >= 2 else { return nil }; return currentDisplayID.flatMap { c in available.firstIndex { $0.id == c } }.map { available[($0 + 1) % available.count].id } ?? available.first?.id
   }
-
   static func isForeignWindowInStage(windowRect: CGRect?, stageBounds: CGRect?) -> Bool {
     guard let windowRect, let stageBounds else { return true }; guard isFiniteRect(windowRect), isFiniteRect(stageBounds) else { return false }
     let inter = stageBounds.standardized.intersection(windowRect.standardized); return !inter.isNull && inter.width > 12 && inter.height > 12
   }
-
   static func isCrossDisplayMove(fromDisplayID: UInt32?, toDisplayID: UInt32?, fromCenter: CGPoint, toCenter: CGPoint) -> Bool {
     if let f = fromDisplayID, let t = toDisplayID { return f != t }
     return fromCenter.x.isFinite && fromCenter.y.isFinite && toCenter.x.isFinite && toCenter.y.isFinite && (abs(fromCenter.x - toCenter.x) > 700 || abs(fromCenter.y - toCenter.y) > 450)

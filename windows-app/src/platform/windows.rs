@@ -3,10 +3,14 @@
 //! filtering, invisible shadow-border compensation, Win32/UWP/Electron/Chromium/Qt/Java/WPF/
 //! WinForms/Terminal classification, and graceful UIPI elevated-process fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use macstage_core::capability::{classify_window_role, ResizableHint, WindowRole};
-use macstage_core::layout::{DwmBorderInsets, StageLayout};
+use macstage_core::capability::{
+    classify_window_class, classify_window_role, is_media_lightbox_title,
+    is_system_overlay_window_class_name, is_transient_menu_window_class_name, pre_classify_window,
+    PreClassifyInput, ResizableHint, WindowClass, WindowClassInput, WindowRole,
+};
+use macstage_core::layout::DwmBorderInsets;
 use macstage_core::model::{AppWindowInfo, BundleId, Rect, RunningApp};
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +22,9 @@ pub type RawHwnd = u64;
 /// Portable Win32 `GWL_STYLE` / `GWL_EXSTYLE` bit constants matching `WinUser.h`.
 pub const STYLE_WS_POPUP: u32 = 0x8000_0000;
 pub const STYLE_WS_CAPTION: u32 = 0x00C0_0000;
+pub const STYLE_WS_SYSMENU: u32 = 0x0008_0000;
 pub const STYLE_WS_THICKFRAME: u32 = 0x0004_0000;
+pub const STYLE_WS_MINIMIZEBOX: u32 = 0x0002_0000;
 pub const STYLE_WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
 pub const EXSTYLE_WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
@@ -118,6 +124,42 @@ impl WindowStyleProbe {
             EXSTYLE_WS_EX_TOOLWINDOW | EXSTYLE_WS_EX_NOACTIVATE | EXSTYLE_WS_EX_TOPMOST,
             owner_hwnd,
         )
+    }
+
+    /// Transient Win32 menu / dropdown / tooltip popup (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
+    pub fn transient_menu() -> Self {
+        Self::from_raw(
+            STYLE_WS_POPUP,
+            EXSTYLE_WS_EX_TOOLWINDOW | EXSTYLE_WS_EX_NOACTIVATE,
+            None,
+        )
+    }
+
+    /// Close-only secondary media lightbox / image-or-video preview sub-window
+    /// (`WS_POPUP | WS_CAPTION | WS_SYSMENU`, no minimize/maximize/thickframe).
+    pub fn media_lightbox(owner_hwnd: Option<RawHwnd>) -> Self {
+        Self::from_raw(STYLE_WS_POPUP | STYLE_WS_CAPTION | STYLE_WS_SYSMENU, 0, owner_hwnd)
+    }
+
+    /// True if `WS_MINIMIZEBOX` is set.
+    #[inline]
+    pub fn has_minimize_box(&self) -> bool {
+        (self.style & STYLE_WS_MINIMIZEBOX) != 0
+    }
+
+    /// True if `WS_SYSMENU` is set.
+    #[inline]
+    pub fn has_sys_menu(&self) -> bool {
+        (self.style & STYLE_WS_SYSMENU) != 0
+    }
+
+    /// True if Win32 styles indicate a close-only secondary window (no minimize, maximize, or sizing border).
+    #[inline]
+    pub fn is_close_only_style(&self) -> bool {
+        (self.has_caption || self.has_sys_menu())
+            && !self.has_maximize_box
+            && !self.has_minimize_box()
+            && !self.has_thick_frame
     }
 
     /// True if Win32 window styles indicate the window can be resized by the window manager.
@@ -295,6 +337,17 @@ impl DiscoveredWindow {
     pub fn is_popup_or_dialog(&self) -> bool {
         !matches!(self.classify_role(None), WindowRole::Main)
     }
+
+    /// Classifies this window into the Round 5 5-class taxonomy (`BUG-111..115`, `INV-060`).
+    #[inline]
+    pub fn classify_window_class(
+        &self,
+        self_pid: u32,
+        has_main_sibling: bool,
+        parent_rect: Option<Rect>,
+    ) -> WindowClass {
+        classify_win32_window_class(self, self_pid, has_main_sibling, parent_rect)
+    }
 }
 
 /// System/shell window classes that must never be tiled, adopted, or borrowed by Stage.
@@ -307,10 +360,10 @@ const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "TopLevelWindowForOverflowXamlIsland",
     "Windows.UI.Core.CoreWindow",
     "Windows.UI.Input.InputSite.WindowClass",
+    "Windows.UI.Notifications.Toast",
     "Shell_InputSwitchTopLevelWindow",
     "IME",
     "MSCTFIME UI",
-    "Xaml_WindowedPopupClass",
     "TaskListThumbnailWnd",
     "TaskSwitcherWnd",
     "TaskSwitcherOverlayWnd",
@@ -319,11 +372,34 @@ const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "ApplicationManager_DesktopShellWindow",
     "XamlExplorerHostIslandWindow",
     "EdgeUiInputTopWndClass",
+    "ApplicationFrameInputSinkWindow",
+    "NotifyIconWindow",
+    "Shell_Dim",
     "StageBackdropWnd",
     "StageTopBarWnd",
     "StageBottomRailWnd",
     "StageShelfWnd",
     "StageSpatialWnd",
+    "StageNotificationWnd",
+];
+
+/// Win32 transient menu / browser dropdown / tooltip window classes filtered in O(1) (`BUG-111`, `BUG-113`).
+const TRANSIENT_MENU_WINDOW_CLASSES: &[&str] = &[
+    "#32768",
+    "Chrome_WidgetWin_2",
+    "tooltips_class32",
+    "Tooltip",
+    "SysShadow",
+    "ComboLBox",
+    "DropDown",
+    "PopupHost",
+    "Xaml_WindowedPopupClass",
+    "Net UI Tool Window",
+    "MozillaDropShadowWindowClass",
+    "Qt5QWindowPopupDropShadowSaveBits",
+    "Qt6QWindowPopupDropShadowSaveBits",
+    "Qt5QWindowToolTipDropShadowSaveBits",
+    "Qt6QWindowToolTipDropShadowSaveBits",
 ];
 
 /// Windows system shell overlay executable stems (Start Menu, Search, IME/Emoji, Snipping)
@@ -484,76 +560,224 @@ pub fn process_stem_from_path(path: &str) -> String {
     }
 }
 
+/// O(1) Win32 5-class smart window classifier unifying `macstage_core::capability::{pre_classify_window, classify_window_class}`
+/// (`BUG-111..115`, `INV-060`, `INV-062`).
+///
+/// Guarantees:
+/// - O(1) filters Win32 system overlays/notifications/IME/Stage chrome -> `SystemOverlayOrNotification`.
+/// - O(1) filters transient Win32 menus (`#32768`, `Chrome_WidgetWin_2`, `DropDown`, tooltips),
+///   untitled `WS_POPUP`, `WS_EX_TOOLWINDOW`/`WS_EX_NOACTIVATE` overlays -> `TransientMenuOrPopover`.
+/// - Accurately separates secondary same-process image/video previews (media title/extension or
+///   close-only sub-window without minimize/maximize) & owned dialogs -> `MediaLightbox`.
+/// - Classifies manageable primary windows into `AdaptiveMain` vs `FixedConstraintMain`.
+pub fn classify_win32_window_class(
+    w: &DiscoveredWindow,
+    self_pid: u32,
+    has_main_sibling: bool,
+    parent_rect: Option<Rect>,
+) -> WindowClass {
+    if w.hwnd == 0 || w.pid == 0 || (self_pid != 0 && w.pid == self_pid) || !w.is_visible || w.is_cloaked {
+        return WindowClass::SystemOverlayOrNotification;
+    }
+    if IGNORED_WINDOW_CLASSES
+        .iter()
+        .any(|&cls| cls.eq_ignore_ascii_case(&w.class_name))
+        || is_system_overlay_window_class_name(&w.class_name)
+    {
+        return WindowClass::SystemOverlayOrNotification;
+    }
+    let proc_lower = w.process_name.trim().to_ascii_lowercase();
+    let proc_stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+    if IGNORED_SHELL_PROCESS_STEMS.contains(&proc_stem) {
+        return WindowClass::SystemOverlayOrNotification;
+    }
+    if w.class_name.eq_ignore_ascii_case("ApplicationFrameWindow") && !w.uwp_has_core_window {
+        return WindowClass::SystemOverlayOrNotification;
+    }
+
+    if TRANSIENT_MENU_WINDOW_CLASSES
+        .iter()
+        .any(|&cls| cls.eq_ignore_ascii_case(&w.class_name))
+        || is_transient_menu_window_class_name(&w.class_name)
+    {
+        return WindowClass::TransientMenuOrPopover;
+    }
+
+    let is_tool = (w.is_tool_window || w.style_probe.is_tool_window) && !w.is_app_window;
+    let is_no_act = w.style_probe.is_no_activate && !w.is_app_window;
+    if is_tool || is_no_act {
+        return WindowClass::TransientMenuOrPopover;
+    }
+
+    let title_empty = w.title.trim().is_empty();
+    if title_empty {
+        return WindowClass::TransientMenuOrPopover;
+    }
+
+    let has_owner = w.has_owner || w.owner_hwnd.is_some();
+    let is_dialog_or_floating = w.style_probe.is_dialog_or_floating_hint() || is_tool;
+    let is_modal = w.style_probe.is_dlg_modal_frame;
+
+    // Minimized windows report Win32 iconic sentinel bounds `(-32000, -32000)`.
+    if w.is_minimized {
+        if (has_owner || is_modal) && !w.is_app_window {
+            return WindowClass::MediaLightbox;
+        }
+        if has_main_sibling
+            && (is_media_lightbox_title(&w.title) || w.style_probe.is_close_only_style())
+        {
+            return WindowClass::MediaLightbox;
+        }
+        return if w.is_resizable_hint() {
+            WindowClass::AdaptiveMain
+        } else {
+            WindowClass::FixedConstraintMain
+        };
+    }
+
+    let logical = w.dpi.physical_to_logical_rect(w.visible_rect);
+    let logical_parent = parent_rect.map(|pr| w.dpi.physical_to_logical_rect(pr));
+    let pre = PreClassifyInput {
+        is_own_app: self_pid != 0 && w.pid == self_pid,
+        is_regular_app: true,
+        is_on_screen: w.is_visible,
+        layer: 0,
+        alpha: 1.0,
+        sharing_state: 1,
+        rect: logical,
+        title: w.title.clone(),
+        bundle_id: w.bundle_id.clone(),
+        owner_name: w.process_name.clone(),
+        has_main_sibling,
+        is_quicklook_or_pip: false,
+        window_class_name: w.class_name.clone(),
+        is_tool_or_no_activate: is_tool || is_no_act,
+        is_cloaked: w.is_cloaked,
+    };
+
+    if let Some(fast) = pre_classify_window(&pre) {
+        return fast;
+    }
+
+    // Secondary close-only same-process window (no minimize/maximize/thickframe) -> MediaLightbox.
+    if has_main_sibling
+        && w.style_probe.is_close_only_style()
+        && (has_owner || !w.is_app_window || w.style_probe.is_popup)
+    {
+        return WindowClass::MediaLightbox;
+    }
+
+    let is_standard = w.is_app_window && !has_owner && !is_dialog_or_floating && !is_modal;
+    let has_close_button = w.style_probe.has_caption || w.style_probe.has_sys_menu();
+    let class_input = WindowClassInput {
+        pre,
+        role: "AXWindow".to_string(),
+        subrole: if is_standard {
+            "AXStandardWindow".to_string()
+        } else {
+            String::new()
+        },
+        is_modal,
+        is_sheet: is_modal && has_owner,
+        is_main: is_standard && !has_main_sibling,
+        has_owner: has_owner && !w.is_app_window,
+        is_dialog_or_floating: is_dialog_or_floating && !w.is_app_window,
+        is_utility_palette: is_tool || is_no_act,
+        is_native_fullscreen: false,
+        has_close_button,
+        has_zoom_button: w.style_probe.has_maximize_box,
+        has_minimize_button: w.style_probe.has_minimize_box(),
+        has_fullscreen_button: w.style_probe.has_maximize_box,
+        size_settable: Some(w.style_probe.is_resizable_hint()),
+        parent_rect: logical_parent,
+        learned_caps: None,
+    };
+    classify_window_class(&class_input)
+}
+
+/// Classifies a full Win32 window snapshot into the 5-class taxonomy, automatically resolving
+/// per-PID primary sibling presence so secondary image/video previews & transient menus are
+/// accurately separated from main workspace windows (`BUG-111..115`).
+pub fn classify_discovered_windows(
+    windows: &[DiscoveredWindow],
+    self_pid: u32,
+) -> HashMap<RawHwnd, WindowClass> {
+    let mut primary_by_pid: HashMap<u32, (RawHwnd, f64, Rect)> = HashMap::new();
+    for w in windows {
+        let single_class = classify_win32_window_class(w, self_pid, false, None);
+        if !single_class.is_tileable_main() || is_media_lightbox_title(&w.title) {
+            continue;
+        }
+        let area = if w.is_minimized {
+            1.0
+        } else {
+            let l = w.dpi.physical_to_logical_rect(w.visible_rect);
+            (l.width * l.height).max(1.0)
+        };
+        let replace = match primary_by_pid.get(&w.pid) {
+            None => true,
+            Some((_, best_area, _)) => area > *best_area,
+        };
+        if replace {
+            primary_by_pid.insert(w.pid, (w.hwnd, area, w.visible_rect));
+        }
+    }
+
+    let rect_by_hwnd: HashMap<RawHwnd, Rect> =
+        windows.iter().map(|w| (w.hwnd, w.visible_rect)).collect();
+
+    let mut out = HashMap::with_capacity(windows.len());
+    for w in windows {
+        let primary = primary_by_pid.get(&w.pid);
+        let has_main_sibling = primary.map(|(p_hwnd, _, _)| *p_hwnd != w.hwnd).unwrap_or(false);
+        let parent_rect = w
+            .owner_hwnd
+            .and_then(|oh| rect_by_hwnd.get(&oh).copied())
+            .or_else(|| {
+                if has_main_sibling {
+                    primary.map(|(_, _, pr)| *pr)
+                } else {
+                    None
+                }
+            });
+        let class = classify_win32_window_class(w, self_pid, has_main_sibling, parent_rect);
+        out.insert(w.hwnd, class);
+    }
+    out
+}
+
 /// Pure manageability predicate deciding whether a discovered Windows window belongs on Stage.
 ///
 /// Enforces:
 /// - Excludes Stage's own PID, invisible windows, `DWMWA_CLOAKED` (other Virtual Desktops / suspended UWP),
 /// - Excludes ghost UWP `ApplicationFrameWindow` shells that have no active `Windows.UI.Core.CoreWindow` child,
+/// - Excludes Win32 transient menus/popups (`#32768`, `Chrome_WidgetWin_2`, `WS_POPUP` untitled, tooltips),
 /// - Excludes pure `WS_EX_TOOLWINDOW` / `WS_EX_NOACTIVATE` overlays unless explicitly `WS_EX_APPWINDOW`,
-/// - Excludes owned transient dialogs / modal sheets (`has_owner && !is_app_window`),
-/// - Excludes Windows shell / taskbar / Stage chrome classes,
+/// - Excludes owned transient dialogs / modal sheets / media lightboxes (`has_owner && !is_app_window`),
+/// - Excludes Windows shell / taskbar / system notification / Stage chrome classes,
 /// - Excludes tiny transient tooltips/bubbles smaller than `StageLayout::MIN_MANAGEABLE_WINDOW_*` in logical DIPs.
 pub fn should_manage_window(w: &DiscoveredWindow, self_pid: u32) -> bool {
-    if w.hwnd == 0 || w.pid == 0 || w.pid == self_pid {
-        return false;
-    }
-    if !w.is_visible || w.is_cloaked {
-        return false;
-    }
-    if w.title.trim().is_empty() {
-        return false;
-    }
-    if IGNORED_WINDOW_CLASSES
-        .iter()
-        .any(|&cls| cls.eq_ignore_ascii_case(&w.class_name))
-    {
-        return false;
-    }
-    let proc_lower = w.process_name.trim().to_ascii_lowercase();
-    let proc_stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
-    if IGNORED_SHELL_PROCESS_STEMS.contains(&proc_stem) {
-        return false;
-    }
-    // Ghost/suspended UWP shell frames without an active CoreWindow child must not be tiled.
-    if w.class_name.eq_ignore_ascii_case("ApplicationFrameWindow") && !w.uwp_has_core_window {
-        return false;
-    }
-    if (w.is_tool_window || w.style_probe.is_tool_window) && !w.is_app_window {
-        return false;
-    }
-    if w.style_probe.is_no_activate && !w.is_app_window {
-        return false;
-    }
-    if (w.has_owner || w.owner_hwnd.is_some()) && !w.is_app_window {
-        return false;
-    }
-    if w.style_probe.is_dlg_modal_frame && !w.is_app_window {
-        return false;
-    }
-    // Minimized windows report off-screen iconic bounds (-32000, -32000); still manageable if they
-    // have a title and aren't cloaked/tool/owned windows.
-    if w.is_minimized {
-        return true;
-    }
-    if !matches!(w.classify_role(None), WindowRole::Main) {
-        return false;
-    }
-    let logical = w.dpi.physical_to_logical_rect(w.visible_rect);
-    logical.width >= StageLayout::MIN_MANAGEABLE_WINDOW_WIDTH
-        && logical.height >= StageLayout::MIN_MANAGEABLE_WINDOW_HEIGHT
+    classify_win32_window_class(w, self_pid, false, None).is_tileable_main()
 }
 
-/// Groups manageable Windows windows into cross-platform `macstage_core::model::RunningApp`
-/// entries suitable for `macstage_core::merger::EntityMerger`.
+/// Groups manageable Windows main windows (`AdaptiveMain` & `FixedConstraintMain` ONLY — never
+/// transient menus, system overlays, or secondary media lightboxes!) into cross-platform
+/// `macstage_core::model::RunningApp` entries suitable for `macstage_core::merger::EntityMerger`.
 pub fn windows_to_running_apps(
     windows: &[DiscoveredWindow],
     self_pid: u32,
     foreground_hwnd: Option<RawHwnd>,
 ) -> Vec<RunningApp> {
-    // Group by (bundle_id, pid) deterministically so multi-window apps expose all windows.
+    let classes = classify_discovered_windows(windows, self_pid);
+    // Group by (bundle_id, pid) deterministically so multi-window apps expose all primary windows.
     let mut grouped: BTreeMap<(String, u32), Vec<&DiscoveredWindow>> = BTreeMap::new();
     for w in windows {
-        if should_manage_window(w, self_pid) {
+        if classes
+            .get(&w.hwnd)
+            .copied()
+            .map(WindowClass::creates_stage_entity)
+            .unwrap_or(false)
+        {
             grouped
                 .entry((w.bundle_id.clone(), w.pid))
                 .or_default()

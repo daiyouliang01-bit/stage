@@ -606,6 +606,106 @@ impl StageLayout {
         Rect::new(x, y, target_w, target_h)
     }
 
+    /// Gently clamps a secondary media lightbox / image-or-video preview rectangle into `safe_rect`
+    /// without ever distorting aspect ratio or upscaling (`BUG-112`, `INV-061`):
+    ///
+    /// 1. Already completely inside `safe_rect` -> exact identity return (0 move, 0 resize).
+    /// 2. Fits inside `safe_rect` (`w <= safe.w && h <= safe.h`) but overflows an edge ->
+    ///    pure 2D translation preserving `width` and `height` bit-for-bit.
+    /// 3. Strictly exceeds `safe_rect` on either axis -> proportional downscale
+    ///    `scale = min(safe.w / w, safe.h / h) < 1.0`, centered inside `safe_rect`
+    ///    (never upscales, aspect error `<= 1pt`, strictly contained, idempotent, NaN/Inf-safe).
+    pub fn clamp_media_lightbox_rect(rect: Rect, safe_rect: Rect) -> Rect {
+        if !safe_rect.is_valid_finite() || safe_rect.width <= 0.0 || safe_rect.height <= 0.0 {
+            return rect.sanitized();
+        }
+        let safe = safe_rect.sanitized();
+        if !rect.is_finite() {
+            let cx = safe.min_x() + (safe.width * 0.5).floor();
+            let cy = safe.min_y() + (safe.height * 0.5).floor();
+            return Rect::new(cx, cy, 0.0, 0.0);
+        }
+        let r = rect.sanitized();
+        if !r.is_valid_finite() {
+            let cx = safe.min_x() + (safe.width * 0.5).floor();
+            let cy = safe.min_y() + (safe.height * 0.5).floor();
+            return Rect::new(cx, cy, 0.0, 0.0);
+        }
+
+        // Case 1: Already completely inside `safe` -> exact bit-for-bit identity return!
+        if r.min_x() >= safe.min_x()
+            && r.max_x() <= safe.max_x()
+            && r.min_y() >= safe.min_y()
+            && r.max_y() <= safe.max_y()
+        {
+            return r;
+        }
+
+        #[inline]
+        fn nudge_origin_inside(mut origin: f64, span: f64, min_edge: f64, max_edge: f64) -> f64 {
+            origin = origin.clamp(min_edge, (max_edge - span).max(min_edge));
+            for _ in 0..4 {
+                if origin + span <= max_edge || origin <= min_edge {
+                    break;
+                }
+                let next = origin.next_down();
+                if !next.is_finite() || next < min_edge {
+                    origin = min_edge;
+                    break;
+                }
+                origin = next;
+            }
+            origin
+        }
+
+        // Case 2: Fits inside `safe` -> pure 2D translation preserving original width & height bit-for-bit!
+        if r.width <= safe.width && r.height <= safe.height {
+            let x = nudge_origin_inside(r.min_x(), r.width, safe.min_x(), safe.max_x());
+            let y = nudge_origin_inside(r.min_y(), r.height, safe.min_y(), safe.max_y());
+            return Rect::new(x, y, r.width, r.height);
+        }
+
+        // Case 3: Strictly exceeds `safe` in at least one dimension -> proportional downscale (< 1.0) only!
+        let scale_w = if r.width > 0.0 { safe.width / r.width } else { 1.0 };
+        let scale_h = if r.height > 0.0 { safe.height / r.height } else { 1.0 };
+        let scale = scale_w.min(scale_h).min(1.0);
+        if !scale.is_finite() || scale <= 0.0 {
+            let cx = safe.min_x() + (safe.width * 0.5).floor();
+            let cy = safe.min_y() + (safe.height * 0.5).floor();
+            return Rect::new(cx, cy, 0.0, 0.0);
+        }
+
+        let raw_w = (r.width * scale).min(safe.width).min(r.width);
+        let raw_h = (r.height * scale).min(safe.height).min(r.height);
+        let mut out_w = if raw_w >= 1.0 { raw_w.floor() } else { raw_w.max(0.0) };
+        let mut out_h = if raw_h >= 1.0 { raw_h.floor() } else { raw_h.max(0.0) };
+
+        let x = nudge_origin_inside(
+            safe.min_x() + ((safe.width - out_w) * 0.5).max(0.0).floor(),
+            out_w,
+            safe.min_x(),
+            safe.max_x(),
+        );
+        let y = nudge_origin_inside(
+            safe.min_y() + ((safe.height - out_h) * 0.5).max(0.0).floor(),
+            out_h,
+            safe.min_y(),
+            safe.max_y(),
+        );
+        if x + out_w > safe.max_x() {
+            out_w = (safe.max_x() - x).max(0.0);
+        }
+        if y + out_h > safe.max_y() {
+            out_h = (safe.max_y() - y).max(0.0);
+        }
+        let out = Rect::new(x, y, out_w, out_h);
+        if out.is_valid_finite() {
+            out
+        } else {
+            Rect::new(safe.min_x(), safe.min_y(), 0.0, 0.0)
+        }
+    }
+
     /// Optimal OS window frame write order (`BUG-018`):
     /// Always shrink size first (even across displays: big screen -> small screen),
     /// otherwise move position first when crossing displays so destination display constraints apply.
@@ -1011,10 +1111,13 @@ impl TopBarPartition {
             TopBarDensity::Compact => 64.0,
             TopBarDensity::UltraCompact => 60.0,
         };
+        // Reserve compact notification bell + unread badge width (+26pt Regular, +24pt Compact,
+        // +22pt UltraCompact) inside `workspace_dock_rect` while preserving 44pt height, zero
+        // overlap, unchanged `left_info_rect`, and `[660, 5120]pt` full-width budgets (`BUG-118`, `INV-065`).
         let desired_dock: f64 = match density {
-            TopBarDensity::Regular => 236.0 + if has_multi_display { 26.0 } else { 0.0 },
-            TopBarDensity::Compact => 168.0 + if has_multi_display { 24.0 } else { 0.0 },
-            TopBarDensity::UltraCompact => 132.0 + if has_multi_display { 20.0 } else { 0.0 },
+            TopBarDensity::Regular => 262.0 + if has_multi_display { 26.0 } else { 0.0 },
+            TopBarDensity::Compact => 192.0 + if has_multi_display { 24.0 } else { 0.0 },
+            TopBarDensity::UltraCompact => 154.0 + if has_multi_display { 20.0 } else { 0.0 },
         };
 
         let rem_after_left = (inner_max_x - left_info_rect.max_x()).max(0.0);

@@ -1,6 +1,6 @@
 # Stage (MacStage) Formal Invariants & Machine-Checked Proofs
 
-This document catalogs all **59 implicit invariant families (99 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, and **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds, Batched AX IPC / Zero-Idle & Spatial↔Stage Shell/Chrome Invariance invariants (`INV-052`..`INV-059`)**.
+This document catalogs all **65 implicit invariant families (111 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds, Batched AX IPC / Zero-Idle & Spatial↔Stage Shell/Chrome Invariance invariants (`INV-052`..`INV-059`)**, and **Round 5 5-Class Smart Window Taxonomy, Proportional Lightbox Geometry, O(1) Pre-AX Pruning, Hosted Lightbox Z-Order Exemption, In-Memory Notification Privacy & UI Zero-Drift invariants (`INV-060`..`INV-065`)**.
 
 Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bounded model checking + live source-conformance suite in [`formal/verify_invariants.py`](../formal/verify_invariants.py) and [`formal/verify_source_conformance.py`](../formal/verify_source_conformance.py).
 
@@ -10,13 +10,13 @@ Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bo
 # 1) One-time venv setup (already installed at formal/.venv with Z3 5.5.0)
 cd formal && uv venv .venv && uv pip install --python .venv/bin/python z3-solver && cd ..
 
-# 2) Run all 99 formal proofs + 63 live Swift/Rust/Windows conformance checks (~18s wall time)
+# 2) Run all 111 formal proofs + 75 live Swift/Rust/Windows conformance checks (~15s wall time)
 formal/.venv/bin/python formal/verify_invariants.py
 
-# 3) Strict zero-counterexample CI gate (exits 0 iff all 99 obligations are PROVED / PROVED_FIXED)
+# 3) Strict zero-counterexample CI gate (exits 0 iff all 111 obligations are PROVED / PROVED_FIXED)
 formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 
-# 4) Run standalone live source-conformance guard suite (exits 0 iff all 63/63 checks PASS)
+# 4) Run standalone live source-conformance guard suite (exits 0 iff all 75/75 checks PASS)
 python3 formal/verify_source_conformance.py
 
 # 5) Re-run baseline witness report only (skips live conformance check)
@@ -27,16 +27,16 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 
 ---
 
-## Verification Summary (Round 1 `INV-001`..`035` + Round 2 `INV-001d`, `INV-036`..`044` + Round 3 `INV-045`..`051` + Round 4 `INV-052`..`058`)
+## Verification Summary (Round 1 `INV-001`..`035` + Round 2 `INV-001d`, `INV-036`..`044` + Round 3 `INV-045`..`051` + Round 4 `INV-052`..`059` + Round 5 `INV-060`..`065`)
 
-| Metric | Round 1 (`ab88a7e`, `INV-001`..`035`) | Round 2 (`9a30fc2`, `INV-001`..`044`) | Round 3 (`INV-001`..`051`) | Round 4 (`INV-001`..`058`) |
-| :--- | ---: | ---: | ---: | ---: |
-| Total formal obligations | 53 | 70 (+17 R2) | 80 (+10 R3) | **98 (+18 R4)** |
-| **PROVED** directly on baseline & fixed spec | 31 | 34 | 36 | **39** (+3 direct R4: `INV-053a`, `INV-053d`, `INV-054b`) |
-| **COUNTEREXAMPLE FOUND** in pre-fix code | 22 | 36 (all fixed) | 0 unresolved (44 fixed) | **0 unresolved** (all 59 R1..R4 witnesses fixed) |
-| **Fixed Spec Proved (`UNSAT` / Exhaustive BMC)** | 22 / 22 (100%) | 36 / 36 (100%) | 44 / 44 (100%) | **59 / 59 (100%)** |
-| **Live Swift/Rust/Windows Conformance Verified** | 22 / 22 | 36 / 36 (70/70) | 44 / 44 (80/80) | **62 / 62 (`98 / 98`, exit `0`)** |
-| Solver & Runtime | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC (`formal/verification_report.json`) |
+| Metric | Round 1 (`ab88a7e`, `INV-001`..`035`) | Round 2 (`9a30fc2`, `INV-001`..`044`) | Round 3 (`INV-001`..`051`) | Round 4 (`INV-001`..`059`) | Round 5 (`INV-001`..`065`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Total formal obligations | 53 | 70 (+17 R2) | 80 (+10 R3) | 99 (+19 R4) | **111 (+12 R5)** |
+| **PROVED** directly on baseline & fixed spec | 31 | 34 | 36 | 39 | **47** (+8 direct R5: `INV-060a`, `061a`, `062b`, `064a/b`, `065a/b/c`) |
+| **COUNTEREXAMPLE FOUND** in pre-fix code | 22 | 36 (all fixed) | 0 unresolved (44 fixed) | 0 unresolved (60 fixed) | **0 unresolved** (all 64 R1..R5 witnesses fixed) |
+| **Fixed Spec Proved (`UNSAT` / Exhaustive BMC)** | 22 / 22 (100%) | 36 / 36 (100%) | 44 / 44 (100%) | 60 / 60 (100%) | **64 / 64 (100%)** |
+| **Live Swift/Rust/Windows Conformance Verified** | 22 / 22 | 36 / 36 (70/70) | 44 / 44 (80/80) | 63 / 63 (99/99) | **75 / 75 (`111 / 111`, exit `0`)** |
+| Solver & Runtime | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC (`formal/verification_report.json`) |
 
 ---
 
@@ -629,3 +629,71 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 - **Pre-Fix Counterexample**: Live macOS 27 dual-display showed Stage at `(1440, 30, 1920×1050)` while Spatial `mainWin` jumped to floating `(1680, 120, 1440×870)` (`ΔW = 480pt, ΔH = 180pt`), faded `.topBar`/`.ribbonBar` out/in, shifted `leftInfoWidth` by `4–8pt`, and Windows hid `top_bar_hwnd` in Spatial mode.
 - **Proof Method**: Z3 SMT (`QF_LRA`, `SAT` witness + fixed `UNSAT`)
 - **Status**: **PROVED / FIXED** (live macOS Swift + Windows Rust conformance verified).
+
+---
+
+## 9. Round 5 Smart 5-Class Window Taxonomy, Proportional Lightbox Geometry, O(1) Pre-AX Pruning, Hosted Lightbox Z-Order, Notification Privacy & UI Zero-Drift Invariants (`formal/proof_round5.py`)
+
+### `INV-060a` & `INV-060b` — 5-Class `WindowClass` Total Partition & Absorption Safety Laws (`BUG-111`, `BUG-112`, `BUG-115`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift:11-15,236-250,346-354`, `EntityMerger.swift:34-48`, `PerimeterStageController.swift:257-271,367`, `core/src/capability.rs:2317-2378,2772-2911`, `windows-app/src/platform/windows.rs:573-786`, `windows-app/src/engine/tiler.rs:2124-2158,2544-2583`
+- **Formal Specification**:
+  - `INV-060a` (**Total Mutually-Exclusive Partition & Deterministic `legacyRole`**, Z3 `QF_LIA` over all $2^{24}$ feature vectors): Every window maps to **exactly one** of the 5 `WindowClass` variants (`adaptiveMain`, `fixedConstraintMain`, `mediaLightbox`, `transientMenuOrPopover`, `systemOverlayOrNotification`, $\sum_{c=0}^{4} \mathbb{1}[\text{wc}=c] = 1$), all 5 variants are non-vacuously reachable (`5/5` SAT witnesses), and `legacyRole` deterministically projects `{adaptiveMain, fixedConstraintMain} \mapsto \text{main}`, `mediaLightbox \mapsto \text{popup}`, `{transientMenuOrPopover, systemOverlayOrNotification} \mapsto \text{utility}` identically across Swift & Rust.
+  - `INV-060b` (**Strict Absorption Safety Laws**, Z3 `QF_LIA` over all 5 classes $\times$ all $2^{16}$ `ForegroundActivationInput` states):
+    - `transientMenuOrPopover` / `systemOverlayOrNotification` $\implies \neg\text{emitsEntity} \land \neg\text{adopts} \land \neg\text{mutatesFrame} \land \text{decision} = \text{ignoreNonManageable}$;
+    - `mediaLightbox` $\implies \neg\text{emitsEntity} \land \neg\text{stealsMainColumn} \land \neg\text{adopts} \land (\neg\text{oob} \implies \neg\text{mutatesFrame})$.
+- **Pre-R5 Counterexample**: Old `SystemService`/`EntityMerger` admitted untitled Chrome `1290×178` omnibox dropdowns and WeChat `700×640` media previews into `RunningApp.windows`, spawning `#win-<wid>` ghost entities and hijacking main columns via `.adoptNewOrExternalApp`.
+- **Proof Method**: Z3 SMT (`QF_LIA`, totality/exclusivity `UNSAT` + 5/5 reachability `SAT` + absorption `UNSAT`)
+- **Status**: `INV-060a` **PROVED**; `INV-060b` **PROVED / FIXED** (live Swift + Rust core + Windows conformance verified).
+
+### `INV-061a` & `INV-061b` — `clampMediaLightboxRect` Aspect-Preserving Lightbox Geometry (`BUG-112`, `BUG-115`)
+- **Source**: `macos-app/Sources/StageLayout.swift:86-104`, `PerimeterStageController.swift:369-371`, `core/src/layout.rs:618-707`, `windows-app/src/engine/tiler.rs:2135,2196-2240`
+- **Formal Specification** (Z3 Universal Real proofs over ALL $s_x, s_y, r_x, r_y \in \mathbb{R},\; s_w, s_h, r_w, r_h > 0$):
+  - `INV-061a` (**Containment, Exact Identity & Pure 2D Translation**, `QF_LRA`):
+    1. Output is strictly contained in `safeRect` ($\text{out} \subseteq \text{safeRect}$);
+    2. $\text{rect} \subseteq \text{safeRect} \implies \text{clamp}(\text{rect}) = \text{rect}$ (exact 0 move / 0 resize);
+    3. $r_w \le s_w \land r_h \le s_h \implies \text{out}.w = r_w \land \text{out}.h = r_h$ (pure 2D translation preserving exact original dimensions);
+    4. Exact idempotence $\text{clamp}(\text{clamp}(r)) = \text{clamp}(r)$.
+  - `INV-061b` (**Proportional Downscale, Aspect Equality & Pixel-Rounding Error Bound**, `QF_NRA`): When $r_w > s_w \lor r_h > s_h$ with $\text{scale} = \min(s_w/r_w, s_h/r_h)$:
+    1. Strictly downscales ($0 < \text{scale} < 1$, $\text{out}.w < r_w$, $\text{out}.h < r_h$, never upscales);
+    2. Exact real-field aspect equality $\text{raw}_w \cdot r_h = \text{raw}_h \cdot r_w$;
+    3. Under integer-floor quantization ($\text{out}_w = \lfloor \text{raw}_w \rfloor$ for $\text{raw}_w \ge 1$), cross-product distortion satisfies $|\text{out}_w \cdot r_h - \text{out}_h \cdot r_w| < \max(r_w, r_h) \le \max(r_w, r_h)$;
+    4. Centered output is strictly contained in `safeRect` and satisfies $\text{clamp}(\text{clamp}(r)) = \text{clamp}(r)$ identically.
+- **Pre-R5 Counterexample (`QF_NRA` SAT witness)**: Old `clampPopupRect` independently clamped `(1600×900)` into `safeRect (800×800)` $\implies$ `(800×800)` (`1:1` squashing, cross error `560,000 >> 1,600`), whereas `clampMediaLightboxRect` yields exact `(800×450)` (cross error `0`).
+- **Proof Method**: Z3 SMT (`QF_LRA` + `QF_NRA`, pre-fix `SAT` witness + fixed `UNSAT`)
+- **Status**: `INV-061a` **PROVED**; `INV-061b` **PROVED / FIXED** (live Swift + Rust core + Windows conformance verified).
+
+### `INV-062a` & `INV-062b` — O(1) Pre-AX Pruning Soundness & Zero False-Kill (`BUG-113`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift:222-230`, `SystemService.swift:51-59`, `AXWindowGateway.swift:38,82`, `core/src/capability.rs:2669-2729`
+- **Formal Specification**:
+  - `INV-062a` (**Pruning Soundness**, Z3 `QF_LIRA` + `QF_NRA` division equivalence `w/h > 5 <=> w > 5*h` for $h > 0$): ALL 7 noise classes — non-L0 non-QL/PiP, $\alpha \le 0.01$, `sharingState == 0`, system overlays (`isOwnApp || !isRegularApp || isOverlayBundle`), `< 120×80`, untitled flat strips (`titleEmpty && h < 220 && w/h > 5`), and offscreen untitled ghosts (`titleEmpty && !isOnscreen`) — are 100% rejected in O(1) at Pre-AX with `axIpcCount == 0`.
+  - `INV-062b` (**Zero False-Kill**, Z3 `QF_LIRA`): EVERY standard on-screen Layer-0 regular main window ($w \ge 160, h \ge 110, \alpha > 0.01, \text{sharing} \neq 0$, titled non-media-preview) AND EVERY single-window untitled stranger app (`!hasMainSibling`, non-flat-strip) ALWAYS survives Pre-AX as `.needsAXOrMain` / `None` and passes `SystemService.parseCGWindowInfo`.
+- **Pre-R5 Counterexample**: Old `parseCGWindowInfo` admitted `sharingState == 0`, Chrome untitled `1290×178` flat strips, and Claude offscreen untitled `800×600` ghosts, triggering `25–73ms/PID` AX scans.
+- **Proof Method**: Z3 SMT (`QF_LIRA` + `QF_NRA`, `SAT` witness + fixed `UNSAT`)
+- **Status**: `INV-062a` **PROVED / FIXED**; `INV-062b` **PROVED** (live Swift + Rust conformance verified).
+
+### `INV-063` — Hosted Media Lightbox Z-Order Exemption & Protected `anchorBelow` Invariant (`BUG-114`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift:367-386`, `PerimeterStageController.swift:225-244`, `core/src/capability.rs:2914-3059`
+- **Formal Specification**: Verified across all `1,128` exhaustive stack permutations (1-col & 2-col with hosted lightbox, transient menu, foreign window & backdrop, both BD-present and BD-absent) AND symbolically over unbounded stack depth in Z3 `QF_LIA`:
+  1. When only `targets ∪ hostedLightboxes ∪ transient` sit above `StageBackdropWindow` (no on-stage foreign above BD), `computeBackdropZOrderAction` ALWAYS returns `NoOp` (zero false backdrop hoists);
+  2. Whenever `anchorBelow(a)` is returned, $z(a) \le \min z(\text{targets} \cup \text{hostedLightboxes})$ (exact equality) AND $z(a) > \max z(\text{onStageForeign})$;
+  3. Whenever ANY genuine on-stage foreign window sits above ANY target, `computeBackdropZOrderAction` ALWAYS suppresses it behind BD while keeping all `targets ∪ hostedLightboxes` above BD, reaching fixed-point `NoOp` in 1 step.
+- **Pre-R5 Counterexample**: Stack `[Lightbox(30), Target(10), Backdrop(99)]` treated `Lightbox(30)` as foreign and returned `hoistBackdropThenRaiseTargets`, flashing backdrop over the tiled host & preview.
+- **Proof Method**: Exhaustive Permutation BMC (`1,128` permutations) + Z3 SMT (`QF_LIA`, `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Swift + Rust conformance verified).
+
+### `INV-064a` & `INV-064b` — Notification Inbox Bounded Memory, Dual Dedup, Zero-Disk Privacy & AX Timeout (`BUG-116`, `BUG-117`)
+- **Source**: `macos-app/Sources/AgentActivityFeed.swift:177-237`, `MissionStore+AgentFeed.swift:9,184-209`, `MissionStore.swift:101`, `StorageService.swift`, `core/src/feed.rs:1563-1992`, `windows-app/src/app.rs:93,1006`
+- **Formal Specification**:
+  - `INV-064a` (**Bounded Ring, Unread Conservation, Dual Dedup, Self-Loop & Field Caps**, 8-step Z3 `QF_LIA` inductive BMC over all 9 operations + `QF_LRA` dedup + `QF_LIA` truncation + 300-op trace BMC): Across arbitrary sequences of `{ingest_new, dup_uuid, dup_content, self_loop, markRead, markAllRead, dismiss, clearAll, shutdown}`: `len(items) <= 64`, `unreadCount == count(!isRead) <= len(items)`, `seenUUIDCount <= 256`, `effDedupWindow >= 3.0s` (immune to negative/NaN, guaranteeing every same-fingerprint duplicate within `3.0s` coalesces), self-loop rejection leaves state unchanged, field lengths strictly `<= 160` (`appName`/`title`/`subtitle`) and `<= 400` (`body`), and `shutdown` wipes all state to `0`.
+  - `INV-064b` (**Zero-Disk Privacy Projection & Bounded AX Timeout**, Z3 `QF_LIRA` set-disjointness + live cross-file privacy audit): Persisted settings projection $P = \{\texttt{notif\_takeover\_enabled}, \texttt{notif\_auto\_dismiss\_banner}, \texttt{notif\_dnd\_enabled}, \texttt{notif\_merge\_marquee}\}$ (4 pure Booleans) satisfies $P \cap \text{Payload} = \emptyset$, Swift `SystemNotificationItem` is non-`Codable`/`Encodable`, `StorageService` has zero notification tables, `shutdown()`/`Quit` purge memory, and `SystemNotificationMonitor.axTimeoutSeconds == 0.2 <= 0.2s`.
+- **Proof Method**: Z3 Inductive BMC (`QF_LIA` + `QF_LRA` + `QF_LIRA`, `UNSAT`) + 300-Op Trace BMC + Live Privacy Audit
+- **Status**: `INV-064a`, `INV-064b` **PROVED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-065a`, `INV-065b` & `INV-065c` — Notification UI Zero-Drift, 7-Modal Mutual Exclusion, `notificationcenterui` Isolation & Zero-Idle Wakeup (`BUG-118`)
+- **Source**: `macos-app/Sources/StageViews.swift:41-58`, `AmbientHeaderView.swift:110-137`, `MissionStore.swift:14,71,145,166-176`, `MissionStore+AgentFeed.swift:26-38`, `MacStageApp.swift:31`, `EntityMerger.swift:21,63`, `SystemService.swift:13`, `core/src/layout.rs:1108-1228`, `core/src/capability.rs:2393`, `windows-app/src/ui/chrome.rs`, `windows-app/src/app.rs`
+- **Formal Specification**:
+  - `INV-065a` (**`44pt ↔ 44pt` & `INV-059` Zero-Drift + Non-Overflow `TopBarPartition`**, Z3 `QF_LRA` across all 5 Swift tiers & 5 Rust densities $\times$ Stage/Spatial $\times$ 1/2-col $\times$ multiDisplay over $W \in [660, 5120]$): Adding the notification bell & badge budget keeps `44pt ↔ 44pt` top/bottom chrome, exact `leftInfoWidth` invariance (`0pt` shift), strict disjointness & zero overflow (`min feedW = 160pt` in Swift at `660pt`, `min centerW >= 200pt` in Rust/Windows).
+  - `INV-065b` (**7-Modal `ExclusiveModal` & Banner Gate**, 8-step Z3 `QF_LIA` inductive BMC over 7 flags incl. `.notifications` $\times$ 14 transitions): `sum(openModals) <= 1`, `hasBlockingModal == (sum >= 1)`, and `(dnd || hasBlockingModal) => !shouldPresentBanner && !activeBanner`.
+  - `INV-065c` (**3-Point `com.apple.notificationcenterui` Zero Interference & Zero-Idle Wakeup**, Z3 `QF_LIRA`): Even under defense-in-depth with unconstrained `isRegular` and `layer`, `isTransientSystemOverlayBundleId("com.apple.notificationcenterui")` guarantees `0` entity emission in `EntityMerger`/`SystemService`, `0` auto-adoption in `classifyForegroundActivation`, and `0` foreign Z-order interference in `computeBackdropZOrderAction`; whenever `!notificationTakeoverEnabled || isScreenAsleep || !AXIsProcessTrusted()`, `SystemNotificationMonitor.stop()` tears down the RunLoop source and calibration is gated off (`totalWakeups == 0`).
+- **Proof Method**: Z3 SMT & Inductive BMC (`QF_LRA` + `QF_LIA` + `QF_LIRA`, `UNSAT`)
+- **Status**: `INV-065a`, `INV-065b`, `INV-065c` **PROVED** (live Swift + Rust + Windows conformance verified).

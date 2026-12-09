@@ -7,14 +7,15 @@ final class SystemService {
   private struct TokenizedApp { let bLow, nLow, compact: String; let bToks, nToks: Set<String>; let nList: [String] }
   private struct IndexedApp { let app: InstalledApp; let tok: TokenizedApp }
   private struct CompiledConfig { let patterns: [(pat: AgentConfigPatternDTO, compiled: [(raw: String, tokens: [String])])]; let customs: [(custom: CustomAgentConfigDTO, nameLower: String)] }
-  private let excludedBundleIds: Set<String> = [BundleID.macStage], imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
-  private let agentsConfigPath: String, fallbackProjectRoot = AppPaths.projectRoot, cacheLock = NSLock()
+  private let excludedBundleIds: Set<String> = [BundleID.macStage], imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"], agentsConfigPath: String, fallbackProjectRoot = AppPaths.projectRoot, cacheLock = NSLock()
   private var installedCache: [IndexedApp]?, cliBinsCache: (at: Date, bins: Set<String>)?, agentsConfigCache: (mtime: Date?, compiled: CompiledConfig)?, downloadsCache: (mtime: Date?, at: Date, limit: Int, files: [DownloadFile])?
   init(agentsConfigPath: String) { self.agentsConfigPath = agentsConfigPath }
+  private static func isExcludedBundle(_ bid: String, extra: Set<String> = [BundleID.macStage]) -> Bool { extra.contains(bid) || isTransientSystemOverlayBundleId(bid) }
   private static func tokenize(_ bid: String, _ name: String) -> TokenizedApp { let b = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), nl = splitIdentifierTokens(name); return TokenizedApp(bLow: b, nLow: n, compact: String(n.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }), bToks: Set(splitIdentifierTokens(bid)), nToks: Set(nl), nList: nl) }
-  private static func extractWindows(pid: Int32, on: [Int32: [[String: Any]]], off: [Int32: [[String: Any]]], minW: Double, minH: Double) -> [AppWindowInfo] {
-    var items = (on[pid] ?? []).compactMap { parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH) }
-    if items.isEmpty, let best = (off[pid] ?? []).compactMap({ parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH, trim: true) }).max(by: { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }) { items.append(best) }; return items
+  private static func extractWindows(pid: Int32, on: [Int32: [[String: Any]]], off: [Int32: [[String: Any]]], minW: Double, minH: Double, bundleId: String = "") -> [AppWindowInfo] {
+    let onRaw = on[pid] ?? [], hasTitledMain = onRaw.contains { w in parseCGWindowInfo(w, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: true, hasMainSibling: false).map { !$0.title.isEmpty && !isMediaPreviewTitle($0.title, bundleId: bundleId, ownerName: (w[kCGWindowOwnerName as String] as? String) ?? "") } ?? false }
+    var items = onRaw.compactMap { parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH, bundleId: bundleId, isOnscreen: true, hasMainSibling: hasTitledMain) }
+    if items.isEmpty, let best = (off[pid] ?? []).compactMap({ parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: false, hasMainSibling: false) }).max(by: { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }) { items.append(best) }; return items
   }
   private static func makeApp(pid: Int32, name: String, bid: String, path: String, active: Bool, items: [AppWindowInfo], proc: String?) -> RunningApp { let p = items.first; return RunningApp(pid: Int(pid), name: name, bundleId: bid, appPath: path, isActive: active, windowCount: items.count, primaryWindowId: p?.windowId, windowTitle: p?.title ?? "", bounds: p?.bounds, windows: items, processName: proc) }
   func listRunningApps() -> [RunningApp] {
@@ -26,9 +27,9 @@ final class SystemService {
     let minW = Double(StageLayout.minManageableWindowWidth), minH = Double(StageLayout.minManageableWindowHeight)
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
       let pid = app.processIdentifier, proc = app.executableURL?.lastPathComponent, name = app.localizedName ?? proc ?? "Unknown"
-      if pid <= 0 { if let n = app.localizedName, !n.isEmpty { ghost[n] = app }; if let p = proc, !p.isEmpty { ghost[p] = app }; if let bid = app.bundleIdentifier, !bid.isEmpty, !excludedBundleIds.contains(bid) { raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: [], proc: proc)) }; continue }
-      let bid = app.bundleIdentifier ?? "unknown.\(pid)"; seen.insert(pid); guard !excludedBundleIds.contains(bid) else { continue }
-      raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: Self.extractWindows(pid: pid, on: on, off: off, minW: minW, minH: minH), proc: proc))
+      if pid <= 0 { if let n = app.localizedName, !n.isEmpty { ghost[n] = app }; if let p = proc, !p.isEmpty { ghost[p] = app }; if let bid = app.bundleIdentifier, !bid.isEmpty, !Self.isExcludedBundle(bid, extra: excludedBundleIds) { raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: [], proc: proc)) }; continue }
+      let bid = app.bundleIdentifier ?? "unknown.\(pid)"; seen.insert(pid); guard !Self.isExcludedBundle(bid, extra: excludedBundleIds) else { continue }
+      raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: Self.extractWindows(pid: pid, on: on, off: off, minW: minW, minH: minH, bundleId: bid), proc: proc))
     }
     raw += Self.recoverOrphanedWindowApps(seenPids: seen, onScreen: on, offScreen: off, minW: minW, minH: minH, excludedBundleIds: excludedBundleIds) { pid, owner in
       guard let a = NSRunningApplication(processIdentifier: pid) ?? (!owner.isEmpty ? ghost[owner] : nil), a.activationPolicy == .regular else { return nil }
@@ -38,30 +39,24 @@ final class SystemService {
   }
   static func recoverOrphanedWindowApps(seenPids: Set<Int32>, onScreen: [Int32: [[String: Any]]], offScreen: [Int32: [[String: Any]]], minW: Double = Double(StageLayout.minManageableWindowWidth), minH: Double = Double(StageLayout.minManageableWindowHeight), excludedBundleIds: Set<String> = [BundleID.macStage], lookupRegularApp: (Int32, String) -> (bundleId: String, name: String, appPath: String, processName: String?, isActive: Bool)?) -> [RunningApp] {
     Set(onScreen.keys).union(offScreen.keys).subtracting(seenPids).filter { $0 > 0 }.sorted().compactMap { pid in
-      let items = extractWindows(pid: pid, on: onScreen, off: offScreen, minW: minW, minH: minH); guard !items.isEmpty else { return nil }
       let owner = (((onScreen[pid]?.first ?? offScreen[pid]?.first)?[kCGWindowOwnerName as String]) as? String) ?? ""
-      guard let info = lookupRegularApp(pid, owner), !excludedBundleIds.contains(info.bundleId) else { return nil }
+      guard let info = lookupRegularApp(pid, owner), !isExcludedBundle(info.bundleId, extra: excludedBundleIds) else { return nil }
+      let items = extractWindows(pid: pid, on: onScreen, off: offScreen, minW: minW, minH: minH, bundleId: info.bundleId); guard !items.isEmpty else { return nil }
       return makeApp(pid: pid, name: info.name, bid: info.bundleId, path: info.appPath, active: info.isActive, items: items, proc: info.processName)
     }
   }
   static func mergeRunningAppInstances(_ raw: [RunningApp]) -> [RunningApp] {
-    let score: (RunningApp) -> Int = { ($0.pid > 0 ? 8 : 0) + ($0.isActive ? 4 : 0) + ($0.primaryWindowId != nil ? 2 : 0) + ($0.windowCount > 0 ? 1 : 0) }
-    let stamp: (RunningApp) -> [AppWindowInfo] = { a in (a.windows ?? []).map { AppWindowInfo(windowId: $0.windowId, title: $0.title, bounds: $0.bounds, pid: $0.pid ?? a.pid) } }
-    var deduped: [String: RunningApp] = [:]
-    for (idx, dto) in raw.enumerated() {
-      let low = dto.bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), key = (low.isEmpty || low.hasPrefix("unknown.")) ? (dto.pid > 0 ? "pid:\(dto.pid)" : "anon:\(idx)") : "bid:\(low)"
-      let ex = deduped[key], (pri, sec) = ex.map { score(dto) > score($0) ? (dto, $0) : ($0, dto) } ?? (dto, nil)
-      var seen = Set<Int>(); let merged = (stamp(pri) + (sec.map(stamp) ?? [])).filter { seen.insert($0.windowId).inserted }, p = merged.first
-      deduped[key] = RunningApp(pid: pri.pid, name: pri.name, bundleId: pri.bundleId, appPath: pri.appPath.isEmpty ? (sec?.appPath ?? "") : pri.appPath, isActive: pri.isActive || (sec?.isActive ?? false), windowCount: merged.isEmpty ? max(pri.windowCount, sec?.windowCount ?? 0) : merged.count, primaryWindowId: p?.windowId ?? pri.primaryWindowId, windowTitle: pri.windowTitle.isEmpty ? (p?.title ?? sec?.windowTitle ?? "") : pri.windowTitle, bounds: p?.bounds ?? pri.bounds, windows: merged, processName: pri.processName ?? sec?.processName, dockBadgeLabel: pri.dockBadgeLabel ?? sec?.dockBadgeLabel)
-    }
-    return deduped.values.sorted { a, b in a.isActive != b.isActive ? a.isActive : ((a.windowCount > 0) != (b.windowCount > 0) ? a.windowCount > 0 : (a.name != b.name ? a.name < b.name : (a.bundleId != b.bundleId ? a.bundleId < b.bundleId : a.pid < b.pid))) }
+    EntityMerger.groupRunningApps(raw, excludingOverlays: false).sorted { a, b in a.isActive != b.isActive ? a.isActive : ((a.windowCount > 0) != (b.windowCount > 0) ? a.windowCount > 0 : (a.name != b.name ? a.name < b.name : (a.bundleId != b.bundleId ? a.bundleId < b.bundleId : a.pid < b.pid))) }
   }
-  static func parseCGWindowInfo(_ w: [String: Any], pid: Int? = nil, minW: Double = Double(StageLayout.minManageableWindowWidth), minH: Double = Double(StageLayout.minManageableWindowHeight), trim: Bool = false) -> AppWindowInfo? {
-    if let a = (w[kCGWindowAlpha as String] as? Double) ?? (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0.01 { return nil }
+  static func parseCGWindowInfo(_ w: [String: Any], pid: Int? = nil, minW: Double = Double(StageLayout.minManageableWindowWidth), minH: Double = Double(StageLayout.minManageableWindowHeight), trim: Bool = false, bundleId: String = "", isOnscreen: Bool? = nil, hasMainSibling: Bool = false) -> AppWindowInfo? {
+    let alpha = (w[kCGWindowAlpha as String] as? Double) ?? (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0, layer = (w[kCGWindowLayer as String] as? Int) ?? (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+    let sharing = (w[kCGWindowSharingState as String] as? Int) ?? (w[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 1, onscreen = isOnscreen ?? (w[kCGWindowIsOnscreen as String] as? Bool) ?? (w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
     guard let wid = (w[kCGWindowNumber as String] as? UInt32) ?? (w[kCGWindowNumber as String] as? Int).flatMap({ $0 > 0 ? UInt32($0) : nil }), let b = w[kCGWindowBounds as String] as? [String: Any] else { return nil }
     let d: (String) -> Double = { (b[$0] as? Double) ?? (b[$0] as? NSNumber)?.doubleValue ?? 0 }, (x, y, ww, hh) = (d("X"), d("Y"), d("Width"), d("Height"))
     guard x.isFinite, y.isFinite, ww.isFinite, hh.isFinite, ww >= minW, hh >= minH else { return nil }
-    let raw = (w[kCGWindowName as String] as? String) ?? ""; return AppWindowInfo(windowId: Int(wid), title: trim ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw, bounds: WindowBounds(x: x, y: y, width: ww, height: hh), pid: pid)
+    let raw = (w[kCGWindowName as String] as? String) ?? "", owner = (w[kCGWindowOwnerName as String] as? String) ?? "", trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard preAXClassify(layer: layer, alpha: alpha, sharingState: sharing, bounds: CGRect(x: x, y: y, width: ww, height: hh), title: raw, ownerName: owner, bundleId: bundleId, isOwnApp: false, isRegularApp: true, isOnscreen: onscreen, hasMainSibling: hasMainSibling) == .needsAXOrMain, !(hasMainSibling && trimmed.isEmpty) else { return nil }
+    return AppWindowInfo(windowId: Int(wid), title: trim ? trimmed : raw, bounds: WindowBounds(x: x, y: y, width: ww, height: hh), pid: pid)
   }
   static func discoverAppBundles(in roots: [String], excludedBundleIds: Set<String> = [BundleID.macStage]) -> [InstalledApp] {
     let fm = FileManager.default, exLow = Set(excludedBundleIds.map { $0.lowercased() }); var items: [InstalledApp] = [], seen = Set<String>()
@@ -100,8 +95,7 @@ final class SystemService {
       if p.contains(".") { if tok.bLow == p || tok.bLow.hasPrefix(p + ".") { return true }; continue }
       if p.contains(" ") { let pt = pat.tokens; if !pt.isEmpty && tok.nList.count >= pt.count && (0...(tok.nList.count - pt.count)).contains(where: { Array(tok.nList[$0..<($0 + pt.count)]) == pt }) { return true }; continue }
       if tok.bToks.contains(p) || tok.nToks.contains(p) || (!tok.compact.isEmpty && tok.compact == p) { return true }
-    }
-    return false
+    }; return false
   }
   static func matchesAgentPattern(bundleId: String, appName: String, patterns: [String]) -> Bool { matchesCompiled(tokenize(bundleId, appName), patterns.map { let p = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); return (p, p.contains(" ") ? splitIdentifierTokens(p) : []) }) }
   func discoverAllAgents(runningApps: [RunningApp]) -> [DiscoveredAgent] {
@@ -117,8 +111,7 @@ final class SystemService {
     for (c, nameLower) in cfg.customs where seen.insert(c.id).inserted {
       let r = runningApps.first { $0.bundleId.lowercased() == c.bundleId.lowercased() || $0.name.lowercased() == nameLower }
       out.append(DiscoveredAgent(id: c.id, name: c.name, bundleId: r?.bundleId ?? c.bundleId, appPath: r?.appPath ?? c.appPath, modeLabel: c.modeLabel ?? "自定义 Agent", cwd: c.cwd ?? fallbackProjectRoot, cliCommand: c.cliCommand, source: "custom", running: r != nil))
-    }
-    return out
+    }; return out
   }
   private func cachedCompiledConfig() -> CompiledConfig {
     let mtime = (try? FileManager.default.attributesOfItem(atPath: agentsConfigPath)[.modificationDate]) as? Date
@@ -131,8 +124,7 @@ final class SystemService {
     if let c = cacheLock.withLock({ cliBinsCache }), Date().timeIntervalSince(c.at) < 300 { return c.bins }
     let targets = Set(["omp", "claude", "codex", "opencode", "zcode", "aider", "gemini", "goose", "ollama", "kimi"] + extraTargets.filter { !$0.isEmpty }.map { ($0 as NSString).lastPathComponent })
     let dirs = Set(["\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + (ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":").map(String.init).filter { !$0.isEmpty } ?? []))
-    let found = Set(dirs.flatMap { ((try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []).filter { targets.contains($0) } })
-    cacheLock.withLock { cliBinsCache = (Date(), found) }; return found
+    let found = Set(dirs.flatMap { ((try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []).filter { targets.contains($0) } }); cacheLock.withLock { cliBinsCache = (Date(), found) }; return found
   }
   nonisolated static func isPathContainedInDirectory(_ candidatePath: String, rootPath: String) -> Bool { guard !candidatePath.isEmpty, !rootPath.isEmpty else { return false }; let r = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath().standardizedFileURL.path, c = URL(fileURLWithPath: candidatePath).resolvingSymlinksInPath().standardizedFileURL.path; return c == r || c.hasPrefix(r == "/" ? "/" : r + "/") }
   func listDownloads(limit: Int = 16) -> [DownloadFile] {
@@ -152,8 +144,7 @@ final class SystemService {
     if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) { NSWorkspace.shared.openApplication(at: u, configuration: .init()) }
   }
 }
-@MainActor
-final class AgentRunner: ObservableObject {
+@MainActor final class AgentRunner: ObservableObject {
   @Published var runningEntityIds: Set<String> = []
   final class RollingOutputBuffer: @unchecked Sendable {
     let maxBytes: Int; private var bytes = Data(), lastEmit = Date.distantPast; var isFinished = false; init(maxBytes: Int = 1_048_576) { self.maxBytes = max(1, maxBytes) }
@@ -168,8 +159,7 @@ final class AgentRunner: ObservableObject {
   func resolveCliSpec(bundleId: String, cliCommand: String?, prompt: String, cwd: String) -> (bin: String, args: [String])? {
     let safeCwd = FileManager.default.fileExists(atPath: cwd) ? cwd : fallbackRoot, cmd = (cliCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), h = FileManager.default.homeDirectoryForCurrentUser.path
     let bin: (String) -> String = { n in (n.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: n)) ? n : (["\(h)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map { "\($0)/\(n)" }.first(where: FileManager.default.isExecutableFile) ?? n) }
-    if bundleId == BundleID.ompCLI || cmd == "omp" { return (bin("omp"), ["-p", "--cwd", safeCwd, prompt]) }
-    if bundleId == BundleID.claude || cmd == "claude" { return (bin("claude"), ["-p", prompt]) }
+    if bundleId == BundleID.ompCLI || cmd == "omp" { return (bin("omp"), ["-p", "--cwd", safeCwd, prompt]) }; if bundleId == BundleID.claude || cmd == "claude" { return (bin("claude"), ["-p", prompt]) }
     return (bundleId == BundleID.codexCLI || cmd == "codex") ? (bin("codex"), ["exec", prompt]) : (cmd.isEmpty ? nil : (bin(cmd), [prompt]))
   }
   private nonisolated static func closePipes(_ o: Pipe, _ e: Pipe) { [o.fileHandleForReading, e.fileHandleForReading].forEach { $0.readabilityHandler = nil }; [o.fileHandleForReading, o.fileHandleForWriting, e.fileHandleForReading, e.fileHandleForWriting].forEach { try? $0.close() } }
@@ -182,8 +172,7 @@ final class AgentRunner: ObservableObject {
     proc.executableURL = URL(fileURLWithPath: spec.bin); proc.arguments = spec.args; proc.currentDirectoryURL = URL(fileURLWithPath: safeCwd); proc.environment = env; proc.standardOutput = outPipe; proc.standardError = errPipe
     var active = ActiveProcess(runId: runId, process: proc, timeoutTask: nil); let cancelled = active.cancelled
     active.timeoutTask = Task { [weak self] in try? await Task.sleep(nanoseconds: 180_000_000_000); if !Task.isCancelled, let self, self.activeRuns[entityId]?.runId == runId { self.cancel(entityId: entityId) } }
-    activeRuns[entityId] = active; runningEntityIds = Set(activeRuns.keys)
-    let ioQ = DispatchQueue(label: "macstage.agentrunner.io.\(runId.uuidString)"), box = RollingOutputBuffer()
+    activeRuns[entityId] = active; runningEntityIds = Set(activeRuns.keys); let ioQ = DispatchQueue(label: "macstage.agentrunner.io.\(runId.uuidString)"), box = RollingOutputBuffer()
     let ingest: (Data) -> Void = { d in guard !d.isEmpty, let s = box.append(Self.stripANSI(String(decoding: d, as: UTF8.self))) else { return }; Task { @MainActor in onChunk(s.trimmingCharacters(in: .newlines)) } }
     [outPipe.fileHandleForReading, errPipe.fileHandleForReading].forEach { $0.readabilityHandler = { h in let d = h.availableData; if d.isEmpty { h.readabilityHandler = nil; try? h.close(); return }; ioQ.async { ingest(d) } } }
     proc.terminationHandler = { [weak self] fin in

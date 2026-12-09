@@ -10,13 +10,10 @@ struct BorrowJournalEntry: Codable, Equatable, Sendable {
 }
 
 struct BorrowJournalStateMachine: Equatable, Sendable {
-  private(set) var activeJournals: [String: BorrowJournalEntry] = [:], recentlyRestoredJournals: [String: BorrowJournalEntry] = [:]
-  private(set) var journalEpoch: UInt64 = 0, lastRestoreEpoch: UInt64 = 0, isBorrowingActive = false, lastUndockRestoredWindows = true, diskSnapshot: [String: BorrowJournalEntry] = [:]
+  private(set) var activeJournals: [String: BorrowJournalEntry] = [:], recentlyRestoredJournals: [String: BorrowJournalEntry] = [:], diskSnapshot: [String: BorrowJournalEntry] = [:]
+  private(set) var journalEpoch: UInt64 = 0, lastRestoreEpoch: UInt64 = 0, isBorrowingActive = false, lastUndockRestoredWindows = true
   mutating func beginBatch() -> UInt64 { isBorrowingActive = true; lastUndockRestoredWindows = false; return journalEpoch }
-  @discardableResult mutating func recordBorrow(_ entry: BorrowJournalEntry) -> Bool {
-    isBorrowingActive = true; lastUndockRestoredWindows = false; recentlyRestoredJournals.removeValue(forKey: entry.entityId)
-    guard activeJournals[entry.entityId] == nil else { return false }; activeJournals[entry.entityId] = entry; journalEpoch &+= 1; return true
-  }
+  @discardableResult mutating func recordBorrow(_ entry: BorrowJournalEntry) -> Bool { isBorrowingActive = true; lastUndockRestoredWindows = false; recentlyRestoredJournals.removeValue(forKey: entry.entityId); guard activeJournals[entry.entityId] == nil else { return false }; activeJournals[entry.entityId] = entry; journalEpoch &+= 1; return true }
   mutating func handleBatchOutcome(entityId: String, createdJournal: BorrowJournalEntry?, batchEpoch: UInt64, isCurrentIncoming: Bool = true) -> BorrowJournalEntry? {
     let restoreAfterStart = batchEpoch < lastRestoreEpoch
     if (restoreAfterStart && (!isBorrowingActive || !isCurrentIncoming)) || (!isBorrowingActive && lastUndockRestoredWindows) { return createdJournal ?? activeJournals[entityId] ?? recentlyRestoredJournals[entityId] }
@@ -26,34 +23,22 @@ struct BorrowJournalStateMachine: Equatable, Sendable {
   mutating func completeDepartingRestore(entityIds: [String]) { if entityIds.reduce(false, { activeJournals.removeValue(forKey: $1) != nil || $0 }) { journalEpoch &+= 1 } }
   @discardableResult mutating func popJournal(entityId: String) -> BorrowJournalEntry? { guard let e = activeJournals.removeValue(forKey: entityId) else { return nil }; recentlyRestoredJournals[entityId] = e; journalEpoch &+= 1; return e }
   mutating func lazyUndock() { isBorrowingActive = false; lastUndockRestoredWindows = false }
-  mutating func restoreUndock() -> (toRestore: [BorrowJournalEntry], epoch: UInt64) {
-    isBorrowingActive = false; lastUndockRestoredWindows = true; let entries = Array(activeJournals.values)
-    for (k, v) in activeJournals { recentlyRestoredJournals[k] = v }; activeJournals.removeAll(); journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return (entries, journalEpoch)
-  }
+  mutating func restoreUndock() -> (toRestore: [BorrowJournalEntry], epoch: UInt64) { isBorrowingActive = false; lastUndockRestoredWindows = true; let entries = Array(activeJournals.values); for (k, v) in activeJournals { recentlyRestoredJournals[k] = v }; activeJournals.removeAll(); journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return (entries, journalEpoch) }
   @discardableResult mutating func commitDiskSync(expectedEpoch: UInt64) -> Bool { guard expectedEpoch == journalEpoch else { return false }; diskSnapshot = activeJournals; return true }
-  mutating func crashRecover() -> [BorrowJournalEntry] {
-    let entries = Array(diskSnapshot.values); activeJournals.removeAll(); recentlyRestoredJournals.removeAll(); diskSnapshot.removeAll()
-    isBorrowingActive = false; lastUndockRestoredWindows = true; journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return entries
-  }
+  mutating func crashRecover() -> [BorrowJournalEntry] { let entries = Array(diskSnapshot.values); activeJournals.removeAll(); recentlyRestoredJournals.removeAll(); diskSnapshot.removeAll(); isBorrowingActive = false; lastUndockRestoredWindows = true; journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return entries }
 }
 
 @MainActor
 final class WindowTilingEngine: ObservableObject {
-  @Published var tiledEntityId: String? = nil
-  @Published var parkedWindowScreenRects: [String: NSRect] = [:]
-  @Published var tiledWindowIds: [Int] = []
+  @Published var tiledEntityId: String? = nil; @Published var parkedWindowScreenRects: [String: NSRect] = [:]; @Published var tiledWindowIds: [Int] = []
   var hasBlockingModalOrSheet = false, isPerimeterModeActive = false, isSpatialPeekActive = false, returnWindowsOnLeave = false
-  var isBorrowingActive: Bool { isPerimeterModeActive || isSpatialPeekActive }
-  private(set) var lastTileTimingReport = "", lastSwitchLatencyMs = 0, inFlightTilingCount = 0
-  var isTilingInFlight: Bool { inFlightTilingCount > 0 }
-  private(set) var capabilityRegistry = CapabilityRegistry(), capabilityStore = CapabilityStore(), knownMinWidthByEntityId: [String: CGFloat] = [:]
+  var isBorrowingActive: Bool { isPerimeterModeActive || isSpatialPeekActive }; var isTilingInFlight: Bool { inFlightTilingCount > 0 }
+  private(set) var lastTileTimingReport = "", lastSwitchLatencyMs = 0, inFlightTilingCount = 0, capabilityRegistry = CapabilityRegistry(), capabilityStore = CapabilityStore()
   private(set) var currentDisplayScaleMilli: Int = WindowTilingEngine.screenScaleMilli(NSScreen.main ?? NSScreen.screens.first)
   var activeJournalCount: Int { journalState.activeJournals.count }; var persistedCapabilityCount: Int { capabilityStore.count }; var usesDedicatedRestoreQueue: Bool { true }
-  var onNativeFullScreenSkipped: ((_ entityId: String, _ name: String) -> Void)?
-  nonisolated static let maxCredibleMinWidth: CGFloat = 3200; static let slowResizeThresholdMs = 800
+  var onNativeFullScreenSkipped: ((_ entityId: String, _ name: String) -> Void)?; nonisolated static let maxCredibleMinWidth: CGFloat = 3200; static let slowResizeThresholdMs = 800
 
-  private var journalState = BorrowJournalStateMachine(), borrowedWindowRefs: [String: AXUIElement] = [:]
-  private var latestIncomingIds: Set<String> = [], slowResizeEntityIds: Set<String> = [], positionReturnedIds: Set<String> = []
+  private var journalState = BorrowJournalStateMachine(), borrowedWindowRefs: [String: AXUIElement] = [:], latestIncomingIds: Set<String> = [], slowResizeEntityIds: Set<String> = [], positionReturnedIds: Set<String> = []
   private let journalPath = AppPaths.recoveryJournalPath, legacyJournalPath = "/tmp/macstage-viewport-journal.json"
   private let axTilerQueue = DispatchQueue(label: "macstage.ax.tiler", qos: .userInteractive), restoreQueue = DispatchQueue(label: "macstage.ax.restore", qos: .userInteractive)
   private let journalIOQueue = DispatchQueue(label: "macstage.journal.io", qos: .utility), prewarmQueue = DispatchQueue(label: "macstage.ax.prewarm", qos: .utility)
@@ -63,11 +48,7 @@ final class WindowTilingEngine: ObservableObject {
   private struct TileJobOutcome { let job: TileJobSpec; let pid: pid_t; let createdJournal: BorrowJournalEntry?; let finalScreenRect, fittedAppKitRect: NSRect; let resolvedWinId: Int?; let timing: String; let winRef: AXUIElement; let setMs: Int; let completedPhase2, alreadySettled: Bool; let updatedCapabilities: WindowCapabilities }
 
   init() { scheduleJournalBackupRestoreIfNeeded() }
-
-  nonisolated static func shouldRestoreWindow(expectedBundleId: String?, runningBundleId: String?) -> Bool {
-    guard let exp = expectedBundleId, !exp.isEmpty, !exp.lowercased().hasPrefix("unknown.") else { return true }
-    guard let run = runningBundleId, !run.isEmpty else { return false }; return run.caseInsensitiveCompare(exp) == .orderedSame
-  }
+  nonisolated static func shouldRestoreWindow(expectedBundleId: String?, runningBundleId: String?) -> Bool { guard let exp = expectedBundleId, !exp.isEmpty, !exp.lowercased().hasPrefix("unknown.") else { return true }; guard let run = runningBundleId, !run.isEmpty else { return false }; return run.caseInsensitiveCompare(exp) == .orderedSame }
   nonisolated static func restorePolicy(waitTimeoutSeconds: Double) -> (timeoutSeconds: Float, retryDelayMicros: useconds_t, boundedWait: Double) { let b = waitTimeoutSeconds.isFinite ? min(max(0, waitTimeoutSeconds), 0.8) : 0; return b > 0 ? (0.35, 0, b) : (0.6, 20_000, 0) }
   nonisolated static func screenScaleMilli(backingScaleFactor: CGFloat) -> Int { (backingScaleFactor.isFinite && backingScaleFactor > 0) ? max(500, min(8000, Int((backingScaleFactor * 1000.0).rounded()))) : 2000 }
   static func screenScaleMilli(_ screen: NSScreen?) -> Int { screenScaleMilli(backingScaleFactor: screen?.backingScaleFactor ?? 2.0) }
@@ -75,38 +56,27 @@ final class WindowTilingEngine: ObservableObject {
   func setCapabilityStorage(_ storage: StorageService) { capabilityStorage = storage }
   func loadPersistedCapabilities(from data: Data?, currentScaleMilli: Int) { currentDisplayScaleMilli = max(500, min(8000, currentScaleMilli)); if let data, !data.isEmpty { capabilityStore = CapabilityStore.decodeJSON(data, now: Date().timeIntervalSince1970) } }
   func updateDisplayScaleMilli(_ scaleMilli: Int) { let c = max(500, min(8000, scaleMilli)); guard c != currentDisplayScaleMilli else { return }; currentDisplayScaleMilli = c; clearKnownMinWidths() }
-  func clearKnownMinWidths() { knownMinWidthByEntityId.removeAll(); capabilityRegistry.removeAll() }
+  func clearKnownMinWidths() { capabilityRegistry.removeAll() }
 
   private func sharedBundleBucketKey(entityId: String, bundleId: String) -> String? { (!entityId.contains("#win-") && !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? bundleId : nil }
-  private func resolvedCapabilities(for entityId: String, bundleId: String) -> WindowCapabilities {
-    if let ram = capabilityRegistry.get(entityId) { return ram }
-    let now = Date().timeIntervalSince1970
-    for key in [entityId] + (sharedBundleBucketKey(entityId: entityId, bundleId: bundleId).map { [$0] } ?? []) {
-      if let warm = capabilityStore.lookup(key: key, scaleMilli: currentDisplayScaleMilli, now: now) { capabilityRegistry.set(entityId, warm); if warm.effectiveMinWidth > 0 { knownMinWidthByEntityId[entityId] = warm.effectiveMinWidth }; return warm }
-    }
+  func capabilities(for entityId: String, bundleId: String = "") -> WindowCapabilities {
+    if let ram = capabilityRegistry.get(entityId) { return ram }; let now = Date().timeIntervalSince1970
+    for key in [entityId] + (sharedBundleBucketKey(entityId: entityId, bundleId: bundleId).map { [$0] } ?? []) { if let warm = capabilityStore.lookup(key: key, scaleMilli: currentDisplayScaleMilli, now: now) { capabilityRegistry.set(entityId, warm); return warm } }
     return WindowCapabilities()
   }
-  func capabilities(for entityId: String) -> WindowCapabilities { resolvedCapabilities(for: entityId, bundleId: "") }
-  func capabilityBadge(for entity: StageEntity) -> String? { resolvedCapabilities(for: entity.id, bundleId: entity.bundleId).constraintBadgeText }
-  func capabilityBadge(for entityId: String) -> String? { resolvedCapabilities(for: entityId, bundleId: "").constraintBadgeText }
-  func knownMinWidth(for entity: StageEntity) -> CGFloat { let w = resolvedCapabilities(for: entity.id, bundleId: entity.bundleId).effectiveMinWidth; return w > 0 ? w : (knownMinWidthByEntityId[entity.id].flatMap { $0 > 0 ? $0 : nil } ?? 0) }
+  func capabilityBadge(for entity: StageEntity) -> String? { capabilities(for: entity.id, bundleId: entity.bundleId).constraintBadgeText }
+  func capabilityBadge(for entityId: String) -> String? { capabilities(for: entityId).constraintBadgeText }
+  func knownMinWidth(for entity: StageEntity) -> CGFloat { capabilities(for: entity.id, bundleId: entity.bundleId).effectiveMinWidth }
   private func persistCapability(_ caps: WindowCapabilities, entityId: String, bundleId: String) {
-    guard !caps.accessDenied && (caps.converged || caps.observationCount > 0) else { return }
-    let now = Date().timeIntervalSince1970; capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now)
-    if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId) { capabilityStore.upsert(key: bKey, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now) }
-    scheduleCapabilityStoreSave()
+    guard !caps.accessDenied && (caps.converged || caps.observationCount > 0) else { return }; let now = Date().timeIntervalSince1970
+    capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now)
+    if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId) { capabilityStore.upsert(key: bKey, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now) }; scheduleCapabilityStoreSave()
   }
-  @discardableResult func observeCapability(entityId: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome {
-    let outcome = capabilityRegistry.observe(key: entityId, requested: requested, actual: actual, hint: hint), caps = capabilityRegistry.getOrDefault(entityId)
-    if caps.effectiveMinWidth > 0 { knownMinWidthByEntityId[entityId] = caps.effectiveMinWidth }; persistCapability(caps, entityId: entityId, bundleId: ""); return outcome
-  }
-  func resetCapabilities(for entityId: String, bundleId: String) {
-    capabilityRegistry.remove(entityId); knownMinWidthByEntityId.removeValue(forKey: entityId); slowResizeEntityIds.remove(entityId)
-    capabilityStore.reset(key: entityId); if !bundleId.isEmpty { capabilityStore.reset(key: bundleId) }; scheduleCapabilityStoreSave(immediate: true)
-  }
+  @discardableResult func observeCapability(entityId: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { let o = capabilityRegistry.observe(key: entityId, requested: requested, actual: actual, hint: hint); persistCapability(capabilityRegistry.getOrDefault(entityId), entityId: entityId, bundleId: ""); return o }
+  func resetCapabilities(for entityId: String, bundleId: String) { capabilityRegistry.remove(entityId); slowResizeEntityIds.remove(entityId); capabilityStore.reset(key: entityId); if !bundleId.isEmpty { capabilityStore.reset(key: bundleId) }; scheduleCapabilityStoreSave(immediate: true) }
   func invalidateWindowAndReconcileCapabilities(pid: pid_t, entityId: String, bundleId: String, liveSize: CGSize) {
     if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }; borrowedWindowRefs.removeValue(forKey: entityId)
-    let cur = resolvedCapabilities(for: entityId, bundleId: bundleId); if cur.reconciledWithLiveWindowSize(liveSize) != cur { resetCapabilities(for: entityId, bundleId: bundleId) }
+    let cur = capabilities(for: entityId, bundleId: bundleId); if cur.reconciledWithLiveWindowSize(liveSize) != cur { resetCapabilities(for: entityId, bundleId: bundleId) }
   }
   private func scheduleCapabilityStoreSave(immediate: Bool = false) {
     capabilitySaveWorkItem?.cancel(); capabilitySaveWorkItem = nil; guard capabilityStorage != nil else { return }; let snap = capabilityStore
@@ -115,30 +85,17 @@ final class WindowTilingEngine: ObservableObject {
   }
   func flushPersistedCapabilitiesIfNeeded() { guard capabilitySaveWorkItem != nil, let s = capabilityStorage else { return }; capabilitySaveWorkItem?.cancel(); capabilitySaveWorkItem = nil; if let d = capabilityStore.encodeJSON() { s.saveCapabilityStore(d) } }
   @discardableResult private func integrateCapabilities(entityId: String, bundleId: String, caps: WindowCapabilities, slotWidth: CGFloat, isRibbon: Bool, persist: Bool) -> Bool {
-    let prevEff = capabilityRegistry.get(entityId)?.effectiveMinWidth ?? knownMinWidthByEntityId[entityId] ?? 0
-    capabilityRegistry.set(entityId, caps); let newEff = caps.effectiveMinWidth
-    if newEff > 0 { knownMinWidthByEntityId[entityId] = newEff } else { knownMinWidthByEntityId.removeValue(forKey: entityId) }
+    let prevEff = capabilityRegistry.get(entityId)?.effectiveMinWidth ?? 0; capabilityRegistry.set(entityId, caps); let newEff = caps.effectiveMinWidth
     if persist { persistCapability(caps, entityId: entityId, bundleId: bundleId) }; return isRibbon && newEff > slotWidth + caps.effectiveToleranceW && newEff > prevEff + 4
   }
 
-  private func dropBorrowedState(entityId: String) -> AXUIElement? {
-    positionReturnedIds.remove(entityId); parkedWindowScreenRects.removeValue(forKey: entityId); latestIncomingIds.remove(entityId)
-    if tiledEntityId == entityId { tiledEntityId = nil }; return borrowedWindowRefs.removeValue(forKey: entityId)
-  }
-  @discardableResult func returnSingleWindow(entityId: String) -> Bool {
-    guard let entry = journalState.popJournal(entityId: entityId) else { return false }
-    let ref = dropBorrowedState(entityId: entityId), allowRehide = !journalState.activeJournals.values.contains { $0.pid == entry.pid }
-    syncJournalToDisk(); restoreQueue.async { Self.restoreWindow(entry, ref: ref, allowRehide: allowRehide) }; return true
-  }
-  @discardableResult func releaseBorrowedWindowForQuit(entityId: String, pid: pid_t) -> Bool {
-    let had = journalState.popJournal(entityId: entityId) != nil; _ = dropBorrowedState(entityId: entityId)
-    if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }; if had { syncJournalToDisk() }; return had
-  }
+  private func dropBorrowedState(entityId: String) -> AXUIElement? { positionReturnedIds.remove(entityId); parkedWindowScreenRects.removeValue(forKey: entityId); latestIncomingIds.remove(entityId); if tiledEntityId == entityId { tiledEntityId = nil }; return borrowedWindowRefs.removeValue(forKey: entityId) }
+  @discardableResult func returnSingleWindow(entityId: String) -> Bool { guard let entry = journalState.popJournal(entityId: entityId) else { return false }; let ref = dropBorrowedState(entityId: entityId), allowRehide = !journalState.activeJournals.values.contains { $0.pid == entry.pid }; syncJournalToDisk(); restoreQueue.async { Self.restoreWindow(entry, ref: ref, allowRehide: allowRehide) }; return true }
+  @discardableResult func releaseBorrowedWindowForQuit(entityId: String, pid: pid_t) -> Bool { let had = journalState.popJournal(entityId: entityId) != nil; _ = dropBorrowedState(entityId: entityId); if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }; if had { syncJournalToDisk() }; return had }
   func prewarmNeighbors(_ entities: [StageEntity]) {
     guard AXIsProcessTrusted(), isPerimeterModeActive, !entities.isEmpty else { return }; let gen = tilingGeneration, genLock = generationLock
-    let specs: [(pid_t, Int?, String, CGRect?)] = entities.compactMap { $0.pid > 0 ? (pid_t($0.pid), $0.windowId, $0.windowTitle, $0.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }) : nil }
-    guard !specs.isEmpty else { return }
-    prewarmQueue.asyncAfter(deadline: .now() + StageTiming.neighborPrewarmDelaySeconds) { for s in specs { if genLock.withLock({ $0 }) != gen { return }; AXWindowGateway.prewarmWindow(pid: s.0, windowId: s.1, windowTitle: s.2, boundsHint: s.3) } }
+    let specs: [(pid_t, Int?, String, CGRect?)] = entities.compactMap { $0.pid > 0 ? (pid_t($0.pid), $0.windowId, $0.windowTitle, $0.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }) : nil }; guard !specs.isEmpty else { return }
+    prewarmQueue.asyncAfter(deadline: .now() + StageTiming.neighborPrewarmDelaySeconds) { for s in specs { if genLock.withLock({ $0 }) != gen { return }; AXWindowGateway.prewarmWindowHandle(pid: s.0, windowId: s.1, windowTitle: s.2, boundsHint: s.3) } }
   }
   func mainMacStageWindow() -> NSWindow? { let ok: (NSWindow) -> Bool = { !($0 is NSPanel) && $0.identifier?.rawValue != "MacStageMainBackdrop" && $0.frame.width > 400 }; return NSApp.windows.first(where: { $0.isVisible && ok($0) }) ?? NSApp.windows.first(where: ok) }
   func currentMainWindowDebugState() -> (level: Int, ignoresMouse: Bool) { mainMacStageWindow().map { ($0.level.rawValue, $0.ignoresMouseEvents) } ?? (0, false) }
@@ -146,14 +103,13 @@ final class WindowTilingEngine: ObservableObject {
 
   func tileRealWindows(slots: [(entity: StageEntity, appKitRect: NSRect)], activeEntityId: String, activateTargetApp: Bool = true, backdropWindowNumber: Int? = nil, stageQuartzBounds: CGRect? = nil, onComplete: ((_ windowIds: [Int], _ minWidthsChanged: Bool) -> Void)? = nil) {
     guard AXIsProcessTrusted() else { onComplete?([], false); return }
-    let mainScreenH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900.0
-    let gen = bumpGeneration(), genLock = generationLock, isStale: @Sendable () -> Bool = { genLock.withLock { $0 } != gen }
+    let mainScreenH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900.0, gen = bumpGeneration(), genLock = generationLock, isStale: @Sendable () -> Bool = { genLock.withLock { $0 } != gen }
     var ordered = slots; if let idx = ordered.firstIndex(where: { $0.entity.id == activeEntityId }), ordered.count > 1 { ordered.append(ordered.remove(at: idx)) }
     let shouldActivate = activateTargetApp && !hasBlockingModalOrSheet; if shouldActivate, ordered.contains(where: { $0.entity.id == activeEntityId }) { tiledEntityId = activeEntityId }
     let jobs: [TileJobSpec] = ordered.compactMap { e, rect in
       guard rect.width >= StageLayout.minRibbonColumnWidth, rect.height >= 140 else { return nil }
       let pid = e.pid > 0 ? e.pid : Int(NSRunningApplication.runningApplications(withBundleIdentifier: e.bundleId).first?.processIdentifier ?? 0); guard pid > 0 else { return nil }
-      return TileJobSpec(entityId: e.id, bundleId: e.bundleId, windowTitle: e.windowTitle, appName: e.windowBadge ?? e.name, pid: pid, windowId: e.windowId, appKitRect: rect, sourceBoundsQuartz: e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }, hasJournal: journalState.activeJournals[e.id] != nil, cachedWin: borrowedWindowRefs[e.id], capabilities: resolvedCapabilities(for: e.id, bundleId: e.bundleId))
+      return TileJobSpec(entityId: e.id, bundleId: e.bundleId, windowTitle: e.windowTitle, appName: e.windowBadge ?? e.name, pid: pid, windowId: e.windowId, appKitRect: rect, sourceBoundsQuartz: e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }, hasJournal: journalState.activeJournals[e.id] != nil, cachedWin: borrowedWindowRefs[e.id], capabilities: capabilities(for: e.id, bundleId: e.bundleId))
     }
     let incomingIds = Set(jobs.map(\.entityId)); latestIncomingIds = incomingIds
     let departing: [(entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool)] = returnWindowsOnLeave ? journalState.activeJournals.filter { !incomingIds.contains($0.key) && !positionReturnedIds.contains($0.key) }.map { ($0.value, borrowedWindowRefs[$0.key], slowResizeEntityIds.contains($0.key)) } : []
@@ -167,13 +123,12 @@ final class WindowTilingEngine: ObservableObject {
       let batch = Self.performAXTilingBatch(jobs: jobs, mainScreenH: mainScreenH, activateTargetApp: shouldActivate, backdropWindowNumber: backdropWindowNumber, stageQuartzBounds: stageQuartzBounds, isStale: isStale) { eid, name in fsSkipped.withLock { $0.append((eid, name)) } }
       let skippedFS = fsSkipped.withLock { $0 }
       DispatchQueue.main.async {
-        decInFlight(); guard let self else { return }
-        let prevEpoch = self.journalState.journalEpoch; var minWChanged = false
+        decInFlight(); guard let self else { return }; let prevEpoch = self.journalState.journalEpoch; var minWChanged = false
         for out in batch.outcomes {
           let eid = out.job.entityId
           if let r = self.journalState.handleBatchOutcome(entityId: eid, createdJournal: out.createdJournal, batchEpoch: batchEpoch, isCurrentIncoming: self.latestIncomingIds.contains(eid)) { let ref = out.winRef; self.restoreQueue.async { Self.restoreWindow(r, ref: ref) }; continue }
-          self.borrowedWindowRefs[eid] = out.winRef; guard self.isBorrowingActive else { continue }
-          self.positionReturnedIds.remove(eid); if out.setMs > Self.slowResizeThresholdMs { self.slowResizeEntityIds.insert(eid) }
+          self.borrowedWindowRefs[eid] = out.winRef; guard self.isBorrowingActive else { continue }; self.positionReturnedIds.remove(eid)
+          if out.setMs > Self.slowResizeThresholdMs { self.slowResizeEntityIds.insert(eid) }
           if out.completedPhase2, self.integrateCapabilities(entityId: eid, bundleId: out.job.bundleId, caps: out.updatedCapabilities, slotWidth: out.job.appKitRect.width, isRibbon: jobs.count > 1, persist: true) { minWChanged = true }
         }
         if self.journalState.journalEpoch != prevEpoch { self.syncJournalToDisk() }
@@ -220,13 +175,12 @@ final class WindowTilingEngine: ObservableObject {
               if hypot(cur.minX - fittedQ.x, cur.minY - fittedQ.y) > caps.settleTolerance, AXWindowGateway.isPositionSettable(of: out.winRef) { AXWindowGateway.withEnhancedUIDisabled(pid: out.pid) { AXWindowGateway.setPosition(of: out.winRef, to: fittedQ) }; finalPos = AXWindowGateway.position(of: out.winRef) ?? fittedQ }
             } else {
               let res = Self.applyAndObserveFrame(win: out.winRef, pid: out.pid, slotRect: rect, caps: &caps, knownPos: cur.origin, knownSize: cur.size, mainScreenH: mainScreenH, retryDelayMicros: isFinal ? 25_000 : 20_000, allowResizeRefit: false)
-              finalPos = res.pos; finalSz = res.size; learned.append((out.job.entityId, out.job.bundleId, caps, rect.width))
+              (finalPos, finalSz) = (res.pos, res.size); learned.append((out.job.entityId, out.job.bundleId, caps, rect.width))
             }
             updated.append((out.job.entityId, Self.quartzToAppKit(pos: finalPos, size: finalSz, mainScreenH: mainScreenH)))
           }
           DispatchQueue.main.async {
-            guard self.tilingGeneration == gen, self.isBorrowingActive else { return }
-            for (id, r) in updated { self.parkedWindowScreenRects[id] = r }
+            guard self.tilingGeneration == gen, self.isBorrowingActive else { return }; for (id, r) in updated { self.parkedWindowScreenRects[id] = r }
             var changed = false; for (id, bid, caps, slotW) in learned where self.integrateCapabilities(entityId: id, bundleId: bid, caps: caps, slotWidth: slotW, isRibbon: isRibbon, persist: isFinal) { changed = true }
             if changed && isRibbon && self.isPerimeterModeActive { onComplete?(self.tiledWindowIds, true) }
           }
@@ -255,7 +209,7 @@ final class WindowTilingEngine: ObservableObject {
         else { AXWindowGateway.withEnhancedUIDisabled(pid: pid) { AXWindowGateway.setPosition(of: win, to: reQ) }; actPos = AXWindowGateway.position(of: win) ?? reQ }
         if allowResizeRefit { _ = caps.observeActualFrame(requested: reFitted, actual: quartzToAppKit(pos: actPos, size: actSz, mainScreenH: mainScreenH), hint: hint) }
       }
-      fitted = reFitted; targetQ = reQ
+      (fitted, targetQ) = (reFitted, reQ)
     }
     return (actPos, actSz, targetQ, fitted)
   }
@@ -275,16 +229,16 @@ final class WindowTilingEngine: ObservableObject {
         if wasHidden { _ = runApp?.unhide(); pollUntil(maxMicros: StageTiming.unhideSettleMaxMicros) { runApp?.isHidden != true } }
         let validCached: AXUIElement? = job.cachedWin.flatMap { el in guard !claimed.contains(where: { CFEqual($0, el) }), AXWindowGateway.size(of: el) != nil else { return nil }; if let wid = job.windowId, wid > 0, let a = AXWindowGateway.windowID(of: el), a != CGWindowID(wid) { return nil }; return el }
         var found = validCached ?? AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
-        if found == nil, activateTargetApp { reopened = true; bringAppToFrontSync(pid: pid, bundleId: job.bundleId, winEl: nil); usleep(StageTiming.windowReappearAfterActivateMicros); found = AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed) }
+        if found == nil, activateTargetApp { reopened = true; bringAppToFront(pid: pid, bundleId: job.bundleId, winEl: nil, fast: false, forceOpen: true); usleep(StageTiming.windowReappearAfterActivateMicros); found = AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed) }
         guard let winEl = found else { localMissing.append((idx, "[\(job.entityId) 无窗口 \(AXWindowGateway.windowsDiagnostic(pid: pid))]")); continue }; claimed.append(winEl)
-        let st = AXWindowGateway.readWindowState(of: winEl), isNativeFullScreen = st.isFullScreen; if isNativeFullScreen { onFullScreenSkipped?(job.entityId, job.appName); continue }
-        let wasMinimized = st.isMinimized, preFrame = AXWindowGateway.readFrame(of: winEl); var f = preFrame
+        let meta = AXWindowGateway.batchInspect(winEl, pid: pid, includeSettable: false), isNativeFullScreen = meta.isFullScreen; if isNativeFullScreen { onFullScreenSkipped?(job.entityId, job.appName); continue }
+        let wasMinimized = meta.isMinimized, preFrame = meta.frame; var f = preFrame
         if wasMinimized {
           AXWindowGateway.setBool(winEl, attribute: kAXMinimizedAttribute as CFString, value: false)
           pollUntil(maxMicros: StageTiming.unminimizeSettleMaxMicros) { if !AXWindowGateway.isMinimized(of: winEl), let cur = AXWindowGateway.readFrame(of: winEl), StageLayout.isManageableWindowSize(width: cur.width, height: cur.height) { f = cur; return true }; return false }
           if f == preFrame { f = AXWindowGateway.readFrame(of: winEl) ?? preFrame }
         }
-        let axWid = AXWindowGateway.windowID(of: winEl).map(Int.init)
+        let axWid = meta.windowId.map(Int.init)
         let journal = (!job.hasJournal && (f?.width ?? 0) >= StageLayout.minManageableWindowWidth && (f?.height ?? 0) >= StageLayout.minManageableWindowHeight) ? f.map { BorrowJournalEntry(entityId: job.entityId, pid: job.pid, bundleId: job.bundleId, windowTitle: job.windowTitle, x: Double($0.origin.x), y: Double($0.origin.y), width: Double($0.width), height: Double($0.height), windowId: job.windowId ?? axWid, wasMinimized: wasMinimized ? true : nil, wasHidden: wasHidden ? true : nil) } : nil
         let liveCaps = f.map { job.capabilities.reconciledWithLiveWindowSize($0.size) } ?? job.capabilities, initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: liveCaps)
         let initAppKit = f.map { quartzToAppKit(pos: $0.origin, size: $0.size, mainScreenH: mainScreenH) }, tightPosHit = initAppKit.map { hypot($0.minX - initFitted.minX, $0.minY - initFitted.minY) <= 1.5 } ?? false
@@ -320,11 +274,7 @@ final class WindowTilingEngine: ObservableObject {
       for (i, sMs, fMs, dQ, aPos, aSz, caps, fitted) in patches { prepared[i].moved = true; prepared[i].setMs = sMs; prepared[i].frameMs = fMs; prepared[i].actualPos = aPos; prepared[i].actualSize = aSz; prepared[i].desiredQ = dQ; prepared[i].caps = caps; prepared[i].fittedRect = fitted }
     }
     if isStale() { return ([], missing) }
-    if prepared.count <= 1 { applyWave(Array(prepared.indices)) } else {
-      applyWave(prepared.indices.filter { prepared[$0].needsShrink })
-      if isStale() { return (buildOutcomes(cg: nil), missing) }
-      applyWave(prepared.indices.filter { !prepared[$0].needsShrink })
-    }
+    if prepared.count <= 1 { applyWave(Array(prepared.indices)) } else { applyWave(prepared.indices.filter { prepared[$0].needsShrink }); if isStale() { return (buildOutcomes(cg: nil), missing) }; applyWave(prepared.indices.filter { !prepared[$0].needsShrink }) }
     if isStale() { return (buildOutcomes(cg: nil), missing) }
 
     let cleanTopWids: Set<Int> = (prepared.count > 1) ? (backdropWindowNumber.map { windowIdsCleanlyAboveBackdropSync(backdropWindowNumber: $0, incomingWindowIds: Set(prepared.compactMap(\.job.windowId).filter { $0 > 0 }), stageQuartzBounds: stageQuartzBounds) } ?? []) : []
@@ -333,11 +283,11 @@ final class WindowTilingEngine: ObservableObject {
       let p = prepared[i], tAct = CFAbsoluteTimeGetCurrent(), isFocused = (i == prepared.count - 1), clean = prepared.count > 1 && (p.job.windowId.map { $0 > 0 && cleanTopWids.contains($0) } ?? false)
       if !clean || isFocused || p.reopened || !p.alreadySettled { raiseWindow(p.winEl, focus: false) }
       if activateTargetApp {
-        if isFocused { bringFocusedAppToFrontFast(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, forceOpenFallback: p.reopened) }
-        else if p.reopened { bringAppToFrontSync(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, forceActivate: true) }
+        if isFocused { bringAppToFront(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, fast: true, forceOpen: p.reopened) }
+        else if p.reopened { bringAppToFront(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, fast: false, forceOpen: true) }
         else if !clean { _ = setFrontmost(pid: p.pid, timeout: 0.4); _ = NSRunningApplication(processIdentifier: p.pid)?.activate(); _ = AXUIElementPerformAction(p.winEl, kAXRaiseAction as CFString) }
       }
-      if !p.reopened, let pos = p.actualPos, p.actualSize.width > 0 { prepared[i].finalPos = pos; prepared[i].finalSz = p.actualSize }
+      if !p.reopened, let pos = p.actualPos, p.actualSize.width > 0 { (prepared[i].finalPos, prepared[i].finalSz) = (pos, p.actualSize) }
       else { let f = AXWindowGateway.readFrame(of: p.winEl); prepared[i].finalPos = f?.origin ?? p.actualPos ?? p.desiredQ; prepared[i].finalSz = f?.size ?? p.actualSize }
       let sz = prepared[i].finalSz; prepared[i].timing = "[\(p.job.entityId) find=\(p.findMs) set=\(p.setMs)\(p.alreadySettled ? "(skip)" : "") sz=\(Int(sz.width))x\(Int(sz.height)) frame=\(p.frameMs) activate=\(ms(tAct)) all=\(ms(p.t0))]"; prepared[i].p2 = true
     }
@@ -363,7 +313,6 @@ final class WindowTilingEngine: ObservableObject {
     }
     return (prefOnScreen ? pref : nil) ?? bestId ?? pref
   }
-
   private nonisolated static func openOrActivateApp(pid: pid_t, bundleId: String, waitTimeoutMillis: Int) {
     let running = NSRunningApplication(processIdentifier: pid)
     guard let url = running?.bundleURL ?? ((!bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) : nil) else { running?.activate(); return }
@@ -373,25 +322,20 @@ final class WindowTilingEngine: ObservableObject {
     NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, e in ok.withLock { $0 = (e == nil) }; sem.signal() }
     _ = sem.wait(timeout: .now() + .milliseconds(waitTimeoutMillis)); if !ok.withLock({ $0 }) { running?.activate() }
   }
-  private nonisolated static func bringFocusedAppToFrontFast(pid: pid_t, bundleId: String, winEl: AXUIElement, forceOpenFallback: Bool) {
-    let runApp = NSRunningApplication(processIdentifier: pid); if !forceOpenFallback, runApp?.isActive == true { raiseWindow(winEl, focus: true); return }
-    let axApp = setFrontmost(pid: pid, timeout: 0.5); _ = runApp?.activate(); raiseWindow(winEl, focus: true); var waited: useconds_t = 0
-    while waited < StageTiming.activeRaiseSettleMicros {
-      if !forceOpenFallback, runApp?.isActive == true { return }
-      if waited == 6_000, runApp?.isActive != true { openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: 250); if runApp?.isActive == true { return } }
-      usleep(StageTiming.activeRaisePollStepMicros); waited &+= StageTiming.activeRaisePollStepMicros
-    }
-    if forceOpenFallback && runApp?.isActive != true { openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: StageTiming.openApplicationTimeoutMillis) }
+  private nonisolated static func bringAppToFront(pid: pid_t, bundleId: String, winEl: AXUIElement?, fast: Bool, forceOpen: Bool) {
+    let runApp = NSRunningApplication(processIdentifier: pid); if !forceOpen, let winEl, runApp?.isActive == true { raiseWindow(winEl, focus: true); return }
+    let axApp = setFrontmost(pid: pid, timeout: fast ? 0.5 : 0.6); if let winEl { raiseWindow(winEl, focus: true) }
+    if fast {
+      _ = runApp?.activate(); var waited: useconds_t = 0
+      while waited < StageTiming.activeRaiseSettleMicros {
+        if !forceOpen, runApp?.isActive == true { return }
+        if waited == 6_000, runApp?.isActive != true { openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: 250); if runApp?.isActive == true { return } }
+        usleep(StageTiming.activeRaisePollStepMicros); waited &+= StageTiming.activeRaisePollStepMicros
+      }
+      if forceOpen && runApp?.isActive != true { openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: StageTiming.openApplicationTimeoutMillis) }
+    } else { openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: StageTiming.openApplicationTimeoutMillis); usleep(StageTiming.raiseSettleMicros) }
   }
-  private nonisolated static func bringAppToFrontSync(pid: pid_t, bundleId: String, winEl: AXUIElement?, forceActivate: Bool = false) {
-    if !forceActivate, let winEl, NSRunningApplication(processIdentifier: pid)?.isActive == true { raiseWindow(winEl, focus: true); return }
-    let axApp = setFrontmost(pid: pid, timeout: 0.6); if let winEl { raiseWindow(winEl, focus: true) }
-    openAndRaise(pid: pid, bundleId: bundleId, axApp: axApp, winEl: winEl, timeoutMs: StageTiming.openApplicationTimeoutMillis); usleep(StageTiming.raiseSettleMicros)
-  }
-  func allowExplicitExternalActivation(pid: Int) {
-    if let w = mainMacStageWindow() { w.ignoresMouseEvents = false; w.level = .normal }; guard pid > 0 else { return }
-    let targetPid = pid_t(pid); restoreQueue.async { _ = Self.setFrontmost(pid: targetPid, timeout: 0.4) }; Self.openOrActivateApp(pid: targetPid, bundleId: "", waitTimeoutMillis: 0)
-  }
+  func allowExplicitExternalActivation(pid: Int) { if let w = mainMacStageWindow() { w.ignoresMouseEvents = false; w.level = .normal }; guard pid > 0 else { return }; let targetPid = pid_t(pid); restoreQueue.async { _ = Self.setFrontmost(pid: targetPid, timeout: 0.4) }; Self.openOrActivateApp(pid: targetPid, bundleId: "", waitTimeoutMillis: 0) }
 
   func undockAndRestore(reactivateMacStage: Bool = true, restoreWindows: Bool = true, waitTimeoutSeconds: Double = 0) {
     if let w = mainMacStageWindow() { w.ignoresMouseEvents = false; w.level = .normal }
@@ -420,8 +364,7 @@ final class WindowTilingEngine: ObservableObject {
     let pos = CGPoint(x: entry.x, y: entry.y)
     if positionOnly { AXWindowGateway.applyTimeout(axWin, seconds: timeoutSeconds); return AXWindowGateway.withEnhancedUIDisabled(pid: pid) { AXWindowGateway.setPosition(of: axWin, to: pos) } == .success }
     let res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: CGSize(width: entry.width, height: entry.height), retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: retryDelayMicros > 0)
-    if entry.wasMinimized == true { AXWindowGateway.setBool(axWin, attribute: kAXMinimizedAttribute as CFString, value: true) }
-    if entry.wasHidden == true && allowRehide { _ = NSRunningApplication(processIdentifier: pid)?.hide() }
+    if entry.wasMinimized == true { AXWindowGateway.setBool(axWin, attribute: kAXMinimizedAttribute as CFString, value: true) }; if entry.wasHidden == true && allowRehide { _ = NSRunningApplication(processIdentifier: pid)?.hide() }
     return res.posErr == .success || res.sizeErr == .success || (!res.positionSettable && !res.sizeSettable)
   }
   private func scheduleJournalBackupRestoreIfNeeded() {
