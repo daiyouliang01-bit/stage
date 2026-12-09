@@ -18,8 +18,10 @@ enum StageTiming {
   static let programmaticSwitchGraceSeconds: TimeInterval = 0.85
   static let externalAdoptionCooldownSeconds: TimeInterval = 0.25
   static let coldLaunchRetryDelaySeconds: TimeInterval = 0.25
-  static let coldLaunchRetryDelaysSeconds: [TimeInterval] = [0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.75]
-  static let externalLaunchCheckDelaysSeconds: [TimeInterval] = [0.15, 0.55, 1.15]
+  static let coldLaunchRetryDelaysSeconds: [TimeInterval] = [0.0, 0.15, 0.25, 0.40, 0.60, 0.85, 1.15, 1.40]
+  static let externalLaunchCheckDelaysSeconds: [TimeInterval] = [0.15, 0.60, 1.50, 3.00]
+  static let windowReplacementDebounceSeconds: TimeInterval = 0.80
+  static let outOfSlotSelfHealCooldownSeconds: TimeInterval = 2.50
   static let neighborPrewarmDelaySeconds: TimeInterval = 0.12
   static let focusUsageSaveDebounceSeconds: TimeInterval = 1.5
   static let capabilityStoreSaveDebounceSeconds: TimeInterval = 0.6

@@ -129,6 +129,27 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
     return settleTolerance.isFinite && settleTolerance >= 1 && settleTolerance <= 64
   }
 
+  /// Self-heals stale login/splash window capabilities when a newly materialized main window's live size
+  /// contradicts cached `fixedW`/`fixedH`/`minW`/`maxW` bounds (`BUG-101`: e.g. QQ `320x448` login -> `820x580` main).
+  /// Preserves genuine fixed-size apps (e.g. Calculator `230x408`) and genuine `minW` apps (e.g. System Settings `740pt`).
+  func reconciledWithLiveWindowSize(_ liveSize: CGSize) -> WindowCapabilities {
+    guard liveSize.width.isFinite, liveSize.height.isFinite,
+          liveSize.width >= StageLayout.minManageableWindowWidth,
+          liveSize.height >= StageLayout.minManageableWindowHeight else { return self }
+    let tolW = max(24, effectiveToleranceW * 2)
+    let tolH = max(24, effectiveToleranceH * 2)
+    let contradictsFixedW = fixedW.map { abs(liveSize.width - $0) > tolW } ?? false
+    let contradictsFixedH = fixedH.map { abs(liveSize.height - $0) > tolH } ?? false
+    let contradictsMinW = minW.map { liveSize.width < $0 - tolW } ?? false
+    let contradictsMaxW = maxW.map { liveSize.width > $0 + tolW } ?? false
+    let contradictsMinH = minH.map { liveSize.height < $0 - tolH } ?? false
+    let contradictsMaxH = maxH.map { liveSize.height > $0 + tolH } ?? false
+    if contradictsFixedW || contradictsFixedH || contradictsMinW || contradictsMaxW || contradictsMinH || contradictsMaxH {
+      return WindowCapabilities()
+    }
+    return self
+  }
+
   func sanitized() -> WindowCapabilities {
     let tol = Self.cleanTol(settleTolerance), fw = Self.cleanPos(fixedW), fh = Self.cleanPos(fixedH)
     let (rW, mnW, mxW): (Bool, CGFloat?, CGFloat?) = fw.map { (false, $0, $0) } ?? { let lo = Self.cleanPos(minW), hi = Self.cleanPos(maxW); return (resizableW, lo, (lo != nil && hi != nil && lo! > hi!) ? lo : hi) }()

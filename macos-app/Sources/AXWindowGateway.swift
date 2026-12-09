@@ -226,7 +226,19 @@ enum AXWindowGateway {
     guard !bundlePath.isEmpty else { return false }
     if let cached = cacheLock.withLock({ bundleElectronCache[bundlePath] }) { return cached }
     let fwDir = (bundlePath as NSString).appendingPathComponent("Contents/Frameworks"), fm = FileManager.default
-    let detected = electronFrameworkNames.contains { fm.fileExists(atPath: (fwDir as NSString).appendingPathComponent($0)) }
+    let resDir = (bundlePath as NSString).appendingPathComponent("Contents/Resources")
+    var detected = electronFrameworkNames.contains { fm.fileExists(atPath: (fwDir as NSString).appendingPathComponent($0)) }
+    if !detected {
+      // BUG-101: Universally detect rebranded Electron/Chromium apps (e.g. QQNT, Feishu, DingTalk) via helper bundles or app.asar.
+      if fm.fileExists(atPath: (resDir as NSString).appendingPathComponent("app.asar")) {
+        detected = true
+      } else if let entries = try? fm.contentsOfDirectory(atPath: fwDir) {
+        detected = entries.contains { name in
+          let low = name.lowercased()
+          return low.hasSuffix("helper (renderer).app") || low.hasSuffix("helper (gpu).app")
+        }
+      }
+    }
     cacheLock.withLock { if bundleElectronCache.count >= 256 { bundleElectronCache.removeAll() }; bundleElectronCache[bundlePath] = detected }
     return detected
   }

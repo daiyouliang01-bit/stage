@@ -241,6 +241,17 @@ final class WindowTilingEngine: ObservableObject {
     scheduleCapabilityStoreSave(immediate: true)
   }
 
+  /// Drops stale AX handle & heals cached login/splash capabilities when an app replaces its primary window (`BUG-101`).
+  func invalidateWindowAndReconcileCapabilities(pid: pid_t, entityId: String, bundleId: String, liveSize: CGSize) {
+    if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }
+    borrowedWindowRefs.removeValue(forKey: entityId)
+    let cur = resolvedCapabilities(for: entityId, bundleId: bundleId)
+    let healed = cur.reconciledWithLiveWindowSize(liveSize)
+    if healed != cur {
+      resetCapabilities(for: entityId, bundleId: bundleId)
+    }
+  }
+
   @discardableResult
   func returnSingleWindow(entityId: String) -> Bool {
     guard let entry = journalState.popJournal(entityId: entityId) else { return false }
@@ -458,7 +469,10 @@ final class WindowTilingEngine: ObservableObject {
 
   private func settleFramesLater(gen: Int, outcomes: [TileJobOutcome], mainScreenH: CGFloat, isRibbon: Bool, onComplete: ((_ windowIds: [Int], _ minWidthsChanged: Bool) -> Void)?) {
     guard !outcomes.isEmpty else { return }
-    for (delay, isFinal) in [(0.28, false), (1.10, true)] {
+    // BUG-101: Unfamiliar/first-launch apps (e.g. Electron/QQ) may self-recenter 1.5-2.5s after initial window creation.
+    let hasUnfamiliar = outcomes.contains { !$0.updatedCapabilities.converged || $0.job.capabilities.observationCount == 0 }
+    let schedule: [(TimeInterval, Bool)] = hasUnfamiliar ? [(0.28, false), (1.10, false), (2.60, true)] : [(0.28, false), (1.10, true)]
+    for (delay, isFinal) in schedule {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
         guard let self, self.tilingGeneration == gen, self.isBorrowingActive else { return }
         let capsSnap = Dictionary(outcomes.map { ($0.job.entityId, self.capabilityRegistry.getOrDefault($0.job.entityId)) }, uniquingKeysWith: { a, _ in a }), genLock = self.generationLock
@@ -593,18 +607,19 @@ final class WindowTilingEngine: ObservableObject {
               wasHidden: wasHidden ? true : nil
             )
           } : nil
-        let initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: job.capabilities)
+        let liveCaps = f.map { job.capabilities.reconciledWithLiveWindowSize($0.size) } ?? job.capabilities
+        let initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: liveCaps)
         let initAppKit = f.map { CGRect(x: $0.minX, y: mainScreenH - $0.maxY, width: $0.width, height: $0.height) }
         // BUG-099a: Enforce tight <= 1.5pt position tolerance on fast-skip so 3pt gutter shifts (e.g. 720 -> 723) are never skipped.
         let tightPosHit = initAppKit.map { hypot($0.minX - initFitted.minX, $0.minY - initFitted.minY) <= 1.5 } ?? false
-        let alreadySettled = !wasMinimized && !wasHidden && !reopened && job.capabilities.converged
+        let alreadySettled = !wasMinimized && !wasHidden && !reopened && liveCaps.converged
           && tightPosHit
-          && (initAppKit.map { job.capabilities.isSettledFor(current: $0, target: initFitted) } ?? false)
+          && (initAppKit.map { liveCaps.isSettledFor(current: $0, target: initFitted) } ?? false)
         localPrepared.append(Prepared(
           origIndex: idx, job: job, t0: t0, pid: pid, winEl: winEl, reopened: reopened, findMs: ms(t0),
           newJournal: journal, initPos: f?.origin, initSize: f?.size,
           needsShrink: (f?.width ?? initFitted.width) > initFitted.width + 4,
-          alreadySettled: alreadySettled, caps: job.capabilities, fittedRect: initFitted
+          alreadySettled: alreadySettled, caps: liveCaps, fittedRect: initFitted
         ))
       }
       p1Lock.lock(); collectedPrepared.append(contentsOf: localPrepared); collectedMissing.append(contentsOf: localMissing); p1Lock.unlock()

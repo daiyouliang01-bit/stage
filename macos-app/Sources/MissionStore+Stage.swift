@@ -290,6 +290,34 @@ extension MissionStore {
     focusRibbonEntity(entityId)
   }
 
+  /// Handles a tiled stranger app destroying its initial login/splash window and opening its real main window (`BUG-101`).
+  func handleTiledAppWindowReplacement(pid: pid_t, newWindowId: Int, newRect: CGRect) {
+    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
+    let sysSvc = systemService
+    Task { [weak self] in
+      let apps = await Task.detached(priority: .userInitiated) { sysSvc.listRunningApps() }.value
+      guard let self, self.viewMode == .stage, self.perimeterStage.isActive else { return }
+      if self.runningApps != apps { self.runningApps = apps }
+      self.recomputeEntities()
+      let windowed = self.ribbonWindowedEntities()
+      let target = windowed.first(where: { $0.windowId == newWindowId })
+        ?? windowed.first(where: { $0.pid == Int(pid) && self.ribbonDisplayedIds.contains($0.id) })
+        ?? windowed.first(where: { $0.pid == Int(pid) })
+      if let ent = target {
+        self.tilingEngine.invalidateWindowAndReconcileCapabilities(pid: pid, entityId: ent.id, bundleId: ent.bundleId, liveSize: newRect.size)
+        self.perimeterStage.markProgrammaticSwitch()
+        if !self.ribbonDisplayedIds.contains(ent.id) {
+          self.focusRibbonEntity(ent.id)
+        } else {
+          self.perimeterStage.syncStageLayout(forceRetile: true)
+        }
+      } else {
+        AXWindowGateway.invalidateCache(forPid: pid)
+        self.perimeterStage.syncStageLayout(forceRetile: true)
+      }
+    }
+  }
+
   func refreshAndAdoptForegroundApp(pid: pid_t, bundleId: String) {
     guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
     // BUG-098: Do not reset an already-running stepped cold-launch watcher for the same PID.

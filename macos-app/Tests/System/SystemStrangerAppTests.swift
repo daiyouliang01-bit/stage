@@ -57,6 +57,7 @@ enum SystemStrangerAppTests {
     propBug098_ForegroundManageableWindowPreferenceAndColdLaunchRetries()
     propBug099_TightFastSkipInFlightGraceAndChromeSettled()
     propBug100_BorderlessSmoothFocusMotionNoAppEdgeColorLines()
+    propBug101_UnfamiliarAppWindowReplacementCapabilitySelfHealAndOutOfSlotGuard()
   }
 
   // MARK: - PROP-BUG-052 (AXWindowHandleCache LRU/TTL/PID Validation & _AXUIElementGetWindow)
@@ -3189,6 +3190,129 @@ enum SystemStrangerAppTests {
         if winChromeSrc.contains("CreatePen(PS_SOLID, 2, accent.to_colorref())")
             || !winChromeSrc.contains("Borderless subtle recessed column surfaces") {
           return "BUG-100 regression: Windows chrome.rs still paints solid 2px colored app-edge box border!"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-101 (Unfamiliar / Never-Opened App: Login->Main Replacement, Capability Self-Heal & Anti-Escape)
+
+  private static func propBug101_UnfamiliarAppWindowReplacementCapabilitySelfHealAndOutOfSlotGuard() {
+    let gwSrc = readRepoFile("macos-app/Sources/AXWindowGateway.swift")
+    let engSrc = readRepoFile("macos-app/Sources/WindowTilingEngine.swift")
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+    let stageStoreSrc = readRepoFile("macos-app/Sources/MissionStore+Stage.swift")
+
+    struct UnfamiliarCase: CustomStringConvertible {
+      let loginW, loginH, mainW, mainH: CGFloat
+      let slotW, slotH: CGFloat
+      let escapeDx: CGFloat
+      var description: String {
+        "login=\(Int(loginW))x\(Int(loginH)) main=\(Int(mainW))x\(Int(mainH)) slot=\(Int(slotW))x\(Int(slotH)) dx=\(Int(escapeDx))"
+      }
+    }
+
+    let qqWitness = UnfamiliarCase(loginW: 320, loginH: 448, mainW: 820, mainH: 580, slotW: 1170, slotH: 786, escapeDx: 210)
+    PBT.forAll(
+      "PROP-BUG-101",
+      "Unfamiliar/login-gated apps (e.g. QQ 320x448 -> 820x580) self-heal stale splash capabilities, detect wid replacement, catch rightDrawer escapes & recognize rebranded Electron bundles",
+      iterations: 300,
+      adversarialSeeds: [qqWitness],
+      generate: { rng -> UnfamiliarCase in
+        let lw = rng.nextCGFloat(in: 240...460).rounded()
+        let lh = rng.nextCGFloat(in: 300...520).rounded()
+        let mw = rng.nextCGFloat(in: 620...1100).rounded()
+        let mh = rng.nextCGFloat(in: 440...740).rounded()
+        let sw = rng.nextCGFloat(in: 900...1600).rounded()
+        let sh = rng.nextCGFloat(in: 680...960).rounded()
+        let dx = rng.nextCGFloat(in: 40...360).rounded()
+        return UnfamiliarCase(loginW: lw, loginH: lh, mainW: mw, mainH: mh, slotW: sw, slotH: sh, escapeDx: dx)
+      },
+      property: { c in
+        // 1. Stale login/splash fixed capability MUST self-heal when real main window opens with contradicting size
+        let staleSplash = WindowCapabilities(
+          resizableW: false, resizableH: false,
+          minW: c.loginW, minH: c.loginH, maxW: c.loginW, maxH: c.loginH,
+          fixedW: c.loginW, fixedH: c.loginH, converged: true, observationCount: 2
+        )
+        let healed = staleSplash.reconciledWithLiveWindowSize(CGSize(width: c.mainW, height: c.mainH))
+        if healed.fixedW != nil || healed.fixedH != nil || !healed.resizableW || !healed.resizableH || healed.converged {
+          return "BUG-101 regression: stale login capability (\(c.loginW)x\(c.loginH)) did NOT self-heal for main window (\(c.mainW)x\(c.mainH))!"
+        }
+        // Genuine fixed-size app (Calculator 230x408) whose live size MATCHES cached fixedW/H MUST be preserved!
+        let calcCaps = WindowCapabilities(
+          resizableW: false, resizableH: false, minW: 230, minH: 408, maxW: 230, maxH: 408,
+          fixedW: 230, fixedH: 408, converged: true, observationCount: 2
+        )
+        let calcKept = calcCaps.reconciledWithLiveWindowSize(CGSize(width: 230, height: 408))
+        if calcKept.fixedW != 230 || calcKept.fixedH != 408 || !calcKept.converged {
+          return "BUG-101 regression: genuine fixed-size app (Calculator 230x408) was falsely invalidated!"
+        }
+        // Genuine minW app (System Settings 740pt) whose live width >= 740 MUST be preserved!
+        let settingsCaps = WindowCapabilities(resizableW: true, resizableH: true, minW: 740, converged: true, observationCount: 2)
+        if settingsCaps.reconciledWithLiveWindowSize(CGSize(width: 740, height: 786)).minW != 740 {
+          return "BUG-101 regression: genuine minW=740 app was falsely invalidated!"
+        }
+
+        // 2. detectTiledWindowReplacement catches login wid_1001 gone + new main wid_19956 on screen
+        let stageQ = CGRect(x: 0, y: 30, width: c.slotW + 270, height: c.slotH + 84)
+        let rep = PerimeterStageController.detectTiledWindowReplacement(
+          cgWindows: [(wid: 19956, pid: 56133, rect: CGRect(x: 360, y: 156, width: c.mainW, height: c.mainH))],
+          tiledWindowIds: [1001],
+          tiledPids: [56133],
+          stageBounds: stageQ
+        )
+        guard let rep, rep.pid == 56133, rep.newWid == 19956 else {
+          return "BUG-101 regression: failed to detect login->main replacement window for \(c)"
+        }
+        // When old tiled wid_1001 IS still alive on screen, a sibling/popup wid_2002 MUST NOT trigger replacement!
+        let noRep = PerimeterStageController.detectTiledWindowReplacement(
+          cgWindows: [
+            (wid: 1001, pid: 56133, rect: CGRect(x: 0, y: 74, width: c.slotW, height: c.slotH)),
+            (wid: 2002, pid: 56133, rect: CGRect(x: 200, y: 200, width: 320, height: 240))
+          ],
+          tiledWindowIds: [1001],
+          tiledPids: [56133],
+          stageBounds: stageQ
+        )
+        if noRep != nil {
+          return "BUG-101 regression: false replacement triggered while original main window wid=1001 was still alive!"
+        }
+
+        // 3. detectOutOfSlotMainWindow catches Electron/QQ self-recentering behind rightDrawer while keeping in-slot windows quiet
+        let slotQ = CGRect(x: 0, y: 74, width: c.slotW, height: c.slotH)
+        let escW = min(c.mainW, c.slotW - 20), escH = min(c.mainH, c.slotH - 20)
+        let escapedX = c.slotW - escW + c.escapeDx
+        let escaped = PerimeterStageController.detectOutOfSlotMainWindow(
+          cgWindows: [(wid: 19956, pid: 56133, rect: CGRect(x: escapedX, y: 156, width: escW, height: escH))],
+          tiledWindowIds: [19956],
+          stageSlotQuartz: slotQ
+        )
+        if escaped?.wid != 19956 {
+          return "BUG-101 regression: missed out-of-slot rightDrawer escape for \(c)"
+        }
+        let settledInSlot = PerimeterStageController.detectOutOfSlotMainWindow(
+          cgWindows: [(wid: 19956, pid: 56133, rect: CGRect(x: 0, y: 74, width: min(c.mainW, c.slotW), height: min(c.mainH, c.slotH)))],
+          tiledWindowIds: [19956],
+          stageSlotQuartz: slotQ
+        )
+        if settledInSlot != nil {
+          return "BUG-101 regression: false out-of-slot trigger for properly contained window!"
+        }
+
+        // 4. Structural wiring & rebranded Electron detection
+        if !gwSrc.contains("helper (renderer).app") || !gwSrc.contains("app.asar") {
+          return "BUG-101 regression: AXWindowGateway.isElectronOrCEFBundle missing universal helper/asar detection"
+        }
+        if !engSrc.contains("reconciledWithLiveWindowSize(") || !engSrc.contains("invalidateWindowAndReconcileCapabilities(") {
+          return "BUG-101 regression: WindowTilingEngine missing live-size capability self-heal wiring"
+        }
+        if !perimSrc.contains("detectTiledWindowReplacement(") || !perimSrc.contains("detectOutOfSlotMainWindow(") || !perimSrc.contains("liveMainPids.contains(ownerPid)") {
+          return "BUG-101 regression: PerimeterStageController missing window replacement or out-of-slot self-heal guards"
+        }
+        if !stageStoreSrc.contains("func handleTiledAppWindowReplacement(") {
+          return "BUG-101 regression: MissionStore+Stage missing handleTiledAppWindowReplacement"
         }
         return nil
       }

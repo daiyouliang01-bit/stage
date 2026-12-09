@@ -1,248 +1,272 @@
-# MacStage
+<div align="center">
 
-**纯原生 macOS（SwiftUI + AppKit）桌面与 AI Agent 统一工作台**
+# Stage（MacStage）
 
-[![Platform](https://img.shields.io/badge/Platform-macOS%2014%2B-black?logo=apple)](macos-app)
-[![Windows](https://img.shields.io/badge/Windows-Rust%20%2F%20Win32-blue)](windows-app)
+**纯原生 macOS & Windows 桌面与 AI Agent 统一工作台**
+
+*把散落在屏幕各处的真实桌面应用与 AI Agent 收进同一个零重叠舞台——开箱即用、不挑 App、丝滑切窗、100% 本地运行。*
+
+[![macOS](https://img.shields.io/badge/macOS-14%2B%20SwiftUI%20%2B%20AppKit-000000?logo=apple&logoColor=white)](macos-app)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11%20Rust%20%2B%20Win32%2FDWM-0078D6?logo=windows&logoColor=white)](windows-app)
+[![Shared Core](https://img.shields.io/badge/Core-Rust%20%2B%20C11%20ABI-DEA584?logo=rust&logoColor=black)](core)
 [![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
-[![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-amber)](LICENSE)
+[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-80%2F80%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
+[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-112%20Swift%20%2B%2042%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
+[![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-d97706)](LICENSE)
 
-> **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit (with a shared Rust `core/` and native Win32/DWM `Stage.exe` client for Windows). Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views sharing a **right-grouped unified `44pt` flush top bar** (synced across Stage & Spatial, with 4-state Quota/Marquee toggles): a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows with crisp `6pt` inter-column gutter, `4pt` drawer gap, and `0pt` flush outer edges) featuring instant External-Launch Auto-Adoption, zero-sandwich Z-order protection, cross-restart SQLite `CapabilityStore` learning, concurrent per-PID tiling waves with 0-IPC settled skip, lossless minimized/fullscreen borrow-return, a `40pt` drag-to-reorder bottom rail, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
+<br />
 
-[界面与功能图览](#界面与功能图览) · [核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [性能优化实测](#性能优化实测) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台架构](#跨平台架构macos--共享-rust-核心--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
+<img src="docs/images/hero-stage-workflow.gif" alt="Stage 真实工作流演示：1/2/3 栏严格等宽无边缘彩线切换、平滑焦点滑移与 Dusk 暗夜空间墙" width="92%" />
 
----
+<sub>▲ <b>macOS 27 真机实拍（已脱敏）</b>：统一舞台 <code>1 栏聚焦 + 中转篮</code> → <code>2 栏 / 3 栏严格等宽（6pt 缝隙、无边缘彩线）</code> → <code>底栏液态滑移切换</code> → <code>Dusk 暗夜空间卡片墙</code></sub>
 
-## 演示视频 / Demo Video
+<br />
 
-https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
+[为什么做 Stage](#为什么做-stage) · [真实界面与动图演示](#真实界面与动图演示) · [陌生 App 自适应引擎](#陌生-app-零配置自适应引擎) · [实测性能与工程质量](#实测性能与形式化验证) · [快速安装与构建](#快速安装与构建) · [跨平台架构](#跨平台架构macos--rust-共享核心--windows-原生客户端) · [隐私承诺](#隐私与安全承诺) · [授权协议](#开源与授权协议个人免费--商用收费)
 
-> 完整演示视频：**`64s · 10 幕 · 1080p @ 30fps`**（含烧录中文字幕、立体声配乐与交互音效，基于 `100%` 脱敏演示数据），依次呈现空间卡片墙、统一舞台 `1 / 2 / 3` 栏严格等宽真窗、顶栏实时额度双跑马灯、**底栏单击冰蓝选中 / 双击暖金 GPU 流光置顶、程序坞接管（方案 A）、看图弹窗上下栏智能避让、三阶段轻量化实测（静默 CPU `0.1%–1.7%`）及 `Dusk / Dawn` 双主题**。成品 `.mp4` 已在 `.gitignore` 中排除以保持仓库轻量，可在本地随时重渲染：
-> - 伴随字幕：[macstage-intro.srt](docs/promo/macstage-intro.srt)
-> - 分镜与旁白脚本：[voiceover-script.md](docs/promo/voiceover-script.md)
-> - 离线重渲染脚本：[render_promo.swift](scripts/render_promo.swift) / [generate_promo_audio.py](scripts/generate_promo_audio.py)
-
----
-
-## 界面与功能图览
-
-> 以下图片均基于 **100% 脱敏演示数据** 与离线渲染生成，完整展示 MacStage 在空间调度、真窗并排、顶栏实时监控、底栏交互及性能优化上的核心设计。
-
-### 1. 空间模式 · 全局卡片墙
-
-![空间模式全局卡片墙](docs/images/01-spatial-wall.jpg)
-
-- **自适应瀑布流总览**：将所有运行中的桌面应用与 AI Agent 收拢在同一空间卡片墙中，支持「原生会话流 / 实景画面」切换与自动瀑布流排布。
-- **零延迟焦点交互**：顶部居中匀速跑马灯（`28 pt/s`）汇总多 Agent 实时动态，点击可直达对应卡片；**单击卡片放大查看细节，双击直接切入统一舞台聚焦该窗口**。
-
-### 2. 统一舞台 · 1 栏聚焦与多栏严格等宽真窗
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/images/02-stage-1col-shelf.jpg" alt="1 栏聚焦与右侧中转篮" />
-      <br />
-      <strong>1 栏聚焦 + 右侧中转篮</strong>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/images/03-stage-multi-col.jpg" alt="2/3 栏严格等宽零重叠并排" />
-      <br />
-      <strong>2 / 3 栏严格等宽零重叠真窗</strong>
-    </td>
-  </tr>
-</table>
-
-- **调度真实系统窗口 & 极速平滑切窗**：切入舞台后隐藏主窗，以全屏背景窗与四周非激活浮动面板（ADR-0004）托底，中间直接调用 macOS Accessibility API 平铺**真实 App 窗口**（点击不抢焦点，原汁原味保留每个 App 的快捷键、滚动与右键）。采用 **`6pt` 栏间呼吸缝隙 / `4pt` 右侧中转篮间距 / `0pt` 外缘贴边** 几何规范，结合**并发按 PID 平铺波次**与 **0-IPC 稳态跳过**，macOS 27 真机实测切窗延迟低至 **`min=27ms, p50=187ms`**。
-- **1 栏中转篮 + 2/3 栏严格等宽自动降栏 + 跨重启学习**：1 栏聚焦时右侧常驻「中转篮 & 剪贴板」，支持一键采集访达文件或跨 App 投递；切至 2/3 栏时由**跨重启 SQLite `CapabilityStore`** 自动学习并持久化各 App 最小宽度与能力画像（例如「系统设置」固定 `740pt`），在 `1440pt` 屏幕下遇超宽窗口自动降为严格等宽 `2→1` 或 `3→2`，绝不遮挡或大小眼。
-- **新开应用即时自动接管、零夹心 Z 序 & 最小化/全屏无损借还**：内置 **External-Launch Auto-Adoption 状态机**，从 Dock / Spotlight / 终端新启动的应用瞬间自动纳入舞台并精准落槽；**零夹心层（zero-sandwich）Z 序引擎**实时防止非活跃窗夹入平铺窗之间，并支持**最小化/全屏窗口无损借还**（真机验证 **`0` 泄漏**）。
-
-### 3. 顶栏实时本地额度双跑马灯 & Dusk / Dawn 双主题
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/images/04-quota-marquee.jpg" alt="顶栏本地实时额度双跑马灯" />
-      <br />
-      <strong>顶栏本地直读额度 + 实时输出速度跑马灯</strong>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/images/05-dual-theme.jpg" alt="Dusk 暗夜与 Dawn 晨光双主题" />
-      <br />
-      <strong>Dusk 暗夜 / Dawn 晨光双主题（可选仅上下栏动态背景）</strong>
-    </td>
-  </tr>
-</table>
-
-- **右对齐分组统一 `44pt` 零外缘顶栏（空间 & 舞台完全同步）+ 4 态额度/跑马灯切换**：空间模式与统一舞台共享同一套**右分组 `44pt` 贴边零外缘顶栏**（控件布局与状态实时同步，取消冗余顶栏分栏切换、时钟与自绘 Dock），支持 **4 态切换**（双开 / 仅额度 / 仅动态 / 双收起）；无需任何外部聚合服务，直读本机 Antigravity / Claude / Codex 与多目录模糊兼容 `quotas.d/*.json` 的剩余配额与真实生成速度（`tok/s` 分色显示），自动无碰撞匹配陌生 App，衔接反刷屏公平调度的多 App 通用动态跑马灯，悬停即停查看详情。
-- **Dusk / Dawn 双主题与上下栏可选动态背景**：内置星云暗夜（Dusk）与晨光浅色（Dawn）预渲染 HEVC 背景，支持同步跟随系统外观；设置页提供 **「舞台上下栏动态背景」** 可选开关（默认关闭）——开启后**共享同一套播放器**仅在顶栏与底栏呈现柔和流动光影，中间 App 区域保持静态以降低 `WindowServer` 合成功耗。
-
-### 4. `40pt` 统一底栏 · 双击置顶 GPU 流光 & 程序坞接管（方案 A）
-
-![40pt 统一底栏双击置顶流光与程序坞接管方案 A](docs/images/06-bottom-rail-pin-dock.jpg)
-
-| 交互 / 模块 | 效果与设计细节 |
-| :--- | :--- |
-| **单击选中（冰蓝光标）** | 零延迟聚焦并切出对应 App 窗口；普通选中胶囊采用**冷调冰蓝**渐变描边与聚焦点，对应舞台槽位同步冰蓝边框 |
-| **双击置顶（暖金流光）** | 未置顶 App **双击立即排到第 1 位并常驻左侧锁区**（再次双击取消）；采用纯 GPU `CAGradientLayer(.conic)` + `CABasicAnimation` **琥珀暖金流光慢转边框**，不触发 SwiftUI 主线程重排，遮挡或锁屏自动停转 |
-| **自由拖排 & 跨线锁定** | 左右拖动任意 App 胶囊自由调序；拖过暖金锁区竖线左侧自动锁定常驻，拖回右侧自动解锁（始终为右侧保留至少 `1` 栏可滚动） |
-| **程序坞接管（方案 A）** | 仅只读读取 `~/Library/Preferences/com.apple.dock.plist`，**绝不修改或重启系统 Dock**；左下角 `dock.rectangle` 按钮展开全部系统 Dock 应用网格（带运行绿点与「去开启自动隐藏」快捷跳转），右侧紧邻展示默认 `4` 个**未打开常用 App 纯图标**（开窗后自动让位不重复） |
+</div>
 
 ---
 
-## 性能优化实测
-
-![看图弹窗上下栏智能避让与性能优化实测](docs/images/07-popup-safe-zone-and-perf.jpg)
-
-- **看图 / 子弹窗上下栏智能避让**：针对微信「图片和视频」、预览（Preview）及 QuickLook 等子弹窗，纵向安全区严格收敛在**顶栏下沿 +2pt 至底栏上沿 -2pt**（`StageLayout.clampPopupRect`）；对超限弹窗**先缩尺寸再移位**防被 WindowServer 顶回顶栏之下，图片异步加载撑大后自动二次收敛；遇到拒绝 AX 缩放的看图窗自动临时降级上下栏避让，关窗即恢复。
-- **三阶段深度性能优化（Phase 1–3，真机 `top` / `ps` / `sample` 实测）**：
-
-| 指标 | 优化前基线（PID `25053`） | 优化后真·后台闲置态（PID `45747`） | 降幅与关键措施 |
-| :--- | :--- | :--- | :--- |
-| **后台闲置 CPU** | `top 72.9%` / `ps ~107%` | **静默段 `top 0.1%–1.7%` / `ps 0.0%`** \* | **-98%**：失焦停 `SCStream`、后台动画/跑马灯卸载（`0` 帧空转）、Claude AX 探针仅前台 + 15s 限流 |
-| **物理内存（RSS）** | `214 MB` | **`75.7 MB`** | **-64%**：消除第 2 套 HEVC 解码器、OCR 缩略图真降采样与 `autoreleasepool` 及时释放 |
-| **上下文切换（CSW）** | `~4,600 / s` | **`~37–165 / s`**（静默段） | **-96%–99%**：会话 `inode + offset` 增量追加读尾（免全量重复解析）、OCR 帧像素与语义双判重 |
-| **切窗响应 & 零泄漏实测** | — | **macOS 27 真机 `min=27ms, p50=187ms`，`0` 泄漏** | 并发按 PID 平铺波次 + **0-IPC 稳态跳过** + 跨重启 SQLite `CapabilityStore` + 零夹心 Z 序 + 最小化/全屏无损借还 |
-| **工程质量门禁** | — | **`407` 单元测试 + `111` Swift 缩减属性测试（覆盖 `BUG-001..100`）+ `80/80` Z3/BMC 形式化证明 & `44/44` 源码一致性核验** | `swift build` **0 源码警告**、`core/`（`46/46`）与 `windows-app/`（`26/26` + `18/18 --self-test`）全绿 |
-
-> \* 注：切至其他应用进入后台闲置时，静默期 `top %CPU` 为 `0.1%–1.7%`，每隔 ~8–10 秒有一次短暂周期巡检脉冲（`28.9%–35.3%`）后立即回落至 `0.1%`。
+> **English Summary**: **Stage (MacStage)** is a native desktop & AI Agent workspace for **macOS 14+** (SwiftUI + AppKit) and **Windows 10/11** (Rust + Win32/DWM), powered by a shared Rust `core/`. Instead of juggling overlapping windows with `⌘Tab` / `Alt+Tab`, Stage tiles **real OS windows** into strictly equal-width `1 / 2 / 3` columns (`0pt` flush outer edges, `6pt` inter-column breathing gutters, `4pt` right-drawer gap, zero colored app-edge lines) and pairs them with a synced **Spatial Card Wall**, a right-grouped unified **`44pt` top bar** (4-state Quota + Activity Marquee toggles), instant **External-Launch Auto-Adoption** (including login/splash-to-main window replacement), cross-restart SQLite `CapabilityStore`, and lossless Borrow-and-Return window restoration. Verified by **80/80 Z3 & BMC formal proofs**, **112 Swift + 42 Rust/Windows shrinking PBTs**, and live real-machine CI on macOS & Windows.
 
 ---
 
-## 核心特性
+## 为什么做 Stage？
 
-- **统一双视图：`空间` + `统一舞台（1 / 2 / 3 栏）`**
-  - **空间模式（`ViewMode.spatial`）**：自适应卡片墙，支持「原生会话流 / 实景画面」切换、自动排布与匀速状态跑马灯；单击放大交互，双击直接进入舞台。
-  - **统一舞台（`ViewMode.stage`）**：隐藏主窗并铺开全屏星云/晨光背景窗与四周非激活浮动面板（ADR-0004）；中间槽位直接调度**真实系统窗口**进行 `1 / 2 / 3` 栏**严格等宽零重叠**并排（**`6pt` 栏间缝隙 / `4pt` drawerGap / `0pt` 外缘贴边**），结合**并发按 PID 平铺波次**、**0-IPC 稳态跳过**、**External-Launch Auto-Adoption 即时接管 FSM**、**零夹心 Z 序**与**最小化/全屏无损借还**，窗口较宽时自动降栏绝不相互遮盖。
-- **右分组统一单层 `44pt` 零外缘顶栏与通用额度/动态双跑马灯**
-  - **空间与舞台同步共享右分组 `44pt` 贴边顶栏**：零外缘缝隙、去冗余控件，支持 **4 态额度/跑马灯切换**与单/双排胶囊视图；
-  - 严格直读本机缓存及多目录模糊 Schema `quotas.d/*.json` 的订阅额度与真实输出速度（`tok/s` 分色显示），配合无碰撞陌生 App 自动匹配与反刷屏公平多 App 动态跑马灯，统一 `28 pt/s` 匀速滚动并支持对称柔和淡入淡出与悬停暂停。
-- **零配置通用陌生 App 自适应引擎 & 跨重启持久化**
-  - 基于 `_AXUIElementGetWindow` 稳定句柄缓存、**跨重启 SQLite `CapabilityStore`**（Lyapunov 零振荡窗口能力学习与缩放分桶缓存）与多窗非劫持归属判定，零白名单自适应 Electron / SwiftUI / Qt / 固定宽 / 紧凑型迷你窗等任意未知 App，并兼容 macOS 27 `pid == -1` 异常恢复。
-- **`40pt` 统一底栏与自由拖排**
-  - 最左下角提供 macOS **Apps** 启动键与**程序坞接管（方案 A）**入口（点击弹出系统 Dock 应用网格 + 未打开常用 App 纯图标自动让位）；
-  - `[1栏 | 2栏 | 3栏]` 快捷切换 + 中段同心胶囊全量 App 轨道（支持**单击冰蓝选中、双击暖金 GPU 流光置顶排第 1 位、自由拖拽排序**与跨锁区固定/解锁）+ 右侧同心细滑块与页码胶囊。
-- **双主题与微交互**
-  - 内置 **Dusk 暗夜**（星云流光）与 **Dawn 晨光**双主题预渲染无缝循环视频背景（[render_background.swift](scripts/render_background.swift)）；
-  - 自带右侧「中转篮 & 剪贴板」与顶部快捷指令投递栏（[DirectInputInjector.swift](macos-app/Sources/DirectInputInjector.swift)）。
+同时开着 IDE、终端、浏览器、文档、IM 和多个 AI Agent 时，传统桌面有三个反复消耗注意力的痛点：
 
----
-
-## 其他电脑 / 不同 App 能正常使用吗？
-
-**可以，核心窗口调度与交互完全通用、零配置开箱即用**：
-
-| 能力层级 | 适用范围 | 说明 |
+| 痛点 | 传统桌面 (`⌘Tab` / 手动拖窗) | Stage（MacStage） |
 | :--- | :--- | :--- |
-| **通用桌面调度** | **本机任意 macOS App**（含任意未见过的陌生 App：VS Code、Cursor、Safari、Figma、Notion、飞书、钉钉、终端、迷你工具窗等） | 自动枚举所有带窗口的常规桌面进程并分配独立 ID；内置 `_AXUIElementGetWindow` 句柄缓存、Lyapunov 零振荡窗口能力学习与多窗非劫持保护，空间卡片墙、1/2/3 栏真窗等宽平铺、最小宽度学习、40pt 拖排底栏、快捷发送与中转篮全部零配置通用 |
-| **AI Agent 识别** | 内置 12 款主流匹配 + 自定义 | 预设支持 Antigravity、Claude、Codex、Cursor、Trae、OpenCode、ChatGPT、OMP 等（见 [config/agents.json](config/agents.json)），可在 UI 内自由增改 |
-| **可选专属增强** | 没装则自动静默跳过 | 会话级深度摘要与本地额度读取针对 Antigravity / Claude / Codex / 微信（可选 OCR）提供额外解析；未安装的 App 自动回退通用 AX 卡片或实时画面，不会报错或出现空壳。任意其他 AI 工具或陌生 App 均可通过多目录模糊 Schema `quotas.d/*.json`（见 [docs/QUOTA_PROVIDERS.md](docs/QUOTA_PROVIDERS.md)）实现无碰撞自动匹配并接入顶栏额度与反刷屏通用动态跑马灯 |
+| **窗口重叠与来回切焦** | 每次切窗都会遮住参考资料，手动拼分屏遇到固定宽 App（计算器、系统设置）直接互相压盖 | **1 / 2 / 3 栏严格等宽零重叠真窗**，保留外缘 `0pt` 贴边与清晰的 **`6pt` 栏间缝隙**；超宽窗口自动居中或优雅降栏 |
+| **新开 App 浮窗打断心流** | 刚排好分屏，从 Dock / Spotlight 新开一个 App（或像 QQ 先弹登录窗再弹主窗），瞬间盖在工作区上错乱不堪 | **外部启动自动接管状态机（Auto-Adoption）** + **登录/启动窗替换自愈**：新开陌生 App 自动平滑入列，旧窗无夹层下沉，不压中转篮 |
+| **多 Agent 进度与额度分散** | 不停点开 Claude / Antigravity / Codex / 终端确认谁跑完了、还剩多少额度 | **统一 `44pt` 右置顶栏**整合本机直读额度（含 `quotas.d` 通用扩展）与多 App 反刷屏动态跑马灯，4 档按需开关 |
+
+---
+
+## 真实界面与动图演示
+
+> 以下所有截图与动图均在 **macOS 27 Retina 真机实拍**，所有个人会话与浏览页面均已做规范隐私脱敏，呈现当前最新版本（无边缘彩线、顺滑弹簧动效、右置统一 `44pt` 顶栏）的真实观感。
+
+### 1. 统一舞台：1 栏聚焦中转篮 & 2 / 3 栏严格等宽真窗
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/01-stage-1col-focus.jpg" alt="1 栏聚焦模式与右侧中转篮" />
+      <br />
+      <strong>1 栏聚焦 + 右侧中转篮（0pt 贴边 / 4pt 抽屉缝）</strong>
+      <br />
+      <sub>左主槽直接平铺真实 OS 窗口；右侧常驻中转篮与剪贴板，支持一键采集访达文件或跨 App 投递。</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/02-stage-multi-col.jpg" alt="3 栏严格等宽零重叠与固定尺寸居中" />
+      <br />
+      <strong>2 / 3 栏严格等宽真窗（双 6pt 列缝 · 无边缘彩线）</strong>
+      <br />
+      <sub>文档、终端与固定尺寸「计算器」自动等宽零重叠并排，固定尺寸窗口优雅居中，窗口边缘干净无硬框线。</sub>
+    </td>
+  </tr>
+</table>
+
+- **真实系统窗口，原汁原味操作**：中间不是远程渲染或伪容器，而是直接通过 macOS Accessibility / Windows Win32 `DeferWindowPos` 调度的**真实原生窗口**——所有原生快捷键、右键菜单、拖拽与输入法 100% 保留。
+- **克制、顺滑的无边缘线视觉动效**：
+  - 彻底移除紧贴 App 边缘的硬彩色边线，`6pt` 列缝中仅保留上下端渐隐的 `0.5pt` 中性微缝；
+  - 切窗焦点时，顶栏磨砂玻璃内以**柔和环境光斑**（`.blur(radius: 14)` + 弹性弹簧）随活动列平滑游走，底栏采用**液态滑移玻璃胶囊**连续过渡；
+  - 切换列数或切入舞台时通过 **`12pt` 连续圆角无边框平滑过渡幕**衔接，告别生硬闪切。
+
+---
+
+### 2. 新开陌生 App 即时自动接管（告别浮窗错乱）
+
+<div align="center">
+  <img src="docs/images/demo-auto-adopt.gif" alt="外部冷启动计算器自动接管并居中入列动图演示" width="84%" />
+  <br />
+  <sub>▲ <b>真机实拍动图</b>：1 栏舞台正聚焦文档且右侧中转篮展开，从外部冷启动「计算器」后，Stage 在 <code>0.69s</code> 内自动接管并居中落槽，原窗口无夹层退居背景后，右侧中转篮丝毫不被遮挡，底栏玻璃胶囊同步丝滑滑向新 App。</sub>
+</div>
+
+- **零错乱自动接管 FSM（`AdoptionDecision`）**：无论是从 Dock、Spotlight、终端还是快捷方式新开的陌生 App，只要落在舞台所在屏幕，立即自动编入当前槽位并下沉被顶替窗口（`computeBackdropZOrderAction` 零夹层 Z 序修复），同时豁免 Spotlight / 输入法 / 系统悬浮窗与工具面板（`AXFloatingWindow` / `AXPopover`）。
+- **首次打开的登录/启动窗替换自愈（`BUG-101`）**：针对 QQ（NTQQ）、微信、飞书、Steam、IntelliJ 等“首次启动先弹 `320×448` 固定登录/启动窗 → 登录后销毁并新建 `820×580` 主窗”的陌生 App：
+  - `detectTiledWindowReplacement` 实时感知 `wid_login → wid_main` 主窗替换，绝不把新主窗误判为子弹窗；
+  - `WindowCapabilities.reconciledWithLiveWindowSize` 自动丢弃被登录小窗污染的旧尺寸缓存，立刻按新主窗全尺寸自适应铺满；
+  - 对改壳 Electron（`*Helper (Renderer).app` / `app.asar`）自动识别并兜底防逃逸（`detectOutOfSlotMainWindow`），即使渲染器启动 2 秒后自行居中也不会压进中转篮。
+
+---
+
+### 3. 统一 `44pt` 右置顶栏（四档自由组合）& Dawn / Dusk 双主题
+
+<div align="center">
+  <img src="docs/images/03-dual-theme-and-topbar.jpg" alt="统一 44pt 右置顶栏四档开关与 Dawn/Dusk 双主题对比" width="92%" />
+  <br />
+  <sub>▲ <b>上</b>：统一单层 <code>44pt</code> 右置顶栏的 4 种额度 / 跑马灯开关组合（无时钟、无冗余分栏重复按钮、空间与舞台完全同步）；<b>下</b>：Dawn 晨光舞台与 Dusk 暗夜空间真实对比。</sub>
+</div>
+
+- **功能右置聚合，信息中置舒展**：将 `[空间 | 舞台]`、中转篮开关、访达采集与 `[书签耳 · Agent · 任务 · 多屏 · 主题 · ⌘K · 设置]` 统一聚合在右侧，左侧至中部全部留给**实时订阅额度条**与**多 App 通用动态跑马灯**；支持在设置页按需选择「双开 / 仅额度 / 仅动态 / 双关极简」。
+- **零配置通用额度 + 反刷屏跑马灯**：
+  - 直读本机 Claude / Antigravity / Codex 状态，并原生支持开放目录 `~/.stage/quotas.d/*.json`（兼容比例、余额、信用点、`rate_limits`、`tok/s` 等多形态 Schema，详见 [docs/QUOTA_PROVIDERS.md](docs/QUOTA_PROVIDERS.md)）；
+  - 跑马灯支持任意陌生 App 的窗口标题变化、Dock 角标与 `quotas.d` 状态钩子，内置 30 秒合并去重 + 轮询防饿死调度，悬停即停、点击直达对应 App。
+
+---
+
+### 4. 空间模式 · 全局卡片墙（总览与舞台一键无缝切换）
+
+<div align="center">
+  <img src="docs/images/04-spatial-wall.jpg" alt="Dusk 暗夜空间模式全局卡片墙（已隐私脱敏）" width="92%" />
+  <br />
+  <sub>▲ <b>空间模式（Dusk 暗夜 · 已脱敏）</b>：与舞台共享同一套无遮罩 <code>44pt</code> 右置顶栏（彻底消除 macOS 27 原生 28pt 磨砂标题条遮挡），支持「原生会话 / 实景画面」与「自动瀑布流 / 手动自由排布」，单击放大预览、双击直入舞台。</sub>
+</div>
+
+---
+
+## 陌生 App 零配置自适应引擎
+
+Stage **不是只为作者电脑定制的玩具**，而是面向所有用户、所有陌生桌面应用的通用引擎：
+
+| 核心能力 | 实现机制 | 带来的实际体验 |
+| :--- | :--- | :--- |
+| **跨重启持久化能力画像** | SQLite `window_capabilities_v3`（Windows 为 `%LOCALAPPDATA%\Stage\capabilities.json`），按 `(entity/bundle, displayScaleMilli)` 分桶隔离、LRU 256 条、30 天 TTL、坏 JSON 自愈 | 任何固定尺寸（计算器）、固定最小宽（系统设置 `740pt`）、锁宽高比或终端字符网格窗口，学习一次后**重启依然一步到位、零回弹振荡**（Lyapunov `<=3` 步严格收敛） |
+| **多窗口非劫持 & 句柄缓存** | 动态绑定 `_AXUIElementGetWindow` + PID/TTL 校验 LRU 缓存 + 改壳 Electron/CEF/Qt 自动识别 + macOS 27 `pid == -1` 孤立窗恢复 | 同 App 多个无标题/同名窗口（如两个 `TextEdit` 或两个 `Terminal`）绝不互相抢窗，独立编入不同列 |
+| **极速并发平铺波次** | `TilingWavePlanner` 按不同 PID 并发、同 PID 严格 FIFO 串行 + **0-IPC 稳态快速跳过**（`<=1.5pt` 吸收系统取整、绝不侵蚀 `6pt` 列缝）+ 邻窗后台预热 | 3 栏多窗来回切焦无需等待慢 App 拖累整批窗口，热切换低至 **`21–74ms`** |
+| **最小化 / 隐藏 / 原生全屏无损借还** | 借还日志记录原始正常坐标 + `wasMinimized` / `wasHidden`（Windows 额外记录 `GetWindowPlacement` 正常坐标与最大化态）；遇 macOS 原生全屏自动礼让不破坏 Space | 切到最小化/隐藏的陌生窗口自动唤醒入列，退出舞台或右键「归还此窗口」精确还原原位置与最小化状态，崩溃重启亦可按日志恢复 |
+| **`40pt` 统一底栏精细操控** | 单击液态滑移聚焦 · 双击暖金 GPU 流光置顶第 1 位 · 自由拖拽排序与跨线锁定 · **右键菜单**（重置自适应尺寸 / 归还单窗 / 置顶 / 备注）· 悬停详情提示 + 只读程序坞接管 | 即使某个 App 改了字体导致网格变化，右键一键「重置自适应尺寸」即可重新学习；绝不修改系统 Dock 配置 |
+
+---
+
+## 实测性能与形式化验证
+
+Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带最小反例收缩的属性测试（PBT）**；**每一条关键几何、并发与状态机不变量都经过 Z3 SMT 求解器或有界模型检验（BMC）形式化证明**。
+
+| 验证维度 | 实测结果 | 覆盖范围与细节 |
+| :--- | :--- | :--- |
+| **macOS Swift 测试套件** | **`407` 单元 + `112` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-101`（`43` 核心 PBT + `69` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
+| **Z3 / BMC 形式化证明** | **`80 / 80 PROVED`（0 未解决反例）** | 覆盖布局零重叠、`6pt` 列缝、混合 DPI、Lyapunov 收敛、并发平铺波次、Z 序全排列（144/144）、外部接管 FSM（1875 轨迹）与 **44/44 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
+| **Rust 核心 & Windows 端** | **核心 `46/46` + Win `26/26` + 自检 `18/18` 全绿** | `RUSTFLAGS="-D warnings"` 零警告；GitHub Actions `windows-latest` 真机执行 MSVC 编译、自检、基准测试与 Win32 GUI 4 阶段冒烟测试 |
+| **macOS 27 真机响应实测** | **热切 `21–74ms` · 多栏中位 `187ms`（最快 `27ms`）** | 外部冷启自动接管：系统设置 `1.58s`、计算器 `0.69s`、预览 `0.52s`；`verify_stage.py --stranger-apps` 与默认 E2E 双套 `EXIT 0` |
+| **资源占用与泄漏实测** | **后台静默 CPU `0.1%–1.7%` · 内存 `~76–107 MB` · `0` 泄漏** | 失焦自动停流/卸载动画；5 秒连续遥测 `FDs 228/228/228`、线程与端口零增长 |
+
+---
+
+## 快速安装与构建
+
+### macOS（macOS 14.0+ · Apple Silicon / Intel）
+
+**环境依赖**：macOS 14.0+、Xcode 16+ 或 Xcode Command Line Tools（Swift 6）。
+
+```bash
+# 1. 克隆仓库
+git clone https://github.com/daiyouliang01-bit/stage.git
+cd stage
+
+# 2. 运行全量单元测试 + 112 条收缩属性测试（覆盖 BUG-001..101，0 警告）
+./scripts/test.sh
+
+# 3. 首次构建安装到 /Applications/MacStage.app 并启动
+./scripts/build.sh --bootstrap
+
+# 4. 日常开发修改后：原地替换二进制并重签重启（保留系统辅助功能/录屏权限）
+./scripts/build.sh
+```
+
+> [!TIP]
+> **免重复勾选辅助功能权限技巧（[ADR-0001](docs/decisions/0001-in-place-codesign.md)）**：
+> 在「钥匙串访问」创建一个本地自签名代码签名证书，将名称或 SHA-1 写入 `.env.local`（已被 `.gitignore` 忽略）：
+> ```bash
+> echo 'MACSTAGE_SIGN_ID="你的本地证书名称或SHA1"' > .env.local
+> ```
+> 之后每次运行 `./scripts/build.sh` 会自动原地重签，macOS 不会反复吊销辅助功能权限。
+
+> [!NOTE]
+> **增量构建与自动化验证**：
+> ```bash
+> # 运行 Z3 / BMC 80 条形式化证明（要求 0 未解决反例）
+> formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
+>
+> # 运行真机端到端多栏与陌生 App 验收
+> python3 scripts/verify_stage.py --stranger-apps --max-apps 10
+> python3 scripts/verify_stage.py
+> ```
+
+---
+
+### Windows（Windows 10 / 11 x64 · 原生 Rust + Win32 / DWM）
+
+**方式 A：直接下载 GitHub Actions 构建产物**
+前往 [Windows CI Workflows](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml) 下载最新绿灯 Run 中的 `stage-windows-x64` 便携包（解压运行 `Stage.exe` 即可，支持 `--self-test`、`--bench`、`--restore-windows`、`--reset-capabilities`）。
+
+**方式 B：在 Windows 本机或 macOS 上交叉编译**
+```bash
+# 在 Windows (MSVC) 上直接运行测试并编译 Release
+cargo test --release --manifest-path core/Cargo.toml
+cargo test --release --manifest-path windows-app/Cargo.toml
+cargo build --release --manifest-path windows-app/Cargo.toml
+
+# 在 macOS 上一键交叉编译 Windows x64 Stage.exe + 便携 ZIP（需 brew install mingw-w64）
+./scripts/build-windows.sh --release
+# 产物位置：build/windows/Stage.exe 与 build/windows/Stage-windows-x64.zip
+```
+
+---
+
+## 跨平台架构（macOS + Rust 共享核心 + Windows 原生客户端）
+
+Stage 不做牺牲体验的跨端套壳，而是采用 **双端纯原生 UI/窗口引擎 + Rust 共享核心算法** 的分层架构：
+
+```mermaid
+flowchart TD
+  subgraph Core["Rust 共享纯逻辑核心 · core/ (macstage-core + C11 ABI)"]
+    L["StageLayout<br/>0pt 贴边 / 6pt 列缝 / 4pt 抽屉缝"]
+    C["WindowCapabilities & CapabilityStore<br/>Lyapunov 零振荡学习 / 缩放分桶 / 网格与宽高比"]
+    Q["QuotaParser & QuotaMatcher & Marquee<br/>多目录模糊额度 / 6 级无碰撞匹配 / 反刷屏调度"]
+    J["BorrowJournal & TilingWavePlanner<br/>借还双射状态机 / 按 PID 并发波次 / 自动接管 FSM"]
+  end
+
+  subgraph Mac["macOS 原生客户端 · macos-app/ (SwiftUI + AppKit)"]
+    MApp["MacStageApp + MissionStore<br/>独立遥测/动态子状态（零重绘风暴）"]
+    MPerim["PerimeterStageController<br/>44pt 右置顶栏 / 40pt 液态滑移底栏 / 零夹层 Z 序"]
+    MTile["WindowTilingEngine + AXWindowGateway<br/>_AXUIElementGetWindow / 0-IPC 跳过 / 登录窗替换自愈"]
+    MApp --> MPerim --> MTile
+  end
+
+  subgraph Win["Windows 原生客户端 · windows-app/ (Rust + Win32 / DWM)"]
+    WApp["Stage.exe + WinEventGuardian<br/>外部新开接管 / UIPI 提权豁免 / UWP 识别"]
+    WChrome["Win32 Perimeter Chrome<br/>无边缘彩线 / 44pt 顶栏 / DWM 缩略图空间墙"]
+    WTile["Atomic DeferWindowPos Tiler<br/>混合 DPI 100%-300% 物理对齐 / 阴影边框补偿"]
+    WApp --> WChrome --> WTile
+  end
+
+  Core -. "算法等价 + Z3/BMC 80 项证明" .-> Mac
+  Core --> Win
+```
+
+延伸技术文档：
+- [形式化不变量与 Z3/BMC 证明清单 (`docs/INVARIANTS_AND_PROOFS.md`)](docs/INVARIANTS_AND_PROOFS.md)
+- [101 个历史漏洞 → 收缩属性测试台账 (`docs/BUG_TO_PROPERTY_LEDGER.md`)](docs/BUG_TO_PROPERTY_LEDGER.md)
+- [通用本地额度接入指南 (`docs/QUOTA_PROVIDERS.md`)](docs/QUOTA_PROVIDERS.md)
+- [跨平台演进架构 (`docs/MULTIPLATFORM_ROADMAP.md`)](docs/MULTIPLATFORM_ROADMAP.md) · [术语表 (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) · [架构决策记录 (`docs/decisions/`)](docs/decisions/)
 
 ---
 
 ## 隐私与安全承诺
 
-- **本地存储为主 + 可选代理测速说明**：无自有后端服务器、无后台统计上报、无监听网络端口；所有业务状态仅保存在本机 `~/Library/Application Support/MacStage/`。仅当开启可选的 FlClash 代理延迟检测时，会每隔 `12s` 通过本机代理向 `https://www.gstatic.com/generate_204` 发送一次轻量 `204` 探针（不携带任何用户数据或凭据）。
-- **不读取账号密钥与 Token**：订阅额度仅解析公开/本地状态文件中的剩余比例与重置时间，不触碰 OAuth/API Key。
-- **安全权限边界**：
-  - **辅助功能（必须）**：用于调整真实窗口几何位置、置顶窗口与读写标准控件信息；支持原生借还日志（退出或主动归还时恢复原位置与尺寸，见 [ADR-0006](docs/decisions/0006-borrow-and-return-windows.md)）。
-  - **屏幕录制（可选）**：仅开启「实景画面」或自绘聊天软件 OCR 摘要时需要；日常严禁整屏截图（见 [ADR-0002](docs/decisions/0002-no-display-capture.md)）。
-
----
-
-## 构建与运行
-
-### 环境依赖
-- macOS 14.0+（Apple Silicon `arm64`）
-- Xcode 16+ 或 Xcode Command Line Tools（Swift 6 / macOS SDK；若仅装 CLT 且默认 SDK 缺失 `SwiftUIMacros`，可用 `MACSTAGE_SDK` 指定如 `MacOSX26.5.sdk`）
-
-### 首次构建与安装
-```bash
-# 0. 克隆仓库
-git clone https://github.com/daiyouliang01-bit/stage.git
-cd stage
-
-# 1. 跑纯逻辑与全模块系统测试（407 单元用例 + 111 Swift 缩减属性测试，覆盖 BUG-001..100）
-./scripts/test.sh
-
-# 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）
-./scripts/build.sh --bootstrap
-
-# 后续仅原地替换二进制并重签重启（不删除 .app，保留已授予的辅助功能/录屏权限）
-./scripts/build.sh
-```
-
-> [!TIP]
-> **保留辅助功能授权技巧（[ADR-0001](docs/decisions/0001-in-place-codesign.md)）**：
-> ad-hoc 签名（`-`）在重新编译后可能会让 macOS 重新询问辅助功能授权。建议在「钥匙串访问」创建一个本地自签名代码签名证书，把其 SHA-1 写入被 `.gitignore` 忽略的 `.env.local`：
-> ```bash
-> echo 'MACSTAGE_SIGN_ID="你的证书SHA1或名称"' > .env.local
-> ```
-> 之后每次 `./scripts/build.sh` 会自动读取 `.env.local` 原地重签，无需反复重新勾选系统权限。
-
-> [!NOTE]
-> **Gatekeeper 提示**：若从未公证的 Release 包安装打开时遇到「无法验证开发者」，请确认源码构建来源后执行：
-> `xattr -cr /Applications/MacStage.app`
-
-### Package.swift 增量编译与真机验证
-```bash
-# 完整 Xcode 环境（根目录即 Package.swift 所在处）
-swift build
-
-# 仅 CommandLineTools 且默认 SDK 缺 SwiftUIMacros 时：
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift build --build-system native
-
-# 开发构建后运行真机端到端层级与延迟验证
-./scripts/build.sh && python3 scripts/verify_stage.py
-python3 scripts/measure_latency.py 3
-```
-
----
-
-## 模块架构
-
-```mermaid
-flowchart TD
-  App["MacStageApp.swift<br/>App 入口 / AppDelegate / 根视图"] --> Store["MissionStore（状态）<br/>+Spatial / +Stage / +Conversation / +Widgets / +Workbench / +AgentFeed / +Appearance / +Peek"]
-  Store --> Merger["EntityMerger / FocusRailOrder / RibbonStrip / AgentActivityFeed<br/>实体合并 / 排序 / 舞台视口 / 动态聚合（纯逻辑）"]
-  Store --> Sys["SystemService<br/>运行中 App / Agent 发现"]
-  Store --> Perim["PerimeterStageController<br/>统一舞台四周非激活浮动面板"]
-  Perim --> Layout["StageLayout<br/>网格与槽位几何（纯逻辑）"]
-  Perim --> Tiler["WindowTilingEngine<br/>真窗借还 / 最小宽学习 / 置顶恢复"]
-  Tiler --> AX["AXWindowGateway<br/>AX 读写封装"]
-  Store --> Profile["AppProfile<br/>卡片内容来源判定"]
-  Profile --> T["SessionTranscriptService<br/>Agent 会话记录"]
-  Profile --> A["AppCardService<br/>AX 结构化卡片"]
-  Profile --> D["WindowDigestService<br/>自绘聊天 App OCR"]
-  Store --> L["LiveWindowCaptureService + WindowStreamPool<br/>单窗实时画面（可选）"]
-  Store --> Tel["TelemetryService + AppQuota<br/>本地实时订阅额度 / Token 速度 / 系统算力"]
-  Store --> DB["StorageService + FileTailReader<br/>SQLite 消息/待办/设置 / 容错读尾"]
-  Store --> Inj["DirectInputInjector<br/>向外部 App 输入框投递文字"]
-```
-
-延伸文档：[`docs/GLOSSARY.md`](docs/GLOSSARY.md) · [`docs/INVARIANTS_AND_PROOFS.md`](docs/INVARIANTS_AND_PROOFS.md) · [`docs/BUG_TO_PROPERTY_LEDGER.md`](docs/BUG_TO_PROPERTY_LEDGER.md) · [`docs/decisions/`](docs/decisions/)
-
----
-
-## 跨平台架构（macOS + 共享 Rust 核心 + 独立 Windows 客户端）
-
-MacStage 采用 **macOS 与 Windows 各自独立原生客户端 + Rust 共享纯逻辑核心** 架构，不在 macOS 端牺牲原生体验去做强制 UI 统一：
-- **[`core/`](core/)**（`macstage-core`）：跨平台共享 Rust 核心与 C-ABI，含 **46 组**等价性与属性测试（零警告）及统一陌生 App 能力学习/模糊额度/反刷屏跑马灯/6pt 栏间几何引擎；
-- **[`windows-app/`](windows-app/)**：原生 Rust + Win32 / DWM Windows 10/11 客户端（`Stage.exe`），含 **26 组**引擎/DPI/UIPI/UWP 测试与 **`18/18` 真机 `--self-test`**，支持通过 [`scripts/build-windows.sh`](scripts/build-windows.sh) 本地交叉编译，并由 [Windows CI](.github/workflows/windows.yml) 在真机 `windows-latest` Runner 上执行完整构建、Win32 GUI 冒烟验证并产出便携版 `Stage.exe` / ZIP 与 MSIX 打包产物；
-- 详细架构映射与演进路线见 [docs/MULTIPLATFORM_ROADMAP.md](docs/MULTIPLATFORM_ROADMAP.md)。
+- **100% 本地运行，零自有服务器**：无账号登录、无遥测上报、无本地监听端口；所有状态与能力学习缓存仅保存在本机（macOS 位于 `~/Library/Application Support/MacStage/`，Windows 位于 `%LOCALAPPDATA%\Stage\`）。
+- **绝不触碰密钥与 Token**：额度监控只读取本机状态文件或用户手动放入 `quotas.d/*.json` 的公开百分比/余额字段，不读取任何 API Key、Cookie 或 OAuth 凭据。
+- **最小权限边界**：
+  - **辅助功能权限（必需）**：用于读取标准窗口边界与无损平铺/归还外部真实窗口（见 [ADR-0006](docs/decisions/0006-borrow-and-return-windows.md)）；
+  - **屏幕录制权限（可选）**：仅在空间模式开启「实景画面」或自绘聊天软件 OCR 摘要时使用，日常严禁整屏捕获（见 [ADR-0002](docs/decisions/0002-no-display-capture.md)）；
+  - 仅在用户主动开启可选代理延迟探测时，才会向 `https://www.gstatic.com/generate_204` 发送不携带任何数据的轻量 `204` 探针。
 
 ---
 
 ## 参与贡献 / Contributing
 
-欢迎通过 [GitHub Issues](https://github.com/daiyouliang01-bit/stage/issues) 反馈问题或通过 Pull Request 提交改进！提交前请先阅读：
-
-- **[CONTRIBUTING.md](CONTRIBUTING.md)**：本地构建、测试命令、ADR 架构红线与 PR 提交规范；
-- **[CLA.md](CLA.md)**：贡献者许可协议（由于本项目采用非商业 + 商业双重许可，合并 PR 前需在模板中勾选同意 CLA）。
+欢迎提交 [GitHub Issue](https://github.com/daiyouliang01-bit/stage/issues) 反馈适配问题（附 App 名称与系统版本即可）或通过 Pull Request 参与共建。提交前请参阅：
+- **[CONTRIBUTING.md](CONTRIBUTING.md)**：本地构建、测试命令、ADR 架构规范与 PR 提交流程；
+- **[CLA.md](CLA.md)**：贡献者许可协议。
 
 ---
 
 ## 开源与授权协议（个人免费 · 商用收费）
 
 - **个人 / 教育 / 非商业组织**：遵循 **[PolyForm Noncommercial License 1.0.0](LICENSE)**，可免费查看源码、编译、修改与日常使用。
-- **企业内部使用或商业产品集成**：需购买商业授权，详见 **[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)**。
+- **企业内部部署或商业产品集成**：需购买商业授权，详见 **[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)**。

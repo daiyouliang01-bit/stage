@@ -72,6 +72,8 @@ final class PerimeterStageController: ObservableObject {
   private var veilGeneration = 0, veilDismissStartedGen = -1, wheelAccumDelta: CGFloat = 0
   private var lastWheelStepAt: CFAbsoluteTime = 0, lastAXPopupScanAt: CFAbsoluteTime = 0, isRescuingAXPopups = false, lastSandwichedHealAt: CFAbsoluteTime = 0
   private var lastProgrammaticSwitchAt: CFAbsoluteTime = 0, lastExternalAdoptionAt: CFAbsoluteTime = 0
+  private var lastWindowReplacementAt: CFAbsoluteTime = 0, lastOutOfSlotHealAt: CFAbsoluteTime = 0
+  private var outOfSlotHealCountForSig = 0, outOfSlotHealSig = ""
 
   nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
   nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
@@ -124,6 +126,48 @@ final class PerimeterStageController: ObservableObject {
     guard now.isFinite, lastSwitchAt.isFinite, graceSeconds.isFinite, lastSwitchAt > 0, graceSeconds > 0 else { return false }
     let elapsed = now - lastSwitchAt
     return elapsed >= 0 && elapsed < graceSeconds
+  }
+  /// Detects when a currently tiled app destroys its initial login/splash window (`wid_old` missing from on-screen list)
+  /// and creates a brand-new manageable main window (`wid_new`, e.g. QQ `320x448` login -> `820x580` main) (`BUG-101`).
+  nonisolated static func detectTiledWindowReplacement(
+    cgWindows: [(wid: Int, pid: pid_t, rect: CGRect)],
+    tiledWindowIds: Set<Int>,
+    tiledPids: Set<pid_t>,
+    stageBounds: CGRect?
+  ) -> (pid: pid_t, newWid: Int, newRect: CGRect)? {
+    guard !tiledWindowIds.isEmpty, !tiledPids.isEmpty else { return nil }
+    var aliveMainPids = Set<pid_t>()
+    for w in cgWindows where tiledWindowIds.contains(w.wid) { aliveMainPids.insert(w.pid) }
+    for pid in tiledPids.sorted() where pid > 0 && !aliveMainPids.contains(pid) {
+      let cands = cgWindows.filter {
+        $0.pid == pid && $0.wid > 0 && StageLayout.isFiniteRect($0.rect)
+          && StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height)
+          && (stageBounds == nil || StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: stageBounds))
+      }
+      if let best = cands.max(by: { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) }) {
+        return (pid, best.wid, best.rect)
+      }
+    }
+    return nil
+  }
+  /// Detects when an already-tiled main window escapes outside `stageSlotQuartz` (e.g. a first-launch Electron/QQ window
+  /// self-recentering 2s after boot and intruding behind `rightDrawer`) (`BUG-101`).
+  nonisolated static func detectOutOfSlotMainWindow(
+    cgWindows: [(wid: Int, pid: pid_t, rect: CGRect)],
+    tiledWindowIds: Set<Int>,
+    stageSlotQuartz: CGRect?,
+    margin: CGFloat = 10
+  ) -> (wid: Int, pid: pid_t, rect: CGRect)? {
+    guard !tiledWindowIds.isEmpty, let slot = stageSlotQuartz, StageLayout.isFiniteRect(slot), slot.width > 0, slot.height > 0 else { return nil }
+    let s = slot.standardized, m = max(4, margin)
+    for w in cgWindows where tiledWindowIds.contains(w.wid) && StageLayout.isFiniteRect(w.rect) {
+      let r = w.rect.standardized
+      if r.width > s.width + m || r.height > s.height + m { continue }
+      if r.minX < s.minX - m || r.maxX > s.maxX + m || r.minY < s.minY - m || r.maxY > s.maxY + m {
+        return (w.wid, w.pid, r)
+      }
+    }
+    return nil
   }
   nonisolated static func fallbackDisplayID(index: Int) -> UInt32 { 0xFFFF_0000 | UInt32(index & 0xFFFF) }
   nonisolated static func isSyntheticDisplayID(_ id: UInt32) -> Bool { (id & 0xFFFF_0000) == 0xFFFF_0000 }
@@ -674,6 +718,29 @@ final class PerimeterStageController: ObservableObject {
     let bdWid = bd.windowNumber
     let siblingDocWids = Set(store.entities.compactMap(\.windowId).filter { $0 > 0 && !mainSet.contains($0) })
     let now = CFAbsoluteTimeGetCurrent(), total = list.count
+
+    // BUG-101: Detect login/splash-to-main window replacement (e.g. QQ closing 320x448 login and creating 820x580 main)
+    // BEFORE popup classification so the replacement main window is freshly adopted & tiled instead of treated as a popup!
+    var l0Snapshots: [(wid: Int, pid: pid_t, rect: CGRect)] = []
+    l0Snapshots.reserveCapacity(list.count)
+    var liveMainPids = Set<pid_t>()
+    for info in list {
+      guard (info[kCGWindowLayer as String] as? Int) == 0,
+            ((info[kCGWindowAlpha as String] as? Double) ?? 1) > 0.01,
+            let wid = info[kCGWindowNumber as String] as? Int, wid != bdWid,
+            let r = Self.cgWindowRect(from: info) else { continue }
+      let ownerPid = pid_t((info[kCGWindowOwnerPID as String] as? Int32) ?? 0)
+      l0Snapshots.append((wid, ownerPid, r))
+      if mainSet.contains(wid) { liveMainPids.insert(ownerPid) }
+    }
+    if !store.tilingEngine.isTilingInFlight,
+       now - lastWindowReplacementAt >= StageTiming.windowReplacementDebounceSeconds,
+       let rep = Self.detectTiledWindowReplacement(cgWindows: l0Snapshots, tiledWindowIds: mainSet, tiledPids: tiledPids, stageBounds: stageQ) {
+      lastWindowReplacementAt = now
+      store.handleTiledAppWindowReplacement(pid: rep.pid, newWindowId: rep.newWid, newRect: rep.newRect)
+      return
+    }
+
     var seenBd = false, lowestMainWid: UInt32?, lowestMainZ: Int?, frontPopupWid: UInt32?, frontPopupZ: Int?
     var anyMainBelow = false, anyPopupBelow = false, foreignBelow = false, foreignBetween = false
     var sandwichedPids: [pid_t] = [], activePopups: Set<Int> = [], newPopups: [(wid: Int, pid: pid_t, qRect: CGRect, shouldRaise: Bool)] = []
@@ -692,7 +759,7 @@ final class PerimeterStageController: ObservableObject {
         if foreignBelow { foreignBetween = true; if ownerPid > 0 && ownerPid != frontPid && !sandwichedPids.contains(ownerPid) { sandwichedPids.append(ownerPid) } }
         lowestMainWid = UInt32(wid); lowestMainZ = z; foreignBelow = false; if seenBd { anyMainBelow = true }; continue
       }
-      if let r = qRect, Self.shouldTreatCGWindowAsPopup(wid: wid, mainTiledWids: mainSet, siblingDocumentWids: siblingDocWids, belongsToTiledApp: belongs, isQuickLook: isQL && ownerPid == frontPid, rect: r) {
+      if let r = qRect, (isQL || liveMainPids.contains(ownerPid)), Self.shouldTreatCGWindowAsPopup(wid: wid, mainTiledWids: mainSet, siblingDocumentWids: siblingDocWids, belongsToTiledApp: belongs, isQuickLook: isQL && ownerPid == frontPid, rect: r) {
         activePopups.insert(wid)
         let oob = stageQ.flatMap { sq in safeQ.map { Self.isPopupOutOfSafeZone(r, stage: sq, safe: $0) } } ?? false
         let markYield = { if let safe = safeQ { if r.minY < safe.minY - 3 { yieldTop = true }; if r.maxY > safe.maxY + 3 { yieldBottom = true }; yieldWid = yieldWid ?? wid } }
@@ -735,6 +802,23 @@ final class PerimeterStageController: ObservableObject {
     }
     for pop in newPopups { handledPopupWindowIds.insert(pop.wid); relocateStagePopupIfObscuredOrOffScreen(wid: pop.wid, pid: pop.pid, quartzRect: pop.qRect, shouldRaise: pop.shouldRaise) }
     if frontRelated, let sq = stageQ, now - lastAXPopupScanAt >= 0.7 { lastAXPopupScanAt = now; rescueOffScreenAXPopupsIfNeeded(pid: frontPid, stageQuartz: sq, primaryH: primaryH) }
+    // BUG-101: Self-heal runaway first-launch Electron/stranger windows that self-recenter out of stageSlot (e.g. behind rightDrawer).
+    if NSEvent.pressedMouseButtons == 0,
+       !store.tilingEngine.isTilingInFlight,
+       transitionVeilPanel?.isVisible != true,
+       !Self.isInProgrammaticSwitchGrace(now: now, lastSwitchAt: lastProgrammaticSwitchAt, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false),
+       now - lastOutOfSlotHealAt >= StageTiming.outOfSlotSelfHealCooldownSeconds,
+       Self.detectOutOfSlotMainWindow(cgWindows: l0Snapshots, tiledWindowIds: mainSet, stageSlotQuartz: lastStageSlotQuartzRect) != nil {
+      if outOfSlotHealSig != lastLayoutSignature {
+        outOfSlotHealSig = lastLayoutSignature
+        outOfSlotHealCountForSig = 0
+      }
+      if outOfSlotHealCountForSig < 2 {
+        outOfSlotHealCountForSig += 1
+        lastOutOfSlotHealAt = now
+        syncStageLayout(forceRetile: true)
+      }
+    }
   }
 
   private nonisolated static func raisePrimaryWindowsSync(pid: pid_t) {
