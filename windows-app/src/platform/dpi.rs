@@ -103,6 +103,13 @@ impl DpiScale {
         (self.factor() * 100.0).round().clamp(50.0, 800.0) as u32
     }
 
+    /// Integer scale bucket in milli-units (`1000` = 100%, `1250` = 125%, `1500` = 150%, `2000` = 200%)
+    /// used to isolate persisted `CapabilityStore` entries across DPI changes (`INV-047`).
+    #[inline]
+    pub fn scale_milli(self) -> u32 {
+        (self.factor() * 1000.0).round().clamp(500.0, 8000.0) as u32
+    }
+
     /// Converts a logical DIP length into physical pixels (rounded).
     #[inline]
     pub fn logical_to_physical_px(self, dip: f64) -> i32 {

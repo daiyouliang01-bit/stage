@@ -96,12 +96,20 @@ pub struct StageLayout {
 }
 
 impl StageLayout {
-    /// Zero outer padding for flush edge-to-edge Stage geometry (`#76`, `INV-001d`, `INV-044`).
+    /// Zero outer padding for flush edge-to-edge Stage geometry (`#76`, `INV-001d`, `INV-045`).
     pub const OUTER_PAD: f64 = 0.0;
     /// Alias of [`Self::OUTER_PAD`] kept for backward compatibility (`0.0` flush edges).
     pub const MARGIN: f64 = 0.0;
-    /// Zero inter-region seam gap for flush edge-to-edge Stage geometry (`#76`, `INV-001d`).
+    /// Zero seam gap between Stage slot and top/bottom chrome bars (`INV-045`).
+    pub const BAR_GAP: f64 = 0.0;
+    /// Backward-compatible alias of [`Self::BAR_GAP`] (`0.0` flush chrome seams).
     pub const GAP: f64 = 0.0;
+    /// Crisp `6pt` visual gutter between adjacent side-by-side tiled windows in 2/3-col mode
+    /// (`INV-045`, `INV-050`), while outer Stage edges stay flush (`OUTER_PAD = 0.0`).
+    pub const COLUMN_GAP: f64 = 6.0;
+    /// Crisp `4pt` visual breathing room between `stage_slot` and `right_drawer` in 1-col mode
+    /// (`INV-045`), keeping `right_drawer.max_x == visible.max_x` flush with the right screen edge.
+    pub const DRAWER_GAP: f64 = 4.0;
     /// Unified single-row top bar height (`44pt`, ALWAYS `44pt` across all 4 Quota/Marquee toggle
     /// states — Quota strip & Activity Marquee live inside the spacious center of the single `44pt`
     /// bar with NO Row 2, granting Stage +40pt vertical height uniformly, `#116`/`INV-044`).
@@ -165,10 +173,10 @@ impl StageLayout {
             bot_h,
         );
         let slot_y = ribbon_scroll_bar.max_y() + Self::RIBBON_SCROLL_BAR_GAP;
-        let slot_h = (top_bar.min_y() - Self::GAP - slot_y).max(0.0);
+        let slot_h = (top_bar.min_y() - Self::BAR_GAP - slot_y).max(0.0);
 
         let can_show_drawer = has_right_drawer
-            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
+            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::DRAWER_GAP;
         let drawer_w = if can_show_drawer {
             Self::RIGHT_DRAWER_WIDTH
         } else {
@@ -182,14 +190,24 @@ impl StageLayout {
         );
 
         let slot_x = vis.min_x() + Self::OUTER_PAD;
-        let slot_max_x = vis.max_x()
-            - Self::OUTER_PAD
-            - if can_show_drawer {
-                Self::RIGHT_DRAWER_WIDTH + Self::GAP
-            } else {
-                0.0
-            };
-        let stage_slot = Rect::new(slot_x, slot_y, (slot_max_x - slot_x).max(0.0), slot_h);
+        let mut slot_w = if can_show_drawer {
+            (right_drawer.min_x() - Self::DRAWER_GAP - slot_x).max(0.0)
+        } else {
+            bar_w
+        };
+        if can_show_drawer {
+            for _ in 0..4 {
+                if slot_w <= 0.0 || right_drawer.min_x() - (slot_x + slot_w) >= Self::DRAWER_GAP {
+                    break;
+                }
+                let dec = slot_w.abs().max(slot_x.abs()).max(1.0) * f64::EPSILON;
+                slot_w = (slot_w - dec.max(Self::DRAWER_GAP * 1e-12)).max(0.0);
+            }
+            if slot_w > 0.0 && right_drawer.min_x() - (slot_x + slot_w) < Self::DRAWER_GAP {
+                slot_w = 0.0;
+            }
+        }
+        let stage_slot = Rect::new(slot_x, slot_y, slot_w, slot_h);
 
         Self {
             top_bar,
@@ -243,12 +261,12 @@ impl StageLayout {
             bar_w,
             bot_h,
         );
-        let slot_y = top_bar.max_y() + Self::GAP;
+        let slot_y = top_bar.max_y() + Self::BAR_GAP;
         let slot_bottom = ribbon_scroll_bar.min_y() - Self::RIBBON_SCROLL_BAR_GAP;
         let slot_h = (slot_bottom - slot_y).max(0.0);
 
         let can_show_drawer = has_right_drawer
-            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
+            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::DRAWER_GAP;
         let drawer_w = if can_show_drawer {
             Self::RIGHT_DRAWER_WIDTH
         } else {
@@ -262,14 +280,24 @@ impl StageLayout {
         );
 
         let slot_x = vis.min_x() + Self::OUTER_PAD;
-        let slot_max_x = vis.max_x()
-            - Self::OUTER_PAD
-            - if can_show_drawer {
-                Self::RIGHT_DRAWER_WIDTH + Self::GAP
-            } else {
-                0.0
-            };
-        let stage_slot = Rect::new(slot_x, slot_y, (slot_max_x - slot_x).max(0.0), slot_h);
+        let mut slot_w = if can_show_drawer {
+            (right_drawer.min_x() - Self::DRAWER_GAP - slot_x).max(0.0)
+        } else {
+            bar_w
+        };
+        if can_show_drawer {
+            for _ in 0..4 {
+                if slot_w <= 0.0 || right_drawer.min_x() - (slot_x + slot_w) >= Self::DRAWER_GAP {
+                    break;
+                }
+                let dec = slot_w.abs().max(slot_x.abs()).max(1.0) * f64::EPSILON;
+                slot_w = (slot_w - dec.max(Self::DRAWER_GAP * 1e-12)).max(0.0);
+            }
+            if slot_w > 0.0 && right_drawer.min_x() - (slot_x + slot_w) < Self::DRAWER_GAP {
+                slot_w = 0.0;
+            }
+        }
+        let stage_slot = Rect::new(slot_x, slot_y, slot_w, slot_h);
 
         Self {
             top_bar,
@@ -283,14 +311,27 @@ impl StageLayout {
         }
     }
 
-    /// Splits `slot` into `count` equal-width zero-overlap columns with standard `GAP`.
+    /// Splits `slot` into `count` equal-width zero-overlap columns enforcing strict
+    /// `>= COLUMN_GAP` (`6.0pt`) inter-column visual gutter with flush outer edges (`INV-045`, `INV-050`).
     /// Returns empty if `count == 0`, `slot` is invalid/overflowing, or `slot.width` cannot fit positive-width columns.
     pub fn ribbon_columns(slot: Rect, count: usize) -> Vec<Rect> {
         if count == 0 || !slot.is_valid_finite() || slot.width <= 0.0 {
             return Vec::new();
         }
+        if count == 1 {
+            let col_w = slot.width.floor();
+            if !col_w.is_finite() || col_w <= 0.0 {
+                return Vec::new();
+            }
+            let r = Rect::new(slot.min_x(), slot.min_y(), col_w, slot.height);
+            return if r.is_valid_finite() && r.max_x() <= slot.max_x() {
+                vec![r]
+            } else {
+                Vec::new()
+            };
+        }
         let n = count as f64;
-        let total_gaps = Self::GAP * (n - 1.0);
+        let total_gaps = Self::COLUMN_GAP * (n - 1.0);
         if !total_gaps.is_finite() || slot.width <= total_gaps {
             return Vec::new();
         }
@@ -298,17 +339,40 @@ impl StageLayout {
         if !col_w.is_finite() || col_w <= 0.0 {
             return Vec::new();
         }
+        let used = col_w * n;
+        if !used.is_finite() || used > slot.width {
+            return Vec::new();
+        }
+        let actual_gap = ((slot.width - used) / (n - 1.0))
+            .floor()
+            .max(Self::COLUMN_GAP);
+        if !actual_gap.is_finite() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(count);
         for idx in 0..count {
-            let x = slot.min_x() + (idx as f64) * (col_w + Self::GAP);
+            let x = if idx == count - 1 {
+                let pinned = slot.max_x() - col_w;
+                if pinned.is_finite() && pinned >= slot.min_x() && pinned + col_w <= slot.max_x() {
+                    pinned
+                } else {
+                    slot.min_x() + (idx as f64) * (col_w + Self::COLUMN_GAP)
+                }
+            } else {
+                slot.min_x() + (idx as f64) * (col_w + actual_gap)
+            };
             let r = Rect::new(x, slot.min_y(), col_w, slot.height);
             if !r.is_valid_finite() {
                 return Vec::new();
             }
             out.push(r);
         }
-        if out.windows(2).any(|p| p[1].min_x() < p[0].max_x() || p[1].min_x() <= p[0].min_x())
+        if out.first().map(|r| r.min_x() < slot.min_x()).unwrap_or(false)
             || out.last().map(|r| r.max_x() > slot.max_x()).unwrap_or(false)
+            || out.windows(2).any(|p| {
+                let g = p[1].min_x() - p[0].max_x();
+                !g.is_finite() || g < Self::COLUMN_GAP || p[1].min_x() <= p[0].min_x()
+            })
         {
             return Vec::new();
         }
@@ -384,6 +448,13 @@ impl StageLayout {
     }
 
     /// Zero-allocation adaptive strict equal-width fitter writing columns into caller-provided `out`.
+    ///
+    /// Guarantees (`INV-045`, `INV-050`):
+    /// - For `n == 1`: returns `[slot]` flush with both outer edges.
+    /// - For `n >= 2`: enforces strict inter-column visual gutter `col[i+1].min_x() - col[i].max_x() >= COLUMN_GAP` (`6.0pt`),
+    ///   strict equal column width `>= max(min_column_width, ceil(min_widths[i]))`, strict containment inside `slot`,
+    ///   flush outer edges (`col[0].min_x() == slot.min_x()`, `col[n-1].max_x() == slot.max_x()`), and zero overlap.
+    ///   Never silently degrades the gutter below `COLUMN_GAP`; returns `false` so caller degrades column count.
     pub fn fit_ribbon_columns_into(
         slot: Rect,
         min_widths: &[f64],
@@ -408,76 +479,64 @@ impl StageLayout {
                 required_w = c;
             }
         }
-        let nf = n as f64;
-        // Tier 1: standard GAP (10pt)
-        let std_gaps = Self::GAP * (nf - 1.0);
-        if std_gaps.is_finite() && slot.width >= std_gaps {
-            let col_w = ((slot.width - std_gaps) / nf).floor();
-            let last_max_x = slot.min_x() + ((n - 1) as f64) * (col_w + Self::GAP) + col_w;
-            if col_w.is_finite()
-                && col_w >= required_w
-                && col_w > 0.0
-                && last_max_x.is_finite()
-                && last_max_x <= slot.max_x()
-                && (n == 1 || slot.min_x() + col_w > slot.min_x())
-            {
-                out.reserve(n);
-                for idx in 0..n {
-                    let x = slot.min_x() + (idx as f64) * (col_w + Self::GAP);
-                    out.push(Rect::new(x, slot.min_y(), col_w, slot.height));
-                }
-                if out.windows(2).all(|p| p[1].min_x() >= p[0].max_x() && p[1].min_x() > p[0].min_x()) {
-                    return true;
-                }
-                out.clear();
-            }
-        }
         if n == 1 {
             out.push(slot);
             return true;
         }
-        // Tier 2 & 3: tight gaps (4pt, 0pt) pinned flush to slot edges
-        for tight_gap in [4.0_f64, 0.0_f64] {
-            let tg = tight_gap * (nf - 1.0);
-            if !tg.is_finite() || slot.width < tg {
-                continue;
-            }
-            let col_w = ((slot.width - tg) / nf).floor();
-            if !col_w.is_finite() || col_w < required_w || col_w <= 0.0 {
-                continue;
-            }
-            let used = col_w * nf;
-            if !used.is_finite() || used > slot.width {
-                continue;
-            }
-            let actual_gap = ((slot.width - used) / ((n - 1) as f64))
-                .floor()
-                .max(0.0);
-            out.reserve(n);
-            for idx in 0..n {
-                let x = if idx == n - 1 {
-                    (slot.max_x() - col_w).max(slot.min_x())
-                } else {
-                    slot.min_x() + (idx as f64) * (col_w + actual_gap)
-                };
-                out.push(Rect::new(x, slot.min_y(), col_w, slot.height));
-            }
-            let valid = out
-                .windows(2)
-                .all(|p| p[1].min_x() >= p[0].max_x() && p[1].min_x() > p[0].min_x())
-                && out.last().map(|r| r.max_x() <= slot.max_x()).unwrap_or(true);
-            if valid {
-                return true;
-            }
-            out.clear();
+        let nf = n as f64;
+        let total_gaps = Self::COLUMN_GAP * (nf - 1.0);
+        if !total_gaps.is_finite() || slot.width < total_gaps {
+            return false;
         }
+        let col_w = ((slot.width - total_gaps) / nf).floor();
+        if !col_w.is_finite() || col_w < required_w || col_w <= 0.0 {
+            return false;
+        }
+        let used = col_w * nf;
+        if !used.is_finite() || used > slot.width {
+            return false;
+        }
+        let actual_gap = ((slot.width - used) / (nf - 1.0))
+            .floor()
+            .max(Self::COLUMN_GAP);
+        if !actual_gap.is_finite() {
+            return false;
+        }
+        out.reserve(n);
+        for idx in 0..n {
+            let x = if idx == n - 1 {
+                let pinned = slot.max_x() - col_w;
+                if pinned.is_finite() && pinned >= slot.min_x() && pinned + col_w <= slot.max_x() {
+                    pinned
+                } else {
+                    slot.min_x() + (idx as f64) * (col_w + Self::COLUMN_GAP)
+                }
+            } else {
+                slot.min_x() + (idx as f64) * (col_w + actual_gap)
+            };
+            let r = Rect::new(x, slot.min_y(), col_w, slot.height);
+            if !r.is_valid_finite() {
+                out.clear();
+                return false;
+            }
+            out.push(r);
+        }
+        let valid = out.first().map(|r| r.min_x() >= slot.min_x()).unwrap_or(true)
+            && out.last().map(|r| r.max_x() <= slot.max_x()).unwrap_or(true)
+            && out.windows(2).all(|p| {
+                let g = p[1].min_x() - p[0].max_x();
+                g.is_finite() && g >= Self::COLUMN_GAP && p[1].min_x() > p[0].min_x()
+            });
+        if valid {
+            return true;
+        }
+        out.clear();
         false
     }
 
-    /// Adaptive strict equal-width, zero-overlap column fitter:
-    /// 1) tries standard `GAP` (10pt),
-    /// 2) falls back to tight gaps (4pt, 0pt) pinned flush to slot edges,
-    /// 3) returns `None` if any window exceeds `slot.width / n` so caller degrades column count.
+    /// Adaptive strict equal-width, zero-overlap column fitter enforcing strict `>= COLUMN_GAP` (`6.0pt`)
+    /// inter-column visual gutter with flush outer edges (`INV-045`, `INV-050`).
+    /// Returns `None` if `min_widths` + `COLUMN_GAP` cannot fit so caller cleanly degrades column count.
     pub fn fit_ribbon_columns_zero_overlap(
         slot: Rect,
         min_widths: &[f64],
@@ -560,6 +619,28 @@ impl StageLayout {
             (None, Some((p_id, _))) => Some(p_id),
             (None, None) => None,
         }
+    }
+
+    /// Identifies every non-target window appearing ABOVE `backdrop_wid` in a front-to-back Z-order list
+    /// (`BUG-083`, `INV-051`) — catching both windows floating in front of all active targets
+    /// (`[A, C, B, Backdrop]`) AND displaced windows sandwiched between active targets (`[C, A, B, Backdrop]`)
+    /// so Stage deterministically sinks every stale/displaced window below the backdrop!
+    pub fn displaced_windows_above_backdrop(
+        front_to_back_wids: &[u64],
+        active_tiled_wids: &[u64],
+        backdrop_wid: u64,
+    ) -> Vec<u64> {
+        let mut to_sink = Vec::new();
+        for &wid in front_to_back_wids {
+            if wid == backdrop_wid {
+                break;
+            }
+            if wid == 0 || active_tiled_wids.contains(&wid) || to_sink.contains(&wid) {
+                continue;
+            }
+            to_sink.push(wid);
+        }
+        to_sink
     }
 
     /// Matches an explicitly preferred display if currently connected; returns `None` otherwise.
@@ -722,6 +803,306 @@ impl StageLayout {
         };
         let out = Rect::new(r.x / scale, r.y / scale, r.width / scale, r.height / scale);
         if out.is_finite() { out } else { Rect::ZERO }
+    }
+
+    /// Maps a monitor-local logical rect onto virtual physical pixel coordinates using endpoint
+    /// rounding (`left = round(ox + min_x * sx)`, `right = round(ox + max_x * sx)`), preserving
+    /// strict positive physical inter-column gutters `>= floor(COLUMN_GAP * scale)` across ALL 8
+    /// Windows DPIs (`100%..300%`) and negative multi-monitor origins (`INV-050`).
+    #[inline]
+    pub fn logical_to_physical_endpoint_rounded(
+        rect: Rect,
+        origin_phys_x: f64,
+        origin_phys_y: f64,
+        scale_x: f64,
+        scale_y: f64,
+    ) -> Rect {
+        let r = rect.sanitized();
+        let ox = if origin_phys_x.is_finite() { origin_phys_x } else { 0.0 };
+        let oy = if origin_phys_y.is_finite() { origin_phys_y } else { 0.0 };
+        let sx = if scale_x.is_finite() && scale_x > 0.0 { scale_x } else { 1.0 };
+        let sy = if scale_y.is_finite() && scale_y > 0.0 { scale_y } else { 1.0 };
+        let left = (ox + r.min_x() * sx).round();
+        let top = (oy + r.min_y() * sy).round();
+        let right = (ox + r.max_x() * sx).round();
+        let bottom = (oy + r.max_y() * sy).round();
+        let out = Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+        if out.is_finite() { out } else { Rect::ZERO }
+    }
+}
+
+/// Progressive density tier for the right-grouped unified `44pt` top bar (`BUG-082`, `INV-046`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TopBarDensity {
+    /// Wide displays (`>= 1240pt`): full labels, contextual actions, and expansive quota & marquee.
+    Regular,
+    /// Medium displays (`900..1240pt`): icon-collapsed secondary actions, full mode switch & workspace dock.
+    Compact,
+    /// Narrow displays (`< 900pt`, down through `660pt` floor): icon-only right dock + compact mode switch,
+    /// guaranteeing traffic lights, online count, and `[Spatial|Stage]` never clip off-screen.
+    UltraCompact,
+}
+
+/// Pure non-overlapping horizontal partition of the right-grouped unified `44pt` top bar
+/// (`INV-046`, `BUG-082`):
+/// - Left/Center zone: `[TrafficLights + Online]` followed by expansive 4-state `[Quota | Marquee]`.
+/// - Right unified group: `[ContextualActions + Spatial/Stage Switch + Workspace Dock]` anchored flush
+///   to the right padding edge (`mode_switch_in_right_group == true` ALWAYS).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopBarPartition {
+    pub bounds: Rect,
+    /// Leading X coordinate of the left info cluster (`>= bounds.min_x()`).
+    pub left_info_x: f64,
+    /// Bounding rect of `[TrafficLights + Online]`.
+    pub left_info_rect: Rect,
+    /// Flexible center band strictly between `left_info_rect` and `right_group_rect`.
+    pub center_rect: Rect,
+    /// Optional Quota strip rect (present iff `show_quota` and usable width `>= 2pt`).
+    pub quota_rect: Option<Rect>,
+    /// Optional Activity Marquee rect (present iff `show_marquee` and usable width `>= 2pt`).
+    pub marquee_rect: Option<Rect>,
+    /// Leading X coordinate of the unified right group (`>= left_info_rect.max_x()`).
+    pub right_group_x: f64,
+    /// Total width of the unified right group (`right_group_x + right_group_width <= bounds.max_x()`).
+    pub right_group_width: f64,
+    /// Full bounding rect of `[ContextualActions + Spatial/Stage Switch + Workspace Dock]`.
+    pub right_group_rect: Rect,
+    /// Contextual action sub-rect inside `right_group_rect` (may collapse to 0 width on narrow screens).
+    pub contextual_actions_rect: Rect,
+    /// `[Spatial | Stage]` mode switcher sub-rect strictly contained inside `right_group_rect`.
+    pub mode_switch_rect: Rect,
+    /// Workspace dock (`[书签耳/Agent/任务/多屏/主题/⌘K/设置]` or Windows workspace controls)
+    /// strictly contained inside `right_group_rect`.
+    pub workspace_dock_rect: Rect,
+    /// Invariant: `[Spatial | Stage]` mode switcher always resides in the unified right group.
+    pub mode_switch_in_right_group: bool,
+    /// True when density is `Compact` or `UltraCompact`.
+    pub is_compact: bool,
+    /// Selected responsive density tier.
+    pub density: TopBarDensity,
+}
+
+impl TopBarPartition {
+    pub const HEIGHT: f64 = StageLayout::TOP_BAR_HEIGHT;
+
+    /// Computes the right-grouped unified `44pt` top-bar partition guaranteed non-overlapping
+    /// across `[660, 5120]pt` (and panic-free/contained on arbitrary adversarial widths) for all
+    /// 4 `(show_quota, show_marquee)` states in both Stage and Spatial modes (`INV-046`, `BUG-082`).
+    #[inline]
+    pub fn compute(
+        bar_width: f64,
+        show_quota: bool,
+        show_marquee: bool,
+        is_stage_mode: bool,
+        has_multi_display: bool,
+        quota_is_empty: bool,
+    ) -> Self {
+        Self::compute_with_height(
+            bar_width,
+            Self::HEIGHT,
+            show_quota,
+            show_marquee,
+            is_stage_mode,
+            has_multi_display,
+            quota_is_empty,
+        )
+    }
+
+    /// Explicit-height variant of [`Self::compute`].
+    pub fn compute_with_height(
+        bar_width: f64,
+        bar_height: f64,
+        show_quota: bool,
+        show_marquee: bool,
+        is_stage_mode: bool,
+        has_multi_display: bool,
+        quota_is_empty: bool,
+    ) -> Self {
+        let w = if bar_width.is_finite() && bar_width > 0.0 {
+            bar_width.min(1_000_000.0)
+        } else {
+            0.0
+        };
+        let h = if bar_height.is_finite() && bar_height > 0.0 {
+            bar_height.min(10_000.0)
+        } else {
+            Self::HEIGHT
+        };
+        let bounds = Rect::new(0.0, 0.0, w, h);
+        let pad_y = 6.0_f64.min((h - 16.0).max(0.0) * 0.5);
+        let item_h = (h - pad_y * 2.0).max(0.0).min(h);
+
+        let density = if w >= 1240.0 {
+            TopBarDensity::Regular
+        } else if w >= 900.0 {
+            TopBarDensity::Compact
+        } else {
+            TopBarDensity::UltraCompact
+        };
+        let is_compact = density != TopBarDensity::Regular;
+
+        let pad_x: f64 = match density {
+            TopBarDensity::Regular => 10.0_f64,
+            TopBarDensity::Compact | TopBarDensity::UltraCompact => 8.0_f64,
+        }
+        .min((w * 0.04).floor());
+        let inner_min_x = pad_x;
+        let inner_max_x = (w - pad_x).max(inner_min_x);
+        let inner_w = (inner_max_x - inner_min_x).max(0.0);
+
+        let cluster_gap: f64 = match density {
+            TopBarDensity::Regular => 10.0_f64,
+            TopBarDensity::Compact => 8.0_f64,
+            TopBarDensity::UltraCompact => 6.0_f64,
+        }
+        .min((inner_w * 0.05).floor());
+
+        let sub_gap: f64 = match density {
+            TopBarDensity::Regular => 6.0,
+            TopBarDensity::Compact => 4.0,
+            TopBarDensity::UltraCompact => 3.0,
+        };
+
+        // Left info cluster (`[TrafficLights + Online]`): compact & never clips off left edge.
+        let desired_left: f64 = match density {
+            TopBarDensity::Regular => 118.0,
+            TopBarDensity::Compact => 96.0,
+            TopBarDensity::UltraCompact => 84.0,
+        };
+        let left_w = desired_left.min((inner_w * 0.28).floor());
+        let left_info_x = inner_min_x;
+        let left_info_rect = Rect::new(left_info_x, pad_y, left_w, item_h);
+
+        // Unified right group (`[ContextualActions + Spatial|Stage Switch + Workspace Dock]`).
+        let desired_ctx: f64 = match density {
+            TopBarDensity::Regular => {
+                if is_stage_mode {
+                    if w >= 1520.0 { 220.0 } else { 154.0 }
+                } else {
+                    144.0
+                }
+            }
+            TopBarDensity::Compact => 56.0,
+            TopBarDensity::UltraCompact => {
+                if w >= 740.0 { 48.0 } else { 0.0 }
+            }
+        };
+        let desired_mode: f64 = match density {
+            TopBarDensity::Regular => 94.0,
+            TopBarDensity::Compact => 86.0,
+            TopBarDensity::UltraCompact => 78.0,
+        };
+        let desired_dock: f64 = match density {
+            TopBarDensity::Regular => 236.0 + if has_multi_display { 26.0 } else { 0.0 },
+            TopBarDensity::Compact => 168.0 + if has_multi_display { 24.0 } else { 0.0 },
+            TopBarDensity::UltraCompact => 132.0 + if has_multi_display { 20.0 } else { 0.0 },
+        };
+
+        let rem_after_left = (inner_max_x - left_info_rect.max_x()).max(0.0);
+        let max_right = if inner_w >= 480.0 {
+            (rem_after_left - cluster_gap * 2.0).max(0.0)
+        } else {
+            rem_after_left
+        };
+
+        // Allocate strictly inside `max_right` in priority order: ModeSwitch -> WorkspaceDock -> ContextualActions.
+        let mode_w = desired_mode.min(max_right);
+        let r1 = (max_right - mode_w).max(0.0);
+        let dock_gap = if desired_dock > 0.0 && r1 > sub_gap {
+            sub_gap
+        } else {
+            0.0
+        };
+        let dock_w = desired_dock.min((r1 - dock_gap).max(0.0));
+        let r2 = (r1 - dock_gap - dock_w).max(0.0);
+        let ctx_gap = if desired_ctx > 0.0 && r2 >= sub_gap + 24.0 {
+            sub_gap
+        } else {
+            0.0
+        };
+        let ctx_w = if ctx_gap > 0.0 {
+            desired_ctx.min((r2 - ctx_gap).max(0.0))
+        } else {
+            0.0
+        };
+
+        let right_w = (ctx_w + ctx_gap + mode_w + dock_gap + dock_w).min(rem_after_left);
+        let right_group_x = (inner_max_x - right_w).max(left_info_rect.max_x());
+        let right_group_width = (inner_max_x - right_group_x).max(0.0);
+        let right_group_rect = Rect::new(right_group_x, pad_y, right_group_width, item_h);
+
+        // Partition sub-rects strictly inside `right_group_rect`:
+        // `[ContextualActions] [ModeSwitch] [WorkspaceDock]`
+        let ctx_w_final = ctx_w.min(right_group_width);
+        let contextual_actions_rect = Rect::new(right_group_x, pad_y, ctx_w_final, item_h);
+        let mode_x = (contextual_actions_rect.max_x()
+            + if ctx_w_final > 0.0 { ctx_gap } else { 0.0 })
+        .min(right_group_rect.max_x());
+        let mode_w_final = mode_w.min((right_group_rect.max_x() - mode_x).max(0.0));
+        let mode_switch_rect = Rect::new(mode_x, pad_y, mode_w_final, item_h);
+        let dock_x = (mode_switch_rect.max_x()
+            + if dock_w > 0.0 && mode_w_final > 0.0 { dock_gap } else { 0.0 })
+        .min(right_group_rect.max_x());
+        let dock_w_final = dock_w.min((right_group_rect.max_x() - dock_x).max(0.0));
+        let workspace_dock_rect = Rect::new(dock_x, pad_y, dock_w_final, item_h);
+
+        // Expansive center band strictly between `left_info_rect` and `right_group_rect`.
+        let avail_between = (right_group_x - left_info_rect.max_x()).max(0.0);
+        let eff_cgap = cluster_gap.min((avail_between * 0.25).floor());
+        let center_x = (left_info_rect.max_x() + eff_cgap).min(right_group_x);
+        let center_max_x = (right_group_x - eff_cgap).max(center_x);
+        let center_w = (center_max_x - center_x).max(0.0);
+        let center_rect = Rect::new(center_x, pad_y, center_w, item_h);
+
+        let (quota_rect, marquee_rect) = if center_w < 2.0 {
+            (None, None)
+        } else {
+            match (show_quota, show_marquee) {
+                (false, false) => (None, None),
+                (true, false) => (Some(center_rect), None),
+                (false, true) => (None, Some(center_rect)),
+                (true, true) => {
+                    let split_gap = 10.0_f64.min((center_w * 0.1).floor());
+                    let usable = (center_w - split_gap).max(0.0);
+                    let q_cap = if quota_is_empty { 124.0 } else { 480.0 };
+                    let q_w = (usable * 0.42).min(q_cap).floor().min(usable);
+                    let m_x = (center_x + q_w + split_gap).min(center_max_x);
+                    let m_w = (center_max_x - m_x).max(0.0);
+                    (
+                        if q_w >= 2.0 {
+                            Some(Rect::new(center_x, pad_y, q_w, item_h))
+                        } else {
+                            None
+                        },
+                        if m_w >= 2.0 {
+                            Some(Rect::new(m_x, pad_y, m_w, item_h))
+                        } else {
+                            None
+                        },
+                    )
+                }
+            }
+        };
+
+        Self {
+            bounds,
+            left_info_x,
+            left_info_rect,
+            center_rect,
+            quota_rect,
+            marquee_rect,
+            right_group_x,
+            right_group_width,
+            right_group_rect,
+            contextual_actions_rect,
+            mode_switch_rect,
+            workspace_dock_rect,
+            mode_switch_in_right_group: true,
+            is_compact,
+            density,
+        }
     }
 }
 

@@ -72,14 +72,14 @@ enum RibbonStripTests {
         allIds: all, pinnedIds: pinned, desiredCap: 3, currentCap: 3, offset: 0,
         slot: wideSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(!fWide.isReduced && fWide.viewport.cap == 3 && fWide.rects.map(\.width) == [632, 632, 632], "宽屏保持 3 栏等宽：\(fWide)")
+      check(!fWide.isReduced && fWide.viewport.cap == 3 && fWide.rects.map(\.width) == [628, 628, 628], "宽屏保持 3 栏等宽 628：\(fWide)")
 
-      // 1416pt 屏锁 Claude(600)+AG(500)：因 600 > 472，全程降为 2 栏严格等宽 [703, 703] 并解锁 AG 滚动
+      // 1416pt 屏锁 Claude(600)+AG(500)：因 600 > 468，全程降为 2 栏严格等宽 [705, 705] 并解锁 AG 滚动
       let f0 = RibbonStrip.fitViewport(
         allIds: all, pinnedIds: pinned, desiredCap: 3, currentCap: 3, offset: 0,
         slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(f0.isReduced && f0.viewport.cap == 2 && f0.rects.map(\.width) == [708, 708], "小屏降为 2 栏等宽：\(f0)")
+      check(f0.isReduced && f0.viewport.cap == 2 && f0.rects.map(\.width) == [705, 705], "小屏降为 2 栏等宽 705：\(f0)")
       check(f0.viewport.frozenIds == ["claude"], "降为 2 栏后只锁 1 列：\(f0.viewport.frozenIds)")
       check(f0.viewport.visibleIds == ["claude", "ag"], "降栏保留前两项：\(f0.viewport.visibleIds)")
       check(f0.viewport.scrollableIds == ["ag", "flclash", "notes", "wechat", "term"], "可滚动区完整：\(f0.viewport.scrollableIds)")
@@ -89,7 +89,7 @@ enum RibbonStripTests {
         allIds: all, pinnedIds: pinned, desiredCap: 3, currentCap: f0.viewport.cap, offset: 1,
         anchorId: "flclash", slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(fFl.viewport.cap == 2 && fFl.viewport.visibleIds == ["claude", "flclash"] && fFl.rects.map(\.width) == [708, 708], "滚到 flclash：\(fFl)")
+      check(fFl.viewport.cap == 2 && fFl.viewport.visibleIds == ["claude", "flclash"] && fFl.rects.map(\.width) == [705, 705], "滚到 flclash：\(fFl)")
 
       // 点冻结列 claude：保持 flclash 不跳回 0
       let fClickFrozen = RibbonStrip.fitViewport(
@@ -98,34 +98,34 @@ enum RibbonStripTests {
       )
       check(fClickFrozen.viewport.cap == 2 && fClickFrozen.viewport.visibleIds == ["claude", "flclash"], "点冻结列不跳回：\(fClickFrozen.viewport.visibleIds)")
 
-      // 即使末尾有 term(0)，因 claude=600 > 472，仍严格保持 2 栏等宽 [703, 703]，绝不做 [600, 500, 296] 大小眼
+      // 即使末尾有 term(0)，因 claude=600 > 468，仍严格保持 2 栏等宽 [705, 705]，绝不做 [600, 500, 296] 大小眼
       let fTermWithClaude = RibbonStrip.fitViewport(
         allIds: all, pinnedIds: pinned, desiredCap: 3, currentCap: fFl.viewport.cap, offset: 4,
         anchorId: "term", slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(fTermWithClaude.isReduced && fTermWithClaude.viewport.cap == 2 && fTermWithClaude.rects.map(\.width) == [708, 708], "有 600pt 窗时不破坏等宽：\(fTermWithClaude)")
+      check(fTermWithClaude.isReduced && fTermWithClaude.viewport.cap == 2 && fTermWithClaude.rects.map(\.width) == [705, 705], "有 600pt 窗时不破坏等宽：\(fTermWithClaude)")
 
       // 未锁宽窗的组合：[wechat(424), flclash(380), term(0), claude(600)]
-      // 前 3 个均 <= 465 → 3 栏严格等宽 [465, 465, 465]；滚到 claude(600) → 降为 2 栏等宽 [703, 703]；回滚自动恢复 3 栏等宽
+      // 前 3 个均 <= 468 → 3 栏严格等宽 [468, 468, 468]；滚到 claude(600) → 降为 2 栏等宽 [705, 705]；回滚自动恢复 3 栏等宽
       let fitList = ["wechat", "flclash", "term", "claude"]
       let f3 = RibbonStrip.fitViewport(
         allIds: fitList, pinnedIds: ["wechat"], desiredCap: 3, currentCap: 3, offset: 0,
         slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
       check(!f3.isReduced && f3.viewport.cap == 3 && f3.viewport.visibleIds == ["wechat", "flclash", "term"], "适配组合展开 3 栏：\(f3)")
-      check(f3.rects.map(\.width) == [472, 472, 472], "3 栏严格等宽 472：\(f3.rects.map(\.width))")
+      check(f3.rects.map(\.width) == [468, 468, 468], "3 栏严格等宽 468：\(f3.rects.map(\.width))")
 
       let fDropTo2 = RibbonStrip.fitViewport(
         allIds: fitList, pinnedIds: ["wechat"], desiredCap: 3, currentCap: 3, offset: 1,
         anchorId: "claude", slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(fDropTo2.isReduced && fDropTo2.viewport.cap == 2 && fDropTo2.viewport.visibleIds == ["wechat", "claude"] && fDropTo2.rects.map(\.width) == [708, 708], "遇到 claude(600) 降 2 栏等宽：\(fDropTo2)")
+      check(fDropTo2.isReduced && fDropTo2.viewport.cap == 2 && fDropTo2.viewport.visibleIds == ["wechat", "claude"] && fDropTo2.rects.map(\.width) == [705, 705], "遇到 claude(600) 降 2 栏等宽：\(fDropTo2)")
 
       let fRecover3 = RibbonStrip.fitViewport(
         allIds: fitList, pinnedIds: ["wechat"], desiredCap: 3, currentCap: 2, offset: 0,
         anchorId: "flclash", slot: smallSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(!fRecover3.isReduced && fRecover3.viewport.cap == 3 && fRecover3.rects.map(\.width) == [472, 472, 472], "回滚到窄窗组合恢复 3 栏等宽：\(fRecover3)")
+      check(!fRecover3.isReduced && fRecover3.viewport.cap == 3 && fRecover3.rects.map(\.width) == [468, 468, 468], "回滚到窄窗组合恢复 3 栏等宽：\(fRecover3)")
 
       // 开右抽屉 1140pt 降为 2 栏等宽，2 栏超宽时自动降 1 栏
       let drawerSlot = CGRect(x: 12, y: 46, width: 1140, height: 670)
@@ -133,7 +133,7 @@ enum RibbonStripTests {
         allIds: fitList, pinnedIds: ["wechat"], desiredCap: 3, currentCap: 3, offset: 0,
         anchorId: "wechat", slot: drawerSlot, minWidthForId: { mins[$0] ?? 0 }
       )
-      check(fDrawer.isReduced && fDrawer.viewport.cap == 2 && fDrawer.rects.map(\.width) == [570, 570], "开右抽屉降为 2 栏等宽：\(fDrawer)")
+      check(fDrawer.isReduced && fDrawer.viewport.cap == 2 && fDrawer.rects.map(\.width) == [567, 567], "开右抽屉降为 2 栏等宽 567：\(fDrawer)")
 
       let fOne = RibbonStrip.fitViewport(
         allIds: ["claude", "huge"], pinnedIds: ["claude"], desiredCap: 2, currentCap: 2, offset: 1,

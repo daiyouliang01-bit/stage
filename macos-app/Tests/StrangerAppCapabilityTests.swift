@@ -11,6 +11,13 @@ enum StrangerAppCapabilityTests {
     propBug053b_LyapunovConvergenceAndRegistryIsolation()
     propBug054_UniversalWindowRoleClassification()
     propBug074_CompactStrangerWindowAdmission()
+    propBug081_ExternalLaunchAutoAdoptionFSM()
+    propBug083_BackdropZOrderSandwichAndPermutations()
+    propBug085_PersistentCapabilityStoreAndSQLiteRoundTrip()
+    propBug086_TilingWavePlannerAndPrewarmIds()
+    propBug088_GridStepAspectFixedAxisOptimalityAndBitwiseIdempotence()
+    propBug089_UtilityPaletteDisambiguation()
+    propBug090_CapabilityConstraintBadges()
   }
 
   private static func isFiniteRect(_ r: CGRect) -> Bool {
@@ -620,6 +627,804 @@ enum StrangerAppCapabilityTests {
         let expected = w.isFinite && h.isFinite && w >= 160 && h >= 110
         if ok != expected {
           return "isManageableWindowSize(\(w), \(h)) == \(ok), expected \(expected)"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-081 (External-Launch Auto-Adoption FSM, Non-Manageable Immunity & Anti-Recursion, INV-051a)
+
+  private static func propBug081_ExternalLaunchAutoAdoptionFSM() {
+    let baseMain = ForegroundActivationInput(
+      frontPid: 900, frontBundleId: "com.apple.systempreferences",
+      isOwnApp: false, isRegularActivationPolicy: true, isTransientSystemOverlay: false,
+      hasBlockingModal: false, isInProgrammaticGraceWindow: false, isWithinAntiThrashCooldown: false,
+      isOnStageDisplay: true, belongsToTiledApp: false, windowRole: .main,
+      frontWindowId: 202, matchedEntityId: "app-system-settings", isVisibleInCurrentRibbon: false
+    )
+    var coldNewLaunch = baseMain; coldNewLaunch.matchedEntityId = nil
+    var alreadyTiled = baseMain; alreadyTiled.isVisibleInCurrentRibbon = true
+    var childPopup = baseMain; childPopup.belongsToTiledApp = true; childPopup.windowRole = .popup; childPopup.frontWindowId = 303
+    var childSheet = baseMain; childSheet.belongsToTiledApp = true; childSheet.windowRole = .sheet; childSheet.frontWindowId = 304
+    var spotlightOverlay = baseMain; spotlightOverlay.frontBundleId = "com.apple.Spotlight"
+    var raycastOverlay = baseMain; raycastOverlay.frontBundleId = "com.raycast.macos"
+    var imeOverlay = baseMain; imeOverlay.frontBundleId = "com.apple.inputmethod.SCIM"
+    var inGrace = baseMain; inGrace.isInProgrammaticGraceWindow = true
+    var inCooldown = baseMain; inCooldown.isWithinAntiThrashCooldown = true
+    var offDisplay = baseMain; offDisplay.isOnStageDisplay = false
+    var accessoryApp = baseMain; accessoryApp.isRegularActivationPolicy = false
+    var fullscreenApp = baseMain; fullscreenApp.isNativeFullScreen = true
+    var utilityPalette = baseMain; utilityPalette.isUtilityPalette = true
+    var inactiveStage = baseMain; inactiveStage.stageActive = false
+
+    let seeds = [
+      baseMain, coldNewLaunch, alreadyTiled, childPopup, childSheet,
+      spotlightOverlay, raycastOverlay, imeOverlay, inGrace, inCooldown,
+      offDisplay, accessoryApp, fullscreenApp, utilityPalette, inactiveStage,
+    ]
+    let bundles = [
+      "com.apple.systempreferences", "com.apple.calculator", "com.apple.Safari",
+      "com.apple.Spotlight", "com.raycast.macos", "com.runningwithcrayons.Alfred",
+      "com.apple.inputmethod.SCIM", "com.apple.controlcenter", "com.apple.notificationcenterui",
+      "com.stranger.pro", "",
+    ]
+    let roles: [WindowRole] = [.main, .popup, .sheet, .utility]
+
+    PBT.forAll(
+      "PROP-BUG-081",
+      "classifyForegroundActivation adopts external main apps, ignores overlays/grace/off-display, clamps child popups & prevents recursion (INV-051a)",
+      iterations: 400,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        ForegroundActivationInput(
+          frontPid: pid_t(rng.choose([-1, 0, 101, 500, 900])),
+          frontBundleId: rng.choose(bundles),
+          isOwnApp: rng.nextInt(in: 0...6) == 0,
+          isRegularActivationPolicy: rng.nextInt(in: 0...5) != 0,
+          isTransientSystemOverlay: rng.nextInt(in: 0...6) == 0,
+          hasBlockingModal: rng.nextInt(in: 0...6) == 0,
+          isInProgrammaticGraceWindow: rng.nextInt(in: 0...4) == 0,
+          isWithinAntiThrashCooldown: rng.nextInt(in: 0...5) == 0,
+          isOnStageDisplay: rng.nextInt(in: 0...5) != 0,
+          belongsToTiledApp: rng.nextInt(in: 0...3) == 0,
+          windowRole: rng.choose(roles),
+          frontWindowId: rng.choose([nil, 0, -1, 101, 202]),
+          matchedEntityId: rng.choose([nil, "", "   ", "app-sys", "app-calc"]),
+          isVisibleInCurrentRibbon: rng.nextInt(in: 0...3) == 0,
+          stageActive: rng.nextInt(in: 0...7) != 0,
+          isNativeFullScreen: rng.nextInt(in: 0...6) == 0,
+          isUtilityPalette: rng.nextInt(in: 0...6) == 0
+        )
+      },
+      property: { inp in
+        let dec = classifyForegroundActivation(inp)
+        let isOverlay = inp.isTransientSystemOverlay || isTransientSystemOverlayBundleId(inp.frontBundleId)
+        let cleanEid = inp.matchedEntityId.flatMap {
+          let t = $0.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : t
+        }
+        // 1. Non-manageable / overlay / own app / modal / fullscreen / utility palette ALWAYS ignored
+        if !inp.stageActive || inp.isOwnApp || !inp.isRegularActivationPolicy || isOverlay
+            || inp.hasBlockingModal || inp.isNativeFullScreen || inp.isUtilityPalette || inp.windowRole == .utility {
+          if dec != .ignoreNonManageable {
+            return "non-manageable input produced \(dec) instead of .ignoreNonManageable: \(inp)"
+          }
+          return nil
+        }
+        // 2. Child popup/sheet of already-tiled app -> clampTransientPopup (when wid > 0)
+        if inp.belongsToTiledApp && (inp.windowRole == .popup || inp.windowRole == .sheet) {
+          if let wid = inp.frontWindowId, wid > 0 {
+            if dec != .clampTransientPopup(windowId: wid) {
+              return "tiled app popup/sheet produced \(dec), expected .clampTransientPopup(\(wid))"
+            }
+          } else if dec != .ignoreNonManageable {
+            return "popup without valid wid produced \(dec)"
+          }
+          return nil
+        }
+        // 3. Already tiled & visible -> 0ms highlight only (never re-adopts!)
+        if let eid = cleanEid, inp.isVisibleInCurrentRibbon {
+          if dec != .alreadyTiledVisible(entityId: eid) {
+            return "already-tiled visible entity produced \(dec), expected .alreadyTiledVisible(\(eid))"
+          }
+          return nil
+        }
+        // 4. Grace window, cooldown, off-display, non-main, or invalid pid -> ignoreNonManageable (zero recursion!)
+        if inp.isInProgrammaticGraceWindow || inp.isWithinAntiThrashCooldown
+            || !inp.isOnStageDisplay || inp.windowRole != .main || inp.frontPid <= 0 {
+          if dec != .ignoreNonManageable {
+            return "guarded activation produced \(dec), expected .ignoreNonManageable: \(inp)"
+          }
+          return nil
+        }
+        // 5. External or newly launched regular main app on Stage display -> MUST auto-adopt!
+        let expected = AdoptionDecision.adoptNewOrExternalApp(entityId: cleanEid, pid: inp.frontPid, bundleId: inp.frontBundleId)
+        if dec != expected {
+          return "external main app on Stage produced \(dec), expected \(expected)"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-083 (Deterministic Backdrop Z-Order Action Across All 120 Permutations & #143 Sandwich Witness, INV-051b)
+
+  private struct ZOrderSimCase: CustomStringConvertible {
+    let entries: [ZOrderWindowEntry]
+    let backdropWid: Int
+    let targetWids: [Int]
+    let stageBounds: CGRect
+    var description: String {
+      "stack=\(entries.map(\.windowId)) bd=\(backdropWid) targets=\(targetWids)"
+    }
+  }
+
+  private static func applyZOrderAction(
+    _ action: BackdropZOrderAction,
+    stack: [ZOrderWindowEntry],
+    backdropWid: Int
+  ) -> [ZOrderWindowEntry] {
+    var out = stack
+    let bdEntry = out.first(where: { $0.windowId == backdropWid }) ?? ZOrderWindowEntry(windowId: backdropWid, bounds: nil, isOwnStageWindow: true)
+    switch action {
+    case .noOp:
+      return out
+    case .anchorBelow(let anchorWid):
+      out.removeAll { $0.windowId == backdropWid }
+      if let idx = out.firstIndex(where: { $0.windowId == anchorWid }) {
+        out.insert(bdEntry, at: idx + 1)
+      } else {
+        out.append(bdEntry)
+      }
+      return out
+    case .hoistBackdropThenRaiseTargets(let targetWids):
+      let tSet = Set(targetWids)
+      var raised: [ZOrderWindowEntry] = []
+      for tw in targetWids {
+        if let e = out.first(where: { $0.windowId == tw }) {
+          raised.append(e)
+        } else {
+          raised.append(ZOrderWindowEntry(windowId: tw, bounds: CGRect(x: 100, y: 100, width: 600, height: 500), isOwnStageWindow: false))
+        }
+      }
+      let rest = out.filter { $0.windowId != backdropWid && !tSet.contains($0.windowId) }
+      return raised + [bdEntry] + rest
+    }
+  }
+
+  private static func propBug083_BackdropZOrderSandwichAndPermutations() {
+    let stage = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let inStage = CGRect(x: 100, y: 80, width: 700, height: 600)
+    let otherScreen = CGRect(x: 1600, y: 80, width: 700, height: 600)
+
+    // Exact #143 sandwich witness: [Target_C(101), Displaced_A(99), Target_B(102), Backdrop(50)]
+    let sandwich = ZOrderSimCase(
+      entries: [
+        ZOrderWindowEntry(windowId: 101, bounds: inStage),
+        ZOrderWindowEntry(windowId: 99, bounds: inStage),
+        ZOrderWindowEntry(windowId: 102, bounds: inStage),
+        ZOrderWindowEntry(windowId: 50, bounds: stage, isOwnStageWindow: true),
+      ],
+      backdropWid: 50, targetWids: [101, 102], stageBounds: stage
+    )
+    // Exact #143 top-leak witness: [Displaced_A(99), Target_C(101), Target_B(102), Backdrop(50)]
+    let topLeak = ZOrderSimCase(
+      entries: [
+        ZOrderWindowEntry(windowId: 99, bounds: inStage),
+        ZOrderWindowEntry(windowId: 101, bounds: inStage),
+        ZOrderWindowEntry(windowId: 102, bounds: inStage),
+        ZOrderWindowEntry(windowId: 50, bounds: stage, isOwnStageWindow: true),
+      ],
+      backdropWid: 50, targetWids: [101, 102], stageBounds: stage
+    )
+    // Foreign on OTHER screen above backdrop MUST NOT trigger needless hoist!
+    let otherScreenClean = ZOrderSimCase(
+      entries: [
+        ZOrderWindowEntry(windowId: 88, bounds: otherScreen),
+        ZOrderWindowEntry(windowId: 101, bounds: inStage),
+        ZOrderWindowEntry(windowId: 50, bounds: stage, isOwnStageWindow: true),
+        ZOrderWindowEntry(windowId: 99, bounds: inStage),
+      ],
+      backdropWid: 50, targetWids: [101], stageBounds: stage
+    )
+
+    // Exhaustively generate all 5! = 120 permutations of [T1, T2, Displaced_A, Foreign_X, BD]
+    let fiveItems: [ZOrderWindowEntry] = [
+      ZOrderWindowEntry(windowId: 101, bounds: inStage),
+      ZOrderWindowEntry(windowId: 102, bounds: inStage),
+      ZOrderWindowEntry(windowId: 99, bounds: inStage),
+      ZOrderWindowEntry(windowId: 77, bounds: inStage),
+      ZOrderWindowEntry(windowId: 50, bounds: stage, isOwnStageWindow: true),
+    ]
+    func permutations<T>(_ arr: [T]) -> [[T]] {
+      if arr.count <= 1 { return [arr] }
+      var res: [[T]] = []
+      for i in 0..<arr.count {
+        var rest = arr; let head = rest.remove(at: i)
+        for p in permutations(rest) { res.append([head] + p) }
+      }
+      return res
+    }
+    let all120Seeds = permutations(fiveItems).map {
+      ZOrderSimCase(entries: $0, backdropWid: 50, targetWids: [101, 102], stageBounds: stage)
+    }
+
+    PBT.forAll(
+      "PROP-BUG-083",
+      "computeBackdropZOrderAction eliminates sandwich & top-leak bugs across all 120 permutations + randomized stacks with strict idempotence (INV-051b)",
+      iterations: 200,
+      adversarialSeeds: [sandwich, topLeak, otherScreenClean] + all120Seeds,
+      generate: { rng in
+        let tCount = rng.nextInt(in: 1...3)
+        let targetWids = (0..<tCount).map { 100 + $0 }
+        var pool: [ZOrderWindowEntry] = targetWids.map { ZOrderWindowEntry(windowId: $0, bounds: inStage) }
+        let foreignCount = rng.nextInt(in: 0...4)
+        for i in 0..<foreignCount {
+          let rect = rng.nextInt(in: 0...3) == 0 ? otherScreen : inStage
+          pool.append(ZOrderWindowEntry(windowId: 200 + i, bounds: rect, isOwnStageWindow: false))
+        }
+        if rng.nextInt(in: 0...6) != 0 {
+          pool.append(ZOrderWindowEntry(windowId: 50, bounds: stage, isOwnStageWindow: true))
+        }
+        if rng.nextBool() {
+          pool.append(ZOrderWindowEntry(windowId: 51, bounds: stage, isOwnStageWindow: true))
+        }
+        return ZOrderSimCase(entries: rng.shuffle(pool), backdropWid: 50, targetWids: targetWids, stageBounds: stage)
+      },
+      shrink: { c in
+        PBTShrink.array(c.entries).filter { !$0.isEmpty }.map {
+          ZOrderSimCase(entries: $0, backdropWid: c.backdropWid, targetWids: c.targetWids, stageBounds: c.stageBounds)
+        }
+      },
+      property: { c in
+        // Explicit regression checks on exact #143 sandwich & top-leak
+        if c.entries.map(\.windowId) == [101, 99, 102, 50] && c.targetWids == [101, 102] {
+          let act = computeBackdropZOrderAction(stack: c.entries, backdropWindowId: 50, targetWindowIds: [101, 102], stageBounds: stage)
+          if act == .noOp { return "BUG-083 sandwich witness [101, 99, 102, 50] returned .noOp!" }
+        }
+        if c.entries.map(\.windowId) == [99, 101, 102, 50] && c.targetWids == [101, 102] {
+          let act = computeBackdropZOrderAction(stack: c.entries, backdropWindowId: 50, targetWindowIds: [101, 102], stageBounds: stage)
+          if act == .noOp { return "BUG-083 top-leak witness [99, 101, 102, 50] returned .noOp!" }
+        }
+
+        let action = computeBackdropZOrderAction(
+          stack: c.entries, backdropWindowId: c.backdropWid, targetWindowIds: c.targetWids, stageBounds: c.stageBounds
+        )
+        let after = applyZOrderAction(action, stack: c.entries, backdropWid: c.backdropWid)
+        guard let bdPos = after.firstIndex(where: { $0.windowId == c.backdropWid }) else {
+          return "backdrop \(c.backdropWid) missing after applying \(action)"
+        }
+        let targetSet = Set(c.targetWids)
+        // 1. EVERY target window MUST be strictly above backdrop
+        for tw in c.targetWids {
+          guard let tPos = after.firstIndex(where: { $0.windowId == tw }) else {
+            return "target window \(tw) missing after applying \(action)"
+          }
+          if tPos >= bdPos {
+            return "target \(tw) at idx \(tPos) not above backdrop at idx \(bdPos) after \(action)"
+          }
+        }
+        // 2. ZERO on-stage non-target non-own windows may remain above backdrop!
+        for (idx, e) in after.enumerated() where idx < bdPos {
+          if e.windowId == c.backdropWid || e.isOwnStageWindow || targetSet.contains(e.windowId) { continue }
+          if StageLayout.isForeignWindowInStage(windowRect: e.bounds, stageBounds: c.stageBounds) {
+            return "foreign/displaced window \(e.windowId) survived above backdrop at idx \(idx) < \(bdPos) after \(action)"
+          }
+        }
+        // 3. Strict idempotence: re-running on normalized stack MUST be .noOp!
+        let second = computeBackdropZOrderAction(
+          stack: after, backdropWindowId: c.backdropWid, targetWindowIds: c.targetWids, stageBounds: c.stageBounds
+        )
+        if second != .noOp {
+          return "computeBackdropZOrderAction not idempotent: after \(action) second pass returned \(second)"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-085 (Persistent CapabilityStore Corruption/NaN/Scale/LRU/TTL/1-Shot & SQLite Temp-DB Round-Trip, INV-047)
+
+  private static func propBug085_PersistentCapabilityStoreAndSQLiteRoundTrip() {
+    let corruptPayloads: [String] = [
+      "",
+      "{not valid json",
+      "[]",
+      // Corrupt consecutiveMismatches=99 with converged=false (#143 witness) + minW > maxW + huge confidence 1e30!
+      """
+      {"version":1,"records":[
+        {"key":"app.corrupt","scaleMilli":2000,"updatedAt":1000,"confidence":1e30,"ttlSeconds":3600,
+         "capabilities":{"resizableW":true,"resizableH":true,"minW":600,"maxW":400,"consecutiveMismatches":99,"converged":false,"settleTolerance":6}},
+        {"key":"","scaleMilli":2000,"updatedAt":1000,"confidence":1,"ttlSeconds":3600,"capabilities":{}},
+        {"key":"app.badscale","scaleMilli":0,"updatedAt":1000,"confidence":1,"ttlSeconds":3600,"capabilities":{}},
+        {"key":"app.negtime","scaleMilli":2000,"updatedAt":-50,"confidence":1,"ttlSeconds":3600,"capabilities":{}},
+        {"key":"app.denied","scaleMilli":2000,"updatedAt":1000,"confidence":1,"ttlSeconds":3600,"capabilities":{"accessDenied":true,"fixedW":500}},
+        {"key":"app.huge","scaleMilli":2000,"updatedAt":1000,"confidence":1,"ttlSeconds":3600,"capabilities":{"fixedW":999999}}
+      ]}
+      """,
+      // Legacy bare array format with stale TTL record
+      """
+      [{"key":"app.stale","scaleMilli":2000,"updatedAt":10,"ttlSeconds":100,"capabilities":{"fixedW":232,"fixedH":322}}]
+      """,
+    ]
+
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("macstage-pbt-085-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    PBT.forAll(
+      "PROP-BUG-085",
+      "CapabilityStore resists corrupt/NaN/stale JSON, isolates 8 DPI scales, enforces LRU/converged/1-shot warm hit & round-trips through SQLite StorageService (INV-047)",
+      iterations: 200,
+      adversarialSeeds: corruptPayloads,
+      generate: { rng in
+        if rng.nextInt(in: 0...4) == 0 { return rng.nextString(maxLength: 60, mode: .unicode) }
+        let key = rng.choose(["com.apple.calculator", "com.apple.systempreferences", "com.apple.Terminal", "org.blenderfoundation.blender", ""])
+        let sc = rng.choose([0, 400, 1000, 1250, 1500, 2000, 3000, 9999])
+        let upd = rng.choose([-10.0, 0.0, 500.0, 1000.0, 5000.0])
+        let cm = rng.choose([-5, 0, 2, 3, 99])
+        let minW = rng.choose([-10.0, 0.0, 300.0, 600.0, 900.0, 50000.0])
+        let maxW = rng.choose([200.0, 400.0, 800.0, 1400.0])
+        let conf = rng.choose(["1", "5", "0.5", "1e30"])
+        return """
+        {"version":1,"records":[{"key":"\(key)","scaleMilli":\(sc),"updatedAt":\(upd),"confidence":\(conf),"ttlSeconds":1000,
+        "capabilities":{"minW":\(minW),"maxW":\(maxW),"consecutiveMismatches":\(cm),"converged":false,"settleTolerance":6}}]}
+        """
+      },
+      property: { rawJSON in
+        // 1. scaleToMilli safety on adversarial Float64 values (incl. 1e300 / NaN / -Inf)
+        for sf in [CGFloat.nan, .infinity, -.infinity, -2.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 1e20, 1e300] {
+          let sm = CapabilityStore.scaleToMilli(sf)
+          if !CapabilityStore.isValidScaleMilli(sm) {
+            return "scaleToMilli(\(sf)) returned invalid scaleMilli=\(sm)"
+          }
+        }
+
+        // 2. Corrupt/arbitrary JSON decode never crashes and every surviving entry satisfies INV-047 invariants
+        let now = 1005.0
+        let decoded = CapabilityStore.decodeJSON(Data(rawJSON.utf8), now: now)
+        if decoded.count > CapabilityStore.maxEntries {
+          return "decoded.count \(decoded.count) exceeded maxEntries"
+        }
+        for rec in decoded.allRecords {
+          if !rec.isValid { return "invalid record survived decodeJSON: \(rec)" }
+          if rec.capabilities.consecutiveMismatches > WindowCapabilities.maxUnsettledObservations {
+            return "unclamped consecutiveMismatches survived: \(rec.capabilities.consecutiveMismatches)"
+          }
+          if rec.capabilities.consecutiveMismatches >= WindowCapabilities.maxUnsettledObservations && !rec.capabilities.converged {
+            return "INV-047 violation: cm >= 3 but converged == false after decodeJSON!"
+          }
+          if let lo = rec.capabilities.minW, let hi = rec.capabilities.maxW, lo > hi {
+            return "inverted minW=\(lo) > maxW=\(hi) survived decodeJSON"
+          }
+        }
+        if rawJSON.contains("app.corrupt") {
+          guard let cc = decoded.lookup(key: "app.corrupt", scaleMilli: 2000, now: now) else {
+            return "app.corrupt valid-salvage record lost on decodeJSON"
+          }
+          if cc.minW != 600 || cc.maxW != 600 || cc.consecutiveMismatches != 3 || !cc.converged {
+            return "app.corrupt sanitization wrong: \(cc)"
+          }
+          if decoded.lookup(key: "app.denied", scaleMilli: 2000, now: now) != nil {
+            return "accessDenied record was not rejected from CapabilityStore"
+          }
+          if decoded.lookup(key: "app.huge", scaleMilli: 2000, now: now) != nil {
+            return "oversized 999999pt dimension record was not rejected"
+          }
+        }
+
+        // 3. Scale-bucket isolation across 8 DPIs, TTL/clock-skew eviction, LRU cap, reset(key:) & 1-shot warm hit
+        var store = CapabilityStore(maxEntries: 6, defaultTTLSeconds: 1000)
+        let calcCaps = WindowCapabilities(resizableW: false, resizableH: false, fixedW: 232, fixedH: 322, converged: true)
+        store.upsert(key: "com.apple.calculator", scaleMilli: 2000, capabilities: calcCaps, now: 1000)
+        for sc in [1000, 1250, 1500, 1750, 2000, 2250, 2500, 3000] {
+          let hit = store.lookup(key: "com.apple.calculator", scaleMilli: sc, now: 1050)
+          if (hit != nil) != (sc == 2000) {
+            return "scale isolation failed for scaleMilli=\(sc): hit=\(String(describing: hit))"
+          }
+        }
+        // Expired TTL & clock skew
+        if store.lookup(key: "com.apple.calculator", scaleMilli: 2000, now: 2001) != nil {
+          return "TTL expiry failed at now=2001"
+        }
+        if store.lookup(key: "com.apple.calculator", scaleMilli: 2000, now: 999) != nil {
+          return "clock-skew guard failed at now=999 < updatedAt=1000"
+        }
+        // 1-shot warm hit (INV-047b): first fit is immediately settled with 0 resize bounce!
+        let slot = CGRect(x: 0, y: 40, width: 1170, height: 760)
+        let (warmRect, isWarm) = store.warmFit(key: "com.apple.calculator", scaleMilli: 2000, slot: slot, now: 1050)
+        if !isWarm || abs(warmRect.width - 232) > 1e-6 || abs(warmRect.height - 322) > 1e-6 {
+          return "1-shot warmFit failed for Calculator: warm=\(isWarm), rect=\(warmRect)"
+        }
+        var verifyCaps = store.lookup(key: "com.apple.calculator", scaleMilli: 2000, now: 1050)!
+        let outcome = verifyCaps.observeActualFrame(requested: warmRect, actual: warmRect, hint: .fixed)
+        if outcome != .settled || !verifyCaps.isSettledFor(current: warmRect, target: warmRect) {
+          return "warm hit bounced instead of settling in 1 frame: outcome=\(outcome)"
+        }
+        // LRU cap bound
+        for i in 0..<12 {
+          store.upsert(key: "app.lru.\(i)", scaleMilli: 2000, capabilities: WindowCapabilities(minW: CGFloat(300 + i * 10)), now: 1000 + Double(i))
+          if store.count > 6 { return "LRU cap exceeded: count=\(store.count) > 6" }
+        }
+        // reset(key:) removes all scale buckets of that key without touching peers
+        store.upsert(key: "app.reset.me", scaleMilli: 1000, capabilities: WindowCapabilities(minW: 420), now: 1020)
+        store.upsert(key: "app.reset.me", scaleMilli: 2000, capabilities: WindowCapabilities(minW: 420), now: 1021)
+        store.upsert(key: "app.keep.me", scaleMilli: 2000, capabilities: WindowCapabilities(minW: 510), now: 1022)
+        store.reset(key: "app.reset.me")
+        if store.lookup(key: "app.reset.me", scaleMilli: 1000, now: 1025) != nil
+            || store.lookup(key: "app.reset.me", scaleMilli: 2000, now: 1025) != nil {
+          return "reset(key:) left stale scale bucket behind"
+        }
+        if store.lookup(key: "app.keep.me", scaleMilli: 2000, now: 1025)?.minW != 510 {
+          return "reset(key:) accidentally wiped sibling app.keep.me"
+        }
+
+        // 4. Real StorageService SQLite temp-DB persistence round-trip (sampled on seed pass to stay fast)
+        if rawJSON.isEmpty {
+          let dbPath = tmpDir.appendingPathComponent("cap-rt-\(UUID().uuidString).db").path
+          let svc = StorageService(dbPath: dbPath)
+          guard let blob = store.encodeJSON() else { return "CapabilityStore.encodeJSON returned nil" }
+          svc.saveCapabilityStore(blob)
+          guard let loadedBlob = svc.loadCapabilityStore() else {
+            return "StorageService.loadCapabilityStore returned nil after saveCapabilityStore"
+          }
+          let rehydrated = CapabilityStore.decodeJSON(loadedBlob, now: 1025)
+          if rehydrated.lookup(key: "app.keep.me", scaleMilli: 2000, now: 1025)?.minW != 510 {
+            return "SQLite StorageService round-trip lost persisted capability record"
+          }
+          svc.deleteSetting(key: StorageService.capabilityStoreKey)
+          if svc.loadCapabilityStore() != nil {
+            return "StorageService.deleteSetting failed to clear capabilityStoreKey"
+          }
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-086 (TilingWavePlanner Per-PID Serialization, Distinct-PID Concurrency & Displaced IDs, INV-048)
+
+  private struct WaveJob: Equatable, CustomStringConvertible {
+    let id: Int
+    let pid: pid_t
+    var description: String { "j\(id)(p\(pid))" }
+  }
+
+  private static func propBug086_TilingWavePlannerAndPrewarmIds() {
+    let seeds: [[WaveJob]] = [
+      [],
+      [WaveJob(id: 0, pid: 100), WaveJob(id: 1, pid: 200), WaveJob(id: 2, pid: 300)],
+      [WaveJob(id: 0, pid: 100), WaveJob(id: 1, pid: 100), WaveJob(id: 2, pid: 100)],
+      [WaveJob(id: 0, pid: 100), WaveJob(id: 1, pid: 200), WaveJob(id: 2, pid: 100), WaveJob(id: 3, pid: 200)],
+      [WaveJob(id: 0, pid: 0), WaveJob(id: 1, pid: -1), WaveJob(id: 2, pid: 100)],
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-086",
+      "TilingWavePlanner.groupByPid & planWaves serialize same-PID FIFO, separate distinct PIDs for concurrency, and displacedEntityIds is exact (INV-048)",
+      iterations: 300,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let n = rng.nextInt(in: 0...14)
+        let pidPool: [pid_t] = [-1, 0, 100, 200, 300, 400]
+        return (0..<n).map { i in WaveJob(id: i, pid: rng.choose(pidPool)) }
+      },
+      shrink: { PBTShrink.array($0) },
+      property: { jobs in
+        // 1. groupByPid: pairwise disjoint PIDs across groups, exact multiset bijection, exact FIFO order within each PID!
+        let groups = TilingWavePlanner.groupByPid(jobs, pidOf: \.pid)
+        let flattened = groups.flatMap { $0 }
+        if flattened.count != jobs.count || Set(flattened.map(\.id)) != Set(jobs.map(\.id)) {
+          return "groupByPid lost/duplicated jobs: in=\(jobs.count) out=\(flattened.count)"
+        }
+        var seenGroupPids = Set<pid_t>()
+        for g in groups {
+          guard let first = g.first else { return "groupByPid emitted empty group" }
+          let normPid: pid_t = first.pid > 0 ? first.pid : 0
+          if !seenGroupPids.insert(normPid).inserted {
+            return "groupByPid split pid=\(normPid) across multiple concurrent groups!"
+          }
+          for item in g {
+            let p: pid_t = item.pid > 0 ? item.pid : 0
+            if p != normPid { return "groupByPid mixed pid \(p) into group \(normPid)" }
+          }
+          let expectedFIFO = jobs.filter { ($0.pid > 0 ? $0.pid : 0) == normPid }.map(\.id)
+          if g.map(\.id) != expectedFIFO {
+            return "groupByPid broke same-PID FIFO order: got \(g.map(\.id)) != \(expectedFIFO)"
+          }
+        }
+
+        // 2. planWaves: every parallel wave has strictly distinct positive PIDs, exact bijection, FIFO preserved per PID
+        let waves = TilingWavePlanner.planWaves(jobs, pidOf: \.pid)
+        let waveFlat = waves.flatMap { $0 }
+        if waveFlat.count != jobs.count || Set(waveFlat.map(\.id)) != Set(jobs.map(\.id)) {
+          return "planWaves lost/duplicated jobs"
+        }
+        var lastWaveByPid: [pid_t: [Int]] = [:]
+        for w in waves {
+          var wavePids = Set<pid_t>()
+          for item in w {
+            if item.pid > 0 && !wavePids.insert(item.pid).inserted {
+              return "planWaves placed two jobs of same pid=\(item.pid) into the same parallel wave!"
+            }
+            if item.pid > 0 { lastWaveByPid[item.pid, default: []].append(item.id) }
+          }
+        }
+        for (pid, ids) in lastWaveByPid {
+          let expected = jobs.filter { $0.pid == pid }.map(\.id)
+          if ids != expected { return "planWaves broke FIFO order for pid=\(pid): \(ids) != \(expected)" }
+        }
+
+        // 3. displacedEntityIds: exact set difference preserving order & deduplicating
+        let prev = jobs.prefix(jobs.count / 2).map { "e-\($0.pid)" }
+        let next = jobs.suffix(jobs.count - jobs.count / 2).map { "e-\($0.pid)" }
+        let disp = TilingWavePlanner.displacedEntityIds(prevVisible: prev, nextVisible: next)
+        let nextSet = Set(next)
+        if Set(disp).count != disp.count { return "displacedEntityIds emitted duplicates: \(disp)" }
+        if disp.contains(where: { nextSet.contains($0) }) { return "displacedEntityIds included still-visible ID: \(disp)" }
+        for p in prev where !nextSet.contains(p) {
+          if !disp.contains(p) { return "displacedEntityIds missed displaced ID '\(p)'" }
+        }
+
+        // 4. Pure WindowCapabilities.swift neighborPrewarmIds safety (incl. Int.max freeSlots!)
+        let ord = jobs.map { "w-\($0.id)" }
+        let pw = neighborPrewarmIds(ordered: ord, offset: 1, freeSlots: 2, pinnedCount: 1)
+        if pw.count > 2 || Set(pw).count != pw.count {
+          return "neighborPrewarmIds returned invalid output: \(pw)"
+        }
+        _ = neighborPrewarmIds(ordered: ord, offset: 0, freeSlots: Int.max, pinnedCount: 1)
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-088 (Single-Axis Fixed Preservation Under AspectRatio, Exact (k+1) Grid Snap Bitwise Idempotence & Terminal Non-Locking, INV-049)
+
+  private struct GridAspectCase: CustomStringConvertible {
+    let slot: CGRect
+    let caps: WindowCapabilities
+    var description: String { "slot=\(slot) caps=\(caps)" }
+  }
+
+  private static func propBug088_GridStepAspectFixedAxisOptimalityAndBitwiseIdempotence() {
+    let seeds: [GridAspectCase] = [
+      // Exact #143 Witness 1: fixedW=400, fixedH=nil, aspectRatio=1.0, slot=800x300 MUST keep w == 400!
+      GridAspectCase(slot: CGRect(x: 0, y: 40, width: 800, height: 300),
+                     caps: WindowCapabilities(resizableW: false, resizableH: true, fixedW: 400, aspectRatio: 1.0)),
+      // Symmetric single-axis fixedH=260, fixedW=nil, aspectRatio=2.0, slot=300x600 MUST keep h == 260!
+      GridAspectCase(slot: CGRect(x: 0, y: 40, width: 300, height: 600),
+                     caps: WindowCapabilities(resizableW: true, resizableH: false, fixedH: 260, aspectRatio: 2.0)),
+      // Exact #143 Witness 2: w=799.999999995, base=0, step=8 MUST snap to 792 (NEVER unaligned 799.999999995)!
+      GridAspectCase(slot: CGRect(x: 0, y: 40, width: 799.999999995, height: 600),
+                     caps: WindowCapabilities(gridStepW: 8, gridBaseW: 0)),
+      // Exact #143 Witness 3: non-dyadic base=0.1, step=2.1, k=61 -> w1=128.2 -> re-fit MUST stay exact 128.2 (bitwise idempotent!)
+      GridAspectCase(slot: CGRect(x: 0, y: 40, width: 130.0, height: 600),
+                     caps: WindowCapabilities(gridStepW: 2.1, gridBaseW: 0.1)),
+      // Both axes grid-stepped terminal
+      GridAspectCase(slot: CGRect(x: 10, y: 40, width: 717, height: 816),
+                     caps: WindowCapabilities(minW: 240, minH: 160, gridStepW: 8, gridStepH: 16, gridBaseW: 12, gridBaseH: 28)),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-088",
+      "fitWindowInSlot preserves single-axis fixed under aspectRatio, snaps grids with exact (k+1) bitwise idempotence & never falsely locks terminal resizableH (INV-049)",
+      iterations: 350,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let slot = CGRect(
+          x: rng.nextCGFloat(in: -1920...2560).rounded(),
+          y: rng.nextCGFloat(in: 0...400).rounded(),
+          width: rng.choose([128.2, 130.0, 476.0, 717.0, 799.999999995, 800.0, 1170.0, 1440.0, rng.nextCGFloat(in: 200...2000)]),
+          height: rng.choose([260.0, 300.0, 600.0, 728.0, 816.0, rng.nextCGFloat(in: 200...1400)])
+        )
+        var c = WindowCapabilities()
+        switch rng.nextInt(in: 0...3) {
+        case 0: // single-axis fixedW + aspectRatio
+          c.resizableW = false; c.fixedW = rng.nextCGFloat(in: 200...900).rounded()
+          c.aspectRatio = rng.choose([0.5, 1.0, 4.0 / 3.0, 16.0 / 9.0, 2.0])
+        case 1: // single-axis fixedH + aspectRatio
+          c.resizableH = false; c.fixedH = rng.nextCGFloat(in: 180...700).rounded()
+          c.aspectRatio = rng.choose([0.5, 1.0, 4.0 / 3.0, 16.0 / 9.0, 2.0])
+        case 2: // grid-stepped (including non-dyadic steps!)
+          c.gridStepW = rng.choose([2.1, 7.3, 8.0, 9.0, 10.0, 12.0, 16.0])
+          c.gridBaseW = rng.choose([0.0, 0.1, 4.0, 12.0, 24.0])
+          c.gridStepH = rng.choose([2.1, 14.0, 16.0, 18.0, 20.0])
+          c.gridBaseH = rng.choose([0.0, 0.1, 28.0, 32.0])
+          c.minW = 100; c.minH = 100
+        default: // free aspect ratio
+          c.aspectRatio = rng.choose([0.5, 4.0 / 3.0, 1.0, 16.0 / 9.0, sqrt(2.0), 21.0 / 9.0])
+        }
+        return GridAspectCase(slot: slot, caps: c)
+      },
+      shrink: { c in
+        PBTShrink.cgRect(c.slot).map { GridAspectCase(slot: $0, caps: c.caps) }
+      },
+      property: { c in
+        let r1 = fitWindowInSlot(slot: c.slot, capabilities: c.caps)
+        let r2 = fitWindowInSlot(slot: r1, capabilities: c.caps)
+        let s = c.slot.standardized
+        // 1. Strict containment
+        if r1.minX < s.minX || r1.maxX > s.maxX || r1.minY < s.minY || r1.maxY > s.maxY {
+          return "r1=\(r1) escaped slot=\(s)"
+        }
+        // 2. Exact bitwise idempotence: fit(fit(slot)) == fit(slot)!
+        if r1 != r2 {
+          return "fitWindowInSlot NOT bitwise idempotent: r1=\(r1) vs r2=\(r2)"
+        }
+        let sc = c.caps.sanitized()
+        // 3. Single-axis fixed MUST NEVER be mutated by aspectRatio!
+        if let fw = sc.fixedW, fw <= s.width {
+          if r1.width != fw { return "fixedW=\(fw) was mutated to \(r1.width) under aspectRatio=\(String(describing: sc.aspectRatio))!" }
+        }
+        if let fh = sc.fixedH, fh <= s.height {
+          if r1.height != fh { return "fixedH=\(fh) was mutated to \(r1.height) under aspectRatio=\(String(describing: sc.aspectRatio))!" }
+        }
+        // 4. Exact grid-step alignment & maximality (adding 1 step exceeds ub!)
+        if sc.aspectRatio == nil && sc.fixedW == nil, let step = sc.gridStepW {
+          let base = sc.gridBaseW ?? 0
+          let ub = min(sc.maxW ?? s.width, s.width)
+          let lb = min(sc.minW ?? 0, ub)
+          if ub >= base {
+            let k = max(0, floor((ub - base) / step))
+            let kStar = (base + (k + 1) * step <= ub) ? (k + 1) : k
+            let expected = base + kStar * step
+            if expected >= lb && expected > 0 && expected <= ub {
+              if r1.width != expected {
+                return "grid snap W suboptimal/unaligned: got \(r1.width), expected \(expected) (base=\(base), step=\(step), ub=\(ub))"
+              }
+            }
+          }
+        }
+        // 5. Terminal (baseH=28, cellH=16) across 20 varying slot heights MUST NEVER falsely lock resizableH = false!
+        if abs(c.slot.width - 717) < 1e-6 && c.caps.gridStepH == 16 {
+          var termCaps = WindowCapabilities()
+          let heights: [CGFloat] = [728, 735, 729, 740, 723, 737, 731, 744, 719, 733, 725, 739, 727, 741, 721, 736, 730, 743, 722, 734]
+          for h in heights {
+            let slotH = CGRect(x: 0, y: 40, width: 717, height: h)
+            let req = fitWindowInSlot(slot: slotH, capabilities: termCaps)
+            let snappedH = 28 + floor(max(0, req.height - 28) / 16) * 16
+            let actual = CGRect(x: req.minX, y: req.minY, width: req.width, height: snappedH)
+            termCaps.observeActualFrame(requested: req, actual: actual)
+            if !termCaps.resizableH || termCaps.fixedH != nil {
+              return "BUG-088 regression: terminal resizableH falsely locked at slotH=\(h): \(termCaps)"
+            }
+          }
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-089 (Pro Software Utility Palette Classification — Never Hijacks Main or Gets Popup-Clamped)
+
+  private static func propBug089_UtilityPaletteDisambiguation() {
+    struct PaletteCase: CustomStringConvertible {
+      let subrole: String
+      let role: String
+      let isModal: Bool
+      let isMain: Bool
+      let hasTitle: Bool
+      let size: CGSize
+      var description: String { "sub=\(subrole) role=\(role) modal=\(isModal) main=\(isMain) title=\(hasTitle) sz=\(size)" }
+    }
+    let seeds: [PaletteCase] = [
+      PaletteCase(subrole: "AXFloatingWindow", role: "AXWindow", isModal: false, isMain: false, hasTitle: true, size: CGSize(width: 240, height: 520)),
+      PaletteCase(subrole: "AXSystemFloatingWindow", role: "AXWindow", isModal: false, isMain: false, hasTitle: true, size: CGSize(width: 260, height: 400)),
+      PaletteCase(subrole: "AXInspector", role: "AXWindow", isModal: false, isMain: false, hasTitle: true, size: CGSize(width: 300, height: 600)),
+      PaletteCase(subrole: "AXUtility", role: "AXWindow", isModal: false, isMain: false, hasTitle: true, size: CGSize(width: 220, height: 300)),
+      PaletteCase(subrole: "AXDrawer", role: "AXWindow", isModal: false, isMain: false, hasTitle: false, size: CGSize(width: 200, height: 500)),
+      PaletteCase(subrole: "", role: "AXPopover", isModal: false, isMain: false, hasTitle: false, size: CGSize(width: 320, height: 240)),
+      // Modal floating/dialog MUST NOT be classified as utility palette — it must remain popup/sheet!
+      PaletteCase(subrole: "AXFloatingWindow", role: "AXWindow", isModal: true, isMain: false, hasTitle: true, size: CGSize(width: 360, height: 220)),
+      PaletteCase(subrole: "AXDialog", role: "AXWindow", isModal: false, isMain: false, hasTitle: true, size: CGSize(width: 400, height: 240)),
+      PaletteCase(subrole: "AXSheet", role: "AXSheet", isModal: false, isMain: false, hasTitle: false, size: CGSize(width: 500, height: 300)),
+      PaletteCase(subrole: "AXStandardWindow", role: "AXWindow", isModal: false, isMain: true, hasTitle: true, size: CGSize(width: 1200, height: 800)),
+    ]
+    let subroles = ["AXFloatingWindow", "AXSystemFloatingWindow", "AXInspector", "AXUtility", "AXDrawer", "AXDialog", "AXSystemDialog", "AXSheet", "AXStandardWindow", "AXUnknown", ""]
+    let roles = ["AXWindow", "AXPopover", "AXSheet", ""]
+    let safe = CGRect(x: 0, y: 44, width: 1170, height: 760)
+    let stage = CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+    PBT.forAll(
+      "PROP-BUG-089",
+      "isUtilityPalette classifies non-modal floating toolbars/inspectors as .utility (never .main or clamped .popup) while preserving modal dialogs & sheets",
+      iterations: 250,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        PaletteCase(
+          subrole: rng.choose(subroles),
+          role: rng.choose(roles),
+          isModal: rng.nextBool(),
+          isMain: rng.nextBool(),
+          hasTitle: rng.nextBool(),
+          size: CGSize(width: rng.choose([80, 150, 240, 420, 1200]), height: rng.choose([40, 100, 240, 520, 800]))
+        )
+      },
+      property: { c in
+        let isPal = isUtilityPalette(subrole: c.subrole, role: c.role, isModal: c.isModal, isMain: c.isMain, hasTitle: c.hasTitle, size: c.size)
+        let isSheet = (c.subrole == "AXSheet" || c.role == "AXSheet")
+        let isDialog = (c.subrole == "AXDialog" || c.subrole == "AXSystemDialog")
+        let isPaletteSub = ["AXFloatingWindow", "AXSystemFloatingWindow", "AXInspector", "AXUtility", "AXDrawer"].contains(c.subrole) || c.role == "AXPopover"
+
+        if c.isModal && isPal { return "modal window misclassified as utility palette: \(c)" }
+        if (isSheet || isDialog) && isPal { return "sheet/dialog misclassified as utility palette: \(c)" }
+        if !c.isModal && !isSheet && !isDialog && isPaletteSub && !isPal {
+          return "non-modal floating palette not detected: \(c)"
+        }
+
+        let rect = CGRect(x: 200, y: 200, width: c.size.width, height: c.size.height)
+        let role = classifyWindowRole(
+          isMainCandidate: c.subrole == "AXStandardWindow" || c.isMain,
+          hasOwner: !c.isMain,
+          isDialogOrFloating: isDialog || isPaletteSub || c.isModal,
+          isSheet: isSheet,
+          rect: rect,
+          parentRect: CGRect(x: 0, y: 44, width: 1200, height: 800),
+          isUtilityPalette: isPal
+        )
+        if isPal {
+          if role != .utility { return "utility palette classified as \(role) instead of .utility: \(c)" }
+          if clampRoleRect(role: role, rect: rect, safeRect: safe, stageBounds: stage) != nil {
+            return "utility palette was unexpectedly popup-clamped!"
+          }
+        }
+        if isSheet && role != .sheet { return "sheet misclassified as \(role)" }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-090-badge (WindowCapabilities.constraintBadgeLabel & constraintBadgeText Determinism & Extreme-Value Safety)
+
+  private static func propBug090_CapabilityConstraintBadges() {
+    let seeds: [WindowCapabilities] = [
+      WindowCapabilities(),
+      WindowCapabilities(resizableW: false, resizableH: false, fixedW: 232, fixedH: 322),
+      WindowCapabilities(resizableW: false, fixedW: 715),
+      WindowCapabilities(resizableH: false, fixedH: 480),
+      WindowCapabilities(aspectRatio: 16.0 / 9.0),
+      WindowCapabilities(gridStepW: 8, gridStepH: 16),
+      WindowCapabilities(minW: 820),
+      WindowCapabilities(minW: 200), // <= 240 -> free window -> nil badge
+      // Adversarial huge/NaN/Inf values MUST NEVER trap Int(round(...))!
+      WindowCapabilities(fixedW: 1e20, fixedH: 400),
+      WindowCapabilities(minW: 1e308),
+      WindowCapabilities(minW: .infinity, fixedW: .nan, aspectRatio: .nan, gridStepW: .infinity),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-090-badge",
+      "WindowCapabilities.constraintBadgeLabel & constraintBadgeText classify fixed/aspect/grid/wide/free windows deterministically without trapping on extreme Float64 values",
+      iterations: 200,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        WindowCapabilities(
+          minW: rng.nextBool() ? rng.nextAdversarialCGFloat(in: -50...2000) : nil,
+          fixedW: rng.nextInt(in: 0...4) == 0 ? rng.nextAdversarialCGFloat(in: -50...1500) : nil,
+          fixedH: rng.nextInt(in: 0...4) == 0 ? rng.nextAdversarialCGFloat(in: -50...1500) : nil,
+          aspectRatio: rng.nextInt(in: 0...4) == 0 ? rng.nextAdversarialCGFloat(in: -1...10) : nil,
+          gridStepW: rng.nextInt(in: 0...4) == 0 ? rng.nextAdversarialCGFloat(in: -5...80) : nil,
+          gridStepH: rng.nextInt(in: 0...4) == 0 ? rng.nextAdversarialCGFloat(in: -5...80) : nil
+        )
+      },
+      property: { caps in
+        let s = caps.sanitized()
+        let label = caps.constraintBadgeLabel
+        let text = caps.constraintBadgeText
+        if (label == nil) != (text == nil) {
+          return "label/text presence mismatch: label=\(String(describing: label)) vs text=\(String(describing: text))"
+        }
+        if s.fixedW != nil || s.fixedH != nil {
+          if label != "固定尺寸" { return "fixed window got label \(String(describing: label))" }
+        } else if s.aspectRatio != nil {
+          if label != "比例锁定" { return "aspect window got label \(String(describing: label))" }
+        } else if s.gridStepW != nil || s.gridStepH != nil {
+          if label != "网格对齐" { return "grid window got label \(String(describing: label))" }
+        } else if let mw = s.minW, mw > StageLayout.minRibbonColumnWidth {
+          if label != "宽窗" { return "wide window minW=\(mw) got label \(String(describing: label))" }
+        } else {
+          if label != nil { return "free window got unexpected badge \(String(describing: label))" }
         }
         return nil
       }

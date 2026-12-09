@@ -31,7 +31,7 @@ use crate::platform::windows::{
     classify_runtime_kind, should_manage_window, DiscoveredWindow, WindowRuntimeKind,
     WindowStyleProbe,
 };
-use crate::ui::chrome::{ChromeAction, ShelfItemKind};
+use crate::ui::chrome::{BackdropColumnFrame, ChromeAction, ShelfItemKind, TopBarLayout};
 use crate::ui::spatial::{
     compute_thumbnail_projection, DwmThumbnailBackend, DwmThumbnailManager, ThumbnailProjection,
 };
@@ -326,6 +326,7 @@ pub fn run_self_test() -> SelfTestReport {
         columns: 3,
         initial_mode: ViewMode::Stage,
         journal_path: journal_path.clone(),
+        capabilities_path: None,
         agents_config_path: None,
         quotas_dir: None,
     };
@@ -445,6 +446,7 @@ pub fn run_self_test() -> SelfTestReport {
             columns: 3,
             initial_mode: ViewMode::Stage,
             journal_path: stranger_journal_path.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -631,6 +633,7 @@ pub fn run_self_test() -> SelfTestReport {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: std::env::temp_dir().join(format!("stage-selftest-q-{}.json", nonce)),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: Some(quotas_dir.clone()),
         },
@@ -709,6 +712,7 @@ pub fn run_self_test() -> SelfTestReport {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: std::env::temp_dir().join(format!("stage-selftest-m-{}.json", nonce)),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -812,7 +816,7 @@ pub fn run_self_test() -> SelfTestReport {
         "Spatial DWM thumbnail manager failed projection containment or cleanup",
     );
 
-    // 12. DPI scale boundary sanitization + #116 unified single 44pt top bar + zero-edge-gap flush.
+    // 12. DPI scale boundary sanitization + Round 3 flush outer + 4pt drawer gap + right-grouped 44pt top bar.
     let dpi_zero = DpiScale::from_dpi(0, 0);
     let dpi_huge = DpiScale::from_dpi(99_999, 99_999);
     let all_4_states_44 = [
@@ -824,7 +828,7 @@ pub fn run_self_test() -> SelfTestReport {
     .iter()
     .all(|&(q, m)| {
         let h = StageLayout::effective_top_bar_height(q, m);
-        let tb = crate::ui::TopBarLayout::compute(1440.0, h, q, m);
+        let tb = TopBarLayout::compute_with_options(1440.0, h, q, m, true, false, false);
         let no_col_dup = !tb
             .static_control_actions()
             .iter()
@@ -833,11 +837,16 @@ pub fn run_self_test() -> SelfTestReport {
             (Some(qr), Some(mr)) => qr.max_x() <= mr.min_x() && !qr.overlaps_strictly(mr),
             _ => true,
         };
+        let right_grouped = tb.mode_switch_in_right_group
+            && tb.left_rect.max_x() <= tb.right_group_rect.min_x()
+            && tb.right_group_rect.contains_rect(tb.mode_switch_rect)
+            && tb.bounds.contains_rect(tb.right_group_rect);
         (h - 44.0).abs() < 1e-6
             && tb.quota_rect.is_some() == q
             && tb.marquee_rect.is_some() == m
             && no_col_dup
             && center_disjoint
+            && right_grouped
     });
     let l_one = primary_1080p_125.compute_logical_stage_layout_with_top_bar(
         false,
@@ -848,23 +857,250 @@ pub fn run_self_test() -> SelfTestReport {
         StageLayout::effective_top_bar_height(true, true),
     );
     let local_work = primary_1080p_125.local_logical_work_area();
+    let expected_drawer_gap_px = (StageLayout::DRAWER_GAP * primary_1080p_125.dpi.factor()).floor();
+    let phys_drawer_gap = l_phys.right_drawer.min_x() - l_phys.stage_slot.max_x();
     let zero_gap_ok = all_4_states_44
+        && (StageLayout::COLUMN_GAP - 6.0).abs() < 1e-6
+        && (StageLayout::DRAWER_GAP - 4.0).abs() < 1e-6
         && (l_one.top_bar.min_x() - 0.0).abs() < 1e-6
         && (l_one.top_bar.min_y() - 0.0).abs() < 1e-6
         && (l_one.top_bar.height - 44.0).abs() < 1e-6
         && (l_one.stage_slot.min_y() - l_one.top_bar.max_y()).abs() < 1e-6
         && (l_one.ribbon_scroll_bar.min_y() - l_one.stage_slot.max_y()).abs() < 1e-6
         && (l_one.stage_slot.height - (local_work.height - 84.0)).abs() < 1e-6
-        && (l_phys.stage_slot.max_x() - l_phys.right_drawer.min_x()).abs() <= 1.0
+        && phys_drawer_gap >= expected_drawer_gap_px
         && (l_phys.stage_slot.min_y() - l_phys.top_bar.max_y()).abs() <= 1.0
         && app.bottom_rail.column_buttons.len() == 3;
     check(
-        "dpi_sanitization_zero_edge_gap_and_unified_44pt_top_bar",
+        "dpi_sanitization_flush_outer_drawer_gap_and_right_grouped_44pt_top_bar",
         dpi_zero == DpiScale::STANDARD
             && dpi_huge.dpi_x == 768
             && StageLayout::MIN_RIBBON_COLUMN_WIDTH == 240.0
             && zero_gap_ok,
-        "DPI sanitization, zero-edge-gap flush geometry, or unified 44pt 4-state top bar violated",
+        "DPI sanitization, flush outer + 4pt drawer gap, or right-grouped 44pt 4-state top bar violated",
+    );
+
+    // 13. Round 3 INV-050: 6pt inter-column visual gutter across ALL 8 Windows DPIs (100%..300%) + focus ring.
+    let all_8_dpis_gutter_ok = [100u32, 125, 150, 175, 200, 225, 250, 300]
+        .iter()
+        .all(|&pct| {
+            let scale = pct as f64 / 100.0;
+            let mon = WinMonitor::simulated(
+                r"\\.\DISPLAY2",
+                Rect::new(-(1920.0 * scale).round(), 0.0, (1920.0 * scale).round(), (1080.0 * scale).round()),
+                (40.0 * scale).round(),
+                pct,
+                false,
+            );
+            let logical = mon.compute_logical_stage_layout(false);
+            let min_phys_gap = (StageLayout::COLUMN_GAP * scale).floor();
+            [2usize, 3].iter().all(|&cols| {
+                let c_rects = StageLayout::ribbon_columns(logical.stage_slot, cols);
+                if c_rects.len() != cols {
+                    return false;
+                }
+                let phys_cols: Vec<(String, Rect)> = c_rects
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| (format!("e-{}", i), mon.logical_to_physical(r)))
+                    .collect();
+                let gutter_ok = phys_cols
+                    .windows(2)
+                    .all(|p| p[1].1.min_x() - p[0].1.max_x() >= min_phys_gap);
+                let (frames, divs) = BackdropColumnFrame::build_frames(
+                    mon.work_area,
+                    &phys_cols,
+                    Some("e-0"),
+                    &[],
+                    scale,
+                );
+                let rings_disjoint = frames
+                    .windows(2)
+                    .all(|p| p[0].accent_ring_rect.max_x() <= p[1].accent_ring_rect.min_x());
+                gutter_ok && rings_disjoint && frames.len() == cols && divs.len() == cols - 1
+            })
+        });
+    check(
+        "round3_6pt_mixed_dpi_physical_gutter_and_focus_rings",
+        all_8_dpis_gutter_ok,
+        "6pt inter-column physical gutter (< floor(6*scale)) or active focus ring overlap across 8 DPIs",
+    );
+
+    // 14. Round 3 INV-047: Persistent CapabilityStore (capabilities.json) 1-shot warm-fit + scale isolation.
+    let caps_path = std::env::temp_dir().join(format!("stage-selftest-caps-{}.json", nonce));
+    let j_warm1 = std::env::temp_dir().join(format!("stage-selftest-warm1-{}.json", nonce));
+    let j_warm2 = std::env::temp_dir().join(format!("stage-selftest-warm2-{}.json", nonce));
+    let fixed_vis = Rect::new(20.0, 20.0, 500.0, 420.0);
+    let mk_warm_scene = |jpath: &std::path::PathBuf| {
+        let mut w_ops = MockWin32Ops::default();
+        let mut st = MockWindowState::new(8101, fixed_vis, win11_insets);
+        st.style_probe = WindowStyleProbe::fixed_size_window();
+        st.fixed_visible_size_px = Some((500.0, 420.0));
+        w_ops.insert(st);
+        let dw = DiscoveredWindow::simulated(
+            8101,
+            801,
+            "WarmTool",
+            "WarmTool Settings",
+            "Win32Dlg",
+            fixed_vis,
+            win11_insets,
+            primary_1080p_125.dpi,
+            WindowStyleProbe::fixed_size_window(),
+            false,
+        );
+        let mut w_app = StageApp::new(
+            9999,
+            LaunchConfig {
+                theme: ThemeTone::Dusk,
+                columns: 2,
+                initial_mode: ViewMode::Stage,
+                journal_path: jpath.clone(),
+                capabilities_path: Some(caps_path.clone()),
+                agents_config_path: None,
+                quotas_dir: None,
+            },
+            w_ops,
+        );
+        w_app.set_monitors(vec![primary_1080p_125.clone()]);
+        w_app.refresh_windows(&[dw], Some(8101), 1_700_000_500.0);
+        w_app
+    };
+    let mut warm_app1 = mk_warm_scene(&j_warm1);
+    let _ = warm_app1.sync_stage_tiling(None);
+    let _ = warm_app1.tiler.restore_all_borrowed();
+    let caps_saved = caps_path.exists();
+
+    let mut warm_app2 = mk_warm_scene(&j_warm2);
+    let warm_res = warm_app2.sync_stage_tiling(None).unwrap();
+    let one_shot_moves = warm_app2.tiler.ops.windows[&8101].move_count;
+    let warm_hit = !warm_res.warm_hit_entities.is_empty();
+    let _ = warm_app2.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&caps_path);
+    let _ = std::fs::remove_file(&j_warm1);
+    let _ = std::fs::remove_file(&j_warm2);
+    check(
+        "round3_persistent_capability_store_1shot_warm_fit",
+        caps_saved && warm_hit && one_shot_moves == 1,
+        "Persistent CapabilityStore failed to save or achieve 1-shot warm-fit (zero bounce on restart)",
+    );
+
+    // 15. Round 3 INV-048: Minimized (IsIconic -32000) stranger window borrow-and-return bijection.
+    let j_min = std::env::temp_dir().join(format!("stage-selftest-min-{}.json", nonce));
+    let normal_vis = Rect::new(180.0, 120.0, 900.0, 640.0);
+    let mut min_ops = MockWin32Ops::default();
+    let min_state = MockWindowState::new_minimized(8201, normal_vis, win11_insets);
+    let expected_normal_outer = min_state.normal_outer_rect.unwrap();
+    min_ops.insert(min_state);
+    let mut min_dw = DiscoveredWindow::simulated(
+        8201,
+        820,
+        "MiniApp",
+        "MiniApp Doc",
+        "Win32App",
+        Rect::new(-32_000.0, -32_000.0, 160.0, 28.0),
+        DwmBorderInsets::ZERO,
+        mon_100.dpi,
+        WindowStyleProbe::standard_resizable(),
+        false,
+    );
+    min_dw.is_minimized = true;
+    let mut min_app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: j_min.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        min_ops,
+    );
+    min_app.set_monitors(vec![mon_100.clone()]);
+    min_app.refresh_windows(&[min_dw], None, 1_700_000_600.0);
+    let _ = min_app.sync_stage_tiling(None);
+    let min_eid = min_app.entities[0].id.clone();
+    let j_entry_ok = min_app
+        .tiler
+        .journal
+        .get(&min_eid)
+        .map(|e| e.was_minimized == Some(true) && e.bounds() == expected_normal_outer)
+        .unwrap_or(false);
+    let restored_n = min_app.tiler.restore_all_borrowed();
+    let restored_ok = restored_n == 1
+        && min_app.tiler.ops.is_iconic(8201)
+        && min_app.tiler.ops.get_window_rect(8201) == Some(expected_normal_outer);
+    let _ = std::fs::remove_file(&j_min);
+    check(
+        "round3_minimized_iconic_32000_borrow_return_bijection",
+        j_entry_ok && restored_ok,
+        "Minimized IsIconic window recorded -32000 or failed was_minimized borrow-and-return bijection",
+    );
+
+    // 16. Round 3 INV-051: External-launch auto-adoption & displaced window sinking behind backdrop.
+    let j_adopt = std::env::temp_dir().join(format!("stage-selftest-adopt-{}.json", nonce));
+    let mut a_ops = MockWin32Ops::default();
+    let v_a = Rect::new(40.0, 60.0, 900.0, 700.0);
+    let v_b = Rect::new(500.0, 80.0, 760.0, 640.0);
+    a_ops.insert(MockWindowState::new(8301, v_a, win11_insets));
+    a_ops.insert(MockWindowState::new(8302, v_b, win11_insets));
+    let d_a = DiscoveredWindow::simulated(
+        8301, 831, "DeepSeek", "DeepSeek", "Chrome_WidgetWin_1", v_a, win11_insets, mon_100.dpi, WindowStyleProbe::standard_resizable(), false,
+    );
+    let d_b = DiscoveredWindow::simulated(
+        8302, 832, "SystemSettings", "Settings", "ApplicationFrameWindow", v_b, win11_insets, mon_100.dpi, WindowStyleProbe::standard_resizable(), false,
+    );
+    let mut a_app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: j_adopt.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        a_ops,
+    );
+    a_app.set_monitors(vec![mon_100.clone()]);
+    a_app.shelf_open = true;
+    a_app.refresh_windows(&[d_a.clone()], Some(8301), 100.0);
+    let _ = a_app.sync_stage_tiling(Some(8888));
+    // User launches Settings externally at t = 105.0 -> guardian emits AdoptExternalWindow!
+    let phys_1col = mon_100.compute_physical_stage_layout(true);
+    let adopt_act = a_app.guardian.process_event_with_adoption(
+        WinEvent { kind: WinEventKind::Foreground, hwnd: 8302, pid: 832 },
+        Some(v_b),
+        Some(mon_100.work_area),
+        Some(phys_1col.stage_slot),
+        Some(WindowStyleProbe::standard_resizable()),
+        None,
+        true,
+        105.0,
+    );
+    let adopted = a_app.adopt_external_window(
+        8302,
+        832,
+        None,
+        Some(&[d_a, d_b]),
+        Some(8888),
+        105.0,
+    );
+    let b_vis = a_app.tiler.ops.get_dwm_extended_frame_bounds(8302).unwrap_or(Rect::ZERO);
+    let adopt_ok = matches!(adopt_act, WinEventAction::AdoptExternalWindow { hwnd: 8302, .. })
+        && adopted.is_some()
+        && phys_1col.stage_slot.contains_rect(b_vis)
+        && !b_vis.overlaps_strictly(phys_1col.right_drawer)
+        && a_app.tiler.ops.sunk_hwnds.contains(&8301);
+    let _ = a_app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&j_adopt);
+    check(
+        "round3_external_launch_auto_adoption_and_displaced_sink",
+        adopt_ok,
+        "External newly launched app was not auto-adopted inside stage_slot or failed to sink displaced app behind backdrop",
     );
 
     let _ = std::fs::remove_file(&journal_path);
@@ -937,6 +1173,7 @@ pub fn run_benchmarks() -> BenchReport {
                 columns: 3,
                 initial_mode: ViewMode::Stage,
                 journal_path: jpath.clone(),
+                capabilities_path: None,
                 agents_config_path: None,
                 quotas_dir: None,
             },
@@ -1080,6 +1317,83 @@ pub fn run_benchmarks() -> BenchReport {
             us_per_op: (total_ms * 1000.0) / (iters as f64),
             ops_per_sec: (iters as f64) / elapsed.as_secs_f64().max(1e-9),
             detail: format!("checksum={:.0}", acc.rem_euclid(100_000.0)),
+        });
+    }
+
+    // Bench 5: Warm-cache 1-shot stranger fit + zero-waste DeferWindowPos skip & neighbor pre-warm.
+    {
+        let iters = 1_000usize;
+        let mon = WinMonitor::simulated(
+            r"\\.\DISPLAY1",
+            Rect::new(0.0, 0.0, 2560.0, 1440.0),
+            48.0,
+            150,
+            true,
+        );
+        let jpath = std::env::temp_dir().join("stage-win-bench-warm.json");
+        let cpath = std::env::temp_dir().join("stage-win-bench-warm-caps.json");
+        let mut ops = MockWin32Ops::default();
+        let mut wins = Vec::new();
+        for i in 0..5u64 {
+            let hwnd = 7500 + i;
+            let vis = Rect::new(40.0 + i as f64 * 20.0, 40.0, 640.0, 480.0);
+            let mut st = MockWindowState::new(hwnd, vis, insets);
+            if i == 0 {
+                st.style_probe = WindowStyleProbe::fixed_size_window();
+                st.fixed_visible_size_px = Some((640.0, 480.0));
+            }
+            wins.push(DiscoveredWindow::simulated(
+                hwnd,
+                500 + i as u32,
+                &format!("WarmApp{}", i),
+                &format!("Doc {}", i),
+                "Win32App",
+                vis,
+                insets,
+                mon.dpi,
+                st.style_probe,
+                false,
+            ));
+            ops.insert(st);
+        }
+        let mut app = StageApp::new(
+            9999,
+            LaunchConfig {
+                theme: ThemeTone::Dusk,
+                columns: 2,
+                initial_mode: ViewMode::Stage,
+                journal_path: jpath.clone(),
+                capabilities_path: Some(cpath.clone()),
+                agents_config_path: None,
+                quotas_dir: None,
+            },
+            ops,
+        );
+        app.set_monitors(vec![mon]);
+        app.refresh_windows(&wins, Some(7500), 100.0);
+        let _ = app.sync_stage_tiling(Some(8888));
+        let batches_before = app.tiler.ops.batch_count;
+        let mut prewarm_hits = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            if let Some(res) = app.sync_stage_tiling(Some(8888)) {
+                prewarm_hits += res.prewarmed_neighbor_ids.len();
+            }
+        }
+        let elapsed = t0.elapsed();
+        let extra_batches = app.tiler.ops.batch_count - batches_before;
+        let _ = app.tiler.restore_all_borrowed();
+        let _ = std::fs::remove_file(&jpath);
+        let _ = std::fs::remove_file(&cpath);
+
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        entries.push(BenchEntry {
+            name: "warm_cache_zero_waste_defer_pos_and_prewarm".to_string(),
+            iterations: iters,
+            total_ms,
+            us_per_op: (total_ms * 1000.0) / (iters as f64),
+            ops_per_sec: (iters as f64) / elapsed.as_secs_f64().max(1e-9),
+            detail: format!("extra_defer_batches={}, prewarmed={}", extra_batches, prewarm_hits),
         });
     }
 

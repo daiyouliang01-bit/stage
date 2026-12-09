@@ -150,4 +150,36 @@ enum RibbonStrip {
     }
     return FittedViewport(viewport: viewport(allIds: uniqueAll, pinnedIds: pinnedIds, cap: 1, offset: 0), rects: [stdSlot], desiredCap: clampedDesired)
   }
+
+  /// Predictive off-viewport adjacent neighbor IDs (`[offset + freeSlots, offset - 1]`, deduplicated & strictly outside `visibleIds`, `BUG-091`).
+  static func neighborPrewarmIds(viewport vp: Viewport) -> [String] {
+    guard !vp.scrollableIds.isEmpty, vp.freeSlots > 0, vp.offset >= 0 else { return [] }
+    let visibleSet = Set(vp.visibleIds)
+    var out: [String] = []
+    let (nextIdx, nextOverflow) = vp.offset.addingReportingOverflow(vp.freeSlots)
+    if !nextOverflow && nextIdx >= 0 && nextIdx < vp.scrollableIds.count {
+      let id = vp.scrollableIds[nextIdx]
+      if !id.isEmpty && !visibleSet.contains(id) { out.append(id) }
+    }
+    if vp.offset > 0 {
+      let prevIdx = vp.offset - 1
+      if prevIdx < vp.scrollableIds.count {
+        let id = vp.scrollableIds[prevIdx]
+        if !id.isEmpty && !visibleSet.contains(id) && !out.contains(id) { out.append(id) }
+      }
+    }
+    return out
+  }
+
+  static func neighborPrewarmIds(ordered: [String], offset: Int, freeSlots: Int, pinnedCount: Int) -> [String] {
+    let unique = deduped(ordered)
+    guard !unique.isEmpty, freeSlots > 0 else { return [] }
+    let clampedFree = min(freeSlots, unique.count)
+    let clampedPinned = max(0, min(pinnedCount, unique.count))
+    let totalDesired = clampedPinned + clampedFree
+    let frozenCount = unique.count <= totalDesired ? clampedPinned : min(clampedPinned, max(0, totalDesired - 1))
+    let cap = max(1, min(unique.count, frozenCount + clampedFree))
+    let vp = viewport(allIds: unique, pinnedIds: Array(unique.prefix(clampedPinned)), cap: cap, offset: offset)
+    return neighborPrewarmIds(viewport: vp)
+  }
 }

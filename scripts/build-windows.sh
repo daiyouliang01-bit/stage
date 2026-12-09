@@ -122,6 +122,8 @@ Quick Start:
   Stage.exe --bench               Run adaptive tiling, quota & 100-app marquee benchmarks
   Stage.exe --smoke-exit-ms 1500  Run live Win32 GUI smoke check and auto-exit cleanly
   Stage.exe --restore-windows     Restore all borrowed windows from %LOCALAPPDATA%\Stage\journal.json
+  Stage.exe --reset-capabilities  Clear persisted stranger-app size cache (%LOCALAPPDATA%\Stage\capabilities.json)
+  Stage.exe --capabilities <PATH> Override persistent capability cache file path
 
 Universal Quotas (Zero-Config Drop-In JSON):
   Place any *.json file (used/limit, remaining/total, credits_used/credits_limit, windows[], tok_s) in:

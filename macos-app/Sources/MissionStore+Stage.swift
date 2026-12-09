@@ -79,8 +79,14 @@ extension MissionStore {
   private func commitRibbonChange(anchorId: String?, offset: Int? = nil, currentCap: Int? = nil, syncCapture: Bool = true) -> RibbonStrip.FittedViewport {
     let fitted = ribbonFittedLayout(offset: offset, currentCap: currentCap ?? max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: anchorId)
     applyFittedRibbon(fitted)
-    if syncCapture { syncCaptureTargets() }
-    if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
+    if viewMode == .stage {
+      // BUG-093: Dispatch Stage tiling FIRST with precomputed fit (zero duplicate ribbonFittedLayout, zero premature capture churn).
+      perimeterStage.markProgrammaticSwitch()
+      perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted)
+      if syncCapture { syncCaptureTargets() }
+    } else if syncCapture {
+      syncCaptureTargets()
+    }
     return fitted
   }
 
@@ -96,13 +102,20 @@ extension MissionStore {
   func ribbonVisibleEntities() -> [StageEntity] { let byId = windowedEntityMap().byId; return ribbonViewport().visibleIds.compactMap { byId[$0] } }
 
   func selectEntity(_ id: String) {
+    // BUG-090: Optimistic <1ms active highlight before async AX tiling finishes.
+    activeEntityId = id
     recordEntityUse(id)
     if viewMode == .stage {
       lastManualFocusSelectAt = Date(); ribbonAnchorEntityId = id
-      applyFittedRibbon(ribbonFittedLayout(currentCap: max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: id))
+      perimeterStage.markProgrammaticSwitch()
+      let fitted = ribbonFittedLayout(currentCap: max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: id)
+      applyFittedRibbon(fitted)
+      bringToFront(id)
+      perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted)
+      syncCaptureTargets()
+    } else {
+      bringToFront(id); syncCaptureTargets()
     }
-    activeEntityId = id; bringToFront(id); syncCaptureTargets()
-    if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
   }
 
   func enterTrueWindowStage(_ entityId: String) {
@@ -129,13 +142,20 @@ extension MissionStore {
     return orderIds.compactMap { byId[$0] }
   }
 
-  static let focusUsageDefaultsKey = "macstage.focusUsage"
+  nonisolated static let focusUsageDefaultsKey = "macstage.focusUsage"
 
   func recordEntityUse(_ id: String) {
     let now = Date().timeIntervalSince1970
     focusUsage[id] = FocusRailOrder.bump(focusUsage[id], now: now)
     focusUsage = FocusRailOrder.pruned(focusUsage, now: now)
-    if let data = try? JSONEncoder().encode(focusUsage) { UserDefaults.standard.set(data, forKey: Self.focusUsageDefaultsKey) }
+    // BUG-093: Immediate in-memory update, debounced background UserDefaults JSON encode (0ms main-thread I/O).
+    let snapshot = focusUsage, defaultsKey = Self.focusUsageDefaultsKey
+    focusUsageSaveTask?.cancel()
+    focusUsageSaveTask = Task.detached(priority: .utility) {
+      try? await Task.sleep(nanoseconds: UInt64(StageTiming.focusUsageSaveDebounceSeconds * 1_000_000_000))
+      guard !Task.isCancelled else { return }
+      if let data = try? JSONEncoder().encode(snapshot) { UserDefaults.standard.set(data, forKey: defaultsKey) }
+    }
   }
 
   static func loadFocusUsage() -> [String: FocusUsageStat] {
@@ -197,7 +217,13 @@ extension MissionStore {
       let next = anchor ?? fitted.viewport.visibleIds[0]; activeEntityId = next; recordEntityUse(next)
     }
     lastManualFocusSelectAt = Date()
-    if changed { syncCaptureTargets(); if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) } }
+    if changed {
+      if viewMode == .stage {
+        perimeterStage.markProgrammaticSwitch()
+        perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted)
+      }
+      syncCaptureTargets()
+    }
   }
 
   func scrollRibbon(delta: Int, silentAtEdge: Bool = false) {
@@ -209,8 +235,106 @@ extension MissionStore {
   func scrollRibbonToFront() { setRibbonOffset(0, focusEdge: -1) }
 
   func focusRibbonEntity(_ entityId: String) {
-    ribbonAnchorEntityId = entityId; activeEntityId = entityId; recordEntityUse(entityId); lastManualFocusSelectAt = Date()
+    // BUG-090: Optimistic <1ms active highlight before async AX tiling.
+    activeEntityId = entityId; ribbonAnchorEntityId = entityId; lastManualFocusSelectAt = Date(); recordEntityUse(entityId)
     commitRibbonChange(anchorId: entityId)
+  }
+
+  // MARK: - Round 3 Single-Window Capability Reset, Single-Window Return & External Auto-Adoption (BUG-081, BUG-090)
+
+  func capabilityBadge(for entity: StageEntity) -> String? {
+    tilingEngine.capabilityBadge(for: entity)
+  }
+
+  func capabilityBadge(for entityId: String) -> String? {
+    if let ent = entities.first(where: { $0.id == entityId }) { return tilingEngine.capabilityBadge(for: ent) }
+    return tilingEngine.capabilityBadge(for: entityId)
+  }
+
+  func resetWindowCapabilities(for entity: StageEntity) {
+    tilingEngine.resetCapabilities(for: entity.id, bundleId: entity.bundleId)
+    showToast("已重置「\(entity.windowBadge ?? entity.name)」的窗口适配学习")
+    if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
+  }
+
+  func resetCapability(for entityId: String) {
+    if let ent = entities.first(where: { $0.id == entityId }) {
+      resetWindowCapabilities(for: ent)
+    } else {
+      tilingEngine.resetCapabilities(for: entityId, bundleId: "")
+      showToast("已重置窗口适配学习")
+      if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
+    }
+  }
+
+  @discardableResult
+  func returnSingleBorrowedWindow(_ entityId: String) -> Bool {
+    let label = entityLabel(entityId)
+    guard tilingEngine.returnSingleWindow(entityId: entityId) else {
+      showToast("「\(label)」当前没有已借出的原位记录")
+      return false
+    }
+    showToast("已将「\(label)」归还到原始位置与尺寸")
+    return true
+  }
+
+  @discardableResult
+  func returnSingleWindow(_ entityId: String) -> Bool {
+    returnSingleBorrowedWindow(entityId)
+  }
+
+  func adoptExternalEntity(_ entityId: String) {
+    guard viewMode == .stage, perimeterStage.isActive else { return }
+    guard entities.contains(where: { $0.id == entityId && $0.windowCount > 0 && $0.pid > 0 }) else { return }
+    perimeterStage.markProgrammaticSwitch()
+    focusRibbonEntity(entityId)
+  }
+
+  func refreshAndAdoptForegroundApp(pid: pid_t, bundleId: String) {
+    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
+    // BUG-098: Do not reset an already-running stepped cold-launch watcher for the same PID.
+    if coldLaunchAdoptPid == pid, let existing = coldLaunchAdoptTask, !existing.isCancelled { return }
+    coldLaunchAdoptTask?.cancel()
+    coldLaunchAdoptPid = pid
+    let sysSvc = systemService
+    coldLaunchAdoptTask = Task { [weak self] in
+      defer {
+        Task { @MainActor [weak self] in
+          if self?.coldLaunchAdoptPid == pid {
+            self?.coldLaunchAdoptTask = nil
+            self?.coldLaunchAdoptPid = 0
+          }
+        }
+      }
+      for delay in StageTiming.coldLaunchRetryDelaysSeconds {
+        if delay > 0 {
+          try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+        guard !Task.isCancelled, let self, self.viewMode == .stage, self.perimeterStage.isActive else { return }
+        let apps = await Task.detached(priority: .userInitiated) { sysSvc.listRunningApps() }.value
+        guard !Task.isCancelled, self.viewMode == .stage, self.perimeterStage.isActive else { return }
+        if self.runningApps != apps { self.runningApps = apps }
+        self.recomputeEntities()
+        let windowed = self.ribbonWindowedEntities()
+        let match = windowed.first(where: { $0.pid == Int(pid) })
+          ?? (!bundleId.isEmpty ? windowed.first(where: { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) : nil)
+        if let target = match {
+          let frontNow = NSWorkspace.shared.frontmostApplication
+          let stillFront = frontNow?.processIdentifier == pid
+            || (!bundleId.isEmpty && frontNow?.bundleIdentifier?.caseInsensitiveCompare(bundleId) == .orderedSame)
+          guard stillFront else { return }
+          if let bounds = target.windowBounds, let stageQ = self.perimeterStage.activeStageQuartzBounds {
+            let r = CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
+            if !StageLayout.isForeignWindowInStage(windowRect: r, stageBounds: stageQ) { return }
+          }
+          self.perimeterStage.recordExternalAdoption(entityId: target.id)
+          self.adoptExternalEntity(target.id)
+          return
+        }
+        // If the launched process already terminated, stop retrying early.
+        if NSRunningApplication(processIdentifier: pid)?.isTerminated == true { return }
+      }
+    }
   }
 
   private func entityLabel(_ id: String) -> String { entities.first(where: { $0.id == id }).map { $0.windowBadge ?? $0.name } ?? id }

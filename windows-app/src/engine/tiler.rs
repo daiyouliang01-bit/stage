@@ -6,10 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use macstage_core::capability::{
-    clamp_role_rect, classify_window_role, fit_window_in_slot, CapabilityRegistry, ResizableHint,
-    WindowRole,
+    clamp_role_rect, classify_window_role, fit_window_in_slot, neighbor_prewarm_ids_for_viewport,
+    AdoptionDecision, AdoptionGuard, CapabilityCacheKey, CapabilityRegistry, CapabilityStore,
+    ForegroundActivationInput, ResizableHint, TilingWavePlanner, WindowCapabilities, WindowRole,
+    WindowStateFlags,
 };
 use macstage_core::journal::JournalEntry;
 use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
@@ -21,6 +24,43 @@ use crate::engine::journal::StageJournal;
 use crate::platform::dpi::DpiScale;
 use crate::platform::monitors::WinMonitor;
 use crate::platform::windows::{DiscoveredWindow, RawHwnd, WindowStyleProbe};
+
+/// Resolves the canonical persistent Windows capability cache path (`INV-047`):
+/// 1) `STAGE_CAPABILITIES_PATH` env override if set and non-empty,
+/// 2) `%LOCALAPPDATA%\Stage\capabilities.json` on Windows,
+/// 3) `$XDG_STATE_HOME/stage/capabilities.json` or `$TMPDIR/stage-capabilities.json` on non-Windows.
+pub fn default_capabilities_path() -> PathBuf {
+    if let Ok(override_path) = std::env::var("STAGE_CAPABILITIES_PATH") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("Stage")
+                .join("capabilities.json");
+        }
+    }
+    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg_state.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("stage")
+                .join("capabilities.json");
+        }
+    }
+    std::env::temp_dir().join("stage-capabilities.json")
+}
+
+fn current_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 /// One atomic positioning command inside a `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` batch.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +111,12 @@ pub struct TileBatchResult {
     pub skipped_elevated_hwnds: Vec<RawHwnd>,
     pub skipped_settled_hwnds: Vec<RawHwnd>,
     pub converged_entities: Vec<String>,
+    /// Previously tiled windows deterministically sunk behind `backdrop_hwnd` (`BUG-083`).
+    pub displaced_sunk_hwnds: Vec<RawHwnd>,
+    /// Adjacent off-viewport ribbon neighbors whose Win32 style & DWM insets were pre-warmed.
+    pub prewarmed_neighbor_ids: Vec<String>,
+    /// Entities that achieved a 1-shot warm hit from persistent `CapabilityStore` (`INV-047`).
+    pub warm_hit_entities: Vec<String>,
 }
 
 /// Outcome of clamping a foreign/child popup window into the safe zone between top & bottom chrome bars.
@@ -108,6 +154,13 @@ pub enum WinEventAction {
     None,
     /// Keep backdrop directly behind tiled windows and chrome topmost.
     SyncZOrder { foreground_hwnd: RawHwnd },
+    /// Newly launched or externally activated manageable app became frontmost on Stage display ->
+    /// auto-adopt into Stage slot, fit cleanly, and sink displaced windows (`BUG-081`, `INV-051`).
+    AdoptExternalWindow {
+        hwnd: RawHwnd,
+        pid: u32,
+        entity_id: Option<String>,
+    },
     /// Foreign or child popup overlapped top/bottom chrome -> clamp back into safe zone.
     ClampPopup { hwnd: RawHwnd },
     /// A tiled window closed -> remove from active set and request re-tile.
@@ -120,16 +173,35 @@ pub trait Win32WindowOps {
     fn is_window(&self, hwnd: RawHwnd) -> bool;
     fn is_iconic(&self, hwnd: RawHwnd) -> bool;
     fn is_zoomed(&self, hwnd: RawHwnd) -> bool;
+    /// Returns true if `DWMWA_CLOAKED != 0` (e.g. another Virtual Desktop or suspended UWP).
+    fn is_cloaked(&self, _hwnd: RawHwnd) -> bool {
+        false
+    }
     fn get_window_rect(&self, hwnd: RawHwnd) -> Option<Rect>;
     fn get_dwm_extended_frame_bounds(&self, hwnd: RawHwnd) -> Option<Rect>;
+    /// Queries the normal (non-minimized, non-maximized) window bounds via `GetWindowPlacement`
+    /// so iconic windows reporting `(-32000, -32000)` never corrupt `journal.json` (`INV-048`).
+    fn get_normal_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
+        self.get_window_rect(hwnd)
+            .filter(|r| r.is_finite() && r.x > -16_000.0 && r.y > -16_000.0)
+    }
     fn restore_window(&mut self, hwnd: RawHwnd) -> bool;
     fn maximize_window(&mut self, hwnd: RawHwnd) -> bool;
+    /// Re-minimizes a window without stealing focus (`SW_SHOWMINNOACTIVE`) on Borrow-and-Return.
+    fn minimize_window(&mut self, _hwnd: RawHwnd) -> bool {
+        false
+    }
     /// Atomically moves/resizes all windows in `commands` via `BeginDeferWindowPos` /
     /// `DeferWindowPos` / `EndDeferWindowPos`. Returns the list of HWNDs that succeeded.
     fn apply_defer_window_pos_batch(&mut self, commands: &[DeferPosCommand]) -> Vec<RawHwnd>;
     fn set_window_rect_single(&mut self, hwnd: RawHwnd, outer_rect: Rect, no_activate: bool) -> bool;
     fn set_foreground(&mut self, hwnd: RawHwnd) -> bool;
     fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool;
+    /// Deterministically sinks a displaced tiled window strictly behind `backdrop_hwnd` so it
+    /// never peeks behind the active app or bleeds through the 6pt inter-column gutter (`BUG-083`).
+    fn sink_window_behind_backdrop(&mut self, _hwnd: RawHwnd, _backdrop_hwnd: RawHwnd) -> bool {
+        false
+    }
     /// Probes Win32 `GWL_STYLE` / `GWL_EXSTYLE` / `GW_OWNER` for universal stranger-app capability & role checks.
     fn probe_style(&self, _hwnd: RawHwnd) -> Option<WindowStyleProbe> {
         None
@@ -173,6 +245,26 @@ impl Win32WindowOps for RealWin32Ops {
         hwnd != 0 && unsafe { IsZoomed(hwnd as usize as HWND) != 0 }
     }
 
+    fn is_cloaked(&self, hwnd: RawHwnd) -> bool {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        if hwnd == 0 {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd as usize as HWND,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+        };
+        hr >= 0 && cloaked != 0
+    }
+
     fn get_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
         use std::mem::zeroed;
         use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -212,6 +304,25 @@ impl Win32WindowOps for RealWin32Ops {
         }
     }
 
+    fn get_normal_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        if hwnd == 0 {
+            return None;
+        }
+        let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
+        wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(hwnd as usize as HWND, &mut wp) } != 0 {
+            let r = Self::to_rect(wp.rcNormalPosition);
+            if r.is_finite() && r.width > 0.0 && r.height > 0.0 && r.x > -16_000.0 && r.y > -16_000.0 {
+                return Some(r);
+            }
+        }
+        self.get_window_rect(hwnd)
+            .filter(|r| r.is_finite() && r.width > 0.0 && r.height > 0.0 && r.x > -16_000.0 && r.y > -16_000.0)
+    }
+
     fn restore_window(&mut self, hwnd: RawHwnd) -> bool {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
@@ -232,6 +343,18 @@ impl Win32WindowOps for RealWin32Ops {
         }
         unsafe {
             ShowWindow(hwnd as usize as HWND, SW_MAXIMIZE);
+        }
+        true
+    }
+
+    fn minimize_window(&mut self, hwnd: RawHwnd) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            ShowWindow(hwnd as usize as HWND, SW_SHOWMINNOACTIVE);
         }
         true
     }
@@ -363,6 +486,31 @@ impl Win32WindowOps for RealWin32Ops {
         }
     }
 
+    fn sink_window_behind_backdrop(&mut self, hwnd: RawHwnd, backdrop_hwnd: RawHwnd) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        if hwnd == 0 || backdrop_hwnd == 0 || hwnd == backdrop_hwnd {
+            return false;
+        }
+        let h = hwnd as usize as HWND;
+        unsafe {
+            if IsWindow(h) == 0 {
+                return false;
+            }
+            SetWindowPos(
+                h,
+                backdrop_hwnd as usize as HWND,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
+
     fn probe_style(&self, hwnd: RawHwnd) -> Option<WindowStyleProbe> {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -396,6 +544,9 @@ impl Win32WindowOps for RealWin32Ops {
 pub struct MockWindowState {
     pub hwnd: RawHwnd,
     pub outer_rect: Rect,
+    /// Saved normal (un-minimized / un-maximized) outer rect for `GetWindowPlacement` simulation
+    /// when `is_iconic == true` and `outer_rect` holds Win32's `(-32000, -32000)` iconic sentinel.
+    pub normal_outer_rect: Option<Rect>,
     /// Windows 10/11 invisible drop-shadow insets (typically 7px left/right/bottom, 0px top).
     pub dwm_insets: DwmBorderInsets,
     /// Probed Win32 style flags (`GWL_STYLE` / `GWL_EXSTYLE` / `GW_OWNER`).
@@ -414,6 +565,8 @@ pub struct MockWindowState {
     pub grid_step_px: Option<(f64, f64)>,
     pub is_iconic: bool,
     pub is_zoomed: bool,
+    /// Simulates `DWMWA_CLOAKED != 0` (window hidden on another Windows Virtual Desktop).
+    pub is_cloaked: bool,
     /// Simulates UIPI / `ERROR_ACCESS_DENIED` on elevated admin windows.
     pub is_elevated: bool,
     /// Total number of Win32 move/resize operations actually executed on this mock window.
@@ -422,9 +575,11 @@ pub struct MockWindowState {
 
 impl MockWindowState {
     pub fn new(hwnd: RawHwnd, visible_rect: Rect, dwm_insets: DwmBorderInsets) -> Self {
+        let outer_rect = dwm_insets.compensate_target(visible_rect);
         Self {
             hwnd,
-            outer_rect: dwm_insets.compensate_target(visible_rect),
+            outer_rect,
+            normal_outer_rect: Some(outer_rect),
             dwm_insets,
             style_probe: WindowStyleProbe::standard_resizable(),
             hard_min_visible_width_px: 0.0,
@@ -436,6 +591,7 @@ impl MockWindowState {
             grid_step_px: None,
             is_iconic: false,
             is_zoomed: false,
+            is_cloaked: false,
             is_elevated: false,
             move_count: 0,
         }
@@ -443,6 +599,22 @@ impl MockWindowState {
 
     pub fn visible_rect(&self) -> Rect {
         self.dwm_insets.visible_from_outer(self.outer_rect)
+    }
+
+    /// Creates a simulated minimized (`IsIconic`) Win32 window whose `GetWindowRect` reports the
+    /// synthetic `(-32000, -32000, 160, 28)` iconic sentinel while `GetWindowPlacement` preserves
+    /// its real `normal_visible_rect` (`INV-048`).
+    pub fn new_minimized(
+        hwnd: RawHwnd,
+        normal_visible_rect: Rect,
+        dwm_insets: DwmBorderInsets,
+    ) -> Self {
+        let normal_outer = dwm_insets.compensate_target(normal_visible_rect);
+        let mut st = Self::new(hwnd, normal_visible_rect, dwm_insets);
+        st.normal_outer_rect = Some(normal_outer);
+        st.outer_rect = Rect::new(-32_000.0, -32_000.0, 160.0, 28.0);
+        st.is_iconic = true;
+        st
     }
 }
 
@@ -454,6 +626,11 @@ pub struct MockWin32Ops {
     pub last_batch: Vec<DeferPosCommand>,
     pub foreground_hwnd: Option<RawHwnd>,
     pub backdrop_z_syncs: usize,
+    pub sunk_behind_backdrop: Vec<(RawHwnd, RawHwnd)>,
+    pub sunk_hwnds: HashSet<RawHwnd>,
+    pub restore_calls: usize,
+    pub minimize_calls: usize,
+    pub style_probe_calls: usize,
 }
 
 impl MockWin32Ops {
@@ -529,6 +706,10 @@ impl Win32WindowOps for MockWin32Ops {
         self.windows.get(&hwnd).map(|w| w.is_zoomed).unwrap_or(false)
     }
 
+    fn is_cloaked(&self, hwnd: RawHwnd) -> bool {
+        self.windows.get(&hwnd).map(|w| w.is_cloaked).unwrap_or(false)
+    }
+
     fn get_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
         self.windows.get(&hwnd).map(|w| w.outer_rect)
     }
@@ -537,13 +718,33 @@ impl Win32WindowOps for MockWin32Ops {
         self.windows.get(&hwnd).map(MockWindowState::visible_rect)
     }
 
+    fn get_normal_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
+        let w = self.windows.get(&hwnd)?;
+        if let Some(nr) = w.normal_outer_rect {
+            if nr.is_finite() && nr.width > 0.0 && nr.height > 0.0 && nr.x > -16_000.0 && nr.y > -16_000.0 {
+                return Some(nr);
+            }
+        }
+        if w.outer_rect.is_finite() && w.outer_rect.x > -16_000.0 && w.outer_rect.y > -16_000.0 {
+            Some(w.outer_rect)
+        } else {
+            None
+        }
+    }
+
     fn restore_window(&mut self, hwnd: RawHwnd) -> bool {
         if let Some(w) = self.windows.get_mut(&hwnd) {
             if w.is_elevated {
                 return false;
             }
+            if w.is_iconic && (w.outer_rect.x <= -16_000.0 || w.outer_rect.y <= -16_000.0) {
+                if let Some(nr) = w.normal_outer_rect {
+                    w.outer_rect = nr;
+                }
+            }
             w.is_iconic = false;
             w.is_zoomed = false;
+            self.restore_calls += 1;
             true
         } else {
             false
@@ -563,6 +764,20 @@ impl Win32WindowOps for MockWin32Ops {
         }
     }
 
+    fn minimize_window(&mut self, hwnd: RawHwnd) -> bool {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            if w.is_elevated {
+                return false;
+            }
+            w.is_iconic = true;
+            w.is_zoomed = false;
+            self.minimize_calls += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_defer_window_pos_batch(&mut self, commands: &[DeferPosCommand]) -> Vec<RawHwnd> {
         self.batch_count += 1;
         self.last_batch = commands.to_vec();
@@ -570,6 +785,7 @@ impl Win32WindowOps for MockWin32Ops {
         for cmd in commands {
             if let Some(w) = self.windows.get_mut(&cmd.hwnd) {
                 if Self::apply_rect_to_mock(w, cmd.target_outer_rect) {
+                    self.sunk_hwnds.remove(&cmd.hwnd);
                     ok.push(cmd.hwnd);
                 }
             }
@@ -588,6 +804,7 @@ impl Win32WindowOps for MockWin32Ops {
     fn set_foreground(&mut self, hwnd: RawHwnd) -> bool {
         if self.windows.contains_key(&hwnd) {
             self.foreground_hwnd = Some(hwnd);
+            self.sunk_hwnds.remove(&hwnd);
             true
         } else {
             false
@@ -599,20 +816,44 @@ impl Win32WindowOps for MockWin32Ops {
         true
     }
 
+    fn sink_window_behind_backdrop(&mut self, hwnd: RawHwnd, backdrop_hwnd: RawHwnd) -> bool {
+        if hwnd == 0 || backdrop_hwnd == 0 || hwnd == backdrop_hwnd {
+            return false;
+        }
+        if let Some(w) = self.windows.get(&hwnd) {
+            if w.is_elevated {
+                return false;
+            }
+            self.sunk_behind_backdrop.push((hwnd, backdrop_hwnd));
+            self.sunk_hwnds.insert(hwnd);
+            true
+        } else {
+            false
+        }
+    }
+
     fn probe_style(&self, hwnd: RawHwnd) -> Option<WindowStyleProbe> {
         self.windows.get(&hwnd).map(|w| w.style_probe)
     }
 }
 
 /// Core Windows Stage tiling engine coordinating `macstage_core` layout/ribbon/capability/
-/// min-width learning, adaptive centering, DWM shadow compensation, atomic `DeferWindowPos`
-/// batches, UIPI boundary isolation, and crash-safe borrow-and-return journal.
+/// persistent `CapabilityStore`, min-width learning, adaptive centering, DWM shadow compensation,
+/// atomic `DeferWindowPos` batches, predictive neighbor pre-warm, displaced-window Z-order
+/// sinking, UIPI boundary isolation, and crash-safe borrow-and-return journal.
 pub struct StageTiler<O: Win32WindowOps> {
     pub ops: O,
     pub journal: StageJournal,
     pub min_widths: MinWidthLearner,
     pub capabilities: CapabilityRegistry,
+    /// Persistent cross-launch capability store (`%LOCALAPPDATA%\Stage\capabilities.json`, `INV-047`).
+    pub capability_store: CapabilityStore,
+    pub capabilities_path: PathBuf,
+    pub active_scale_milli: Option<u32>,
     pub style_hints: HashMap<RawHwnd, WindowStyleProbe>,
+    /// Predictively pre-probed DWM invisible border insets for adjacent ribbon neighbors.
+    pub prewarmed_dwm_insets: HashMap<RawHwnd, DwmBorderInsets>,
+    pub prewarmed_neighbor_ids: Vec<String>,
     pub uipi_blocked_hwnds: HashSet<RawHwnd>,
     /// Tracks the last logical column slot in which a converged window settled to guarantee
     /// zero resize ping-pong oscillation across repeated refresh/poll passes.
@@ -624,18 +865,225 @@ pub struct StageTiler<O: Win32WindowOps> {
 
 impl<O: Win32WindowOps> StageTiler<O> {
     pub fn new(ops: O, journal_path: PathBuf) -> Self {
+        let caps_path = journal_path.with_extension("capabilities.json");
+        Self::with_capabilities_path(ops, journal_path, caps_path)
+    }
+
+    pub fn with_capabilities_path(
+        ops: O,
+        journal_path: PathBuf,
+        capabilities_path: PathBuf,
+    ) -> Self {
+        let now = current_unix_secs();
+        let capability_store =
+            CapabilityStore::load_from_disk(&capabilities_path, now).unwrap_or_default();
         Self {
             ops,
             journal: StageJournal::new(journal_path),
             min_widths: MinWidthLearner::new(),
             capabilities: CapabilityRegistry::new(),
+            capability_store,
+            capabilities_path,
+            active_scale_milli: None,
             style_hints: HashMap::new(),
+            prewarmed_dwm_insets: HashMap::new(),
+            prewarmed_neighbor_ids: Vec::new(),
             uipi_blocked_hwnds: HashSet::new(),
             last_settled_slot: HashMap::new(),
             active_tiled_hwnds: Vec::new(),
             active_tiled_entity_ids: Vec::new(),
             return_windows_on_leave: false,
         }
+    }
+
+    /// Switches active display scale bucket cleanly without erasing other DPI buckets (`INV-047`).
+    pub fn sync_scale_bucket(&mut self, scale_milli: u32) {
+        if self.active_scale_milli != Some(scale_milli) {
+            self.capabilities.clear();
+            self.last_settled_slot.clear();
+            self.active_scale_milli = Some(scale_milli);
+        }
+    }
+
+    /// Resets persisted & in-memory learned size capabilities for a single entity/bundle (`INV-047`).
+    pub fn reset_capability(&mut self, entity_id: &str, bundle_id: Option<&str>) -> usize {
+        self.capabilities.remove(entity_id);
+        self.min_widths.clear_session();
+        if let Some(b) = bundle_id.filter(|s| !s.is_empty()) {
+            self.min_widths.verified_by_bundle_id.remove(b);
+        }
+        self.last_settled_slot.clear();
+        let mut removed = self.capability_store.reset_key(entity_id);
+        if let Some(b) = bundle_id.filter(|s| !s.is_empty()) {
+            removed += self.capability_store.reset_key(b);
+        }
+        let _ = self.capability_store.save_atomic(&self.capabilities_path);
+        removed
+    }
+
+    /// Clears ALL persisted & in-memory learned capabilities (`--reset-capabilities` / tray menu).
+    pub fn reset_all_capabilities(&mut self) -> usize {
+        let removed = self.capability_store.len();
+        self.capabilities.clear();
+        self.min_widths = MinWidthLearner::new();
+        self.last_settled_slot.clear();
+        self.capability_store.clear();
+        let _ = std::fs::remove_file(&self.capabilities_path);
+        removed
+    }
+
+    /// Prepares a minimized (`IsIconic`) or maximized (`IsZoomed`) stranger window for immediate
+    /// focus in Stage mode, capturing its true normal pre-stage rect and recording
+    /// `was_minimized` / `was_maximized` in `StageJournal` BEFORE `ShowWindow(SW_RESTORE)` (`INV-048`).
+    pub fn prepare_window_for_focus(
+        &mut self,
+        entity: &StageEntity,
+        monitor: Option<&WinMonitor>,
+    ) -> bool {
+        let Some(hwnd) = entity.window_id else {
+            return false;
+        };
+        if !self.ops.is_window(hwnd)
+            || self.uipi_blocked_hwnds.contains(&hwnd)
+            || self.ops.is_cloaked(hwnd)
+        {
+            return false;
+        }
+        let was_iconic = self.ops.is_iconic(hwnd);
+        let was_maximized = self.ops.is_zoomed(hwnd);
+        if !was_iconic && !was_maximized {
+            return true;
+        }
+        let normal_before = self.ops.get_normal_window_rect(hwnd);
+        if !self.ops.restore_window(hwnd) {
+            self.uipi_blocked_hwnds.insert(hwnd);
+            return false;
+        }
+        let post_restore_outer = self.ops.get_window_rect(hwnd);
+        let borrow_outer = normal_before
+            .filter(|r| !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0)
+            .or_else(|| {
+                post_restore_outer.filter(|r| {
+                    !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0
+                })
+            });
+        if let Some(outer) = borrow_outer {
+            let dpi_factor = monitor.map(|m| m.dpi.factor()).unwrap_or(1.0);
+            let _ = self.journal.record_borrow_window_with_state(
+                entity.id.clone(),
+                entity.pid,
+                Some(entity.bundle_id.clone()),
+                hwnd,
+                entity.window_title.clone(),
+                outer,
+                dpi_factor,
+                was_maximized,
+                was_iconic,
+            );
+        }
+        true
+    }
+
+    fn lookup_warm_capabilities(
+        &mut self,
+        entity_id: &str,
+        bundle_id: &str,
+        scale_milli: u32,
+        now: f64,
+    ) -> (WindowCapabilities, bool) {
+        if let Some(caps) = self.capability_store.touch_warm(entity_id, scale_milli, now) {
+            return (caps, true);
+        }
+        if !bundle_id.is_empty()
+            && bundle_id != "uwp.untitled"
+            && bundle_id != "win32.unknown"
+        {
+            if let Some(caps) = self.capability_store.touch_warm(bundle_id, scale_milli, now) {
+                return (caps, true);
+            }
+        }
+        (self.capabilities.get_or_default(entity_id), false)
+    }
+
+    fn record_capability_in_store(
+        &mut self,
+        entity_id: &str,
+        bundle_id: &str,
+        scale_milli: u32,
+        caps: &WindowCapabilities,
+        now: f64,
+    ) -> bool {
+        if caps.access_denied || !caps.is_persistently_valid() {
+            return false;
+        }
+        let prev = self.capability_store.get_warm(entity_id, scale_milli, now);
+        let changed = prev.as_ref() != Some(caps);
+        let confidence = if caps.converged { 1.0 } else { 0.6 };
+        let mut stored = self
+            .capability_store
+            .put(entity_id, scale_milli, caps.clone(), now, confidence);
+        if !bundle_id.is_empty()
+            && bundle_id != "uwp.untitled"
+            && bundle_id != "win32.unknown"
+        {
+            let b_stored = self
+                .capability_store
+                .put(bundle_id, scale_milli, caps.clone(), now, confidence);
+            stored = stored || b_stored;
+        }
+        changed && stored
+    }
+
+    /// Predictively pre-probes `GWL_STYLE` and DWM shadow insets of adjacent off-viewport ribbon
+    /// neighbors (`offset + visible_cols` and `offset - 1`) for instant zero-stall scroll switches.
+    pub fn prewarm_neighbors(
+        &mut self,
+        fitted: &FittedViewport,
+        monitor: &WinMonitor,
+        entities_by_id: &HashMap<String, StageEntity>,
+        now: f64,
+    ) -> Vec<String> {
+        let scale_milli = CapabilityCacheKey::scale_to_milli(monitor.dpi.factor());
+        let neighbors = neighbor_prewarm_ids_for_viewport(&fitted.viewport);
+        let mut warmed = Vec::with_capacity(neighbors.len());
+        for eid in neighbors {
+            let Some(entity) = entities_by_id.get(&eid) else {
+                continue;
+            };
+            let Some(hwnd) = entity.window_id else {
+                continue;
+            };
+            if !self.ops.is_window(hwnd)
+                || self.uipi_blocked_hwnds.contains(&hwnd)
+                || self.ops.is_cloaked(hwnd)
+            {
+                continue;
+            }
+            if !self.style_hints.contains_key(&hwnd) {
+                if let Some(probe) = self.ops.probe_style(hwnd) {
+                    self.style_hints.insert(hwnd, probe);
+                }
+            }
+            if let (Some(outer), Some(vis)) = (
+                self.ops.get_window_rect(hwnd),
+                self.ops.get_dwm_extended_frame_bounds(hwnd),
+            ) {
+                if !JournalEntry::is_win32_minimized_sentinel(outer) {
+                    let insets = DwmBorderInsets::from_outer_and_visible(outer, vis);
+                    self.prewarmed_dwm_insets.insert(hwnd, insets);
+                }
+            }
+            let _ = self
+                .capability_store
+                .touch_warm(&eid, scale_milli, now)
+                .or_else(|| {
+                    self.capability_store
+                        .touch_warm(&entity.bundle_id, scale_milli, now)
+                });
+            warmed.push(eid);
+        }
+        self.prewarmed_neighbor_ids = warmed.clone();
+        warmed
     }
 
     /// Updates cached Win32 style probes and UIPI elevation hints from freshly discovered windows.
@@ -724,11 +1172,18 @@ impl<O: Win32WindowOps> StageTiler<O> {
         backdrop_hwnd: Option<RawHwnd>,
     ) -> TileBatchResult {
         let gen = self.journal.bump_generation();
+        let now = current_unix_secs();
+        let scale_milli = CapabilityCacheKey::scale_to_milli(monitor.dpi.factor());
+        self.sync_scale_bucket(scale_milli);
+
+        let prev_tiled_entity_ids = self.active_tiled_entity_ids.clone();
+        let prev_tiled_hwnds = self.active_tiled_hwnds.clone();
+
         let logical_layout =
             monitor.compute_logical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
         let logical_slot = logical_layout.stage_slot;
 
-        // First fit using already-learned min widths + capability lower bounds.
+        // First fit using already-learned min widths + scale-bucketed persisted capability bounds.
         let mut fitted = self.fit_viewport_with_learner(
             all_ordered_ids,
             pinned_ids,
@@ -737,17 +1192,28 @@ impl<O: Win32WindowOps> StageTiler<O> {
             offset,
             anchor_id,
             logical_slot,
+            scale_milli,
+            now,
             entities_by_id,
         );
 
         let mut learned = Vec::new();
+        let mut warm_hits = Vec::new();
         let mut degraded_from_feedback = false;
-        let (mut plans, mut skipped_elevated, mut skipped_settled) =
-            self.execute_fitted_pass(gen, monitor, &fitted, entities_by_id, &mut learned);
+        let (mut plans, mut skipped_elevated, mut skipped_settled) = self.execute_fitted_pass(
+            gen,
+            monitor,
+            scale_milli,
+            now,
+            &fitted,
+            entities_by_id,
+            &mut learned,
+            &mut warm_hits,
+        );
 
         // If feedback revealed a newly learned hard minimum/fixed width that overflowed its column
-        // slot (breaking zero-overlap in 3-col or 2-col), re-fit automatically (degrading 3 -> 2 -> 1)
-        // and re-apply atomically!
+        // slot (breaking >= 6pt visual gutter / zero-overlap in 3-col or 2-col), re-fit
+        // automatically (degrading 3 -> 2 -> 1) and re-apply atomically!
         let feedback_overflow = plans.iter().any(|p| {
             if p.skipped_elevated {
                 return false;
@@ -764,30 +1230,37 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 fitted.viewport.offset,
                 anchor_id,
                 logical_slot,
+                scale_milli,
+                now,
                 entities_by_id,
             );
             if refitted.viewport.cap < fitted.viewport.cap || refitted.rects != fitted.rects {
                 fitted = refitted;
                 degraded_from_feedback = true;
-                let (p2, s2, st2) =
-                    self.execute_fitted_pass(gen, monitor, &fitted, entities_by_id, &mut learned);
+                let (p2, s2, st2) = self.execute_fitted_pass(
+                    gen,
+                    monitor,
+                    scale_milli,
+                    now,
+                    &fitted,
+                    entities_by_id,
+                    &mut learned,
+                    &mut warm_hits,
+                );
                 plans = p2;
                 skipped_elevated = s2;
                 skipped_settled = st2;
             }
         }
 
-        // Update active tiled set & optionally return windows that left the stage.
-        let next_ids: HashSet<String> = fitted.viewport.visible_ids.iter().cloned().collect();
+        // Compute displaced windows via `TilingWavePlanner::displaced_entity_ids` (`BUG-083`).
+        let displaced_entities = TilingWavePlanner::displaced_entity_ids(
+            &prev_tiled_entity_ids,
+            &fitted.viewport.visible_ids,
+        );
         if self.return_windows_on_leave {
-            let leaving: Vec<String> = self
-                .active_tiled_entity_ids
-                .iter()
-                .filter(|id| !next_ids.contains(*id))
-                .cloned()
-                .collect();
-            for left_id in leaving {
-                self.return_single_window(&left_id, gen.saturating_sub(1));
+            for left_id in &displaced_entities {
+                self.return_single_window(left_id, gen.saturating_sub(1));
             }
         }
 
@@ -798,10 +1271,41 @@ impl<O: Win32WindowOps> StageTiler<O> {
             .map(|p| p.hwnd)
             .collect();
 
-        // Keep backdrop positioned strictly behind tiled windows.
-        if let (Some(bg), Some(&last_tiled)) = (backdrop_hwnd, self.active_tiled_hwnds.last()) {
-            self.ops.bring_backdrop_behind(bg, last_tiled);
+        // Keep backdrop positioned strictly behind newly tiled windows AND deterministically sink
+        // every displaced tiled window behind `backdrop_hwnd` so ZERO stale window peeks through
+        // the `6pt` inter-column gutter or behind centered stranger apps (`BUG-083`, `INV-051`)!
+        let mut displaced_sunk_hwnds = Vec::new();
+        if let Some(bg) = backdrop_hwnd {
+            if let Some(&last_tiled) = self.active_tiled_hwnds.last() {
+                self.ops.bring_backdrop_behind(bg, last_tiled);
+            }
+            let active_hwnd_set: HashSet<RawHwnd> =
+                self.active_tiled_hwnds.iter().copied().collect();
+            let mut sunk_seen = HashSet::new();
+            for old_hwnd in prev_tiled_hwnds {
+                if !active_hwnd_set.contains(&old_hwnd)
+                    && !self.uipi_blocked_hwnds.contains(&old_hwnd)
+                    && sunk_seen.insert(old_hwnd)
+                    && self.ops.sink_window_behind_backdrop(old_hwnd, bg)
+                {
+                    displaced_sunk_hwnds.push(old_hwnd);
+                }
+            }
+            for disp_eid in &displaced_entities {
+                if let Some(h) = entities_by_id.get(disp_eid).and_then(|e| e.window_id) {
+                    if !active_hwnd_set.contains(&h)
+                        && !self.uipi_blocked_hwnds.contains(&h)
+                        && sunk_seen.insert(h)
+                        && self.ops.sink_window_behind_backdrop(h, bg)
+                    {
+                        displaced_sunk_hwnds.push(h);
+                    }
+                }
+            }
         }
+
+        // Predictive neighbor pre-warm for instant next-scroll switches (`BUG-091`).
+        let prewarmed_neighbor_ids = self.prewarm_neighbors(&fitted, monitor, entities_by_id, now);
 
         let converged_entities = plans
             .iter()
@@ -818,6 +1322,9 @@ impl<O: Win32WindowOps> StageTiler<O> {
             skipped_elevated_hwnds: skipped_elevated,
             skipped_settled_hwnds: skipped_settled,
             converged_entities,
+            displaced_sunk_hwnds,
+            prewarmed_neighbor_ids,
+            warm_hit_entities: warm_hits,
         }
     }
 
@@ -831,10 +1338,13 @@ impl<O: Win32WindowOps> StageTiler<O> {
         offset: usize,
         anchor_id: Option<&str>,
         logical_slot: Rect,
+        scale_milli: u32,
+        now: f64,
         entities_by_id: &HashMap<String, StageEntity>,
     ) -> FittedViewport {
         let learner = &self.min_widths;
         let caps_reg = &self.capabilities;
+        let cap_store = &self.capability_store;
         RibbonStrip::fit_viewport(
             all_ordered_ids,
             pinned_ids,
@@ -853,7 +1363,18 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     .get(id)
                     .map(|c| c.effective_min_width())
                     .unwrap_or(0.0);
-                mw.max(cap_min)
+                let persisted_min = cap_store
+                    .get_warm(id, scale_milli, now)
+                    .or_else(|| {
+                        if bundle.is_empty() {
+                            None
+                        } else {
+                            cap_store.get_warm(bundle, scale_milli, now)
+                        }
+                    })
+                    .map(|c| c.effective_min_width())
+                    .unwrap_or(0.0);
+                mw.max(cap_min).max(persisted_min)
             },
         )
     }
@@ -881,15 +1402,19 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_fitted_pass(
         &mut self,
         generation: u64,
         monitor: &WinMonitor,
+        scale_milli: u32,
+        now: f64,
         fitted: &FittedViewport,
         entities_by_id: &HashMap<String, StageEntity>,
         learned: &mut Vec<String>,
+        warm_hits: &mut Vec<String>,
     ) -> (Vec<TiledWindowPlan>, Vec<RawHwnd>, Vec<RawHwnd>) {
-        // Pre-skip known UIPI-blocked windows and rollback any newly recorded borrow entry
+        // Pre-skip known UIPI-blocked/cloaked windows and rollback any newly recorded borrow entry
         // if `apply_defer_window_pos_batch` fails with `ERROR_ACCESS_DENIED` (`INV-041b`).
         struct PendingWindow {
             slot_idx: usize,
@@ -912,6 +1437,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let mut plans_slots: Vec<Option<TiledWindowPlan>> = vec![None; slot_count];
         let mut skipped_elevated = Vec::new();
         let mut skipped_settled = Vec::new();
+        let mut store_dirty = false;
 
         for (slot_idx, (entity_id, &logical_col)) in fitted
             .viewport
@@ -926,17 +1452,22 @@ impl<O: Win32WindowOps> StageTiler<O> {
             let Some(hwnd) = entity.window_id else {
                 continue;
             };
-            if !self.ops.is_window(hwnd) {
+            if !self.ops.is_window(hwnd) || self.ops.is_cloaked(hwnd) {
                 continue;
             }
 
-            let outer_before = self.ops.get_window_rect(hwnd).unwrap_or(Rect::ZERO);
-            let visible_before = self
+            let mut outer_before = self.ops.get_window_rect(hwnd).unwrap_or(Rect::ZERO);
+            let mut visible_before = self
                 .ops
                 .get_dwm_extended_frame_bounds(hwnd)
                 .unwrap_or(outer_before);
-            let dwm_insets = DwmBorderInsets::from_outer_and_visible(outer_before, visible_before);
-            let current_logical = monitor.physical_to_logical(visible_before);
+            let mut dwm_insets = self
+                .prewarmed_dwm_insets
+                .get(&hwnd)
+                .copied()
+                .filter(|_| JournalEntry::is_win32_minimized_sentinel(outer_before))
+                .unwrap_or_else(|| DwmBorderInsets::from_outer_and_visible(outer_before, visible_before));
+            let mut current_logical = monitor.physical_to_logical(visible_before);
 
             // Fast-path UIPI isolation: never touch or journal known elevated windows!
             if self.uipi_blocked_hwnds.contains(&hwnd) {
@@ -965,10 +1496,76 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 continue;
             }
 
+            let was_maximized = self.ops.is_zoomed(hwnd);
+            let was_iconic = self.ops.is_iconic(hwnd);
+
+            // Capture pre-stage normal bounds BEFORE restoring iconic/maximized windows so Win32's
+            // synthetic `(-32000, -32000, 160, 28)` iconic rect NEVER corrupts `journal.json` (`INV-048`)!
+            let mut borrow_outer = outer_before;
+            if was_iconic || was_maximized {
+                let normal_before = self.ops.get_normal_window_rect(hwnd);
+                if !self.ops.restore_window(hwnd) {
+                    self.handle_uipi_move_failure(
+                        entity_id,
+                        hwnd,
+                        logical_col,
+                        current_logical,
+                        false,
+                        generation,
+                    );
+                    skipped_elevated.push(hwnd);
+                    plans_slots[slot_idx] = Some(TiledWindowPlan {
+                        entity_id: entity.id.clone(),
+                        bundle_id: entity.bundle_id.clone(),
+                        hwnd,
+                        logical_column_rect: logical_col,
+                        logical_fitted_rect: logical_col,
+                        physical_visible_rect: monitor.logical_to_physical(logical_col),
+                        physical_outer_rect: dwm_insets
+                            .compensate_target(monitor.logical_to_physical(logical_col)),
+                        actual_visible_rect: visible_before,
+                        dwm_insets,
+                        skipped_elevated: true,
+                        skipped_settled: false,
+                        converged: true,
+                    });
+                    continue;
+                }
+                let post_outer = self.ops.get_window_rect(hwnd).unwrap_or(outer_before);
+                let post_visible = self
+                    .ops
+                    .get_dwm_extended_frame_bounds(hwnd)
+                    .unwrap_or(post_outer);
+                borrow_outer = normal_before
+                    .filter(|r| !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0)
+                    .or_else(|| {
+                        if !JournalEntry::is_win32_minimized_sentinel(post_outer)
+                            && post_outer.width > 0.0
+                            && post_outer.height > 0.0
+                        {
+                            Some(post_outer)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(post_outer);
+                outer_before = post_outer;
+                visible_before = post_visible;
+                dwm_insets = DwmBorderInsets::from_outer_and_visible(outer_before, visible_before);
+                current_logical = monitor.physical_to_logical(visible_before);
+            }
+
             let hint = self.resizable_hint_for(hwnd);
-            // If Win32 styles declare a fixed-size window up front and we haven't observed it yet,
-            // seed capabilities immediately so Pass 1 centers it directly without wasted resize!
-            if self.capabilities.get(entity_id).is_none()
+            let (mut caps_snapshot, was_warm_hit) =
+                self.lookup_warm_capabilities(entity_id, &entity.bundle_id, scale_milli, now);
+            if was_warm_hit && !warm_hits.iter().any(|x| x == entity_id) {
+                warm_hits.push(entity_id.clone());
+            }
+
+            // If cold cache AND Win32 styles declare a fixed-size window up front, seed immediately
+            // so Pass 1 centers it directly without wasted resize!
+            if !was_warm_hit
+                && self.capabilities.get(entity_id).is_none()
                 && hint.resizable_w == Some(false)
                 && hint.resizable_h == Some(false)
                 && current_logical.width > 1.0
@@ -976,17 +1573,16 @@ impl<O: Win32WindowOps> StageTiler<O> {
             {
                 self.capabilities
                     .observe(entity_id, logical_col, current_logical, hint);
+                caps_snapshot = self.capabilities.get_or_default(entity_id);
             }
 
-            let caps_snapshot = self.capabilities.get(entity_id).cloned().unwrap_or_default();
             let logical_fitted = fit_window_in_slot(logical_col, &caps_snapshot);
             let physical_visible = monitor.logical_to_physical(logical_fitted);
             let physical_outer = dwm_insets.compensate_target(physical_visible);
-            let was_maximized = self.ops.is_zoomed(hwnd);
-            let was_iconic = self.ops.is_iconic(hwnd);
 
-            // Zero-oscillation anti-ping-pong check:
-            // Skip Win32 SetWindowPos / DeferWindowPos if already settled in this exact slot!
+            // Zero-Waste `DeferWindowPos` & anti-ping-pong check:
+            // Skip Win32 SetWindowPos / DeferWindowPos if already within `settle_tolerance` of its
+            // fitted target (0ms Win32 no-op!) and wasn't freshly un-minimized/un-maximized.
             let already_settled_in_slot = !was_maximized
                 && !was_iconic
                 && (caps_snapshot.is_settled_for(current_logical, logical_fitted)
@@ -1004,15 +1600,16 @@ impl<O: Win32WindowOps> StageTiler<O> {
             if already_settled_in_slot {
                 // Keep borrow generation current in journal (zero disk I/O if already borrowed)
                 // so a stale return from an older generation can NEVER drop a live settled window!
-                let _ = self.journal.record_borrow_window(
+                let _ = self.journal.record_borrow_window_with_state(
                     entity.id.clone(),
                     entity.pid,
                     Some(entity.bundle_id.clone()),
                     hwnd,
                     entity.window_title.clone(),
-                    outer_before,
+                    borrow_outer,
                     monitor.dpi.factor(),
                     was_maximized,
+                    was_iconic,
                 );
                 self.last_settled_slot.insert(hwnd, logical_col);
                 skipped_settled.push(hwnd);
@@ -1036,22 +1633,18 @@ impl<O: Win32WindowOps> StageTiler<O> {
             // Borrow-once journal record persisted atomically before moving window.
             let newly_borrowed = self
                 .journal
-                .record_borrow_window(
+                .record_borrow_window_with_state(
                     entity.id.clone(),
                     entity.pid,
                     Some(entity.bundle_id.clone()),
                     hwnd,
                     entity.window_title.clone(),
-                    outer_before,
+                    borrow_outer,
                     monitor.dpi.factor(),
                     was_maximized,
+                    was_iconic,
                 )
                 .unwrap_or(false);
-
-            // Un-minimize / un-maximize before atomic DeferWindowPos so Win32 honors exact bounds.
-            if was_iconic || was_maximized {
-                let _ = self.ops.restore_window(hwnd);
-            }
 
             commands.push(DeferPosCommand {
                 hwnd,
@@ -1117,7 +1710,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
 
             // Post-tile feedback loop: read back actual GetWindowRect / DWM extended bounds
-            // and feed into `macstage_core::capability::CapabilityRegistry` + `MinWidthLearner`!
+            // and feed into persistent `CapabilityStore` + `CapabilityRegistry` + `MinWidthLearner`!
             let actual_outer = self.ops.get_window_rect(item.hwnd).unwrap_or(item.phys_out);
             let actual_visible = self
                 .ops
@@ -1125,17 +1718,39 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 .unwrap_or_else(|| item.insets.visible_from_outer(actual_outer));
             let actual_logical = monitor.physical_to_logical(actual_visible);
 
+            let prev_stored = self
+                .capability_store
+                .get_warm(&item.entity_id, scale_milli, now);
             self.capabilities.observe(
                 &item.entity_id,
                 item.logical_fitted,
                 actual_logical,
                 item.hint,
             );
-            let updated_caps = self
-                .capabilities
-                .get(&item.entity_id)
-                .cloned()
-                .unwrap_or_default();
+            let (_, mut updated_caps) = self.capability_store.observe_and_store(
+                &item.entity_id,
+                scale_milli,
+                item.logical_fitted,
+                actual_logical,
+                item.hint,
+                now,
+            );
+            if updated_caps.is_settled_for(actual_logical, item.logical_fitted) {
+                updated_caps.converged = true;
+            }
+            let _ = self.record_capability_in_store(
+                &item.entity_id,
+                &item.bundle_id,
+                scale_milli,
+                &updated_caps,
+                now,
+            );
+            if !updated_caps.access_denied
+                && updated_caps.is_persistently_valid()
+                && (prev_stored.as_ref() != Some(&updated_caps) || !self.capabilities_path.exists())
+            {
+                store_dirty = true;
+            }
 
             if actual_logical.width > item.logical_col.width + 4.0 {
                 if self.min_widths.record_verified(
@@ -1157,18 +1772,20 @@ impl<O: Win32WindowOps> StageTiler<O> {
             // Adaptive centering follow-up: if an unfamiliar window snapped to a smaller size
             // (fixed-size, max-clamped, aspect-locked, or terminal grid-stepped) inside its
             // column slot and landed off-center at top-left, center it immediately in physical
-            // pixels while preserving its exact observed physical width/height (avoiding
-            // fractional-DPI endpoint-rounding shrinkage that would drop a terminal cell).
+            // pixels while preserving its exact observed physical width/height (using `.floor()`
+            // so centered windows never bleed 0.5px into the 6pt inter-column gutter!).
             let recentered_logical = fit_window_in_slot(item.logical_col, &updated_caps);
             let phys_col = monitor.logical_to_physical(item.logical_col);
             let fits_inside_col = actual_visible.width <= phys_col.width + 2.0
                 && actual_visible.height <= phys_col.height + 2.0;
-            let ideal_phys_x = (phys_col.min_x()
-                + ((phys_col.width - actual_visible.width) * 0.5).max(0.0))
-            .round();
-            let ideal_phys_y = (phys_col.min_y()
-                + ((phys_col.height - actual_visible.height) * 0.5).max(0.0))
-            .round();
+            let ideal_phys_x = phys_col.min_x()
+                + ((phys_col.width - actual_visible.width) * 0.5)
+                    .max(0.0)
+                    .floor();
+            let ideal_phys_y = phys_col.min_y()
+                + ((phys_col.height - actual_visible.height) * 0.5)
+                    .max(0.0)
+                    .floor();
             let needs_center = fits_inside_col
                 && ((actual_visible.x - ideal_phys_x).abs() > 2.0
                     || (actual_visible.y - ideal_phys_y).abs() > 2.0);
@@ -1192,6 +1809,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 recenter_indices.push((
                     item.slot_idx,
                     item.entity_id.clone(),
+                    item.bundle_id.clone(),
                     item.insets,
                     item.hint,
                     target_logical,
@@ -1225,8 +1843,16 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 .apply_defer_window_pos_batch(&recenter_cmds)
                 .into_iter()
                 .collect();
-            for (slot_idx, entity_id, insets, hint, target_logical, target_phys_vis, logical_col) in
-                recenter_indices
+            for (
+                slot_idx,
+                entity_id,
+                bundle_id,
+                insets,
+                hint,
+                target_logical,
+                target_phys_vis,
+                logical_col,
+            ) in recenter_indices
             {
                 let Some(ref mut plan) = plans_slots[slot_idx] else {
                     continue;
@@ -1242,13 +1868,36 @@ impl<O: Win32WindowOps> StageTiler<O> {
                         .get_dwm_extended_frame_bounds(hwnd)
                         .unwrap_or_else(|| insets.visible_from_outer(actual_outer));
                     let actual_logical = monitor.physical_to_logical(actual_visible);
+                    let prev_stored = self
+                        .capability_store
+                        .get_warm(&entity_id, scale_milli, now);
                     self.capabilities
                         .observe(&entity_id, target_logical, actual_logical, hint);
-                    let updated_caps = self
-                        .capabilities
-                        .get(&entity_id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (_, mut updated_caps) = self.capability_store.observe_and_store(
+                        &entity_id,
+                        scale_milli,
+                        target_logical,
+                        actual_logical,
+                        hint,
+                        now,
+                    );
+                    if updated_caps.is_settled_for(actual_logical, target_logical) {
+                        updated_caps.converged = true;
+                    }
+                    let _ = self.record_capability_in_store(
+                        &entity_id,
+                        &bundle_id,
+                        scale_milli,
+                        &updated_caps,
+                        now,
+                    );
+                    if !updated_caps.access_denied
+                        && updated_caps.is_persistently_valid()
+                        && (prev_stored.as_ref() != Some(&updated_caps)
+                            || !self.capabilities_path.exists())
+                    {
+                        store_dirty = true;
+                    }
                     plan.logical_fitted_rect = target_logical;
                     plan.physical_visible_rect = target_phys_vis;
                     plan.physical_outer_rect = insets.compensate_target(target_phys_vis);
@@ -1258,6 +1907,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     self.last_settled_slot.insert(hwnd, logical_col);
                 }
             }
+        }
+
+        if store_dirty {
+            let _ = self.capability_store.save_atomic(&self.capabilities_path);
         }
 
         let plans: Vec<TiledWindowPlan> = plans_slots.into_iter().flatten().collect();
@@ -1420,26 +2073,36 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let Some(hwnd) = entry.window_handle else {
             return false;
         };
-        if !self.ops.is_window(hwnd) || !entry.is_valid() {
+        if !self.ops.is_window(hwnd)
+            || !entry.is_valid()
+            || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
+        {
             return false;
         }
         let _ = self.ops.restore_window(hwnd);
         let ok = self.ops.set_window_rect_single(hwnd, entry.bounds(), true);
         if entry.was_maximized == Some(true) {
             let _ = self.ops.maximize_window(hwnd);
+        } else if entry.was_minimized == Some(true) {
+            let _ = self.ops.minimize_window(hwnd);
         }
         ok
     }
 }
 
-/// Pure-Rust Z-order & universal popup clamp guardian fed by Win32 `SetWinEventHook`
-/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_DESTROY`).
+/// Pure-Rust Z-order, universal popup clamp & external-launch auto-adoption guardian fed by
+/// Win32 `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`,
+/// `EVENT_OBJECT_DESTROY`) and `macstage_core::capability::AdoptionGuard` (`BUG-081`, `INV-051`).
 #[derive(Debug, Default)]
 pub struct WinEventGuardian {
     pub self_pid: u32,
     pub stage_active: bool,
     pub tiled_hwnds: HashSet<RawHwnd>,
     pub chrome_hwnds: HashSet<RawHwnd>,
+    pub entity_by_hwnd: HashMap<RawHwnd, String>,
+    pub visible_tiled_entity_ids: Vec<String>,
+    pub visible_tiled_pids: Vec<u32>,
+    pub adoption_guard: AdoptionGuard,
     pub last_foreground: Option<RawHwnd>,
 }
 
@@ -1450,6 +2113,10 @@ impl WinEventGuardian {
             stage_active: false,
             tiled_hwnds: HashSet::new(),
             chrome_hwnds: HashSet::new(),
+            entity_by_hwnd: HashMap::new(),
+            visible_tiled_entity_ids: Vec::new(),
+            visible_tiled_pids: Vec::new(),
+            adoption_guard: AdoptionGuard::new(),
             last_foreground: None,
         }
     }
@@ -1463,6 +2130,138 @@ impl WinEventGuardian {
         self.stage_active = stage_active;
         self.tiled_hwnds = tiled.into_iter().collect();
         self.chrome_hwnds = chrome.into_iter().collect();
+    }
+
+    /// Synchronizes Stage's live entity/PID map into the guardian so `EVENT_SYSTEM_FOREGROUND`
+    /// evaluates `AdoptionDecision` with zero OS polling (`BUG-081`, `INV-051`).
+    pub fn update_adoption_context(
+        &mut self,
+        entity_by_hwnd: HashMap<RawHwnd, String>,
+        visible_tiled_entity_ids: Vec<String>,
+        visible_tiled_pids: Vec<u32>,
+    ) {
+        self.entity_by_hwnd = entity_by_hwnd;
+        self.visible_tiled_entity_ids = visible_tiled_entity_ids;
+        self.visible_tiled_pids = visible_tiled_pids;
+    }
+
+    /// Opens the programmatic Stage-switch grace window so Stage's own `SetForegroundWindow` /
+    /// `DeferWindowPos` calls NEVER recursively trigger external-app adoption (`INV-051`).
+    pub fn mark_programmatic_switch(&mut self, now_secs: f64) {
+        self.adoption_guard.mark_programmatic_switch(now_secs);
+    }
+
+    /// Processes a WinEvent using the full Round 3 `AdoptionDecision` + `AdoptionGuard` state
+    /// machine (`BUG-081`, `INV-051`):
+    /// - Already-tiled visible app -> `SyncZOrder` (0ms highlight, zero re-tile).
+    /// - Newly opened / externally activated manageable main app on Stage display ->
+    ///   `AdoptExternalWindow` (immediately auto-adopt into Stage slot & sink displaced windows!).
+    /// - Owned child dialog/sheet popup of tiled app -> `ClampPopup` into safe zone.
+    /// - Stage own UI / Start menu / IME / other display / programmatic grace -> `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_event_with_adoption(
+        &mut self,
+        event: WinEvent,
+        window_rect: Option<Rect>,
+        stage_bounds: Option<Rect>,
+        safe_rect: Option<Rect>,
+        style_probe: Option<WindowStyleProbe>,
+        parent_rect: Option<Rect>,
+        is_manageable_regular_window: bool,
+        now_secs: f64,
+    ) -> WinEventAction {
+        if event.hwnd == 0 || event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd)
+        {
+            return WinEventAction::None;
+        }
+        if event.kind != WinEventKind::Foreground {
+            return self.process_event_with_role(
+                event,
+                window_rect,
+                stage_bounds,
+                safe_rect,
+                style_probe,
+                parent_rect,
+            );
+        }
+
+        self.last_foreground = Some(event.hwnd);
+        if !self.stage_active {
+            return WinEventAction::None;
+        }
+        if self.tiled_hwnds.contains(&event.hwnd) {
+            return WinEventAction::SyncZOrder {
+                foreground_hwnd: event.hwnd,
+            };
+        }
+
+        let is_on_stage_display = StageLayout::is_foreign_window_in_stage(window_rect, stage_bounds);
+        let is_utility_palette = style_probe
+            .map(|p| (p.is_tool_window && !p.is_app_window) || (p.is_no_activate && !p.is_app_window))
+            .unwrap_or(false);
+        let role = match (style_probe, window_rect) {
+            (Some(p), Some(win)) => {
+                let has_owner = p.has_owner();
+                let is_dialog_or_floating = p.is_dialog_or_floating_hint();
+                let is_sheet = p.is_dlg_modal_frame && has_owner;
+                let is_main_candidate = p.is_app_window && !has_owner && !is_dialog_or_floating;
+                classify_window_role(
+                    is_main_candidate,
+                    has_owner,
+                    is_dialog_or_floating,
+                    is_sheet,
+                    win,
+                    parent_rect,
+                )
+            }
+            (None, Some(win)) if is_manageable_regular_window => {
+                classify_window_role(true, false, false, false, win, parent_rect)
+            }
+            _ => WindowRole::Utility,
+        };
+
+        let known_eid = self.entity_by_hwnd.get(&event.hwnd).cloned();
+        let guard_eid = known_eid
+            .clone()
+            .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)));
+
+        let input = ForegroundActivationInput {
+            stage_active: self.stage_active,
+            is_own_stage_app: event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd),
+            is_accessory_or_overlay: is_utility_palette,
+            is_on_stage_display,
+            within_programmatic_grace: false,
+            is_manageable_regular_window,
+            window_role: role,
+            state_flags: WindowStateFlags {
+                is_utility_palette,
+                ..WindowStateFlags::default()
+            },
+            entity_id: guard_eid,
+            window_id: event.hwnd,
+            visible_tiled_entity_ids: self.visible_tiled_entity_ids.clone(),
+            visible_tiled_pids: self.visible_tiled_pids.clone(),
+            foreground_pid: event.pid,
+        };
+
+        match self.adoption_guard.evaluate(input, now_secs) {
+            AdoptionDecision::AlreadyTiledVisible { .. } => WinEventAction::SyncZOrder {
+                foreground_hwnd: event.hwnd,
+            },
+            AdoptionDecision::AdoptNewOrExternalApp { .. } => WinEventAction::AdoptExternalWindow {
+                hwnd: event.hwnd,
+                pid: event.pid,
+                entity_id: known_eid,
+            },
+            AdoptionDecision::ClampTransientPopup { window_id } => {
+                if Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect) {
+                    WinEventAction::ClampPopup { hwnd: window_id }
+                } else {
+                    WinEventAction::None
+                }
+            }
+            AdoptionDecision::IgnoreNonManageable => WinEventAction::None,
+        }
     }
 
     /// Processes a single WinEvent using default popup semantics (never hijacks unclassified

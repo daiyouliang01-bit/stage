@@ -78,6 +78,26 @@ typedef struct MsMarqueeFrame {
   uint32_t repeat_count;
 } MsMarqueeFrame;
 
+typedef struct MsTopBarPartition {
+  MsRect bounds;
+  double left_info_x;
+  MsRect left_info_rect;
+  MsRect center_rect;
+  uint8_t has_quota_rect;
+  MsRect quota_rect;
+  uint8_t has_marquee_rect;
+  MsRect marquee_rect;
+  double right_group_x;
+  double right_group_width;
+  MsRect right_group_rect;
+  MsRect contextual_actions_rect;
+  MsRect mode_switch_rect;
+  MsRect workspace_dock_rect;
+  uint8_t mode_switch_in_right_group;
+  uint8_t is_compact;
+  uint8_t density; /* 0 = Regular, 1 = Compact, 2 = UltraCompact */
+} MsTopBarPartition;
+
 /* Memory management */
 void ms_string_free(char *ptr);
 
@@ -175,6 +195,38 @@ char *ms_quota_parse_universal_json(
 char *ms_quota_match_entity_json(const char *input_json);
 char *ms_ribbon_reorder_json(const char *input_json);
 char *ms_focus_rail_order_json(const char *input_json);
+
+/* Round 3: 6pt Column Gutter, 4pt Drawer Gap, Right-Grouped 44pt Top Bar & 1000x Adaptation */
+double ms_layout_column_gap(void);
+double ms_layout_drawer_gap(void);
+MsRect ms_layout_logical_to_physical_rounded(
+    MsRect rect,
+    double origin_phys_x,
+    double origin_phys_y,
+    double scale_x,
+    double scale_y);
+MsTopBarPartition ms_layout_top_bar_partition(
+    double bar_width,
+    uint8_t show_quota,
+    uint8_t show_marquee,
+    uint8_t is_stage_mode,
+    uint8_t has_multi_display,
+    uint8_t quota_is_empty);
+int32_t ms_capability_window_prep_action(
+    uint8_t is_minimized,
+    uint8_t is_hidden,
+    uint8_t is_native_fullscreen,
+    uint8_t is_utility_palette,
+    uint8_t is_maximized);
+char *ms_capability_plan_waves_json(const char *input_json);
+char *ms_capability_neighbor_prewarm_json(const char *input_json);
+char *ms_capability_classify_foreground_json(const char *input_json);
+char *ms_capability_store_sanitize_json(
+    const uint8_t *data,
+    size_t len,
+    double now,
+    double ttl_seconds,
+    size_t max_entries);
 
 #ifdef __cplusplus
 }

@@ -109,6 +109,12 @@ jobs:
             throw "--restore-windows did not clear journal file"
           }
 
+          Write-Host "▸ Smoke 4: --reset-capabilities persistent stranger-app capability cache reset"
+          $capCache = Join-Path $env:RUNNER_TEMP "stage-smoke-caps.json"
+          Set-Content -Path $capCache -Value '{"version":1,"entries":{}}'
+          & $exe --reset-capabilities --capabilities $capCache
+          if ($LASTEXITCODE -ne 0) { throw "--reset-capabilities exited with $LASTEXITCODE" }
+
       - name: Assemble Portable ZIP & MSIX Staging Layout
         shell: pwsh
         run: |

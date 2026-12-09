@@ -9,14 +9,16 @@ use std::ptr;
 use std::slice;
 
 use crate::capability::{
-    classify_window_role, fit_window_in_slot, observe_actual_frame, plan_adaptive_columns,
-    FrameObservationOutcome, ResizableHint, WindowCapabilities, WindowRole,
+    classify_foreground_activation, classify_window_role, fit_window_in_slot,
+    neighbor_prewarm_ids, observe_actual_frame, plan_adaptive_columns, CapabilityStore,
+    ForegroundActivationInput, FrameObservationOutcome, ResizableHint, TilingOp, TilingWavePlanner,
+    WindowCapabilities, WindowPrepAction, WindowRole, WindowStateFlags,
 };
 use crate::feed::{
     advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
     MarqueeFrame, UniversalActivityFeed, UniversalAppSignal,
 };
-use crate::layout::{DwmBorderInsets, StageLayout};
+use crate::layout::{DwmBorderInsets, StageLayout, TopBarDensity, TopBarPartition};
 use crate::merger::{EntityMerger, MergeInput};
 use crate::model::{Point, Rect};
 use crate::quota::{
@@ -939,4 +941,250 @@ pub unsafe extern "C" fn ms_feed_fair_ticker_json(input_json: *const c_char) -> 
     serde_json::to_string(&items)
         .map(into_c_string)
         .unwrap_or(ptr::null_mut())
+}
+
+// ===========================================================================
+// Round 3 C-ABI: 6pt Column Gutter, 4pt Drawer Gap, Right-Grouped 44pt Top Bar,
+// Persistent CapabilityStore, Per-PID Wave Planner, Neighbor Pre-Warm & Auto-Adoption
+// ===========================================================================
+
+/// Returns the crisp inter-column visual gutter (`6.0pt`, `INV-045`, `INV-050`).
+#[no_mangle]
+pub extern "C" fn ms_layout_column_gap() -> f64 {
+    StageLayout::COLUMN_GAP
+}
+
+/// Returns the crisp 1-col stage-to-drawer separation (`4.0pt`, `INV-045`).
+#[no_mangle]
+pub extern "C" fn ms_layout_drawer_gap() -> f64 {
+    StageLayout::DRAWER_GAP
+}
+
+/// Endpoint-rounded logical-to-physical conversion preserving `>= floor(6 * scale)` physical gutter (`INV-050`).
+#[no_mangle]
+pub extern "C" fn ms_layout_logical_to_physical_rounded(
+    rect: MsRect,
+    origin_phys_x: f64,
+    origin_phys_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+) -> MsRect {
+    StageLayout::logical_to_physical_endpoint_rounded(
+        rect.into(),
+        origin_phys_x,
+        origin_phys_y,
+        scale_x,
+        scale_y,
+    )
+    .into()
+}
+
+/// C-ABI representation of [`TopBarPartition`] (`INV-046`, `BUG-082`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MsTopBarPartition {
+    pub bounds: MsRect,
+    pub left_info_x: f64,
+    pub left_info_rect: MsRect,
+    pub center_rect: MsRect,
+    pub has_quota_rect: u8,
+    pub quota_rect: MsRect,
+    pub has_marquee_rect: u8,
+    pub marquee_rect: MsRect,
+    pub right_group_x: f64,
+    pub right_group_width: f64,
+    pub right_group_rect: MsRect,
+    pub contextual_actions_rect: MsRect,
+    pub mode_switch_rect: MsRect,
+    pub workspace_dock_rect: MsRect,
+    pub mode_switch_in_right_group: u8,
+    pub is_compact: u8,
+    /// `0` = Regular, `1` = Compact, `2` = UltraCompact.
+    pub density: u8,
+}
+
+impl From<TopBarPartition> for MsTopBarPartition {
+    fn from(p: TopBarPartition) -> Self {
+        Self {
+            bounds: p.bounds.into(),
+            left_info_x: p.left_info_x,
+            left_info_rect: p.left_info_rect.into(),
+            center_rect: p.center_rect.into(),
+            has_quota_rect: u8::from(p.quota_rect.is_some()),
+            quota_rect: p.quota_rect.unwrap_or(Rect::ZERO).into(),
+            has_marquee_rect: u8::from(p.marquee_rect.is_some()),
+            marquee_rect: p.marquee_rect.unwrap_or(Rect::ZERO).into(),
+            right_group_x: p.right_group_x,
+            right_group_width: p.right_group_width,
+            right_group_rect: p.right_group_rect.into(),
+            contextual_actions_rect: p.contextual_actions_rect.into(),
+            mode_switch_rect: p.mode_switch_rect.into(),
+            workspace_dock_rect: p.workspace_dock_rect.into(),
+            mode_switch_in_right_group: u8::from(p.mode_switch_in_right_group),
+            is_compact: u8::from(p.is_compact),
+            density: match p.density {
+                TopBarDensity::Regular => 0,
+                TopBarDensity::Compact => 1,
+                TopBarDensity::UltraCompact => 2,
+            },
+        }
+    }
+}
+
+/// Computes the right-grouped unified `44pt` top-bar partition (`INV-046`, `BUG-082`).
+#[no_mangle]
+pub extern "C" fn ms_layout_top_bar_partition(
+    bar_width: f64,
+    show_quota: u8,
+    show_marquee: u8,
+    is_stage_mode: u8,
+    has_multi_display: u8,
+    quota_is_empty: u8,
+) -> MsTopBarPartition {
+    TopBarPartition::compute(
+        bar_width,
+        show_quota != 0,
+        show_marquee != 0,
+        is_stage_mode != 0,
+        has_multi_display != 0,
+        quota_is_empty != 0,
+    )
+    .into()
+}
+
+/// Pure pre-tiling window state preparation decision (`INV-048`).
+/// Returns `0`=TileDirectly, `1`=UnminimizeAndTile, `2`=UnhideAndTile,
+/// `3`=UnhideUnminimizeAndTile, `4`=UnmaximizeAndTile, `5`=SkipNativeFullscreen, `6`=SkipUtilityPalette.
+#[no_mangle]
+pub extern "C" fn ms_capability_window_prep_action(
+    is_minimized: u8,
+    is_hidden: u8,
+    is_native_fullscreen: u8,
+    is_utility_palette: u8,
+    is_maximized: u8,
+) -> i32 {
+    let flags = WindowStateFlags {
+        is_minimized: is_minimized != 0,
+        is_hidden: is_hidden != 0,
+        is_native_fullscreen: is_native_fullscreen != 0,
+        is_utility_palette: is_utility_palette != 0,
+        is_maximized: is_maximized != 0,
+    };
+    match flags.prep_action() {
+        WindowPrepAction::TileDirectly => 0,
+        WindowPrepAction::UnminimizeAndTile => 1,
+        WindowPrepAction::UnhideAndTile => 2,
+        WindowPrepAction::UnhideUnminimizeAndTile => 3,
+        WindowPrepAction::UnmaximizeAndTile => 4,
+        WindowPrepAction::SkipNativeFullscreen => 5,
+        WindowPrepAction::SkipUtilityPalette => 6,
+    }
+}
+
+/// JSON bridge for `TilingWavePlanner::plan_waves` (`INV-048`, `BUG-083`).
+/// Input: `{"generation": 1, "ops": [...]}`. Returns `TilingWavePlan` JSON. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_plan_waves_json(input_json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WaveReq {
+        #[serde(default)]
+        generation: u64,
+        #[serde(default)]
+        ops: Vec<TilingOp>,
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<WaveReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let plan = TilingWavePlanner::plan_waves(req.generation, &req.ops);
+    serde_json::to_string(&plan)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for `neighbor_prewarm_ids`.
+/// Input: `{"ordered": [...], "offset": 0, "visibleCols": 2}`. Returns JSON array of IDs. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_neighbor_prewarm_json(
+    input_json: *const c_char,
+) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PrewarmReq {
+        #[serde(default)]
+        ordered: Vec<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_vis_cols")]
+        visible_cols: usize,
+    }
+    fn default_vis_cols() -> usize {
+        1
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<PrewarmReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let ids = neighbor_prewarm_ids(&req.ordered, req.offset, req.visible_cols);
+    serde_json::to_string(&ids)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for `classify_foreground_activation` (`BUG-081`, `INV-051`).
+/// Input: `ForegroundActivationInput` JSON. Returns `AdoptionDecision` JSON. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_classify_foreground_json(
+    input_json: *const c_char,
+) -> *mut c_char {
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<ForegroundActivationInput>(raw) else {
+        return ptr::null_mut();
+    };
+    let decision = classify_foreground_activation(&req);
+    serde_json::to_string(&decision)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Loads and strictly sanitizes a persisted JSON [`CapabilityStore`] (`INV-047`), returning
+/// canonical clean UTF-8 JSON bytes (rejects NaN/Inf/negative/expired/corrupt records cleanly).
+/// Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes (or NULL with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_store_sanitize_json(
+    data: *const u8,
+    len: usize,
+    now: f64,
+    ttl_seconds: f64,
+    max_entries: usize,
+) -> *mut c_char {
+    let bytes = if data.is_null() || len == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(data, len)
+    };
+    let store = CapabilityStore::from_json_bytes_with_config(bytes, now, ttl_seconds, max_entries);
+    match store.to_json_bytes().ok().and_then(|v| String::from_utf8(v).ok()) {
+        Some(s) => into_c_string(s),
+        None => ptr::null_mut(),
+    }
 }

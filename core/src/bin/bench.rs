@@ -6,15 +6,17 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use macstage_core::capability::{
-    classify_window_role, fit_window_in_slot, observe_actual_frame, plan_adaptive_columns,
-    ResizableHint, WindowCapabilities,
+    classify_foreground_activation, classify_window_role, fit_window_in_slot, neighbor_prewarm_ids,
+    observe_actual_frame, plan_adaptive_columns, AdoptionGuard, CapabilityStore,
+    ForegroundActivationInput, ResizableHint, TilingOp, TilingWavePlanner, WindowCapabilities,
+    WindowRole, WindowStateFlags,
 };
 use macstage_core::feed::{
     compute_marquee_frame, extract_title_activity, AgentActivityFeed, AgentSignal,
     UniversalActivityFeed, UniversalAppSignal,
 };
 use macstage_core::journal::{JournalEntry, WindowJournal};
-use macstage_core::layout::{DwmBorderInsets, StageLayout};
+use macstage_core::layout::{DwmBorderInsets, StageLayout, TopBarPartition};
 use macstage_core::merger::{EntityMerger, MergeInput};
 use macstage_core::model::{
     AppWindowInfo, DiscoveredAgent, Rect, RunningApp, StoredMessage,
@@ -385,6 +387,7 @@ fn main() {
             height: 800.0,
             dpi_scale: Some(1.5),
             was_maximized: Some(false),
+            was_minimized: Some(false),
         };
         let mut j = WindowJournal::new();
         results.push(run_bench(
@@ -558,6 +561,115 @@ fn main() {
                     black_box(123.456),
                     black_box(42.0),
                 ));
+            },
+        ));
+    }
+
+    // 11. Round 3 1000x Adaptation Benchmarks (TopBarPartition, CapabilityStore, Waves, AdoptionFSM)
+    {
+        results.push(run_bench(
+            "Layout.TopBarPartition.compute (1440pt)",
+            2_000_000,
+            None,
+            || {
+                black_box(TopBarPartition::compute(
+                    black_box(1440.0),
+                    true,
+                    true,
+                    true,
+                    true,
+                    false,
+                ));
+            },
+        ));
+
+        let mut store = CapabilityStore::new();
+        let mut term_caps = WindowCapabilities::new();
+        term_caps.grid_step_w = Some(9.0);
+        term_caps.grid_step_h = Some(18.0);
+        term_caps.grid_base_w = Some(16.0);
+        term_caps.grid_base_h = Some(28.0);
+        term_caps.converged = true;
+        store.put("com.apple.Terminal", 2000, term_caps.clone(), 1_750_000_000.0, 1.0);
+        let slot = Rect::new(0.0, 40.0, 717.0, 816.0);
+        results.push(run_bench(
+            "CapabilityStore.warm_fit (terminal grid)",
+            1_000_000,
+            None,
+            || {
+                black_box(store.warm_fit(
+                    black_box("com.apple.Terminal"),
+                    2000,
+                    black_box(slot),
+                    1_750_000_100.0,
+                ));
+            },
+        ));
+
+        let ops: Vec<TilingOp> = (0..6)
+            .map(|i| TilingOp {
+                entity_id: format!("app-{}", i),
+                pid: 1000 + (i as u32 % 3),
+                window_handle: Some(500 + i as u64),
+                target_rect: Rect::new((i as f64) * 480.0, 40.0, 476.0, 816.0),
+                state_flags: WindowStateFlags::default(),
+                is_sink: false,
+            })
+            .collect();
+        results.push(run_bench(
+            "Capability.TilingWavePlanner (6 ops/3pid)",
+            500_000,
+            None,
+            || {
+                let plan = TilingWavePlanner::plan_waves(42, black_box(&ops));
+                black_box(plan.waves.len());
+            },
+        ));
+
+        let ordered: Vec<String> = (0..20).map(|i| format!("ent-{}", i)).collect();
+        results.push(run_bench(
+            "Capability.neighbor_prewarm_ids (20)",
+            500_000,
+            None,
+            || {
+                let ids = neighbor_prewarm_ids(black_box(&ordered), 5, 3);
+                black_box(ids.len());
+            },
+        ));
+
+        let act_input = ForegroundActivationInput {
+            stage_active: true,
+            is_own_stage_app: false,
+            is_accessory_or_overlay: false,
+            is_on_stage_display: true,
+            within_programmatic_grace: false,
+            is_manageable_regular_window: true,
+            window_role: WindowRole::Main,
+            state_flags: WindowStateFlags::default(),
+            entity_id: Some("app-com-apple-systempreferences".to_string()),
+            window_id: 9001,
+            visible_tiled_entity_ids: vec!["app-deepseek".to_string()],
+            visible_tiled_pids: vec![1001],
+            foreground_pid: 2002,
+        };
+        results.push(run_bench(
+            "Capability.classify_foreground_activation",
+            1_000_000,
+            None,
+            || {
+                black_box(classify_foreground_activation(black_box(&act_input)));
+            },
+        ));
+
+        let mut guard = AdoptionGuard::new();
+        let mut ts = 1_000.0;
+        results.push(run_bench(
+            "Capability.AdoptionGuard.evaluate",
+            500_000,
+            None,
+            || {
+                ts += 1.0;
+                black_box(guard.evaluate(black_box(act_input.clone()), ts));
             },
         ));
     }

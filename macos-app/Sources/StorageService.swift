@@ -4,7 +4,7 @@ import SQLite3
 
 private let SQLITE_TRANSIENT_VALUE = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-final class StorageService {
+final class StorageService: @unchecked Sendable {
   private static let log = Logger(subsystem: "local.macstage.desktop", category: "storage")
   let appSupportDir: URL
   let dbPath, agentsConfigPath: String
@@ -180,6 +180,8 @@ final class StorageService {
   func deleteTodo(id: String) -> [TodoTask] {
     queue.sync { runStmt("DELETE FROM todos WHERE id = ?;") { bindText($0, 1, id) }; return loadTodosSync() }
   }
+  static let capabilityStoreKey = "window_capabilities_v3"
+
   func loadAllRawSettings() -> [String: Data] {
     queue.sync { Dictionary(queryRows("SELECT key, value_json FROM kv_store;") { (colText($0, 0), Data(colText($0, 1).utf8)) }, uniquingKeysWith: { _, b in b }) }
   }
@@ -187,14 +189,36 @@ final class StorageService {
     let dec = JSONDecoder(); return loadAllRawSettings().compactMapValues { try? dec.decode(AnyCodableValue.self, from: $0) }
   }
 
-  func saveSetting<T: Encodable>(key: String, value: T) {
-    guard let data = try? JSONEncoder().encode(value), let raw = String(data: data, encoding: .utf8) else { return }
+  func loadRawJSON(key: String) -> Data? {
+    queue.sync {
+      queryRows("SELECT value_json FROM kv_store WHERE key = ? LIMIT 1;", bind: { bindText($0, 1, key) }) {
+        Data(colText($0, 0).utf8)
+      }.first
+    }
+  }
+
+  func saveRawJSON(key: String, data: Data) {
+    guard let raw = String(data: data, encoding: .utf8) else { return }
     let nowMs = Self.clampInt64(Date().timeIntervalSince1970 * 1000)
     queue.async { [weak self] in
       self?.runStmt("INSERT OR REPLACE INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?);") {
         self?.bindText($0, 1, key); self?.bindText($0, 2, raw); sqlite3_bind_int64($0, 3, nowMs)
       }
     }
+  }
+
+  func deleteSetting(key: String) {
+    queue.async { [weak self] in
+      self?.runStmt("DELETE FROM kv_store WHERE key = ?;") { self?.bindText($0, 1, key) }
+    }
+  }
+
+  func loadCapabilityStore() -> Data? { loadRawJSON(key: Self.capabilityStoreKey) }
+  func saveCapabilityStore(_ data: Data) { saveRawJSON(key: Self.capabilityStoreKey, data: data) }
+
+  func saveSetting<T: Encodable>(key: String, value: T) {
+    guard let data = try? JSONEncoder().encode(value) else { return }
+    saveRawJSON(key: key, data: data)
   }
 
   func loadStartupSnapshot(messageLimit: Int = 2000, perEntityLimit: Int = 200) -> (messages: [StoredMessage], todos: [TodoTask], rawSettings: [String: Data]) {

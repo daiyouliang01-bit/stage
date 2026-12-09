@@ -297,7 +297,7 @@ impl DiscoveredWindow {
     }
 }
 
-/// System/shell window classes that must never be tiled or borrowed by Stage.
+/// System/shell window classes that must never be tiled, adopted, or borrowed by Stage.
 const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "Progman",
     "WorkerW",
@@ -306,7 +306,14 @@ const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "NotifyIconOverflowWindow",
     "TopLevelWindowForOverflowXamlIsland",
     "Windows.UI.Core.CoreWindow",
+    "Windows.UI.Input.InputSite.WindowClass",
+    "Shell_InputSwitchTopLevelWindow",
+    "IME",
+    "MSCTFIME UI",
+    "Xaml_WindowedPopupClass",
     "TaskListThumbnailWnd",
+    "TaskSwitcherWnd",
+    "TaskSwitcherOverlayWnd",
     "MultitaskingViewFrame",
     "ForegroundStaging",
     "ApplicationManager_DesktopShellWindow",
@@ -317,6 +324,18 @@ const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "StageBottomRailWnd",
     "StageShelfWnd",
     "StageSpatialWnd",
+];
+
+/// Windows system shell overlay executable stems (Start Menu, Search, IME/Emoji, Snipping)
+/// that must never be adopted or tiled into Stage (`BUG-081` `.ignoreNonManageable`).
+const IGNORED_SHELL_PROCESS_STEMS: &[&str] = &[
+    "searchhost",
+    "searchapp",
+    "startmenuexperiencehost",
+    "shellexperiencehost",
+    "textinputhost",
+    "lockapp",
+    "screenclippinghost",
 ];
 
 /// Classifies ANY unfamiliar Windows window's UI framework/runtime from Win32 class name,
@@ -488,6 +507,11 @@ pub fn should_manage_window(w: &DiscoveredWindow, self_pid: u32) -> bool {
         .iter()
         .any(|&cls| cls.eq_ignore_ascii_case(&w.class_name))
     {
+        return false;
+    }
+    let proc_lower = w.process_name.trim().to_ascii_lowercase();
+    let proc_stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+    if IGNORED_SHELL_PROCESS_STEMS.contains(&proc_stem) {
         return false;
     }
     // Ghost/suspended UWP shell frames without an active CoreWindow child must not be tiled.

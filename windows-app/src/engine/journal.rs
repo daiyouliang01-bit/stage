@@ -129,13 +129,17 @@ pub fn trigger_emergency_restore() -> usize {
 pub fn restore_win32_entry_direct(entry: &JournalEntry) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+        IsWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
+        SW_RESTORE, SW_SHOWMINNOACTIVE,
     };
 
     let Some(raw_hwnd) = entry.window_handle else {
         return false;
     };
-    if raw_hwnd == 0 || !entry.is_valid() {
+    if raw_hwnd == 0
+        || !entry.is_valid()
+        || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
+    {
         return false;
     }
     let hwnd = raw_hwnd as usize as HWND;
@@ -155,6 +159,8 @@ pub fn restore_win32_entry_direct(entry: &JournalEntry) -> bool {
         ) != 0;
         if entry.was_maximized == Some(true) {
             ShowWindow(hwnd, SW_MAXIMIZE);
+        } else if entry.was_minimized == Some(true) {
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
         }
         ok
     }
@@ -224,6 +230,40 @@ impl StageJournal {
         dpi_scale: f64,
         was_maximized: bool,
     ) -> io::Result<bool> {
+        self.record_borrow_window_with_state(
+            entity_id,
+            pid,
+            bundle_id,
+            hwnd,
+            window_title,
+            original_outer_rect,
+            dpi_scale,
+            was_maximized,
+            false,
+        )
+    }
+
+    /// Records a Windows window's original pre-stage normal outer bounds, DPI scale, maximized,
+    /// and minimized (`IsIconic`) flags (`INV-048`).
+    ///
+    /// Rejects Win32's synthetic `(-32000, -32000)` minimized sentinel coordinates so exit restore
+    /// NEVER banishes a borrowed window off-screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_borrow_window_with_state(
+        &mut self,
+        entity_id: impl Into<String>,
+        pid: u32,
+        bundle_id: Option<String>,
+        hwnd: RawHwnd,
+        window_title: impl Into<String>,
+        original_outer_rect: Rect,
+        dpi_scale: f64,
+        was_maximized: bool,
+        was_minimized: bool,
+    ) -> io::Result<bool> {
+        if JournalEntry::is_win32_minimized_sentinel(original_outer_rect) {
+            return Ok(false);
+        }
         let entry = JournalEntry {
             entity_id: entity_id.into(),
             pid,
@@ -236,6 +276,7 @@ impl StageJournal {
             height: original_outer_rect.height,
             dpi_scale: Some(dpi_scale),
             was_maximized: Some(was_maximized),
+            was_minimized: Some(was_minimized),
         };
         let inserted = self.inner.record_borrow(entry);
         if inserted {

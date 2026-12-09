@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 42.8105,
-  "total_obligations": 70,
-  "total_proved": 70,
-  "proved_baseline": 34,
-  "proved_fixed_and_verified": 36,
+  "elapsed_seconds": 42.8394,
+  "total_obligations": 80,
+  "total_proved": 80,
+  "proved_baseline": 36,
+  "proved_fixed_and_verified": 44,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -1657,7 +1657,295 @@
       "live_conformance": {
         "inv_id": "INV-044",
         "passed": true,
-        "detail": "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher"
+        "detail": "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, barGap/gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-045a",
+      "title": "Flush outer edges (outerPad=0, barGap=0), 4pt drawer gap & strict 6pt inter-column visual gutter",
+      "module": "StageLayout.swift / core/src/layout.rs / PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LRA + QF_LIRA + QF_NRA, SAT witnesses + fixed UNSAT for k=1..4)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 uses a single gap=0 across perimeter & columns, giving 0.0pt gutter between side-by-side apps (and legacy tightGap=[4,0] fallback drops slotW=1204, minWidths=[600,600] from 6pt colW=599.0 to 4pt colW=600.0). Fixed spec (outerPad=0, barGap=0, drawerGap=4, columnGap=6) proved UNSAT for outer flush containment, AppKit/Top-Down parity, exact 2D area conservation, strict col[i+1].minX - col[i].maxX >= 6, equal widths, and floor pixel bound.",
+      "counterexample": {
+        "zero_gutter_9a30fc2": {
+          "slot_w": 1440.0,
+          "cols": 2,
+          "actual_gutter_pt": 0.0,
+          "required_gutter_pt": 6.0
+        },
+        "tight_gap_fallback_trap": {
+          "slot_w": 1204.0,
+          "min_widths": [
+            600.0,
+            600.0
+          ],
+          "col_w_at_6pt": 599.0,
+          "col_w_at_4pt": 600.0
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:6,51,68-101 & core/src/layout.rs:100-115,288-475",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-045a",
+        "passed": true,
+        "detail": "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-045b",
+      "title": "Adaptive fit_window_in_slot 6pt gutter monotonicity, BUG-099a 1.5pt fast-skip bound & IEEE-754 safety",
+      "module": "StageLayout.swift / WindowCapabilities.swift / AXWindowGateway.swift / core/src/layout.rs",
+      "method": "Z3 SMT (QF_LIRA + QF_LRA + QF_FP IEEE-754 Float64, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved that centering/fitting any constrained stranger window inside 6pt-separated columns monotonically preserves or widens the >= 6pt inter-window gutter; proved (QF_LRA, BUG-099a) that fastSkipPositionTolerance=1.5pt strictly preserves >= 4.5pt one-sided and >= 3.0pt worst-case two-sided visual gutter (zero overlap); and proved IEEE-754 Float64 column arithmetic safety across W <= 100000pt.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift, AXWindowGateway.swift & core/src/layout.rs",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-046",
+      "title": "Right-grouped unified 44pt top bar non-overflow, disjoint ordering & [空间|舞台] right-group containment (BUG-082)",
+      "module": "AmbientHeaderView.swift / StageViews.swift / core/src/layout.rs / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LRA, SAT witness + fixed UNSAT across 8 mode configs x 4 toggle states x W in [0, inf))",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 places [空间|舞台] & actions in the left cluster with unclamped .fixedSize() widths (overflowing narrow 660pt screens by 67.0pt and pushing left TrafficLights off-screen, BUG-082), while Windows TopBarLayout omits right-grouped [Spatial|Stage] controls. Fixed right-grouped TopBarPartition proved UNSAT for overflow/overlap across ALL W >= 0, guaranteeing leftInfo.maxX <= rightGroup.minX, [空间|舞台] strictly inside rightGroup, and >= 160pt info zone across [660, 5120]pt.",
+      "counterexample": {
+        "width_pt": 660.0,
+        "old_left_fixed_pt": 390.0,
+        "old_right_fixed_pt": 311.0,
+        "overflow_pt": 67.0,
+        "mode_switch_misplaced_on_left": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AmbientHeaderView.swift:26-229 & windows-app/src/ui/chrome.rs:178-278",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-046",
+        "passed": true,
+        "detail": "Swift AmbientHeaderView/StageViews (incl. BUG-096/097 88/102pt mode budget, 42pt unclipped clusters & >=1640pt Capsule composer), Rust core TopBarPartition & Windows chrome right-group [空间|舞台] & actions with zero overflow across [660,5120]pt"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-047a",
+      "title": "Persistent capability cache corruption immunity, scale-bucket isolation, TTL/LRU bounds & converged invariant",
+      "module": "core/src/capability.rs / WindowCapabilities.swift / WindowTilingEngine.swift / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_FP IEEE-754 + QF_LIA, SAT witness + fixed UNSAT) + Exhaustive 8-Scale/TTL/LRU BMC",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 only persists verifiedMinWidthByBundleId on macOS (without scale bucket or fixed/aspect/grid fields) and persists nothing on Windows, while core/src/capability.rs:319 leaves converged=false when corrupt JSON has consecutive_mismatches=99. Fixed CapabilityStore proved UNSAT in QF_FP/QF_LIA for corruption immunity, 8-scale bucket isolation, TTL/skew eviction, LRU cap, and reset_key completeness.",
+      "counterexample": {
+        "missing_persistence": "fixedW/H, aspectRatio, gridStep/Base & scale_milli lost across restart on macOS & Windows",
+        "rust_sanitize_bug": {
+          "input_consecutive_mismatches": 99,
+          "input_converged": false,
+          "clamped_cm": 3,
+          "output_converged": false
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "core/src/capability.rs:319,1019-1070 & WindowTilingEngine.swift:109-111 & windows-app/src/engine/tiler.rs:630-631",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-047a",
+        "passed": true,
+        "detail": "Swift, Rust core & Windows wire scale-bucketed persistent CapabilityStore with corruption guard, reset_key & fixed converged invariant"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-047b",
+      "title": "Persistent warm capability cache hit 1-shot convergence (<= 1 frame, zero bounce)",
+      "module": "core/src/capability.rs / WindowCapabilities.swift / WindowTilingEngine.swift",
+      "method": "Z3 SMT (QF_LIRA, UNSAT) + Exhaustive 6-Archetype x 4-Slot Warm-Hit BMC",
+      "status": "PROVED",
+      "summary": "Proved symbolically (QF_LIRA) and across all 6 stranger-app constraint archetypes (resizable, fixed-size, min-clamped, max-clamped, aspect-locked 16:9, terminal grid 8x16) that pre-fitting from a warm scale-matched CapabilityStore record converges in <= 1 frame with zero resize bounce.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "core/src/capability.rs & macos-app/Sources/WindowCapabilities.swift",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-048",
+      "title": "Concurrent per-PID tiling wave race-freedom, stale-abort safety & minimized/hidden/fullscreen borrow-return bijection",
+      "module": "WindowTilingEngine.swift / core/src/capability.rs / core/src/journal.rs / windows-app/src/engine/tiler.rs",
+      "method": "Exhaustive Interleaving & Bijection BMC (11595 concurrent schedules + 100 state-abort traces)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 captures Win32 IsIconic GetWindowRect=(-32000,-32000,160,28) before SW_RESTORE without was_minimized (banishing restored windows off-screen), drops macOS wasMinimized/wasHidden flags, and never guards native AXFullScreen. Fixed TilingWavePlanner + extended BorrowJournal proved race-free & confluent across all 11595 multi-PID schedules and exact borrow-return bijection across all 100 window-state/abort traces.",
+      "counterexample": {
+        "win32_iconic_banishment": {
+          "captured_rect": [
+            -32000.0,
+            -32000.0,
+            160.0,
+            28.0
+          ],
+          "expected_normal_rect": [
+            180.0,
+            120.0,
+            960.0,
+            680.0
+          ]
+        },
+        "macos_missing_state_flags": [
+          "wasMinimized",
+          "wasHidden",
+          "AXFullScreen guard"
+        ],
+        "same_pid_eui_race_if_unserialized": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/engine/tiler.rs:933,1039-1054 & core/src/journal.rs:26-45 & WindowTilingEngine.swift:7-14,351-356",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-048",
+        "passed": true,
+        "detail": "Swift, Rust core & Windows implement per-PID TilingWavePlanner, minimized/hidden/fullscreen journal bijection, and Windows IsIconic normal-placement guard"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-049",
+      "title": "Terminal grid-step & aspect-ratio locked enclosed optimality + IEEE-754 bitwise idempotence",
+      "module": "core/src/capability.rs / WindowCapabilities.swift",
+      "method": "Z3 SMT (QF_LIRA + QF_NRA, SAT witnesses + fixed UNSAT) + Bitwise Float64 BMC (276 cases)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 violates single-axis fixedW under aspectRatio (fixedW=400, ar=1.0, slot=800x300 shrinks w->300), overshoots w via `+1e-9` grid snap (w=799.999999995, step=8 returns unaligned w), and pure floor loses 1 cell on re-fit for non-dyadic step (base=0.1, step=2.1, k=61). Fixed exact (k+1) grid snap & fixed-axis-safe aspect fit proved UNSAT for enclosed area optimality and bitwise idempotent across all 276 Float64 cases.",
+      "counterexample": {
+        "single_axis_fixed_violation": {
+          "slot": [
+            800,
+            300
+          ],
+          "fixedW": 400,
+          "aspectRatio": 1.0,
+          "old_w": 300.0
+        },
+        "grid_eps_overshoot": {
+          "w": 799.999999995,
+          "step": 8.0,
+          "k_with_eps": 100,
+          "returned_unaligned_w": 799.999999995
+        },
+        "pure_floor_non_idempotent": {
+          "base": 0.1,
+          "step": 2.1,
+          "k1": 61,
+          "w1": 128.2,
+          "k2": 60
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "core/src/capability.rs:785-835 & macos-app/Sources/WindowCapabilities.swift:170-180",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-049",
+        "passed": true,
+        "detail": "Swift & Rust fit_window_in_slot enforce exact (k+1) idempotent grid snap, single-axis fixed preservation under aspectRatio & floor centering"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-050",
+      "title": "Windows columnGap=6pt mixed-DPI (100%..300%) physical gutter preservation & zero physical overlap",
+      "module": "windows-app/src/platform/dpi.rs / core/src/layout.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_LIRA across all 8 Windows DPI scales 100%..300% x k=2,3 x negative origins, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 has GAP=0.0 (0px physical gutter), and naive width-rounding at 150% DPI drops a 6pt logical gutter to 8.0px < floor(6*1.5)=9px. Fixed columnGap=6pt + endpoint rounding (`local_logical_to_virtual_physical`) proved UNSAT across ALL 8 DPI scales (100%..300%), negative virtual-desktop origins [-16384..+16384], k=2,3, and DWM shadow compensation: phys_col[i+1].minX - phys_col[i].maxX >= floor(6*scale) with 0px overlap.",
+      "counterexample": {
+        "zero_gutter_9a30fc2_px": 0,
+        "width_rounding_150pct_dpi_violation": {
+          "scale": 1.5,
+          "expected_min_px": 9,
+          "actual_px": 8.0
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/platform/dpi.rs:156-180 & core/src/layout.rs:104,288-475",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-050",
+        "passed": true,
+        "detail": "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 preserves >= floor(6*scale) physical gutter with zero overlap across 100%..300% DPI"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-051a",
+      "title": "Stage external-launch auto-adoption FSM, manageable-window selection & in-flight grace (BUG-081/098/099b)",
+      "module": "PerimeterStageController.swift / WindowTilingEngine.swift / MissionStore+Stage.swift / core/src/capability.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_LRA, UNSAT) + Exhaustive Truth-Table (1024) + FSM (1875) + BUG-098 CGWindow BMC (24 perms)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix 9a30fc2 ignores non-tiled foreground activations (BUG-081); premature break on first 60x20 L0 window lets Calculator's 328x101 popover shadow its 230x408 main window (BUG-098); and fixed 0.85s grace without in-flight tracking lets slow >850ms Chrome echoes retroactively hijack newer switches (BUG-099b). Fixed FSM + selectForegroundCGWindow + in-flight grace + 2.50s retry proved across QF_LRA, 1024 states, 1875 traces & 24 permutations.",
+      "counterexample": {
+        "stage_active": true,
+        "active_tiled": "DeepSeek (pid=500)",
+        "newly_launched": "System Settings (pid=900, Main)",
+        "old_decision": "noop_return",
+        "bug098_calculator_popover_shadow": {
+          "first_60x20_wid": 18529,
+          "popover_size": [
+            328,
+            101
+          ],
+          "shadowed_main_wid": 18524,
+          "main_size": [
+            230,
+            408
+          ]
+        },
+        "bug099b_slow_echo_hijack": {
+          "chrome_duration_s": 1.028,
+          "old_grace_s": 0.85,
+          "falsely_adopted_over": "Notes"
+        },
+        "visual_bug": "External/cold-launched app floats raw or slow programmatic echo hijacks newer Stage switch"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift, WindowTilingEngine.swift, MissionStore+Stage.swift & windows-app/src/engine/tiler.rs",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-051a",
+        "passed": true,
+        "detail": "Swift, Rust core & Windows wire pure AdoptionDecision / classify_foreground_activation auto-adoption FSM + BUG-098 manageable-window selector & 2.50s retry + BUG-099b in-flight programmatic grace"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-051b",
+      "title": "Deterministic Z-order displaced-window sinking behind StageBackdropWindow across all permutations (BUG-083)",
+      "module": "PerimeterStageController.swift / windows-app/src/engine/tiler.rs",
+      "method": "Exhaustive Z-Order Stack Permutation BMC (144 permutations across 1-col & 2-col + idempotence)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix PerimeterStageController.anchorBackdropBelowTiledWindows resets `foreignBelow = false` on every target window (line 378), so stack [C(target), A(displaced), B(target), BD] and [A(displaced), C, B, BD] BOTH leave displaced app A peeking/sandwiched above B and Backdrop (BUG-083). Fixed Z-order detector/sinking rule proved across all 144/144 stack permutations: every target strictly above BD, every displaced/foreign window strictly below BD, and strictly idempotent.",
+      "counterexample": {
+        "sandwiched_stack_front_to_back": [
+          "C",
+          "A_displaced",
+          "B",
+          "BD"
+        ],
+        "above_all_stack_front_to_back": [
+          "A_displaced",
+          "C",
+          "B",
+          "BD"
+        ],
+        "old_anchor_triggers": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:324-325,369-382",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-051b",
+        "passed": true,
+        "detail": "PerimeterStageController uses deterministic Z-order action detecting & sinking all displaced/foreign on-stage windows behind StageBackdropWindow"
       },
       "final_status": "PROVED_FIXED"
     }

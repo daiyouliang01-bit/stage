@@ -115,6 +115,292 @@ enum StageViewMath {
     guard value.isFinite else { return 0 }
     return Int(min(100.0, max(0.0, value)).rounded())
   }
+
+  // MARK: - Round 3 Pure Non-Overflow Chrome & Active-Column Focus Math (BUG-082, BUG-090, BUG-092, INV-046)
+
+  struct TopBarPartition: Equatable, Sendable {
+    let totalWidth: Double
+    let padX: Double
+    let clusterGap: Double
+    let leftInfoX: Double
+    let leftInfoWidth: Double
+    let feedX: Double
+    let feedWidth: Double
+    let quotaRect: CGRect
+    let marqueeRect: CGRect
+    let rightGroupX: Double
+    let rightGroupWidth: Double
+    let contextualActionsWidth: Double
+    let modeSwitchX: Double
+    let modeSwitchWidth: Double
+    let workspaceDockWidth: Double
+    let composerWidth: Double
+    let modeSwitchInRightGroup: Bool
+    let isCompact: Bool
+    let tier: Int
+
+    var leftInfoMaxX: Double { leftInfoX + leftInfoWidth }
+    var feedMaxX: Double { feedX + feedWidth }
+    var rightGroupMaxX: Double { rightGroupX + rightGroupWidth }
+  }
+
+  /// Pure 4-tier right-grouped unified 44pt top bar partition guaranteed non-overflowing across `[660, 5120]pt`
+  /// (and finite/contained for all arbitrary widths) across both Stage & Spatial modes and all 4 Quota/Marquee states (`BUG-082`, `INV-046`).
+  /// Layout order: `[padX] [TrafficLights/68pt + Online] [gap] [Quota? | Marquee?] [gap] [ContextualActions + Spatial|Stage + WorkspaceDock] [padX]`.
+  static func topBarPartition(
+    totalWidth: Double,
+    isStage: Bool,
+    isOneCol: Bool,
+    showQuota: Bool,
+    showMarquee: Bool,
+    quotaIsEmpty: Bool = false,
+    hasMultiDisplay: Bool = false
+  ) -> TopBarPartition {
+    let safeW = (totalWidth.isFinite && totalWidth > 0) ? min(totalWidth, 1_000_000.0) : 0.0
+    let tier: Int = safeW < 820.0 ? 0 : (safeW < 1120.0 ? 1 : (safeW < 1380.0 ? 2 : 3))
+    let isCompact = tier <= 1
+
+    let padX = min(floor(safeW * 0.04), tier == 0 ? 8.0 : 10.0)
+    let innerMinX = padX
+    let innerMaxX = max(innerMinX, safeW - padX)
+    let innerW = max(0.0, innerMaxX - innerMinX)
+
+    let clusterGap = min(floor(innerW * 0.05), tier == 0 ? 6.0 : (tier == 1 ? 7.0 : 8.0))
+    let subGap: Double = tier == 0 ? 4.0 : (tier == 1 ? 5.0 : 6.0)
+
+    // Left info cluster: [TrafficLights + Online] in Stage, [68pt native traffic-lights reserve + Online] in Spatial
+    let desiredLeft: Double = isStage ? (tier < 2 ? 96.0 : 124.0) : (tier < 2 ? 100.0 : 132.0)
+    let leftInfoX = innerMinX
+    let leftInfoWidth = min(desiredLeft, floor(innerW * 0.30))
+    let leftInfoMaxX = leftInfoX + leftInfoWidth
+
+    // Right unified group: [ContextualActions] [Spatial | Stage] [WorkspaceDock]
+    // Generous capsule budgets guarantee zero text truncation ("空间" / "收起中转篮") and zero border clipping on Retina.
+    let desiredMode: Double = tier == 0 ? 88.0 : 102.0
+    let mdExtra: Double = hasMultiDisplay ? (tier == 0 ? 24.0 : 26.0) : 0.0
+    let desiredDock: Double = {
+      switch tier {
+      case 0: return 166.0 + mdExtra
+      case 1: return 206.0 + mdExtra
+      case 2: return 252.0 + mdExtra
+      default: return 306.0 + mdExtra
+      }
+    }()
+    // Inline composer activates only on wide screens (>= 1640pt) with roomy 220pt width; narrower screens use crisp 24pt popover button.
+    let desiredComposer: Double = (isStage && safeW >= 1640.0) ? 220.0 : 0.0
+    let desiredCtx: Double = {
+      if isStage {
+        switch tier {
+        case 0: return isOneCol ? 84.0 : 56.0
+        case 1: return isOneCol ? 112.0 : 56.0
+        case 2: return isOneCol ? 234.0 : 124.0
+        default:
+          if desiredComposer > 0 {
+            return isOneCol ? (desiredComposer + 236.0) : (desiredComposer + 102.0)
+          } else {
+            return isOneCol ? 258.0 : 124.0
+          }
+        }
+      } else {
+        switch tier {
+        case 0: return 82.0
+        case 1: return 84.0
+        case 2: return 206.0
+        default: return 212.0
+        }
+      }
+    }()
+
+    // Allocate strictly within remaining width after leftInfo in priority order: ModeSwitch -> WorkspaceDock -> ContextualActions
+    let remAfterLeft = max(0.0, innerMaxX - leftInfoMaxX)
+    let modeSwitchWidth = min(desiredMode, remAfterLeft)
+    let r1 = max(0.0, remAfterLeft - modeSwitchWidth)
+    let dockGap: Double = (desiredDock > 0 && r1 > subGap) ? subGap : 0.0
+    let workspaceDockWidth = min(desiredDock, max(0.0, r1 - dockGap))
+    let r2 = max(0.0, r1 - dockGap - workspaceDockWidth)
+    let ctxGap: Double = (desiredCtx > 0 && r2 >= subGap + 24.0) ? subGap : 0.0
+    let contextualActionsWidth = ctxGap > 0 ? min(desiredCtx, max(0.0, r2 - ctxGap)) : 0.0
+    let composerWidth = (desiredComposer > 0 && contextualActionsWidth >= desiredComposer + 48.0) ? desiredComposer : 0.0
+
+    let rightGroupWidth = min(remAfterLeft, contextualActionsWidth + ctxGap + modeSwitchWidth + dockGap + workspaceDockWidth)
+    let rightGroupX = max(leftInfoMaxX, innerMaxX - rightGroupWidth)
+    let modeSwitchX = min(rightGroupX + rightGroupWidth - modeSwitchWidth, rightGroupX + contextualActionsWidth + ctxGap)
+
+    // Expansive center feed band strictly between leftInfo and rightGroup
+    let availBetween = max(0.0, rightGroupX - leftInfoMaxX)
+    let effGap = min(clusterGap, floor(availBetween * 0.25))
+    let feedX = min(rightGroupX, leftInfoMaxX + effGap)
+    let feedMaxX = max(feedX, rightGroupX - effGap)
+    let feedWidth = max(0.0, feedMaxX - feedX)
+
+    let center = singleTopBarCenterWidths(
+      availableWidth: feedWidth, showQuota: showQuota, showMarquee: showMarquee, quotaIsEmpty: quotaIsEmpty
+    )
+    let hasQuota = showQuota && center.quotaWidth >= 48.0
+    let hasMarquee = showMarquee && center.marqueeWidth >= 48.0
+    let quotaRect = hasQuota ? CGRect(x: feedX, y: 5.0, width: center.quotaWidth, height: 34.0) : .zero
+    let marqueeX = (hasQuota && hasMarquee) ? (feedX + center.quotaWidth + center.dividerWidth) : feedX
+    let marqueeW = hasMarquee ? min(center.marqueeWidth, max(0.0, feedMaxX - marqueeX)) : 0.0
+    let marqueeRect = marqueeW >= 48.0 ? CGRect(x: marqueeX, y: 8.0, width: marqueeW, height: 28.0) : .zero
+
+    return TopBarPartition(
+      totalWidth: safeW, padX: padX, clusterGap: effGap,
+      leftInfoX: leftInfoX, leftInfoWidth: leftInfoWidth,
+      feedX: feedX, feedWidth: feedWidth,
+      quotaRect: quotaRect, marqueeRect: marqueeRect,
+      rightGroupX: rightGroupX, rightGroupWidth: rightGroupWidth,
+      contextualActionsWidth: contextualActionsWidth,
+      modeSwitchX: modeSwitchX, modeSwitchWidth: modeSwitchWidth,
+      workspaceDockWidth: workspaceDockWidth, composerWidth: composerWidth,
+      modeSwitchInRightGroup: true, isCompact: isCompact, tier: tier
+    )
+  }
+
+  struct BottomRailPartition: Equatable, Sendable {
+    let totalWidth: Double
+    let padX: Double
+    let itemSpacing: Double
+    let maxInlineDockCount: Int
+    let showSliderTrack: Bool
+    let sliderWidth: Double
+    let showReturnFrontButton: Bool
+    let fixedChromeWidth: Double
+    let minTrackWidth: Double
+  }
+
+  /// Pure non-overflow horizontal width budget for the 40pt bottom rail across `[660, 5120]pt` (`BUG-082`).
+  /// Progressively trims inline Dock icons and folds the 132pt slider on narrow widths so `RibbonAppTrackView`
+  /// always retains `>= 200pt` on `>= 660pt` displays and `fixedChromeWidth + minTrackWidth <= totalWidth` always holds.
+  static func bottomRailPartition(
+    totalWidth: Double,
+    dockEnabled: Bool,
+    maxInlineDockApps: Int,
+    hasScrollRange: Bool,
+    hasReturnFront: Bool
+  ) -> BottomRailPartition {
+    let safeW = (totalWidth.isFinite && totalWidth > 0) ? min(totalWidth, 1_000_000.0) : 0.0
+    let reqDock = dockEnabled ? max(0, min(10, maxInlineDockApps)) : 0
+    let compact = safeW < 900.0
+    let padX = min(floor(safeW * 0.04), compact ? 8.0 : 12.0)
+    let spacing = compact ? 6.0 : 9.0
+
+    var inlineCount: Int = {
+      if safeW < 860.0 { return 0 }
+      if safeW < 1080.0 { return min(2, reqDock) }
+      if safeW < 1320.0 { return min(4, reqDock) }
+      return reqDock
+    }()
+    var showSlider = !compact
+    var showReturn = hasReturnFront && safeW >= 620.0
+
+    func measure(inline: Int, slider: Bool, retBtn: Bool) -> (fixed: Double, sliderW: Double) {
+      let appsBtn = 30.0
+      let dockCluster = dockEnabled ? (30.0 + Double(inline) * 28.0) : 0.0
+      let divider = 1.0
+      let colSwitch = safeW < 860.0 ? 98.0 : 112.0
+      let arrows = 52.0
+      let sW = slider ? (hasScrollRange ? 132.0 : 76.0) : 0.0
+      let rangePill = 52.0
+      let retW = retBtn ? (compact ? 24.0 : 48.0) : 0.0
+      let sliderCluster = (sW > 0 ? sW + spacing : 0.0) + rangePill + (retW > 0 ? spacing + retW : 0.0)
+      let topGaps = Double(dockEnabled ? 7 : 6) * spacing
+      return (padX * 2.0 + appsBtn + dockCluster + divider + colSwitch + arrows + sliderCluster + topGaps, sW)
+    }
+
+    var m = measure(inline: inlineCount, slider: showSlider, retBtn: showReturn)
+    while inlineCount > 0 && m.fixed + 200.0 > safeW {
+      inlineCount -= 1
+      m = measure(inline: inlineCount, slider: showSlider, retBtn: showReturn)
+    }
+    if showSlider && m.fixed + 200.0 > safeW {
+      showSlider = false
+      m = measure(inline: inlineCount, slider: false, retBtn: showReturn)
+    }
+    if showReturn && m.fixed + 200.0 > safeW {
+      showReturn = false
+      m = measure(inline: inlineCount, slider: showSlider, retBtn: false)
+    }
+
+    let clampedFixed = min(safeW, m.fixed)
+    let minTrack = max(0.0, safeW - clampedFixed)
+    return BottomRailPartition(
+      totalWidth: safeW, padX: padX, itemSpacing: spacing,
+      maxInlineDockCount: inlineCount, showSliderTrack: showSlider, sliderWidth: m.sliderW,
+      showReturnFrontButton: showReturn, fixedChromeWidth: clampedFixed, minTrackWidth: minTrack
+    )
+  }
+
+  /// Pure hover tooltip formatter for bottom-rail app pills (`BUG-090`).
+  static func ribbonPillTooltip(name: String, windowBadge: String?, windowTitle: String, capabilityBadge: String?) -> String {
+    var head = name
+    let badge = windowBadge?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !badge.isEmpty && badge != name { head += " · \(badge)" }
+    let title = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !title.isEmpty && title != name && title != badge { head += " — \(title)" }
+    var lines = [head]
+    if let cap = capabilityBadge?.trimmingCharacters(in: .whitespacesAndNewlines), !cap.isEmpty {
+      lines.append("自适应规格：\(cap)")
+    }
+    lines.append("单击聚焦 · 双击置顶 · 拖动排序 · 右键更多")
+    return lines.joined(separator: "\n")
+  }
+
+  /// Pure geometry descriptor for 1pt gutter hairlines & 2pt active-column rims inside the 6pt inter-column gutter (`BUG-092`).
+  struct GutterFocusSpec: Equatable, Sendable {
+    let hairlineX: Double
+    let activeRimRect: CGRect?
+  }
+
+  /// Returns the 2pt active-column indicator rect along the bottom edge of the 44pt top bar (`BUG-092`),
+  /// strictly clamped within `[0, topBarWidth]` and aligned with the active column well's `[minX, maxX]`.
+  static func activeColumnIndicatorSegment(
+    wells: [CGRect], wellEntityIds: [String], activeEntityId: String, topBarWidth: Double
+  ) -> CGRect? {
+    let safeW = (topBarWidth.isFinite && topBarWidth > 0) ? topBarWidth : 0.0
+    guard safeW > 0, !activeEntityId.isEmpty,
+          let idx = wellEntityIds.firstIndex(of: activeEntityId),
+          wells.indices.contains(idx) else { return nil }
+    let w = wells[idx]
+    guard StageLayout.isFiniteRect(w), w.width > 0 else { return nil }
+    let x0 = max(0.0, min(safeW, Double(w.minX)))
+    let x1 = max(x0, min(safeW, Double(w.maxX)))
+    let segW = x1 - x0
+    guard segW >= 1.0 else { return nil }
+    return CGRect(x: x0, y: 0.0, width: segW, height: 2.0)
+  }
+
+  /// Returns per-gutter hairline X & optional 2pt active-column accent rim strictly inside `[well[i].maxX, well[i+1].minX]`
+  /// so active focus glows cleanly inside the 6pt inter-column gutter without ever intruding into any neighbor window (`BUG-092`).
+  static func gutterFocusSpecs(
+    wells: [CGRect], wellEntityIds: [String], activeEntityId: String, columnGap: Double = Double(StageLayout.columnGap)
+  ) -> [GutterFocusSpec] {
+    _ = columnGap
+    guard wells.count >= 2 else { return [] }
+    let activeIdx = activeEntityId.isEmpty ? nil : wellEntityIds.firstIndex(of: activeEntityId)
+    var specs: [GutterFocusSpec] = []
+    specs.reserveCapacity(wells.count - 1)
+    for i in 0..<(wells.count - 1) {
+      let left = wells[i], right = wells[i + 1]
+      guard StageLayout.isFiniteRect(left), StageLayout.isFiniteRect(right) else { continue }
+      let gStart = Double(left.maxX), gEnd = Double(right.minX)
+      let gWidth = gEnd - gStart
+      guard gWidth.isFinite, gWidth > 0 else { continue }
+      let hairlineX = gStart + floor(gWidth * 0.5)
+      let rimW = min(2.0, max(0.0, floor(gWidth * 0.5) - 1.0))
+      let topY = Double(min(left.minY, right.minY))
+      let height = Double(max(left.height, right.height))
+      var rim: CGRect? = nil
+      if rimW >= 1.0, height > 0 {
+        if activeIdx == i {
+          rim = CGRect(x: gStart, y: topY, width: rimW, height: height)
+        } else if activeIdx == i + 1 {
+          rim = CGRect(x: gEnd - rimW, y: topY, width: rimW, height: height)
+        }
+      }
+      specs.append(GutterFocusSpec(hairlineX: hairlineX, activeRimRect: rim))
+    }
+    return specs
+  }
 }
 
 // MARK: - Spatial Card Wall
@@ -701,6 +987,8 @@ struct RibbonSelectorStripView: View {
 struct RibbonBottomScrollBarView: View {
   @EnvironmentObject var store: MissionStore
   @State private var dockPopoverOpen = false
+  @State private var aliasTarget: StageEntity? = nil
+  @State private var aliasDraft = ""
 
   private static let appsLauncherIconPath: String = {
     ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app", "/Applications"]
@@ -711,72 +999,115 @@ struct RibbonBottomScrollBarView: View {
     let palette = StagePalette(theme: store.theme), vp = store.ribbonViewport(), ordered = store.ribbonOrderedEntities()
     let total = ordered.count, isReduced = store.ribbonEffectiveColumns < min(store.ribbonMaxColumns, total)
 
-    HStack(spacing: 9) {
-      RailHoverButton(palette: palette, active: false, action: { store.openMacApplicationsLauncher() }) {
-        RealAppIconView(appPath: Self.appsLauncherIconPath, bundleId: nil, fallbackName: "应用", size: 22, cornerRadius: 6)
-      }
-      .help("打开 macOS 应用程序（右键可打开 /Applications 文件夹）")
-      .contextMenu {
-        Button("打开系统应用程序（Apps）") { store.openMacApplicationsLauncher() }
-        Button("在访达中打开 /Applications") { store.openApplicationsFolderInFinder() }
-      }
+    GeometryReader { geo in
+      let rail = StageViewMath.bottomRailPartition(
+        totalWidth: Double(geo.size.width),
+        dockEnabled: store.dockLauncherEnabled,
+        maxInlineDockApps: store.dockLauncherInlineCount,
+        hasScrollRange: vp.maxOffset > 0,
+        hasReturnFront: vp.offset > 0
+      )
+      let compactCols = geo.size.width < 860
 
-      if store.dockLauncherEnabled {
-        let runningBids = Set(ordered.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
-        let runningPaths = Set(ordered.compactMap(\.appPath).filter { !$0.isEmpty })
-        let activeBids = Set(store.runningApps.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
-        let inlineApps = Array(store.dockLauncherApps.filter {
-          let bid = $0.bundleId.lowercased()
-          return !((!bid.isEmpty && runningBids.contains(bid)) || runningPaths.contains($0.appPath))
-        }.prefix(store.dockLauncherInlineCount))
+      HStack(spacing: CGFloat(rail.itemSpacing)) {
+        RailHoverButton(palette: palette, active: false, action: { store.openMacApplicationsLauncher() }) {
+          RealAppIconView(appPath: Self.appsLauncherIconPath, bundleId: nil, fallbackName: "应用", size: 22, cornerRadius: 6)
+        }
+        .help("打开 macOS 应用程序（右键可打开 /Applications 文件夹）")
+        .contextMenu {
+          Button("打开系统应用程序（Apps）") { store.openMacApplicationsLauncher() }
+          Button("在访达中打开 /Applications") { store.openApplicationsFolderInFinder() }
+        }
 
-        HStack(spacing: 4) {
-          RailHoverButton(palette: palette, active: dockPopoverOpen, action: {
-            store.refreshSystemDockStatus()
-            if store.dockLauncherApps.isEmpty { store.importAppsFromSystemDock(showFeedback: false) }
-            dockPopoverOpen.toggle()
-          }) {
-            Image(systemName: "dock.rectangle").font(.system(size: 13.5, weight: .semibold)).foregroundColor(dockPopoverOpen ? palette.accent : palette.textSecondary)
-          }
-          .help("程序坞常用 App（\(store.dockLauncherApps.count)）· 右键可同步或隐藏")
-          .contextMenu {
-            Button("从系统程序坞重新同步") { store.importAppsFromSystemDock(showFeedback: true) }
-            Button("打开系统「桌面与程序坞」设置…") { store.openSystemDockSettings() }
-            Divider(); Button("隐藏底栏程序坞启动区") { store.setDockLauncherEnabled(false) }
-          }
-          .popover(isPresented: $dockPopoverOpen, arrowEdge: .top) { dockPopover(palette, activeBids: activeBids, runningPaths: runningPaths) }
+        if store.dockLauncherEnabled {
+          let runningBids = Set(ordered.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
+          let runningPaths = Set(ordered.compactMap(\.appPath).filter { !$0.isEmpty })
+          let activeBids = Set(store.runningApps.map { $0.bundleId.lowercased() }.filter { !$0.isEmpty })
+          let inlineApps = rail.maxInlineDockCount > 0 ? Array(store.dockLauncherApps.filter {
+            let bid = $0.bundleId.lowercased()
+            return !((!bid.isEmpty && runningBids.contains(bid)) || runningPaths.contains($0.appPath))
+          }.prefix(rail.maxInlineDockCount)) : []
 
-          ForEach(inlineApps) { item in
-            InlineDockAppButton(item: item, isRunningNoWin: !item.bundleId.isEmpty && activeBids.contains(item.bundleId.lowercased()), palette: palette)
+          HStack(spacing: 4) {
+            RailHoverButton(palette: palette, active: dockPopoverOpen, action: {
+              store.refreshSystemDockStatus()
+              if store.dockLauncherApps.isEmpty { store.importAppsFromSystemDock(showFeedback: false) }
+              dockPopoverOpen.toggle()
+            }) {
+              Image(systemName: "dock.rectangle").font(.system(size: 13.5, weight: .semibold)).foregroundColor(dockPopoverOpen ? palette.accent : palette.textSecondary)
+            }
+            .help("程序坞常用 App（\(store.dockLauncherApps.count)）· 右键可同步或隐藏")
+            .contextMenu {
+              Button("从系统程序坞重新同步") { store.importAppsFromSystemDock(showFeedback: true) }
+              Button("打开系统「桌面与程序坞」设置…") { store.openSystemDockSettings() }
+              Divider(); Button("隐藏底栏程序坞启动区") { store.setDockLauncherEnabled(false) }
+            }
+            .popover(isPresented: $dockPopoverOpen, arrowEdge: .top) { dockPopover(palette, activeBids: activeBids, runningPaths: runningPaths) }
+
+            ForEach(inlineApps) { item in
+              InlineDockAppButton(item: item, isRunningNoWin: !item.bundleId.isEmpty && activeBids.contains(item.bundleId.lowercased()), palette: palette)
+            }
           }
         }
+
+        Rectangle().fill(palette.rimBorder.opacity(0.6)).frame(width: 0.75, height: 20)
+
+        HStack(spacing: 2) {
+          ForEach([1, 2, 3], id: \.self) { cols in
+            let active = store.ribbonMaxColumns == cols
+            Button((active && isReduced) ? "\(cols)栏→\(store.ribbonEffectiveColumns)" : "\(cols)栏") { store.setRibbonMaxColumns(cols) }
+              .font(.system(size: compactCols ? 10.5 : 11, weight: active ? .semibold : .medium)).foregroundColor(active ? palette.onAccent : palette.textSecondary)
+              .padding(.horizontal, compactCols ? 6 : 8).frame(height: 24).background(Capsule().fill(active ? palette.accent : .clear)).buttonStyle(.plain)
+              .help((active && isReduced) ? "为保持各栏严格等宽且零重叠，受 App 系统最小宽度限制已自动降为 \(store.ribbonEffectiveColumns) 栏"
+                    : (cols == 1 ? "1 栏聚焦（快捷键 ⌃⌥2）" : "\(cols) 栏并排（快捷键 ⌃⌥\(cols + 1)）"))
+          }
+        }.padding(2.5).stageCapsule(palette: palette, fill: palette.inputBg.opacity(0.88), border: palette.rimBorder.opacity(0.75), lineWidth: 0.75).fixedSize()
+
+        RailArrowButton(systemName: "chevron.left", enabled: vp.canScrollLeft, palette: palette, help: "向左滚动未固定栏（⌃⌥←）") { store.scrollRibbon(delta: -1) }
+        RibbonAppTrackView(
+          ordered: ordered, vp: vp, activeId: store.activeEntityId, pinnedSet: Set(store.ribbonPinnedIds), palette: palette,
+          capabilityBadge: { store.capabilityBadge(for: $0) },
+          onReorder: { store.reorderRibbonEntity(id: $0, toIndex: $1) },
+          onFocus: { store.focusRibbonEntity($0) },
+          onTogglePin: { store.togglePinRibbonEntity($0) },
+          onPinToFront: { store.pinRibbonEntityToFront($0) },
+          onTogglePinToFront: { store.togglePinToFrontRibbonEntity($0) },
+          onResetCapability: { store.resetWindowCapabilities(for: $0) },
+          onReturnWindow: { store.returnSingleBorrowedWindow($0) },
+          onEditAlias: { ent in
+            aliasDraft = store.windowAliases[ent.id] ?? ent.windowBadge ?? ""
+            aliasTarget = ent
+          }
+        )
+        RailArrowButton(systemName: "chevron.right", enabled: vp.canScrollRight, palette: palette, help: "向右滚动未固定栏（⌃⌥→）") { store.scrollRibbon(delta: 1) }
+        RibbonSliderCluster(
+          vp: vp, total: total, palette: palette,
+          showSliderTrack: rail.showSliderTrack, sliderWidth: CGFloat(rail.sliderWidth),
+          showReturnFrontButton: rail.showReturnFrontButton, compactReturnFront: geo.size.width < 900,
+          spacing: CGFloat(rail.itemSpacing)
+        )
       }
-
-      Rectangle().fill(palette.rimBorder.opacity(0.6)).frame(width: 0.75, height: 20)
-
-      HStack(spacing: 2) {
-        ForEach([1, 2, 3], id: \.self) { cols in
-          let active = store.ribbonMaxColumns == cols
-          Button((active && isReduced) ? "\(cols)栏→\(store.ribbonEffectiveColumns)" : "\(cols)栏") { store.setRibbonMaxColumns(cols) }
-            .font(.system(size: 11, weight: active ? .semibold : .medium)).foregroundColor(active ? palette.onAccent : palette.textSecondary)
-            .padding(.horizontal, 8).frame(height: 24).background(Capsule().fill(active ? palette.accent : .clear)).buttonStyle(.plain)
-            .help((active && isReduced) ? "为保持各栏严格等宽且零重叠，受 App 系统最小宽度限制已自动降为 \(store.ribbonEffectiveColumns) 栏"
-                  : (cols == 1 ? "1 栏聚焦（快捷键 ⌃⌥2）" : "\(cols) 栏并排（快捷键 ⌃⌥\(cols + 1)）"))
-        }
-      }.padding(2.5).stageCapsule(palette: palette, fill: palette.inputBg.opacity(0.88), border: palette.rimBorder.opacity(0.75), lineWidth: 0.75).fixedSize()
-
-      RailArrowButton(systemName: "chevron.left", enabled: vp.canScrollLeft, palette: palette, help: "向左滚动未固定栏（⌃⌥←）") { store.scrollRibbon(delta: -1) }
-      RibbonAppTrackView(ordered: ordered, vp: vp, activeId: store.activeEntityId, pinnedSet: Set(store.ribbonPinnedIds), palette: palette,
-                         onReorder: { store.reorderRibbonEntity(id: $0, toIndex: $1) }, onFocus: { store.focusRibbonEntity($0) }, onTogglePinToFront: { store.togglePinToFrontRibbonEntity($0) })
-      RailArrowButton(systemName: "chevron.right", enabled: vp.canScrollRight, palette: palette, help: "向右滚动未固定栏（⌃⌥→）") { store.scrollRibbon(delta: 1) }
-      RibbonSliderCluster(vp: vp, total: total, palette: palette)
+      .padding(.horizontal, CGFloat(rail.padX))
+      .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+      .clipped()
     }
-    .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background {
       if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .bottom) }
       else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
     }
     .overlay(alignment: .top) { Rectangle().fill(palette.rimBorder).frame(height: 0.9) }
+    .popover(item: $aliasTarget, arrowEdge: .top) { t in
+      VStack(alignment: .leading, spacing: 10) {
+        Text("为「\(t.name)」设置窗口别名（如账号名）").font(.system(size: 12.5, weight: .semibold))
+        TextField("例如：工作号 / 主力号 / Flow", text: $aliasDraft).textFieldStyle(.roundedBorder).frame(width: 220)
+        HStack {
+          Spacer()
+          Button("取消") { aliasTarget = nil }
+          Button("保存") { store.setWindowAlias(t.id, alias: aliasDraft); aliasTarget = nil }.buttonStyle(.borderedProminent)
+        }
+      }.padding(14)
+    }
   }
 
   private func dockPopover(_ palette: StagePalette, activeBids: Set<String>, runningPaths: Set<String>) -> some View {
@@ -867,11 +1198,18 @@ private struct RailArrowButton: View {
 
 private struct RibbonAppTrackView: View {
   let ordered: [StageEntity]; let vp: RibbonStrip.Viewport; let activeId: String; let pinnedSet: Set<String>; let palette: StagePalette
-  let onReorder: (String, Int) -> Void; let onFocus: (String) -> Void; let onTogglePinToFront: (String) -> Void
+  let capabilityBadge: (StageEntity) -> String?
+  let onReorder: (String, Int) -> Void; let onFocus: (String) -> Void
+  let onTogglePin: (String) -> Void; let onPinToFront: (String) -> Void; let onTogglePinToFront: (String) -> Void
+  let onResetCapability: (StageEntity) -> Void; let onReturnWindow: (String) -> Void; let onEditAlias: (StageEntity) -> Void
+
   @State private var draggingId: String? = nil; @State private var dragActive = false
+  @State private var optimisticActiveId: String? = nil
+  @State private var optimisticClearTask: Task<Void, Never>? = nil
 
   var body: some View {
     let total = ordered.count, visibleSet = Set(vp.visibleIds), frozenSet = Set(vp.frozenIds)
+    let effectiveActiveId = optimisticActiveId ?? activeId
     GeometryReader { geo in
       let trackW = max(1, geo.size.width), segW = trackW / CGFloat(max(1, total))
       ZStack(alignment: .leading) {
@@ -879,15 +1217,40 @@ private struct RibbonAppTrackView: View {
         if total == 0 {
           Text("暂无可展示窗口").font(.system(size: 11)).foregroundColor(palette.textMuted).frame(maxWidth: .infinity, maxHeight: 32)
         } else {
-          RibbonTrackInteractionLayer(ordered: ordered, visibleSet: visibleSet, pinnedSet: pinnedSet, activeId: activeId,
-                                      trackW: trackW, segW: segW, palette: palette, draggingId: $draggingId, dragActive: $dragActive,
-                                      onReorder: onReorder, onFocus: onFocus, onTogglePinToFront: onTogglePinToFront) {
+          RibbonTrackInteractionLayer(
+            ordered: ordered, visibleSet: visibleSet, pinnedSet: pinnedSet, activeId: effectiveActiveId,
+            trackW: trackW, segW: segW, palette: palette, draggingId: $draggingId, dragActive: $dragActive,
+            capabilityBadge: capabilityBadge,
+            onReorder: onReorder,
+            onFocus: { tapped in
+              // Optimistic <1ms active pill highlight before async AX tiling settles (BUG-090)
+              optimisticActiveId = tapped
+              optimisticClearTask?.cancel()
+              optimisticClearTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                if !Task.isCancelled { optimisticActiveId = nil }
+              }
+              onFocus(tapped)
+            },
+            onTogglePin: onTogglePin, onPinToFront: onPinToFront, onTogglePinToFront: onTogglePinToFront,
+            onResetCapability: onResetCapability, onReturnWindow: onReturnWindow, onEditAlias: onEditAlias
+          ) {
             RibbonTrackPillsRow(ordered: ordered, visibleSet: visibleSet, pinnedSet: pinnedSet, frozenSet: frozenSet,
-                                frozenCount: vp.frozenCount, activeId: activeId, draggingId: draggingId, dragActive: dragActive, segW: segW, palette: palette)
+                                frozenCount: vp.frozenCount, activeId: effectiveActiveId, draggingId: draggingId, dragActive: dragActive, segW: segW, palette: palette)
           }
         }
-      }.frame(height: 36).help("单击选中 App · 双击置顶到最前排（再次双击取消）· 左右拖动可自由排序")
-    }.frame(height: 36)
+      }.frame(height: 36)
+    }
+    .frame(height: 36)
+    .onChange(of: activeId) { _, _ in
+      optimisticActiveId = nil
+      optimisticClearTask?.cancel()
+      optimisticClearTask = nil
+    }
+    .onDisappear {
+      optimisticClearTask?.cancel()
+      optimisticClearTask = nil
+    }
   }
 }
 
@@ -950,7 +1313,10 @@ private struct RibbonTrackInteractionLayer<Pills: View>: View {
   let ordered: [StageEntity]; let visibleSet: Set<String>; let pinnedSet: Set<String>; let activeId: String
   let trackW: CGFloat; let segW: CGFloat; let palette: StagePalette
   @Binding var draggingId: String?; @Binding var dragActive: Bool
-  let onReorder: (String, Int) -> Void; let onFocus: (String) -> Void; let onTogglePinToFront: (String) -> Void
+  let capabilityBadge: (StageEntity) -> String?
+  let onReorder: (String, Int) -> Void; let onFocus: (String) -> Void
+  let onTogglePin: (String) -> Void; let onPinToFront: (String) -> Void; let onTogglePinToFront: (String) -> Void
+  let onResetCapability: (StageEntity) -> Void; let onReturnWindow: (String) -> Void; let onEditAlias: (StageEntity) -> Void
   let pills: () -> Pills
 
   @State private var hoveredIdx: Int? = nil; @State private var dragX: CGFloat = 0
@@ -961,6 +1327,16 @@ private struct RibbonTrackInteractionLayer<Pills: View>: View {
     let fromIdx = draggingId.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
     let insertX: CGFloat? = (dragActive && total > 1 && fromIdx != nil) ? max(1.5, min(trackW - 1.5, CGFloat(dropIdx > fromIdx! ? dropIdx + 1 : dropIdx) * segW)) : nil
     let ghost = dragActive ? draggingId.flatMap { id in ordered.first(where: { $0.id == id }) } : nil
+    let hoveredEntity: StageEntity? = hoveredIdx.flatMap { ordered.indices.contains($0) ? ordered[$0] : nil }
+    let contextEntity: StageEntity? = hoveredEntity ?? ordered.first(where: { $0.id == activeId }) ?? ordered.first
+    let helpText: String = {
+      guard let ent = hoveredEntity else {
+        return "单击选中 App · 双击置顶到最前排（再次双击取消）· 左右拖动可自由排序 · 右键更多"
+      }
+      return StageViewMath.ribbonPillTooltip(
+        name: ent.name, windowBadge: ent.windowBadge, windowTitle: ent.windowTitle, capabilityBadge: capabilityBadge(ent)
+      )
+    }()
 
     ZStack(alignment: .leading) {
       if !dragActive, let hIdx = hoveredIdx, ordered.indices.contains(hIdx) {
@@ -984,6 +1360,23 @@ private struct RibbonTrackInteractionLayer<Pills: View>: View {
       }
     }
     .frame(height: 36).contentShape(Rectangle())
+    .help(helpText)
+    .contextMenu {
+      if let target = contextEntity {
+        let isPinned = pinnedSet.contains(target.id)
+        if isPinned {
+          Button("置顶到第 1 位") { onPinToFront(target.id) }
+          Button("取消置顶") { onTogglePin(target.id) }
+        } else {
+          Button("置顶到第 1 位") { onPinToFront(target.id) }
+          Button("固定常驻左侧") { onTogglePin(target.id) }
+        }
+        Button("设置别名…") { onEditAlias(target) }
+        Divider()
+        Button("重置自适应尺寸") { onResetCapability(target) }
+        Button("归还此窗口") { onReturnWindow(target.id) }
+      }
+    }
     .onContinuousHover { phase in
       if case .active(let loc) = phase, !dragActive, total > 0 {
         let idx = StageViewMath.trackIndex(x: Double(loc.x), width: Double(trackW), count: total)
@@ -1014,6 +1407,8 @@ private struct RibbonTrackInteractionLayer<Pills: View>: View {
 private struct RibbonSliderCluster: View {
   @EnvironmentObject var store: MissionStore
   let vp: RibbonStrip.Viewport; let total: Int; let palette: StagePalette
+  var showSliderTrack: Bool = true; var sliderWidth: CGFloat = 132
+  var showReturnFrontButton: Bool = true; var compactReturnFront: Bool = false; var spacing: CGFloat = 9
   @State private var dragFrac: CGFloat? = nil; @State private var dragGrab: CGFloat? = nil
   @State private var debounceTask: Task<Void, Never>? = nil; @State private var lastScheduled: Int? = nil
 
@@ -1022,38 +1417,47 @@ private struct RibbonSliderCluster: View {
     let previewOff = dragFrac.map { RibbonStrip.offsetForFraction(Double($0), maxOffset: vp.maxOffset) } ?? vp.offset
     let rangeText = total <= vp.cap ? "全部 \(total)" : "\(previewOff + 1)-\(min(scrollTotal, previewOff + max(1, visScroll)))/\(scrollTotal)"
 
-    HStack(spacing: 9) {
-      GeometryReader { sGeo in
-        let innerW = max(1, max(1, sGeo.size.width) - 4)
-        let thumbW = vp.maxOffset == 0 ? innerW : max(26, min(innerW, innerW * (scrollTotal > 0 ? CGFloat(max(1, visScroll)) / CGFloat(scrollTotal) : 1)))
-        let travelW = max(0, innerW - thumbW)
-        let thumbX = (dragFrac ?? (vp.maxOffset > 0 ? CGFloat(vp.offset) / CGFloat(vp.maxOffset) : 0)) * travelW
-        ZStack(alignment: .leading) {
-          Capsule().fill(palette.inputBg.opacity(0.86)).overlay(Capsule().strokeBorder(palette.rimBorder.opacity(0.68), lineWidth: 0.75))
-          Capsule().fill(vp.maxOffset > 0 ? palette.accent.opacity(dragFrac != nil ? 0.62 : 0.40) : palette.textMuted.opacity(0.24))
-            .overlay(Capsule().strokeBorder(vp.maxOffset > 0 ? palette.accent.opacity(dragFrac != nil ? 0.95 : 0.74) : palette.rimBorder.opacity(0.45), lineWidth: 0.85))
-            .frame(width: thumbW, height: 6).offset(x: 2 + thumbX).animation(dragFrac == nil ? .spring(response: 0.22, dampingFraction: 0.86) : nil, value: thumbX)
-        }.frame(height: 10).frame(height: 32).contentShape(Rectangle())
-          .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { v in
-              guard vp.maxOffset > 0, travelW > 0 else { return }
-              let grab = dragGrab ?? ((v.startLocation.x >= thumbX && v.startLocation.x <= thumbX + thumbW) ? (v.startLocation.x - thumbX) : (thumbW * 0.5))
-              dragGrab = grab; let frac = max(0, min(travelW, v.location.x - grab)) / travelW; dragFrac = frac
-              scheduleCommit(RibbonStrip.offsetForFraction(Double(frac), maxOffset: vp.maxOffset))
-            }
-            .onEnded { v in
-              let grab = dragGrab ?? (thumbW * 0.5); defer { dragGrab = nil; dragFrac = nil; lastScheduled = nil }
-              debounceTask?.cancel(); debounceTask = nil; guard vp.maxOffset > 0, travelW > 0 else { return }
-              let target = RibbonStrip.offsetForFraction(Double(max(0, min(travelW, v.location.x - grab)) / travelW), maxOffset: vp.maxOffset)
-              store.setRibbonOffset(target, focusEdge: target - store.ribbonOffset)
-            }).help("拖动滑块快速切换右侧可视窗口区间")
-      }.frame(width: vp.maxOffset > 0 ? 132 : 76, height: 32)
+    HStack(spacing: spacing) {
+      if showSliderTrack && sliderWidth >= 48 {
+        GeometryReader { sGeo in
+          let innerW = max(1, max(1, sGeo.size.width) - 4)
+          let thumbW = vp.maxOffset == 0 ? innerW : max(26, min(innerW, innerW * (scrollTotal > 0 ? CGFloat(max(1, visScroll)) / CGFloat(scrollTotal) : 1)))
+          let travelW = max(0, innerW - thumbW)
+          let thumbX = (dragFrac ?? (vp.maxOffset > 0 ? CGFloat(vp.offset) / CGFloat(vp.maxOffset) : 0)) * travelW
+          ZStack(alignment: .leading) {
+            Capsule().fill(palette.inputBg.opacity(0.86)).overlay(Capsule().strokeBorder(palette.rimBorder.opacity(0.68), lineWidth: 0.75))
+            Capsule().fill(vp.maxOffset > 0 ? palette.accent.opacity(dragFrac != nil ? 0.62 : 0.40) : palette.textMuted.opacity(0.24))
+              .overlay(Capsule().strokeBorder(vp.maxOffset > 0 ? palette.accent.opacity(dragFrac != nil ? 0.95 : 0.74) : palette.rimBorder.opacity(0.45), lineWidth: 0.85))
+              .frame(width: thumbW, height: 6).offset(x: 2 + thumbX).animation(dragFrac == nil ? .spring(response: 0.22, dampingFraction: 0.86) : nil, value: thumbX)
+          }.frame(height: 10).frame(height: 32).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+              .onChanged { v in
+                guard vp.maxOffset > 0, travelW > 0 else { return }
+                let grab = dragGrab ?? ((v.startLocation.x >= thumbX && v.startLocation.x <= thumbX + thumbW) ? (v.startLocation.x - thumbX) : (thumbW * 0.5))
+                dragGrab = grab; let frac = max(0, min(travelW, v.location.x - grab)) / travelW; dragFrac = frac
+                scheduleCommit(RibbonStrip.offsetForFraction(Double(frac), maxOffset: vp.maxOffset))
+              }
+              .onEnded { v in
+                let grab = dragGrab ?? (thumbW * 0.5); defer { dragGrab = nil; dragFrac = nil; lastScheduled = nil }
+                debounceTask?.cancel(); debounceTask = nil; guard vp.maxOffset > 0, travelW > 0 else { return }
+                let target = RibbonStrip.offsetForFraction(Double(max(0, min(travelW, v.location.x - grab)) / travelW), maxOffset: vp.maxOffset)
+                store.setRibbonOffset(target, focusEdge: target - store.ribbonOffset)
+              }).help("拖动滑块快速切换右侧可视窗口区间")
+        }.frame(width: sliderWidth, height: 32)
+      }
 
       Text(rangeText).font(.system(size: 10, weight: .medium, design: .monospaced)).monospacedDigit()
         .foregroundColor(palette.textSecondary).padding(.horizontal, 7).frame(height: 22).background(palette.inputBg.opacity(0.65), in: Capsule()).fixedSize()
-      if vp.offset > 0 {
-        Button("回前排") { store.scrollRibbonToFront() }.font(.system(size: 10, weight: .semibold)).foregroundColor(palette.accent)
-          .padding(.horizontal, 8).frame(height: 22).background(palette.accentSoft, in: Capsule()).buttonStyle(.plain).help("一键回到前排（⌃⌥↑）")
+      if showReturnFrontButton && vp.offset > 0 {
+        Button { store.scrollRibbonToFront() } label: {
+          if compactReturnFront {
+            Image(systemName: "arrow.uturn.left").font(.system(size: 10, weight: .semibold)).foregroundColor(palette.accent)
+              .frame(width: 24, height: 22).background(palette.accentSoft, in: Capsule())
+          } else {
+            Text("回前排").font(.system(size: 10, weight: .semibold)).foregroundColor(palette.accent)
+              .padding(.horizontal, 8).frame(height: 22).background(palette.accentSoft, in: Capsule())
+          }
+        }.buttonStyle(.plain).fixedSize().help("一键回到前排（⌃⌥↑）")
       }
     }.onDisappear { debounceTask?.cancel(); debounceTask = nil }
   }

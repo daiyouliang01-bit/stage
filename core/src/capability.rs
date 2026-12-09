@@ -4,12 +4,19 @@
 //!
 //! Pure Rust, zero OS dependencies, panic-free on arbitrary/adversarial inputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::layout::StageLayout;
 use crate::model::Rect;
+use crate::ribbon::RibbonViewport;
+
+static CAP_STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of consecutive frame mismatches before the learner locks stubborn axes
 /// and marks converged (`INV-037`: strict bounded convergence in `<= 3` observations).
@@ -181,7 +188,46 @@ fn clean_grid_step(v: Option<f64>) -> Option<f64> {
 
 #[inline]
 fn clean_grid_base(v: Option<f64>) -> Option<f64> {
-    v.filter(|x| x.is_finite() && *x >= 0.0)
+    v.filter(|x| x.is_finite() && *x >= 0.0 && *x <= 4096.0)
+}
+
+/// Exact zero-epsilon maximum enclosed character-grid snap (`INV-049`):
+/// returns the largest `base + k * step <= limit` with `k >= 0` integer that satisfies `>= lb`,
+/// guaranteeing ZERO overflow past `limit` and exact bitwise idempotence on fractional steps!
+#[inline]
+fn snap_to_grid_max_enclosed(limit: f64, lb: f64, base: f64, step: f64) -> f64 {
+    if !limit.is_finite() || limit <= 0.0 || !step.is_finite() || step < 2.0 {
+        return limit;
+    }
+    let b = if base.is_finite() && base >= 0.0 {
+        base
+    } else {
+        0.0
+    };
+    if limit < b {
+        return limit;
+    }
+    let mut k = ((limit - b) / step).floor().max(0.0);
+    if !k.is_finite() {
+        return limit;
+    }
+    // Recover exact grid points lost to 1-ULP division error (e.g. `(128.2 - 0.1) / 2.1 == 60.99999999999999`)
+    // without ever overshooting `limit` (`INV-049`).
+    if (k + 1.0) > k && (b + (k + 1.0) * step) <= limit {
+        k += 1.0;
+    }
+    for _ in 0..4 {
+        if k <= 0.0 || (b + k * step) <= limit {
+            break;
+        }
+        k -= 1.0;
+    }
+    let snapped = b + k * step;
+    if snapped.is_finite() && snapped <= limit && snapped >= lb && snapped > 0.0 {
+        snapped
+    } else {
+        limit
+    }
 }
 
 #[inline]
@@ -300,6 +346,9 @@ impl WindowCapabilities {
             None
         };
 
+        let cm = self.consecutive_mismatches.min(MAX_UNSETTLED_OBSERVATIONS);
+        let converged = self.converged || cm >= MAX_UNSETTLED_OBSERVATIONS || self.access_denied;
+
         Self {
             resizable_w,
             resizable_h,
@@ -315,8 +364,8 @@ impl WindowCapabilities {
             grid_base_w,
             grid_base_h,
             settle_tolerance: tol,
-            consecutive_mismatches: self.consecutive_mismatches.min(MAX_UNSETTLED_OBSERVATIONS),
-            converged: self.converged,
+            consecutive_mismatches: cm,
+            converged,
             observation_count: self.observation_count,
             access_denied: self.access_denied,
             last_actual_w: clean_pos(self.last_actual_w),
@@ -324,6 +373,65 @@ impl WindowCapabilities {
             last_requested_w: clean_pos(self.last_requested_w),
             last_requested_h: clean_pos(self.last_requested_h),
         }
+    }
+
+    /// Strict validation predicate for persisted capability records (`INV-047`):
+    /// returns `false` if ANY present numeric field is NaN, infinite, negative, absurdly huge
+    /// (`> 32768pt`), out-of-range, or has inverted `min > max`.
+    pub fn is_persistently_valid(&self) -> bool {
+        const MAX_SANE_DIM: f64 = 32_768.0;
+        let ok_opt_dim = |v: Option<f64>| match v {
+            None => true,
+            Some(x) => x.is_finite() && x > 0.0 && x <= MAX_SANE_DIM,
+        };
+        if !ok_opt_dim(self.min_w)
+            || !ok_opt_dim(self.min_h)
+            || !ok_opt_dim(self.max_w)
+            || !ok_opt_dim(self.max_h)
+            || !ok_opt_dim(self.fixed_w)
+            || !ok_opt_dim(self.fixed_h)
+        {
+            return false;
+        }
+        if let (Some(lo), Some(hi)) = (self.min_w, self.max_w) {
+            if lo > hi {
+                return false;
+            }
+        }
+        if let (Some(lo), Some(hi)) = (self.min_h, self.max_h) {
+            if lo > hi {
+                return false;
+            }
+        }
+        if let Some(ar) = self.aspect_ratio {
+            if !ar.is_finite() || !(0.05..=20.0).contains(&ar) {
+                return false;
+            }
+        }
+        for gs in [self.grid_step_w, self.grid_step_h] {
+            if let Some(step) = gs {
+                if !step.is_finite() || !(2.0..=64.0).contains(&step) {
+                    return false;
+                }
+            }
+        }
+        for gb in [self.grid_base_w, self.grid_base_h] {
+            if let Some(base) = gb {
+                if !base.is_finite() || !(0.0..=4096.0).contains(&base) {
+                    return false;
+                }
+            }
+        }
+        if self.access_denied {
+            return false;
+        }
+        if !self.settle_tolerance.is_finite()
+            || self.settle_tolerance < 1.0
+            || self.settle_tolerance > 64.0
+        {
+            return false;
+        }
+        true
     }
 
     /// Effective minimum width required by this window for column degradation checks (`0.0` if unconstrained).
@@ -341,21 +449,25 @@ impl WindowCapabilities {
     }
 
     /// Effective horizontal match tolerance (incorporating any learned character-grid step).
+    /// Covers the full single-cell quantization remainder `[0, step)` so character-grid terminals
+    /// never falsely trigger mismatch #3 and lock `fixed_w` (`BUG-088`, `INV-049`).
     #[inline]
     pub fn effective_tolerance_w(&self) -> f64 {
         let tol = clean_tolerance(self.settle_tolerance);
         match clean_grid_step(self.grid_step_w) {
-            Some(step) => tol.max(step * 0.5 + 1.0),
+            Some(step) => tol.max(step + 1.0),
             None => tol,
         }
     }
 
     /// Effective vertical match tolerance (incorporating any learned character-grid step).
+    /// Covers the full single-cell quantization remainder `[0, step)` so character-grid terminals
+    /// never falsely trigger mismatch #3 and lock `fixed_h` (`BUG-088`, `INV-049`).
     #[inline]
     pub fn effective_tolerance_h(&self) -> f64 {
         let tol = clean_tolerance(self.settle_tolerance);
         match clean_grid_step(self.grid_step_h) {
-            Some(step) => tol.max(step * 0.5 + 1.0),
+            Some(step) => tol.max(step + 1.0),
             None => tol,
         }
     }
@@ -723,19 +835,48 @@ impl WindowCapabilities {
 
         // Lyapunov bound: after `MAX_UNSETTLED_OBSERVATIONS` consecutive mismatches, lock
         // stubborn mismatched axes to observed dimensions and mark converged so oscillation
-        // is strictly impossible (`INV-037`).
+        // is strictly impossible (`INV-037`). Preserve resizability for character-grid terminals
+        // whose shortfall is strictly within `MAX_GRID_STEP_PX` (`BUG-088`).
         if self.consecutive_mismatches >= MAX_UNSETTLED_OBSERVATIONS {
             if !w_matched {
-                self.fixed_w = Some(actual.width);
-                self.resizable_w = false;
-                self.min_w = Some(actual.width);
-                self.max_w = Some(actual.width);
+                let shortfall_w = requested.width - actual.width;
+                if self.grid_step_w.is_some()
+                    && self.resizable_w
+                    && self.fixed_w.is_none()
+                    && shortfall_w > 0.0
+                    && shortfall_w <= MAX_GRID_STEP_PX
+                {
+                    let step = self
+                        .grid_step_w
+                        .map_or(shortfall_w, |g| g.max(shortfall_w))
+                        .clamp(2.0, MAX_GRID_STEP_PX);
+                    self.grid_step_w = Some(step);
+                } else {
+                    self.fixed_w = Some(actual.width);
+                    self.resizable_w = false;
+                    self.min_w = Some(actual.width);
+                    self.max_w = Some(actual.width);
+                }
             }
             if !h_matched {
-                self.fixed_h = Some(actual.height);
-                self.resizable_h = false;
-                self.min_h = Some(actual.height);
-                self.max_h = Some(actual.height);
+                let shortfall_h = requested.height - actual.height;
+                if self.grid_step_h.is_some()
+                    && self.resizable_h
+                    && self.fixed_h.is_none()
+                    && shortfall_h > 0.0
+                    && shortfall_h <= MAX_GRID_STEP_PX
+                {
+                    let step = self
+                        .grid_step_h
+                        .map_or(shortfall_h, |g| g.max(shortfall_h))
+                        .clamp(2.0, MAX_GRID_STEP_PX);
+                    self.grid_step_h = Some(step);
+                } else {
+                    self.fixed_h = Some(actual.height);
+                    self.resizable_h = false;
+                    self.min_h = Some(actual.height);
+                    self.max_h = Some(actual.height);
+                }
             }
             self.converged = true;
             return FrameObservationOutcome::ConvergedByBound;
@@ -783,43 +924,47 @@ pub fn fit_window_in_slot(slot: Rect, caps: &WindowCapabilities) -> Rect {
     let mut h = ub_h.max(lb_h).min(s.height);
 
     if let Some(ar) = c.aspect_ratio {
-        // Apply aspect ratio lock when at least one axis is not fixed to an incompatible ratio.
-        if c.fixed_w.is_none() || c.fixed_h.is_none() {
-            let target_w_from_h = h * ar;
-            let scale = w.max(target_w_from_h).max(1.0);
-            // Relative tolerance guard guarantees exact bitwise idempotence across IEEE-754 rounding.
-            if (w - target_w_from_h).abs() > 1e-9 * scale {
-                if w > target_w_from_h {
-                    w = target_w_from_h.clamp(0.0, s.width);
+        // Optimal enclosed aspect-ratio locked fitting strictly inside `[lb_w, ub_w] x [lb_h, ub_h]`
+        // (`INV-049`): never violates `fixed_w/h` or `min_w/h`/`max_w/h`, maximizes enclosed area
+        // whenever a feasible aspect-locked rect exists, and is exact bitwise idempotent!
+        let target_w_from_h = h * ar;
+        let scale = w.max(target_w_from_h).max(1.0);
+        if (w - target_w_from_h).abs() > 1e-9 * scale {
+            let h_lo = lb_h.max(lb_w / ar);
+            let h_hi = ub_h.min(ub_w / ar);
+            if h_hi >= h_lo - 1e-9 * h_hi.max(1.0) {
+                // Feasible: maximize `h` (hence area `ar * h^2`) strictly inside bounds.
+                if ub_w <= ub_h * ar {
+                    w = ub_w.clamp(lb_w, ub_w);
+                    h = (w / ar).clamp(lb_h, ub_h);
                 } else {
-                    h = (w / ar).clamp(0.0, s.height);
+                    h = ub_h.clamp(lb_h, ub_h);
+                    w = (h * ar).clamp(lb_w, ub_w);
                 }
+            } else if lb_w > ub_h * ar {
+                // Infeasible because `lb_w` (e.g. `fixed_w` or `min_w`) exceeds `ub_h * ar`:
+                // clamp to closest aspect point honoring `lb_w` and `ub_h` without violating fixed/min!
+                w = lb_w;
+                h = ub_h;
+            } else {
+                // Infeasible because `lb_h * ar > ub_w`: honor `ub_w` and `lb_h`.
+                w = ub_w;
+                h = lb_h;
             }
         }
     } else {
-        // Snap resizable axes down to learned character-grid multiples when feasible.
+        // Optimal character-grid snapping (`INV-049`): largest `grid_base + k * grid_step <= dim`
+        // without overflowing `slot`, respecting `lb_w/h`, and exact bitwise idempotent!
         if c.resizable_w && c.fixed_w.is_none() {
             if let Some(step) = c.grid_step_w {
-                let base = c.grid_base_w.unwrap_or(0.0).rem_euclid(step);
-                if w > base {
-                    let k = ((w - base) / step + 1e-9).floor().max(0.0);
-                    let snapped = (base + k * step).min(w);
-                    if snapped >= lb_w && snapped > 0.0 {
-                        w = snapped;
-                    }
-                }
+                let base = c.grid_base_w.unwrap_or(0.0);
+                w = snap_to_grid_max_enclosed(w, lb_w, base, step);
             }
         }
         if c.resizable_h && c.fixed_h.is_none() {
             if let Some(step) = c.grid_step_h {
-                let base = c.grid_base_h.unwrap_or(0.0).rem_euclid(step);
-                if h > base {
-                    let k = ((h - base) / step + 1e-9).floor().max(0.0);
-                    let snapped = (base + k * step).min(h);
-                    if snapped >= lb_h && snapped > 0.0 {
-                        h = snapped;
-                    }
-                }
+                let base = c.grid_base_h.unwrap_or(0.0);
+                h = snap_to_grid_max_enclosed(h, lb_h, base, step);
             }
         }
     }
@@ -827,8 +972,8 @@ pub fn fit_window_in_slot(slot: Rect, caps: &WindowCapabilities) -> Rect {
     w = w.clamp(0.0, s.width);
     h = h.clamp(0.0, s.height);
 
-    let x = (s.x + (s.width - w) * 0.5).clamp(s.min_x(), s.max_x());
-    let y = (s.y + (s.height - h) * 0.5).clamp(s.min_y(), s.max_y());
+    let x = (s.x + ((s.width - w).max(0.0) * 0.5).floor()).clamp(s.min_x(), s.max_x());
+    let y = (s.y + ((s.height - h).max(0.0) * 0.5).floor()).clamp(s.min_y(), s.max_y());
     let w = clamp_span_inside(x, w, s.max_x());
     let h = clamp_span_inside(y, h, s.max_y());
 
@@ -1066,5 +1211,1035 @@ impl CapabilityRegistry {
 
     pub fn clear(&mut self) {
         self.by_key.clear();
+    }
+}
+
+// ===========================================================================
+// Round 3: 1000x Stranger-App Adaptation Engine
+// - Persistent Cross-Launch `CapabilityStore` (atomic write-fsync-rename, scale bucket, LRU, TTL)
+// - `WindowStateFlags` & `WindowPrepAction` (minimized / hidden / native fullscreen / utility palette)
+// - Concurrent Per-PID `TilingWavePlanner` & displaced-window sinking
+// - Predictive neighbor pre-warm (`neighbor_prewarm_ids`)
+// - Universal External-Launch Auto-Adoption FSM (`AdoptionDecision` / `AdoptionGuard`, BUG-081 / INV-051)
+// ===========================================================================
+
+/// Default time-to-live for persisted capability records (30 days in seconds).
+pub const DEFAULT_CAPABILITY_TTL_SECONDS: f64 = 30.0 * 86_400.0;
+/// Default LRU entry capacity for [`CapabilityStore`].
+pub const DEFAULT_CAPABILITY_MAX_ENTRIES: usize = 512;
+
+/// Canonical scale-bucket key `(app_key, display_scale_milli)` (`INV-047`).
+/// `display_scale_milli` encodes display DPI/Retina scaling in milli-units (`1000` = 1.0x/100%,
+/// `1250` = 125%, `1500` = 150%, `2000` = 200%, `3000` = 300%) so switching displays or DPIs
+/// cleanly isolates stale pixel bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityCacheKey {
+    pub app_key: String,
+    pub display_scale_milli: u32,
+}
+
+impl CapabilityCacheKey {
+    /// Converts floating-point DPI scale (e.g. `1.0`, `1.25`, `1.5`, `2.0`) to canonical
+    /// milli-units clamped to `[500, 8000]` (invalid/non-finite defaults to `1000`).
+    #[inline]
+    pub fn scale_to_milli(dpi_scale: f64) -> u32 {
+        if !dpi_scale.is_finite() || dpi_scale <= 0.0 {
+            return 1000;
+        }
+        (dpi_scale * 1000.0).round().clamp(500.0, 8000.0) as u32
+    }
+
+    #[inline]
+    pub fn is_valid_scale_milli(scale_milli: u32) -> bool {
+        (500..=8000).contains(&scale_milli)
+    }
+
+    pub fn new(app_key: impl Into<String>, display_scale_milli: u32) -> Self {
+        let clamped_scale = if Self::is_valid_scale_milli(display_scale_milli) {
+            display_scale_milli
+        } else {
+            1000
+        };
+        Self {
+            app_key: app_key.into().trim().to_string(),
+            display_scale_milli: clamped_scale,
+        }
+    }
+
+    pub fn from_scale(app_key: impl Into<String>, dpi_scale: f64) -> Self {
+        Self::new(app_key, Self::scale_to_milli(dpi_scale))
+    }
+
+    pub fn composite_key(&self) -> String {
+        format!("{}@{}", self.app_key, self.display_scale_milli)
+    }
+}
+
+/// One persisted stranger-app capability record with TTL, confidence, and LRU metadata (`INV-047`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCapabilityRecord {
+    pub app_key: String,
+    pub display_scale_milli: u32,
+    pub capabilities: WindowCapabilities,
+    pub updated_at: f64,
+    pub confidence: f64,
+    #[serde(default)]
+    pub lru_seq: u64,
+}
+
+impl PersistedCapabilityRecord {
+    /// Strict corruption guard (`INV-047`): rejects empty keys, invalid scale buckets,
+    /// non-finite/negative timestamps, out-of-range confidence, or poisoned capabilities.
+    pub fn is_valid(&self) -> bool {
+        !self.app_key.trim().is_empty()
+            && CapabilityCacheKey::is_valid_scale_milli(self.display_scale_milli)
+            && self.updated_at.is_finite()
+            && self.updated_at >= 0.0
+            && self.confidence.is_finite()
+            && (0.0..=1.0).contains(&self.confidence)
+            && self.capabilities.is_persistently_valid()
+    }
+
+    #[inline]
+    pub fn is_expired(&self, now: f64, ttl_seconds: f64) -> bool {
+        if !now.is_finite() || now < 0.0 || !ttl_seconds.is_finite() || ttl_seconds <= 0.0 {
+            return false;
+        }
+        now - self.updated_at > ttl_seconds
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityStoreEnvelope {
+    version: u32,
+    ttl_seconds: f64,
+    max_entries: usize,
+    records: Vec<PersistedCapabilityRecord>,
+}
+
+/// Persistent cross-launch stranger-app capability store (`INV-047`):
+/// - Scale-bucket isolated by `(app_key, display_scale_milli)`.
+/// - Strict load-time sanitization (rejects corrupt/NaN/Inf/negative/expired entries per-record
+///   without poisoning layout or discarding valid sibling records).
+/// - Deterministic LRU eviction bounded by `max_entries`.
+/// - Atomic disk persistence (`write -> fsync -> rename`).
+/// - Supports 1-shot warm hit (`warm_fit` / `get_warm`) and 1-click `reset_key(app_key)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityStore {
+    entries: HashMap<CapabilityCacheKey, PersistedCapabilityRecord>,
+    ttl_seconds: f64,
+    max_entries: usize,
+    next_lru_seq: u64,
+}
+
+impl Default for CapabilityStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CapabilityStore {
+    pub fn new() -> Self {
+        Self::with_config(DEFAULT_CAPABILITY_TTL_SECONDS, DEFAULT_CAPABILITY_MAX_ENTRIES)
+    }
+
+    pub fn with_config(ttl_seconds: f64, max_entries: usize) -> Self {
+        let ttl = if ttl_seconds.is_finite() && ttl_seconds > 0.0 {
+            ttl_seconds
+        } else {
+            DEFAULT_CAPABILITY_TTL_SECONDS
+        };
+        Self {
+            entries: HashMap::new(),
+            ttl_seconds: ttl,
+            max_entries: max_entries.max(1),
+            next_lru_seq: 1,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn ttl_seconds(&self) -> f64 {
+        self.ttl_seconds
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &PersistedCapabilityRecord> {
+        self.entries.values()
+    }
+
+    /// Read-only warm lookup enforcing exact `(app_key, display_scale_milli)` isolation and TTL.
+    pub fn get_warm(
+        &self,
+        app_key: &str,
+        display_scale_milli: u32,
+        now: f64,
+    ) -> Option<WindowCapabilities> {
+        self.get_warm_record(app_key, display_scale_milli, now)
+            .map(|r| r.capabilities.sanitized())
+    }
+
+    /// Returns the full non-expired persisted record for `(app_key, display_scale_milli)`.
+    pub fn get_warm_record(
+        &self,
+        app_key: &str,
+        display_scale_milli: u32,
+        now: f64,
+    ) -> Option<&PersistedCapabilityRecord> {
+        let trimmed = app_key.trim();
+        if trimmed.is_empty() || !CapabilityCacheKey::is_valid_scale_milli(display_scale_milli) {
+            return None;
+        }
+        let key = CapabilityCacheKey {
+            app_key: trimmed.to_string(),
+            display_scale_milli,
+        };
+        let rec = self.entries.get(&key)?;
+        if !rec.is_valid() || rec.is_expired(now, self.ttl_seconds) {
+            return None;
+        }
+        Some(rec)
+    }
+
+    /// Warm lookup that updates LRU recency on hit and evicts expired entries on miss.
+    pub fn touch_warm(
+        &mut self,
+        app_key: &str,
+        display_scale_milli: u32,
+        now: f64,
+    ) -> Option<WindowCapabilities> {
+        let trimmed = app_key.trim();
+        if trimmed.is_empty() || !CapabilityCacheKey::is_valid_scale_milli(display_scale_milli) {
+            return None;
+        }
+        let key = CapabilityCacheKey {
+            app_key: trimmed.to_string(),
+            display_scale_milli,
+        };
+        let expired = self
+            .entries
+            .get(&key)
+            .map(|r| !r.is_valid() || r.is_expired(now, self.ttl_seconds))
+            .unwrap_or(false);
+        if expired {
+            self.entries.remove(&key);
+            return None;
+        }
+        let seq = self.alloc_lru_seq();
+        if let Some(rec) = self.entries.get_mut(&key) {
+            rec.lru_seq = seq;
+            return Some(rec.capabilities.sanitized());
+        }
+        None
+    }
+
+    /// 1-shot warm pre-fit BEFORE issuing the very first OS move/resize (`INV-047`):
+    /// returns `(fitted_rect, was_warm_hit)`. On warm hit, the window lands directly at its
+    /// converged target geometry on frame 1 with ZERO bounce!
+    pub fn warm_fit(
+        &self,
+        app_key: &str,
+        display_scale_milli: u32,
+        slot: Rect,
+        now: f64,
+    ) -> (Rect, bool) {
+        match self.get_warm(app_key, display_scale_milli, now) {
+            Some(caps) => (fit_window_in_slot(slot, &caps), true),
+            None => (fit_window_in_slot(slot, &WindowCapabilities::new()), false),
+        }
+    }
+
+    /// Inserts or refreshes a strictly validated capability record, enforcing LRU `max_entries`.
+    pub fn put(
+        &mut self,
+        app_key: &str,
+        display_scale_milli: u32,
+        capabilities: WindowCapabilities,
+        now: f64,
+        confidence: f64,
+    ) -> bool {
+        let trimmed = app_key.trim();
+        if trimmed.is_empty()
+            || !CapabilityCacheKey::is_valid_scale_milli(display_scale_milli)
+            || !now.is_finite()
+            || now < 0.0
+            || !confidence.is_finite()
+            || !capabilities.is_persistently_valid()
+        {
+            return false;
+        }
+        let key = CapabilityCacheKey {
+            app_key: trimmed.to_string(),
+            display_scale_milli,
+        };
+        let seq = self.alloc_lru_seq();
+        let rec = PersistedCapabilityRecord {
+            app_key: trimmed.to_string(),
+            display_scale_milli,
+            capabilities: capabilities.sanitized(),
+            updated_at: now,
+            confidence: confidence.clamp(0.0, 1.0),
+            lru_seq: seq,
+        };
+        self.entries.insert(key, rec);
+        self.enforce_lru_cap();
+        true
+    }
+
+    /// Convenience loop step: loads warm capabilities (if non-expired), observes one OS frame
+    /// read-back, updates confidence, persists back into the store, and returns `(outcome, caps)`.
+    pub fn observe_and_store(
+        &mut self,
+        app_key: &str,
+        display_scale_milli: u32,
+        requested: Rect,
+        actual: Rect,
+        hint: ResizableHint,
+        now: f64,
+    ) -> (FrameObservationOutcome, WindowCapabilities) {
+        let mut caps = self
+            .touch_warm(app_key, display_scale_milli, now)
+            .unwrap_or_default();
+        let outcome = caps.observe_actual_frame(requested, actual, hint);
+        let confidence = match outcome {
+            FrameObservationOutcome::Settled | FrameObservationOutcome::ConvergedByBound => 1.0,
+            FrameObservationOutcome::Updated => 0.5,
+        };
+        let safe_now = if now.is_finite() && now >= 0.0 { now } else { 0.0 };
+        let _ = self.put(app_key, display_scale_milli, caps.clone(), safe_now, confidence);
+        (outcome, caps)
+    }
+
+    /// 1-click capability reset for `app_key` across ALL display scale buckets (`INV-047`).
+    /// Returns the number of removed scale-bucket records.
+    pub fn reset_key(&mut self, app_key: &str) -> usize {
+        let trimmed = app_key.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let before = self.entries.len();
+        self.entries.retain(|k, _| k.app_key != trimmed);
+        before - self.entries.len()
+    }
+
+    /// Resets only a single `(app_key, display_scale_milli)` bucket.
+    pub fn reset_key_for_scale(&mut self, app_key: &str, display_scale_milli: u32) -> bool {
+        let trimmed = app_key.trim();
+        if trimmed.is_empty() || !CapabilityCacheKey::is_valid_scale_milli(display_scale_milli) {
+            return false;
+        }
+        let key = CapabilityCacheKey {
+            app_key: trimmed.to_string(),
+            display_scale_milli,
+        };
+        self.entries.remove(&key).is_some()
+    }
+
+    /// Removes all expired or invalid records relative to `now`, returning the removed count.
+    pub fn prune_expired(&mut self, now: f64) -> usize {
+        let before = self.entries.len();
+        let ttl = self.ttl_seconds;
+        self.entries
+            .retain(|_, rec| rec.is_valid() && !rec.is_expired(now, ttl));
+        before - self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn alloc_lru_seq(&mut self) -> u64 {
+        let seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.saturating_add(1);
+        seq
+    }
+
+    fn enforce_lru_cap(&mut self) {
+        while self.entries.len() > self.max_entries {
+            let victim = self
+                .entries
+                .iter()
+                .min_by(|(ka, ra), (kb, rb)| {
+                    ra.lru_seq
+                        .cmp(&rb.lru_seq)
+                        .then_with(|| ra.updated_at.total_cmp(&rb.updated_at))
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Serializes the store deterministically to canonical UTF-8 JSON bytes.
+    pub fn to_json_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut records: Vec<PersistedCapabilityRecord> = self
+            .entries
+            .values()
+            .filter(|r| r.is_valid())
+            .cloned()
+            .collect();
+        records.sort_by(|a, b| {
+            a.app_key
+                .cmp(&b.app_key)
+                .then_with(|| a.display_scale_milli.cmp(&b.display_scale_milli))
+        });
+        let env = CapabilityStoreEnvelope {
+            version: 1,
+            ttl_seconds: self.ttl_seconds,
+            max_entries: self.max_entries,
+            records,
+        };
+        serde_json::to_vec(&env).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Parses and strictly sanitizes JSON bytes (`INV-047`):
+    /// - Tolerates corrupt top-level JSON by returning a clean empty store.
+    /// - Restores valid finite `ttlSeconds` / `maxEntries` from the JSON envelope (clamped safely),
+    ///   falling back to defaults if absent or corrupt.
+    /// - Evaluates each record independently so one corrupt/NaN/negative/expired entry
+    ///   is cleanly rejected without poisoning layout or dropping valid sibling records.
+    pub fn from_json_bytes(bytes: &[u8], now: f64) -> Self {
+        let (ttl, max_entries) = serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|v| {
+                let obj = v.as_object()?;
+                let ttl = obj
+                    .get("ttlSeconds")
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x <= 3650.0 * 86_400.0)
+                    .unwrap_or(DEFAULT_CAPABILITY_TTL_SECONDS);
+                let cap = obj
+                    .get("maxEntries")
+                    .and_then(|x| x.as_u64())
+                    .filter(|&x| (1..=65_536).contains(&x))
+                    .map(|x| x as usize)
+                    .unwrap_or(DEFAULT_CAPABILITY_MAX_ENTRIES);
+                Some((ttl, cap))
+            })
+            .unwrap_or((DEFAULT_CAPABILITY_TTL_SECONDS, DEFAULT_CAPABILITY_MAX_ENTRIES));
+        Self::from_json_bytes_with_config(bytes, now, ttl, max_entries)
+    }
+
+    /// Configurable variant of [`Self::from_json_bytes`] allowing explicit TTL & LRU cap overrides.
+    pub fn from_json_bytes_with_config(
+        bytes: &[u8],
+        now: f64,
+        ttl_seconds: f64,
+        max_entries: usize,
+    ) -> Self {
+        let mut store = Self::with_config(ttl_seconds, max_entries);
+        let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return store;
+        };
+
+        let raw_records: Vec<serde_json::Value> = match root {
+            serde_json::Value::Object(mut obj) => {
+                if let Some(arr) = obj.remove("records").and_then(|v| v.as_array().cloned()) {
+                    arr
+                } else {
+                    // Also accept flat map `{ "key@scale": record }` defensively.
+                    obj.into_values().collect()
+                }
+            }
+            serde_json::Value::Array(arr) => arr,
+            _ => return store,
+        };
+
+        let mut max_seq = 0u64;
+        for val in raw_records {
+            let Ok(mut rec) = serde_json::from_value::<PersistedCapabilityRecord>(val) else {
+                continue;
+            };
+            if !rec.is_valid() || rec.is_expired(now, store.ttl_seconds) {
+                continue;
+            }
+            rec.app_key = rec.app_key.trim().to_string();
+            rec.capabilities = rec.capabilities.sanitized();
+            if rec.lru_seq == 0 {
+                max_seq = max_seq.saturating_add(1);
+                rec.lru_seq = max_seq;
+            } else {
+                max_seq = max_seq.max(rec.lru_seq);
+            }
+            let key = CapabilityCacheKey {
+                app_key: rec.app_key.clone(),
+                display_scale_milli: rec.display_scale_milli,
+            };
+            // Keep freshest record if duplicate key appears in raw JSON.
+            let replace = match store.entries.get(&key) {
+                Some(existing) => rec.updated_at >= existing.updated_at,
+                None => true,
+            };
+            if replace {
+                store.entries.insert(key, rec);
+            }
+        }
+        store.next_lru_seq = max_seq.saturating_add(1);
+        store.enforce_lru_cap();
+        store
+    }
+
+    /// Atomically persists the capability store via write -> `fsync` -> atomic `rename`.
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let payload = self.to_json_bytes()?;
+        let seq = CAP_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capabilities.json");
+        let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", file_name, pid, seq));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Loads and strictly sanitizes a persisted capability store from disk.
+    /// Returns an empty store cleanly if `path` does not yet exist or contains corrupt JSON.
+    pub fn load_from_disk(path: &Path, now: f64) -> io::Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(Self::from_json_bytes(&bytes, now))
+    }
+}
+
+/// Live OS window-state flags observed before tiling any stranger app (`INV-048`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStateFlags {
+    /// Window is minimized (`AXMinimized` on macOS, `IsIconic` on Windows).
+    #[serde(default)]
+    pub is_minimized: bool,
+    /// Owning app is hidden (`NSRunningApplication.isHidden` on macOS, cloaked/hidden on Windows).
+    #[serde(default)]
+    pub is_hidden: bool,
+    /// Window is in native OS fullscreen (`AXFullScreen` macOS Space) — Stage NEVER fights it!
+    #[serde(default)]
+    pub is_native_fullscreen: bool,
+    /// Window is a floating tool/inspector utility palette (`AXFloatingWindow`/`NSPanel`/`WS_EX_TOOLWINDOW`).
+    #[serde(default)]
+    pub is_utility_palette: bool,
+    /// Window is zoomed/maximized (`IsZoomed` on Windows) and must be restored before tiling.
+    #[serde(default)]
+    pub is_maximized: bool,
+}
+
+/// Deterministic pre-tiling preparation action derived from [`WindowStateFlags`] (`INV-048`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowPrepAction {
+    TileDirectly,
+    UnminimizeAndTile,
+    UnhideAndTile,
+    UnhideUnminimizeAndTile,
+    UnmaximizeAndTile,
+    SkipNativeFullscreen,
+    SkipUtilityPalette,
+}
+
+impl WindowStateFlags {
+    /// Pure pre-tiling state transition rule (`INV-048`).
+    #[inline]
+    pub const fn prep_action(self) -> WindowPrepAction {
+        if self.is_native_fullscreen {
+            WindowPrepAction::SkipNativeFullscreen
+        } else if self.is_utility_palette {
+            WindowPrepAction::SkipUtilityPalette
+        } else if self.is_hidden && self.is_minimized {
+            WindowPrepAction::UnhideUnminimizeAndTile
+        } else if self.is_hidden {
+            WindowPrepAction::UnhideAndTile
+        } else if self.is_minimized {
+            WindowPrepAction::UnminimizeAndTile
+        } else if self.is_maximized {
+            WindowPrepAction::UnmaximizeAndTile
+        } else {
+            WindowPrepAction::TileDirectly
+        }
+    }
+
+    #[inline]
+    pub const fn is_tileable(self) -> bool {
+        !self.is_native_fullscreen && !self.is_utility_palette
+    }
+}
+
+/// State-aware role classifier augmenting [`classify_window_role`]: guarantees floating utility
+/// palettes and native fullscreen spaces are NEVER promoted to `WindowRole::Main` (`INV-048`).
+#[inline]
+pub fn classify_window_role_with_state(
+    is_main_candidate: bool,
+    has_owner: bool,
+    is_dialog_or_floating: bool,
+    is_sheet: bool,
+    rect: Rect,
+    parent_rect: Option<Rect>,
+    state_flags: WindowStateFlags,
+) -> WindowRole {
+    if state_flags.is_utility_palette || state_flags.is_native_fullscreen {
+        return WindowRole::Utility;
+    }
+    classify_window_role(
+        is_main_candidate,
+        has_owner,
+        is_dialog_or_floating,
+        is_sheet,
+        rect,
+        parent_rect,
+    )
+}
+
+/// One tiling or sinking operation scheduled into a concurrent per-PID wave (`INV-048`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TilingOp {
+    pub entity_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub window_handle: Option<u64>,
+    pub target_rect: Rect,
+    #[serde(default)]
+    pub state_flags: WindowStateFlags,
+    /// True if this op sinks a displaced window below `StageBackdropWindow` (`BUG-083`).
+    #[serde(default)]
+    pub is_sink: bool,
+}
+
+/// One parallel-safe wave whose operations have strictly pairwise distinct PIDs (`INV-048`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TilingWave {
+    pub wave_index: usize,
+    pub ops: Vec<TilingOp>,
+}
+
+/// Output of [`TilingWavePlanner::plan_waves`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TilingWavePlan {
+    pub generation: u64,
+    pub waves: Vec<TilingWave>,
+    pub skipped_entity_ids: Vec<String>,
+}
+
+/// Concurrent per-PID tiling wave planner (`INV-048`, `BUG-083`).
+pub struct TilingWavePlanner;
+
+impl TilingWavePlanner {
+    /// Groups `ops` into the minimum number of sequential waves such that:
+    /// - Every wave has strictly distinct PIDs (safe for concurrent cross-PID IPC execution!).
+    /// - Same-PID operations are strictly serialized in exact input FIFO order across waves
+    ///   (prevents macOS `AXEnhancedUserInterface` process-wide races and Win32 same-thread races!).
+    /// - Non-sink ops with `is_native_fullscreen` or `is_utility_palette` are cleanly skipped.
+    /// - Every input op appears exactly once in `waves` or `skipped_entity_ids` (bijection).
+    pub fn plan_waves(generation: u64, ops: &[TilingOp]) -> TilingWavePlan {
+        let mut waves: Vec<TilingWave> = Vec::new();
+        let mut skipped_entity_ids: Vec<String> = Vec::new();
+        let mut next_wave_by_pid: HashMap<u32, usize> = HashMap::new();
+        let mut next_zero_pid_wave: usize = 0;
+
+        for op in ops {
+            if !op.is_sink && !op.state_flags.is_tileable() {
+                skipped_entity_ids.push(op.entity_id.clone());
+                continue;
+            }
+            let wave_idx = if op.pid == 0 {
+                let w = next_zero_pid_wave;
+                next_zero_pid_wave = next_zero_pid_wave.saturating_add(1);
+                w
+            } else {
+                let slot = next_wave_by_pid.entry(op.pid).or_insert(0);
+                let w = *slot;
+                *slot = slot.saturating_add(1);
+                w
+            };
+            while waves.len() <= wave_idx {
+                let idx = waves.len();
+                waves.push(TilingWave {
+                    wave_index: idx,
+                    ops: Vec::new(),
+                });
+            }
+            waves[wave_idx].ops.push(op.clone());
+        }
+
+        TilingWavePlan {
+            generation,
+            waves,
+            skipped_entity_ids,
+        }
+    }
+
+    /// Computes every previously visible entity displaced by a Stage slot switch (`BUG-083`),
+    /// preserving original order without duplicates so Stage deterministically sinks every
+    /// displaced window below `StageBackdropWindow`.
+    pub fn displaced_entity_ids(prev_visible: &[String], next_visible: &[String]) -> Vec<String> {
+        let next_set: HashSet<&str> = next_visible.iter().map(String::as_str).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut displaced = Vec::new();
+        for id in prev_visible {
+            let s = id.as_str();
+            if !s.is_empty() && !next_set.contains(s) && seen.insert(s) {
+                displaced.push(id.clone());
+            }
+        }
+        displaced
+    }
+}
+
+/// Computes predictive neighbor entity IDs immediately adjacent to the visible ribbon slice
+/// `[offset, offset + visible_cols)` (`offset + visible_cols` first, then `offset - 1`),
+/// excluding all currently visible IDs and deduplicating cleanly without panic or overflow.
+pub fn neighbor_prewarm_ids(ordered: &[String], offset: usize, visible_cols: usize) -> Vec<String> {
+    neighbor_prewarm_ids_with_radius(ordered, offset, visible_cols, 1)
+}
+
+/// Radius-parameterized predictive neighbor pre-warm selector (up to `radius` neighbors on each
+/// side of the visible slice, right-first for forward scroll locality).
+pub fn neighbor_prewarm_ids_with_radius(
+    ordered: &[String],
+    offset: usize,
+    visible_cols: usize,
+    radius: usize,
+) -> Vec<String> {
+    if ordered.is_empty() || radius == 0 {
+        return Vec::new();
+    }
+    let cols = visible_cols.max(1);
+    if ordered.len() <= cols {
+        return Vec::new();
+    }
+    let max_offset = ordered.len().saturating_sub(cols);
+    let start = offset.min(max_offset);
+    let end = ordered.len().min(start.saturating_add(cols));
+
+    let mut excluded: HashSet<&str> =
+        HashSet::with_capacity(ordered.len().min(cols.saturating_add(radius.saturating_mul(2))));
+    for id in &ordered[start..end] {
+        excluded.insert(id.as_str());
+    }
+
+    let mut out =
+        Vec::with_capacity(radius.saturating_mul(2).min(ordered.len().saturating_sub(cols)));
+    let max_steps = radius.min(ordered.len());
+    for step in 0..max_steps {
+        if let Some(r_idx) = end.checked_add(step) {
+            if r_idx < ordered.len() {
+                let id = &ordered[r_idx];
+                if !id.is_empty() && excluded.insert(id.as_str()) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        if let Some(l_idx) = start.checked_sub(step.saturating_add(1)) {
+            let id = &ordered[l_idx];
+            if !id.is_empty() && excluded.insert(id.as_str()) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Computes predictive neighbor pre-warm IDs directly from a frozen+scrollable [`RibbonViewport`].
+pub fn neighbor_prewarm_ids_for_viewport(vp: &RibbonViewport) -> Vec<String> {
+    let raw = neighbor_prewarm_ids(&vp.scrollable_ids, vp.offset, vp.free_slots.max(1));
+    if vp.frozen_ids.is_empty() {
+        return raw;
+    }
+    let frozen: HashSet<&str> = vp.frozen_ids.iter().map(String::as_str).collect();
+    raw.into_iter()
+        .filter(|id| !frozen.contains(id.as_str()))
+        .collect()
+}
+
+/// Result of classifying a foreground window/app activation while Stage is active (`BUG-081`, `INV-051`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AdoptionDecision {
+    /// Foreground window belongs to an entity already tiled in a visible Stage column:
+    /// update active highlight ONLY (0ms, zero re-tile, zero recursion).
+    AlreadyTiledVisible {
+        #[serde(rename = "entityId")]
+        entity_id: String,
+    },
+    /// Manageable external or newly launched regular app became frontmost on the Stage display:
+    /// immediately adopt into Stage slot, fit inside `stage_slot`, and sink displaced windows!
+    AdoptNewOrExternalApp {
+        #[serde(rename = "entityId")]
+        entity_id: String,
+    },
+    /// Transient child dialog/sheet/media-viewer popup belonging to an already-tiled visible app:
+    /// clamp strictly inside safe zone (`stage_slot`, never overlapping `right_drawer` or bars).
+    ClampTransientPopup {
+        #[serde(rename = "windowId")]
+        window_id: u64,
+    },
+    /// Spotlight, Raycast, IME, menubar popover, accessory, Stage's own UI, other display,
+    /// native fullscreen, utility palette, or within programmatic switch grace -> ignore cleanly!
+    IgnoreNonManageable,
+}
+
+/// Pure input snapshot for [`classify_foreground_activation`] (`BUG-081`, `INV-051`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundActivationInput {
+    pub stage_active: bool,
+    pub is_own_stage_app: bool,
+    pub is_accessory_or_overlay: bool,
+    pub is_on_stage_display: bool,
+    pub within_programmatic_grace: bool,
+    pub is_manageable_regular_window: bool,
+    pub window_role: WindowRole,
+    #[serde(default)]
+    pub state_flags: WindowStateFlags,
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub window_id: u64,
+    #[serde(default)]
+    pub visible_tiled_entity_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_tiled_pids: Vec<u32>,
+    #[serde(default)]
+    pub foreground_pid: u32,
+}
+
+/// Universal Stage external-launch auto-adoption classifier (`BUG-081`, `INV-051`).
+pub fn classify_foreground_activation(input: &ForegroundActivationInput) -> AdoptionDecision {
+    if !input.stage_active
+        || input.is_own_stage_app
+        || input.is_accessory_or_overlay
+        || !input.is_on_stage_display
+        || input.state_flags.is_native_fullscreen
+        || input.state_flags.is_utility_palette
+        || input.window_role == WindowRole::Utility
+    {
+        return AdoptionDecision::IgnoreNonManageable;
+    }
+
+    let trimmed_eid = input
+        .entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_visible_entity = trimmed_eid
+        .map(|eid| input.visible_tiled_entity_ids.iter().any(|v| v == eid))
+        .unwrap_or(false);
+    let is_visible_pid = input.foreground_pid != 0
+        && input.visible_tiled_pids.contains(&input.foreground_pid);
+
+    match input.window_role {
+        WindowRole::Popup | WindowRole::Sheet => {
+            if (is_visible_entity || is_visible_pid) && input.window_id != 0 {
+                AdoptionDecision::ClampTransientPopup {
+                    window_id: input.window_id,
+                }
+            } else {
+                AdoptionDecision::IgnoreNonManageable
+            }
+        }
+        WindowRole::Main => {
+            if let Some(eid) = trimmed_eid {
+                if is_visible_entity {
+                    return AdoptionDecision::AlreadyTiledVisible {
+                        entity_id: eid.to_string(),
+                    };
+                }
+                if input.within_programmatic_grace || !input.is_manageable_regular_window {
+                    return AdoptionDecision::IgnoreNonManageable;
+                }
+                AdoptionDecision::AdoptNewOrExternalApp {
+                    entity_id: eid.to_string(),
+                }
+            } else {
+                AdoptionDecision::IgnoreNonManageable
+            }
+        }
+        WindowRole::Utility => AdoptionDecision::IgnoreNonManageable,
+    }
+}
+
+/// Stateful anti-recursion & anti-thrash guard wrapping [`classify_foreground_activation`] (`INV-051`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptionGuard {
+    pub programmatic_grace_secs: f64,
+    pub debounce_secs: f64,
+    pub min_adoption_interval_secs: f64,
+    last_programmatic_switch_at: Option<f64>,
+    last_adoption_at: Option<f64>,
+    last_adopted_entity_id: Option<String>,
+}
+
+impl Default for AdoptionGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdoptionGuard {
+    pub const DEFAULT_PROGRAMMATIC_GRACE_SECS: f64 = 0.35;
+    pub const DEFAULT_DEBOUNCE_SECS: f64 = 0.40;
+    pub const DEFAULT_MIN_ADOPTION_INTERVAL_SECS: f64 = 0.15;
+
+    pub const fn new() -> Self {
+        Self {
+            programmatic_grace_secs: Self::DEFAULT_PROGRAMMATIC_GRACE_SECS,
+            debounce_secs: Self::DEFAULT_DEBOUNCE_SECS,
+            min_adoption_interval_secs: Self::DEFAULT_MIN_ADOPTION_INTERVAL_SECS,
+            last_programmatic_switch_at: None,
+            last_adoption_at: None,
+            last_adopted_entity_id: None,
+        }
+    }
+
+    pub fn with_timings(
+        programmatic_grace_secs: f64,
+        debounce_secs: f64,
+        min_adoption_interval_secs: f64,
+    ) -> Self {
+        Self {
+            programmatic_grace_secs: if programmatic_grace_secs.is_finite()
+                && programmatic_grace_secs >= 0.0
+            {
+                programmatic_grace_secs
+            } else {
+                Self::DEFAULT_PROGRAMMATIC_GRACE_SECS
+            },
+            debounce_secs: if debounce_secs.is_finite() && debounce_secs >= 0.0 {
+                debounce_secs
+            } else {
+                Self::DEFAULT_DEBOUNCE_SECS
+            },
+            min_adoption_interval_secs: if min_adoption_interval_secs.is_finite()
+                && min_adoption_interval_secs >= 0.0
+            {
+                min_adoption_interval_secs
+            } else {
+                Self::DEFAULT_MIN_ADOPTION_INTERVAL_SECS
+            },
+            last_programmatic_switch_at: None,
+            last_adoption_at: None,
+            last_adopted_entity_id: None,
+        }
+    }
+
+    /// Marks the start of a programmatic Stage focus/tile switch so OS focus echoes within
+    /// `programmatic_grace_secs` NEVER recursively trigger external-app adoption (`INV-051`).
+    pub fn mark_programmatic_switch(&mut self, now: f64) {
+        if now.is_finite() && now >= 0.0 {
+            self.last_programmatic_switch_at = Some(now);
+        }
+    }
+
+    /// Returns `true` if `now` falls within the active programmatic-switch grace window.
+    pub fn is_within_programmatic_grace(&self, now: f64) -> bool {
+        if !now.is_finite() {
+            return true;
+        }
+        match self.last_programmatic_switch_at {
+            Some(t) if now >= t => (now - t) < self.programmatic_grace_secs,
+            _ => false,
+        }
+    }
+
+    /// Evaluates one foreground activation event with full anti-recursion & anti-thrash guards.
+    pub fn evaluate(
+        &mut self,
+        mut input: ForegroundActivationInput,
+        now: f64,
+    ) -> AdoptionDecision {
+        if !now.is_finite() {
+            input.within_programmatic_grace = true;
+            return classify_foreground_activation(&input);
+        }
+        // Recover cleanly if system wall-clock stepped backward (NTP jump).
+        if self.last_programmatic_switch_at.is_some_and(|t| now < t) {
+            self.last_programmatic_switch_at = None;
+        }
+        if self.last_adoption_at.is_some_and(|t| now < t) {
+            self.last_adoption_at = None;
+            self.last_adopted_entity_id = None;
+        }
+        if self.is_within_programmatic_grace(now) {
+            input.within_programmatic_grace = true;
+        }
+        let decision = classify_foreground_activation(&input);
+        if let AdoptionDecision::AdoptNewOrExternalApp { ref entity_id } = decision {
+            if let Some(last_at) = self.last_adoption_at {
+                let dt = now - last_at;
+                if dt < self.min_adoption_interval_secs {
+                    return AdoptionDecision::IgnoreNonManageable;
+                }
+                if self.last_adopted_entity_id.as_deref() == Some(entity_id.as_str())
+                    && dt < self.debounce_secs
+                {
+                    return AdoptionDecision::IgnoreNonManageable;
+                }
+            }
+            self.last_adoption_at = Some(now);
+            self.last_adopted_entity_id = Some(entity_id.clone());
+            // Auto-open programmatic grace window so tiling the newly adopted app cannot recurse!
+            self.last_programmatic_switch_at = Some(now);
+        }
+        decision
+    }
+
+    pub fn reset(&mut self) {
+        self.last_programmatic_switch_at = None;
+        self.last_adoption_at = None;
+        self.last_adopted_entity_id = None;
     }
 }

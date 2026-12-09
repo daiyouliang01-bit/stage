@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use macstage_core::capability::WindowRole;
+use macstage_core::capability::{CapabilityCacheKey, CapabilityStore, WindowRole};
+use macstage_core::journal::JournalEntry;
 use macstage_core::layout::{DwmBorderInsets, StageLayout};
 use macstage_core::model::{CropRoi, Point, Rect, Size, ThemeTone, ViewMode};
 use macstage_core::ribbon::RibbonStrip;
@@ -31,8 +32,8 @@ use stage_win::platform::windows::{
 };
 use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::chrome::{
-    BottomRailState, ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState,
-    ShelfItemKind, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
+    BackdropColumnFrame, BottomRailState, ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId,
+    MarqueeState, ShelfItemKind, TopBarLayout, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
 };
 use stage_win::ui::spatial::{
     compute_spatial_grid, compute_thumbnail_projection, hit_test_card, DwmThumbnailBackend,
@@ -403,6 +404,7 @@ fn prop_atomic_tiler_equal_width_zero_overlap_and_min_width_degradation() {
             columns: desired_cols,
             initial_mode: ViewMode::Stage,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         };
@@ -465,6 +467,7 @@ fn unit_maximized_window_borrow_and_crash_recovery_preserves_state() {
         columns: 1,
         initial_mode: ViewMode::Stage,
         journal_path: jpath.clone(),
+        capabilities_path: None,
         agents_config_path: None,
         quotas_dir: None,
     };
@@ -724,6 +727,7 @@ fn prop_spatial_dwm_thumbnail_projection_containment_and_lifecycle() {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: temp_journal("spatial"),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -795,6 +799,7 @@ fn unit_quotas_drop_dir_feeds_ambient_marquee_and_self_test_passes() {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: temp_journal("quota"),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: Some(dir.clone()),
         },
@@ -850,6 +855,7 @@ fn unit_elevated_window_graceful_skip_and_journal_generation_race_guard() {
             columns: 2,
             initial_mode: ViewMode::Stage,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -895,6 +901,7 @@ fn unit_app_actions_cycle_monitor_theme_columns_and_shelf() {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -1137,6 +1144,7 @@ fn prop_adaptive_stranger_tiling_centering_and_zero_oscillation() {
                 columns: desired_cols,
                 initial_mode: ViewMode::Stage,
                 journal_path: jpath.clone(),
+                capabilities_path: None,
                 agents_config_path: None,
                 quotas_dir: None,
             },
@@ -1242,6 +1250,7 @@ fn unit_uipi_elevated_access_denied_never_stalls_or_corrupts_journal() {
             columns: 2,
             initial_mode: ViewMode::Stage,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -1392,6 +1401,7 @@ fn unit_universal_windows_quotas_fuzzy_json_symlinks_and_non_collision() {
             columns: 2,
             initial_mode: ViewMode::Stage,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: Some(dir.clone()),
         },
@@ -1455,6 +1465,7 @@ fn prop_noisy_100_app_marquee_fairness_wraparound_and_click_to_focus() {
             columns: 2,
             initial_mode: ViewMode::Spatial,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -1511,7 +1522,7 @@ fn prop_noisy_100_app_marquee_fairness_wraparound_and_click_to_focus() {
 
     // Also verify run_benchmarks() completes cleanly with finite ops/sec.
     let bench = run_benchmarks();
-    assert_eq!(bench.entries.len(), 4);
+    assert_eq!(bench.entries.len(), 5);
     for e in &bench.entries {
         assert!(e.ops_per_sec.is_finite() && e.ops_per_sec > 0.0);
     }
@@ -1709,18 +1720,29 @@ fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
         assert_eq!(l44.ribbon_scroll_bar.max_x(), local_w.width);
         assert_eq!(l44.ribbon_scroll_bar.max_y(), local_w.height);
         if has_drawer {
-            assert_eq!(l44.stage_slot.max_x(), l44.right_drawer.min_x());
+            assert_eq!(
+                l44.right_drawer.min_x() - l44.stage_slot.max_x(),
+                StageLayout::DRAWER_GAP
+            );
             assert_eq!(l44.right_drawer.max_x(), local_w.width);
         } else {
             assert_eq!(l44.stage_slot.max_x(), local_w.width);
         }
 
-        // Endpoint-rounded physical flush adjacency (ZERO overlap, ZERO 1px seam)!
+        // Endpoint-rounded physical flush adjacency + crisp 4pt drawer gap (ZERO overlap, ZERO 1px seam)!
         let p44 = mon.compute_physical_stage_layout_with_top_bar(has_drawer, 44.0);
         assert_eq!(p44.top_bar.max_y(), p44.stage_slot.min_y());
         assert_eq!(p44.stage_slot.max_y(), p44.ribbon_scroll_bar.min_y());
         if has_drawer {
-            assert_eq!(p44.stage_slot.max_x(), p44.right_drawer.min_x());
+            let expected_drawer_gap = (StageLayout::DRAWER_GAP * scale).floor();
+            assert!(
+                p44.right_drawer.min_x() - p44.stage_slot.max_x() >= expected_drawer_gap,
+                "physical drawer gap {} < {} at {}% DPI",
+                p44.right_drawer.min_x() - p44.stage_slot.max_x(),
+                expected_drawer_gap,
+                dpi_pct
+            );
+            assert!(!p44.stage_slot.overlaps_strictly(p44.right_drawer));
         }
     }
 
@@ -1740,6 +1762,7 @@ fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
             columns: 1,
             initial_mode: ViewMode::Stage,
             journal_path: jpath.clone(),
+            capabilities_path: None,
             agents_config_path: None,
             quotas_dir: None,
         },
@@ -1771,6 +1794,810 @@ fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
     assert!(app.show_quota_strip && !app.show_activity_marquee);
     assert_eq!(app.effective_top_bar_height(), 44.0);
     assert!(app.activity_segments.is_empty());
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+// ============================================================================
+// 14. Round 3 Shrinking PBTs: INV-050 (6pt Mixed-DPI Gutter), INV-046 (Right-Grouped
+//     Top Bar & Non-Overflow Bottom Rail), INV-047 (Persistent CapabilityStore),
+//     INV-048 (Minimized/Maximized/Cloaked/Elevated Borrow-Return), INV-051 (Auto-Adoption)
+// ============================================================================
+
+/// Shrinking helper for Round 3 PBTs: finds the smallest failing `(width, height)` or parameter
+/// tuple so any failure immediately pinpoints a minimal reproducible counterexample.
+fn assert_shrinking_2d<F>(name: &str, seed: u64, cases: usize, mut check: F)
+where
+    F: FnMut(f64, f64, usize) -> Result<(), String>,
+{
+    let mut rng = Prng::new(seed);
+    for idx in 0..cases {
+        let w = rng.range_f64(660.0, 5120.0).round();
+        let h = rng.range_f64(480.0, 2160.0).round();
+        if let Err(initial_err) = check(w, h, idx) {
+            // Deterministic binary shrink on (w, h) to isolate minimal counterexample!
+            let mut best_w = w;
+            let mut best_h = h;
+            let mut best_err = initial_err;
+            for _ in 0..24 {
+                let cand_w = (660.0 + (best_w - 660.0) * 0.5).floor();
+                if cand_w < best_w {
+                    if let Err(e) = check(cand_w, best_h, idx) {
+                        best_w = cand_w;
+                        best_err = e;
+                        continue;
+                    }
+                }
+                let cand_h = (480.0 + (best_h - 480.0) * 0.5).floor();
+                if cand_h < best_h {
+                    if let Err(e) = check(best_w, cand_h, idx) {
+                        best_h = cand_h;
+                        best_err = e;
+                        continue;
+                    }
+                }
+                break;
+            }
+            panic!(
+                "PBT '{}' failed! Minimal shrunk counterexample: w={}, h={}, case={}: {}",
+                name, best_w, best_h, idx, best_err
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_inv050_6pt_mixed_dpi_physical_gutter_and_active_focus_rings() {
+    assert_eq!(StageLayout::OUTER_PAD, 0.0);
+    assert_eq!(StageLayout::BAR_GAP, 0.0);
+    assert_eq!(StageLayout::COLUMN_GAP, 6.0);
+    assert_eq!(StageLayout::DRAWER_GAP, 4.0);
+
+    let dpis = [100u32, 125, 150, 175, 200, 225, 250, 300];
+    let origins = [-3840.0, -2560.0, -1920.0, -640.0, 0.0, 1920.0];
+    let shadow = DwmBorderInsets {
+        left: 7.0,
+        top: 0.0,
+        right: 7.0,
+        bottom: 7.0,
+    };
+
+    assert_shrinking_2d(
+        "INV-050 6pt mixed-DPI physical gutter & focus rings",
+        0x0050_6000,
+        240,
+        |logical_w, logical_h, idx| {
+            let dpi_pct = dpis[idx % dpis.len()];
+            let ox = origins[(idx / dpis.len()) % origins.len()];
+            let scale = dpi_pct as f64 / 100.0;
+            let phys_w = (logical_w * scale).round();
+            let phys_h = (logical_h * scale).round();
+            let taskbar = (40.0 * scale).round();
+            let mon = WinMonitor::simulated(
+                format!(r"\\.\DISPLAY{}", (idx % 3) + 1),
+                Rect::new(ox, -120.0, phys_w, phys_h),
+                taskbar,
+                dpi_pct,
+                idx % 2 == 0,
+            );
+            let local_work = mon.local_logical_work_area();
+
+            // 1. Flush outer edges + 4pt drawer gap in 1-col mode.
+            let l_drawer = mon.compute_logical_stage_layout(true);
+            let p_drawer = mon.compute_physical_stage_layout(true);
+            if l_drawer.shows_right_drawer {
+                let lg = l_drawer.right_drawer.min_x() - l_drawer.stage_slot.max_x();
+                if (lg - StageLayout::DRAWER_GAP).abs() > 1e-6 {
+                    return Err(format!("logical drawer gap {} != 4.0", lg));
+                }
+                if (l_drawer.right_drawer.max_x() - local_work.width).abs() > 1e-6 {
+                    return Err(format!(
+                        "right_drawer max_x {} != flush {}",
+                        l_drawer.right_drawer.max_x(),
+                        local_work.width
+                    ));
+                }
+                let pg = p_drawer.right_drawer.min_x() - p_drawer.stage_slot.max_x();
+                let min_pg = (StageLayout::DRAWER_GAP * scale).floor();
+                if pg < min_pg {
+                    return Err(format!(
+                        "physical drawer gap {} < {} at {}% DPI",
+                        pg, min_pg, dpi_pct
+                    ));
+                }
+            }
+
+            // 2. 2-col and 3-col strict >= floor(6 * scale) physical gutter + DWM roundtrip + focus rings.
+            let l_stage = mon.compute_logical_stage_layout(false);
+            let min_phys_gutter = (StageLayout::COLUMN_GAP * scale).floor();
+            for cols in [2usize, 3] {
+                let col_rects = StageLayout::ribbon_columns(l_stage.stage_slot, cols);
+                if col_rects.len() != cols {
+                    continue;
+                }
+                // Flush outer edges in logical space!
+                if (col_rects[0].min_x() - l_stage.stage_slot.min_x()).abs() > 1e-6 {
+                    return Err(format!("left outer edge not flush: {:?}", col_rects[0]));
+                }
+                if (col_rects[cols - 1].max_x() - l_stage.stage_slot.max_x()).abs() > 1e-6 {
+                    return Err(format!(
+                        "right outer edge not flush: {:?} vs {:?}",
+                        col_rects[cols - 1],
+                        l_stage.stage_slot
+                    ));
+                }
+                let mut phys_visible = Vec::with_capacity(cols);
+                let mut phys_pairs = Vec::with_capacity(cols);
+                for (i, &cr) in col_rects.iter().enumerate() {
+                    let pr = mon.logical_to_physical(cr);
+                    // Simulate Win32 DWM shadow expand + readback round-trip!
+                    let vis_after_dwm = shadow.visible_from_outer(shadow.compensate_target(pr));
+                    phys_visible.push(vis_after_dwm);
+                    phys_pairs.push((format!("ent-{}", i), pr));
+                }
+                for pair in phys_visible.windows(2) {
+                    let gutter = pair[1].min_x() - pair[0].max_x();
+                    if gutter < min_phys_gutter {
+                        return Err(format!(
+                            "cols={} dpi={}% ox={} phys gutter {} < floor(6*scale)={}: {:?} vs {:?}",
+                            cols, dpi_pct, ox, gutter, min_phys_gutter, pair[0], pair[1]
+                        ));
+                    }
+                    if pair[0].overlaps_strictly(pair[1]) {
+                        return Err(format!("physical overlap at {}% DPI", dpi_pct));
+                    }
+                }
+                // Backdrop active-column focus rings must stay strictly disjoint & inside backdrop!
+                let (frames, divs) = BackdropColumnFrame::build_frames(
+                    mon.work_area,
+                    &phys_pairs,
+                    Some("ent-0"),
+                    &["ent-1".to_string()],
+                    scale,
+                );
+                if frames.len() != cols || divs.len() != cols - 1 {
+                    return Err(format!("backdrop frames/dividers count mismatch for {} cols", cols));
+                }
+                let bd_bounds = Rect::new(0.0, 0.0, mon.work_area.width, mon.work_area.height);
+                for f in &frames {
+                    if !bd_bounds.contains_rect(f.accent_ring_rect) {
+                        return Err(format!("accent ring {:?} escaped backdrop {:?}", f.accent_ring_rect, bd_bounds));
+                    }
+                }
+                for pair in frames.windows(2) {
+                    if pair[0].accent_ring_rect.overlaps_strictly(pair[1].accent_ring_rect) {
+                        return Err(format!(
+                            "adjacent active focus rings overlapped: {:?} vs {:?}",
+                            pair[0].accent_ring_rect, pair[1].accent_ring_rect
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
+    assert_shrinking_2d(
+        "INV-046 right-grouped 44pt top bar & non-overflow bottom rail",
+        0x0046_0820,
+        240,
+        |bar_w, _h, idx| {
+            let is_stage = idx % 2 == 0;
+            let multi_display = (idx / 2) % 2 == 0;
+            let quota_empty = (idx / 4) % 2 == 0;
+
+            for &(q, m) in &[(true, true), (true, false), (false, true), (false, false)] {
+                let tb_h = StageLayout::effective_top_bar_height(q, m);
+                if (tb_h - 44.0).abs() > 1e-6 {
+                    return Err(format!("effective_top_bar_height != 44.0 (got {})", tb_h));
+                }
+                let tb = TopBarLayout::compute_with_options(
+                    bar_w,
+                    tb_h,
+                    q,
+                    m,
+                    is_stage,
+                    multi_display,
+                    quota_empty,
+                );
+                if !tb.mode_switch_in_right_group {
+                    return Err("mode_switch_in_right_group must ALWAYS be true".to_string());
+                }
+                if !tb.bounds.contains_rect(tb.left_rect)
+                    || !tb.bounds.contains_rect(tb.right_group_rect)
+                    || !tb.right_group_rect.contains_rect(tb.mode_switch_rect)
+                    || !tb.mode_switch_rect.contains_rect(tb.spatial_button_rect)
+                    || !tb.mode_switch_rect.contains_rect(tb.stage_button_rect)
+                {
+                    return Err(format!(
+                        "top bar overflow or mode switch escaped right group at w={}",
+                        bar_w
+                    ));
+                }
+                if tb.left_rect.max_x() > tb.right_group_rect.min_x() {
+                    return Err(format!(
+                        "left_rect {:?} overlapped right_group_rect {:?}",
+                        tb.left_rect, tb.right_group_rect
+                    ));
+                }
+                if tb.quota_rect.is_some() != q || tb.marquee_rect.is_some() != m {
+                    return Err(format!(
+                        "4-state quota/marquee visibility mismatch at w={} (q={}, m={})",
+                        bar_w, q, m
+                    ));
+                }
+                // Every static action must be right-grouped, pairwise disjoint, and NEVER SetColumns!
+                let actions = tb.static_control_actions();
+                let mut has_spatial = false;
+                let mut has_stage = false;
+                for (r, act) in &actions {
+                    if matches!(act, ChromeAction::SetColumns(_)) {
+                        return Err("TopBar duplicated SetColumns!".to_string());
+                    }
+                    if matches!(act, ChromeAction::SetViewMode(ViewMode::Spatial)) {
+                        has_spatial = true;
+                    }
+                    if matches!(act, ChromeAction::SetViewMode(ViewMode::Stage)) {
+                        has_stage = true;
+                    }
+                    if !tb.right_group_rect.contains_rect(*r) {
+                        return Err(format!("control {:?} not inside right_group_rect", act));
+                    }
+                }
+                if !has_spatial || !has_stage {
+                    return Err("Missing [Spatial | Stage] mode switcher in right group".to_string());
+                }
+                for i in 0..actions.len() {
+                    for j in (i + 1)..actions.len() {
+                        if actions[i].0.overlaps_strictly(actions[j].0) {
+                            return Err(format!(
+                                "right-group controls overlapped: {:?} vs {:?}",
+                                actions[i].1, actions[j].1
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // BUG-082 Bottom rail non-overflow check with 1..35 open apps on `[660..5120]pt`!
+            let app_count = 1 + (idx % 35);
+            let ordered: Vec<String> = (0..app_count).map(|i| format!("app-{}", i)).collect();
+            let vp = RibbonStrip::viewport(&ordered, &[], 2, idx % app_count);
+            let labels: HashMap<String, String> = ordered
+                .iter()
+                .map(|id| (id.clone(), format!("StrangerApp {}", id)))
+                .collect();
+            let mut rail = BottomRailState::default();
+            let rail_client = Rect::new(0.0, 0.0, bar_w, 40.0);
+            rail.layout_pills(
+                rail_client,
+                &vp,
+                &labels,
+                vp.visible_ids.first().map(String::as_str),
+                &HashSet::new(),
+            );
+            if rail.column_buttons.len() != 3 {
+                return Err("Bottom rail must host exclusive [1][2][3] column buttons".to_string());
+            }
+            for item in &rail.items {
+                if !rail_client.contains_rect(item.rect) {
+                    return Err(format!(
+                        "Bottom rail pill {:?} overflowed rail {:?} (apps={})",
+                        item.rect, rail_client, app_count
+                    ));
+                }
+                for &(_, col_r) in &rail.column_buttons {
+                    if col_r.overlaps_strictly(item.rect) {
+                        return Err("Bottom rail column button overlapped entity pill".to_string());
+                    }
+                }
+            }
+            for pair in rail.items.windows(2) {
+                if pair[0].rect.overlaps_strictly(pair[1].rect) {
+                    return Err("Bottom rail entity pills overlapped".to_string());
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_inv047_persistent_capability_store_1shot_warm_fit_corruption_and_reset() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let caps_path = std::env::temp_dir().join(format!("stage-pbt-inv047-caps-{}.json", nonce));
+    let j1 = temp_journal("inv047-cold");
+    let j2 = temp_journal("inv047-warm");
+    let j3 = temp_journal("inv047-scale");
+    let insets = DwmBorderInsets {
+        left: 7.0,
+        top: 0.0,
+        right: 7.0,
+        bottom: 7.0,
+    };
+
+    // 1. Corrupt / adversarial JSON sanitization immunity (`INV-047`).
+    let corrupt_payloads: &[&[u8]] = &[
+        b"{not valid json",
+        br#"{"version":1,"records":[{"appKey":"","displayScaleMilli":1000,"updatedAt":1,"confidence":1,"capabilities":{}}]}"#,
+        br#"{"version":1,"records":[{"appKey":"bad","displayScaleMilli":50,"updatedAt":-5,"confidence":9.0,"capabilities":{"fixedW":-10,"consecutiveMismatches":99,"converged":false}}]}"#,
+    ];
+    for payload in corrupt_payloads {
+        let store = CapabilityStore::from_json_bytes(payload, 1_700_000_000.0);
+        assert!(
+            store.is_empty(),
+            "corrupt/invalid record must be sanitized away cleanly"
+        );
+    }
+
+    // 2. Cold learn on 125% DPI -> atomic persistence -> restart 1-shot warm-fit (ZERO bounce!).
+    let mon_125 = WinMonitor::simulated(
+        r"\\.\DISPLAY1",
+        Rect::new(0.0, 0.0, 2400.0, 1350.0),
+        50.0,
+        125,
+        true,
+    );
+    let mon_200 = WinMonitor::simulated(
+        r"\\.\DISPLAY2",
+        Rect::new(0.0, 0.0, 3840.0, 2160.0),
+        80.0,
+        200,
+        true,
+    );
+    let mk_app = |jpath: &std::path::PathBuf, mon: &WinMonitor| {
+        let scale = mon.dpi.factor();
+        let mut ops = MockWin32Ops::default();
+        // Fixed-size stranger utility + 16:9 aspect-locked player + 8x16 grid terminal.
+        let mut s_fix = MockWindowState::new(
+            6101,
+            Rect::new(20.0, 20.0, (480.0 * scale).round(), (400.0 * scale).round()),
+            insets,
+        );
+        s_fix.style_probe = WindowStyleProbe::fixed_size_window();
+        s_fix.fixed_visible_size_px = Some(((480.0 * scale).round(), (400.0 * scale).round()));
+
+        let mut s_ar = MockWindowState::new(
+            6102,
+            Rect::new(40.0, 40.0, (640.0 * scale).round(), (360.0 * scale).round()),
+            insets,
+        );
+        s_ar.aspect_ratio = Some(16.0 / 9.0);
+
+        let d1 = DiscoveredWindow::simulated(
+            6101, 611, "MiniCalc", "MiniCalc", "Win32Dlg", s_fix.visible_rect(), insets, mon.dpi, s_fix.style_probe, false,
+        );
+        let d2 = DiscoveredWindow::simulated(
+            6102, 612, "MpvClip", "Clip.mp4", "mpv", s_ar.visible_rect(), insets, mon.dpi, s_ar.style_probe, false,
+        );
+        ops.insert(s_fix);
+        ops.insert(s_ar);
+
+        let mut app = StageApp::new(
+            9999,
+            LaunchConfig {
+                theme: ThemeTone::Dusk,
+                columns: 2,
+                initial_mode: ViewMode::Stage,
+                journal_path: jpath.clone(),
+                capabilities_path: Some(caps_path.clone()),
+                agents_config_path: None,
+                quotas_dir: None,
+            },
+            ops,
+        );
+        app.set_monitors(vec![mon.clone()]);
+        app.refresh_windows(&[d1, d2], Some(6101), 1_700_000_000.0);
+        app
+    };
+
+    // Cold session learns & atomically persists capabilities.json at scale_milli = 1250.
+    let mut cold = mk_app(&j1, &mon_125);
+    let _ = cold.sync_stage_tiling(None).unwrap();
+    let _ = cold.sync_stage_tiling(None).unwrap();
+    assert!(caps_path.exists(), "capabilities.json must be persisted atomically");
+    assert!(!cold.tiler.capability_store.is_empty());
+    let _ = cold.tiler.restore_all_borrowed();
+
+    // Restart session on SAME 125% DPI -> 1-shot warm hit with ZERO bounce & 0 extra DeferWindowPos!
+    let mut warm = mk_app(&j2, &mon_125);
+    let r_warm = warm.sync_stage_tiling(None).unwrap();
+    assert!(
+        r_warm.warm_hit_entities.len() >= 2,
+        "expected warm cache hits on restart, got {:?}",
+        r_warm.warm_hit_entities
+    );
+    assert_eq!(
+        warm.tiler.ops.windows[&6101].move_count, 1,
+        "fixed-size stranger app must land in 1 shot on warm restart (zero bounce!)"
+    );
+    assert_eq!(
+        warm.tiler.ops.windows[&6102].move_count, 1,
+        "aspect-locked stranger app must land in 1 shot on warm restart (zero bounce!)"
+    );
+    // Steady-state zero-waste DeferWindowPos: subsequent passes emit ZERO batches!
+    let batches_after_1shot = warm.tiler.ops.batch_count;
+    for _ in 0..5 {
+        let r_ss = warm.sync_stage_tiling(None).unwrap();
+        assert_eq!(r_ss.skipped_settled_hwnds.len(), 2);
+    }
+    assert_eq!(
+        warm.tiler.ops.batch_count, batches_after_1shot,
+        "zero-waste DeferWindowPos must not invoke Win32 batches when settled"
+    );
+
+    // 3. Per-DPI scale-bucket isolation (1250 vs 2000): switching to 200% DPI must NOT reuse 125% bucket!
+    let mut diff_scale = mk_app(&j3, &mon_200);
+    assert_eq!(CapabilityCacheKey::scale_to_milli(mon_200.dpi.factor()), 2000);
+    let r_200 = diff_scale.sync_stage_tiling(None).unwrap();
+    assert!(
+        r_200.warm_hit_entities.is_empty(),
+        "200% DPI must be isolated from 125% DPI capability bucket"
+    );
+    let _ = diff_scale.tiler.restore_all_borrowed();
+
+    // 4. Right-click single-entity ResetCapability + CLI `--reset-capabilities` verification.
+    let eid_fix = warm
+        .entities
+        .iter()
+        .find(|e| e.window_id == Some(6101))
+        .unwrap()
+        .id
+        .clone();
+    warm.handle_action(ChromeAction::ResetCapability(eid_fix.clone()), 1_700_000_010.0);
+    assert!(warm
+        .tiler
+        .capability_store
+        .get_warm(&eid_fix, 1250, 1_700_000_010.0)
+        .is_none());
+    let _ = warm.tiler.restore_all_borrowed();
+
+    let bin = env!("CARGO_BIN_EXE_Stage");
+    let out = std::process::Command::new(bin)
+        .arg("--reset-capabilities")
+        .arg("--capabilities")
+        .arg(&caps_path)
+        .output()
+        .expect("Stage --reset-capabilities failed");
+    assert!(out.status.success());
+    assert!(
+        !caps_path.exists(),
+        "--reset-capabilities must clear capabilities.json on disk"
+    );
+    let _ = std::fs::remove_file(&j1);
+    let _ = std::fs::remove_file(&j2);
+    let _ = std::fs::remove_file(&j3);
+}
+
+#[test]
+fn prop_inv048_minimized_maximized_cloaked_elevated_borrow_return_bijection() {
+    let mut rng = Prng::new(0x0048_B1EC);
+    let insets = DwmBorderInsets {
+        left: 7.0,
+        top: 0.0,
+        right: 7.0,
+        bottom: 7.0,
+    };
+
+    for trial in 0..48 {
+        let jpath = temp_journal(&format!("inv048-{}", trial));
+        let dpi_pct = [100u32, 125, 150, 200][rng.range_usize(0, 3)];
+        let scale = dpi_pct as f64 / 100.0;
+        let mon = WinMonitor::simulated(
+            r"\\.\DISPLAY1",
+            Rect::new(0.0, 0.0, (1920.0 * scale).round(), (1080.0 * scale).round()),
+            (40.0 * scale).round(),
+            dpi_pct,
+            true,
+        );
+
+        let normal_min_vis = Rect::new(
+            rng.range_f64(60.0, 400.0).round(),
+            rng.range_f64(60.0, 240.0).round(),
+            rng.range_f64(640.0, 1000.0).round(),
+            rng.range_f64(480.0, 720.0).round(),
+        );
+        let normal_max_vis = Rect::new(
+            rng.range_f64(100.0, 350.0).round(),
+            rng.range_f64(80.0, 200.0).round(),
+            rng.range_f64(700.0, 1050.0).round(),
+            rng.range_f64(500.0, 740.0).round(),
+        );
+        let cloaked_vis = Rect::new(200.0, 150.0, 800.0, 600.0);
+
+        let mut ops = MockWin32Ops::default();
+        // 1. Minimized (IsIconic) with real Win32 (-32000, -32000, 160, 28) sentinel!
+        let st_min = MockWindowState::new_minimized(7101, normal_min_vis, insets);
+        let expected_min_outer = st_min.normal_outer_rect.unwrap();
+        // 2. Maximized (IsZoomed)
+        let mut st_max = MockWindowState::new(7102, normal_max_vis, insets);
+        st_max.is_zoomed = true;
+        let expected_max_outer = st_max.outer_rect;
+        // 3. Cloaked (moved onto another Virtual Desktop after discovery)
+        let mut st_cloak = MockWindowState::new(7103, cloaked_vis, insets);
+        st_cloak.is_cloaked = true;
+        let orig_cloak_outer = st_cloak.outer_rect;
+        // 4. Elevated (UIPI) minimized window -> restore_window fails -> ZERO journal corruption!
+        let mut st_elev = MockWindowState::new_minimized(7104, normal_min_vis, insets);
+        st_elev.is_elevated = true;
+
+        ops.insert(st_min);
+        ops.insert(st_max);
+        ops.insert(st_cloak);
+        ops.insert(st_elev);
+
+        let mut d_min = make_discovered(
+            7101, 701, "App0Mini", "Notes", "Win32App", Rect::new(-32_000.0, -32_000.0, 160.0, 28.0), DwmBorderInsets::ZERO, mon.dpi,
+        );
+        d_min.is_minimized = true;
+        let mut d_max = make_discovered(7102, 702, "App1Max", "IDE", "Win32App", normal_max_vis, insets, mon.dpi);
+        d_max.is_maximized = true;
+        let d_cloak = make_discovered(7103, 703, "App2Cloak", "Other Desktop", "Win32App", cloaked_vis, insets, mon.dpi);
+        let mut d_elev = make_discovered(
+            7104, 704, "App3Elev", "Admin", "Win32App", Rect::new(-32_000.0, -32_000.0, 160.0, 28.0), DwmBorderInsets::ZERO, mon.dpi,
+        );
+        d_elev.is_minimized = true;
+
+        let mut app = StageApp::new(
+            9999,
+            LaunchConfig {
+                theme: ThemeTone::Dusk,
+                columns: 3,
+                initial_mode: ViewMode::Stage,
+                journal_path: jpath.clone(),
+                capabilities_path: None,
+                agents_config_path: None,
+                quotas_dir: None,
+            },
+            ops,
+        );
+        app.set_monitors(vec![mon.clone()]);
+        app.refresh_windows(&[d_min, d_max, d_cloak, d_elev], None, 100.0);
+
+        let eid_min = app.entities.iter().find(|e| e.window_id == Some(7101)).unwrap().id.clone();
+        let eid_max = app.entities.iter().find(|e| e.window_id == Some(7102)).unwrap().id.clone();
+        let eid_cloak = app.entities.iter().find(|e| e.window_id == Some(7103)).unwrap().id.clone();
+        let eid_elev = app.entities.iter().find(|e| e.window_id == Some(7104)).unwrap().id.clone();
+
+        // On even trials, focus the minimized window via SelectEntity BEFORE sync_stage_tiling!
+        if trial % 2 == 0 {
+            app.handle_action(ChromeAction::SelectEntity(eid_min.clone()), 101.0);
+        }
+        let _ = app.sync_stage_tiling(Some(8888)).unwrap();
+        // Also scroll to bring elevated minimized window into viewport so we verify zero journal corruption!
+        app.handle_action(ChromeAction::SelectEntity(eid_elev.clone()), 102.0);
+        let _ = app.sync_stage_tiling(Some(8888)).unwrap();
+
+        // Check journal invariants: ZERO -32000 sentinel, exact was_minimized/was_maximized,
+        // cloaked & elevated windows never touched or journaled!
+        let j_min = app.tiler.journal.get(&eid_min).expect("minimized window must be journaled");
+        assert!(!JournalEntry::is_win32_minimized_sentinel(j_min.bounds()));
+        assert_eq!(j_min.bounds(), expected_min_outer);
+        assert_eq!(j_min.was_minimized, Some(true));
+        assert_eq!(j_min.was_maximized, Some(false));
+        assert!(!app.tiler.ops.is_iconic(7101), "minimized window should be restored for Stage");
+
+        let j_max = app.tiler.journal.get(&eid_max).expect("maximized window must be journaled");
+        assert_eq!(j_max.bounds(), expected_max_outer);
+        assert_eq!(j_max.was_maximized, Some(true));
+        assert_eq!(j_max.was_minimized, Some(false));
+        assert!(!app.tiler.ops.is_zoomed(7102), "maximized window should be restored for Stage");
+
+        assert!(!app.tiler.journal.contains(&eid_cloak), "cloaked window must not be journaled");
+        assert_eq!(app.tiler.ops.get_window_rect(7103), Some(orig_cloak_outer));
+        assert!(!app.tiler.journal.contains(&eid_elev), "elevated minimized window must not corrupt journal");
+
+        // Borrow-and-Return bijection: test both graceful restore AND crash-recovery restore!
+        if trial % 3 == 0 {
+            let crashed_ops = app.tiler.ops;
+            let mut recovered_tiler = StageTiler::new(crashed_ops, jpath.clone());
+            let n = recovered_tiler.recover_crashed_session();
+            assert_eq!(n, 2);
+            assert!(recovered_tiler.ops.is_iconic(7101), "crash recovery must re-minimize was_minimized window");
+            assert_eq!(recovered_tiler.ops.get_window_rect(7101), Some(expected_min_outer));
+            assert!(recovered_tiler.ops.is_zoomed(7102), "crash recovery must re-maximize was_maximized window");
+            assert_eq!(recovered_tiler.ops.get_window_rect(7102), Some(expected_max_outer));
+        } else {
+            let n = app.tiler.restore_all_borrowed();
+            assert_eq!(n, 2);
+            assert!(app.tiler.ops.is_iconic(7101), "exit restore must re-minimize was_minimized window");
+            assert_eq!(app.tiler.ops.get_window_rect(7101), Some(expected_min_outer));
+            assert!(app.tiler.ops.is_zoomed(7102), "exit restore must re-maximize was_maximized window");
+            assert_eq!(app.tiler.ops.get_window_rect(7102), Some(expected_max_outer));
+        }
+        assert!(!jpath.exists());
+    }
+}
+
+#[test]
+fn prop_inv051_external_launch_auto_adoption_displaced_sink_and_neighbor_prewarm() {
+    let insets = DwmBorderInsets {
+        left: 7.0,
+        top: 0.0,
+        right: 7.0,
+        bottom: 7.0,
+    };
+    let mon = WinMonitor::simulated(
+        r"\\.\DISPLAY1",
+        Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        40.0,
+        100,
+        true,
+    );
+    let jpath = temp_journal("inv051-adopt");
+    let mut ops = MockWin32Ops::default();
+    let mut wins = Vec::new();
+    for i in 0..5u64 {
+        let hwnd = 8600 + i;
+        let vis = Rect::new(80.0 + i as f64 * 40.0, 80.0, 880.0, 680.0);
+        ops.insert(MockWindowState::new(hwnd, vis, insets));
+        wins.push(make_discovered(
+            hwnd,
+            860 + i as u32,
+            &format!("WorkspaceApp{}", i),
+            &format!("Doc {}", i),
+            "Chrome_WidgetWin_1",
+            vis,
+            insets,
+            mon.dpi,
+        ));
+    }
+    // External newly launched app (not in initial poll!) floating raw across stage & right_drawer!
+    let new_hwnd = 8699u64;
+    let new_raw_vis = Rect::new(800.0, 90.0, 960.0, 720.0);
+    ops.insert(MockWindowState::new(new_hwnd, new_raw_vis, insets));
+    let d_new = make_discovered(
+        new_hwnd,
+        899,
+        "SystemSettings",
+        "Settings",
+        "ApplicationFrameWindow",
+        new_raw_vis,
+        insets,
+        mon.dpi,
+    );
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon.clone()]);
+    app.shelf_open = true;
+    app.refresh_windows(&wins, Some(8600), 100.0);
+    let first_tile = app.sync_stage_tiling(Some(8888)).unwrap();
+    // Predictive neighbor pre-warm must have populated adjacent off-viewport ribbon neighbor!
+    assert!(
+        !first_tile.prewarmed_neighbor_ids.is_empty(),
+        "expected predictive neighbor pre-warm on 5-app ribbon"
+    );
+    assert!(!app.tiler.prewarmed_dwm_insets.is_empty());
+
+    let phys_layout = mon.compute_physical_stage_layout(true);
+    let initial_tiled_hwnd = app.tiler.active_tiled_hwnds[0];
+
+    // 1. System shell overlays & windows on OTHER displays must NEVER hijack Stage!
+    let start_menu = DiscoveredWindow::simulated(
+        9901, 991, "StartMenuExperienceHost", "Start", "Windows.UI.Core.CoreWindow",
+        Rect::new(0.0, 400.0, 600.0, 600.0), DwmBorderInsets::ZERO, mon.dpi, WindowStyleProbe::floating_overlay(None), false,
+    );
+    assert!(!should_manage_window(&start_menu, 9999));
+    assert_eq!(
+        app.guardian.process_event_with_adoption(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 9901, pid: 991 },
+            Some(Rect::new(0.0, 400.0, 600.0, 600.0)),
+            Some(mon.work_area),
+            Some(phys_layout.stage_slot),
+            Some(WindowStyleProbe::floating_overlay(None)),
+            None,
+            false,
+            105.0,
+        ),
+        WinEventAction::None
+    );
+    // Window on secondary monitor (-1920..0) must NOT be adopted onto primary Stage monitor!
+    assert_eq!(
+        app.guardian.process_event_with_adoption(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 9902, pid: 992 },
+            Some(Rect::new(-1600.0, 100.0, 900.0, 700.0)),
+            Some(mon.work_area),
+            Some(phys_layout.stage_slot),
+            Some(WindowStyleProbe::standard_resizable()),
+            None,
+            true,
+            105.0,
+        ),
+        WinEventAction::None
+    );
+
+    // 2. Newly launched regular app on Stage display -> AdoptExternalWindow!
+    let decision = app.guardian.process_event_with_adoption(
+        WinEvent { kind: WinEventKind::Foreground, hwnd: new_hwnd, pid: 899 },
+        Some(new_raw_vis),
+        Some(mon.work_area),
+        Some(phys_layout.stage_slot),
+        Some(WindowStyleProbe::standard_resizable()),
+        None,
+        true,
+        106.0,
+    );
+    assert_eq!(
+        decision,
+        WinEventAction::AdoptExternalWindow {
+            hwnd: new_hwnd,
+            pid: 899,
+            entity_id: None,
+        }
+    );
+
+    // Execute auto-adoption: new app fits cleanly in `stage_slot` (ZERO overlap with `right_drawer`)
+    // AND displaced app is deterministically sunk strictly behind `backdrop_hwnd` (`BUG-083`)!
+    let mut all_wins = wins.clone();
+    all_wins.push(d_new);
+    let adopted_eid = app
+        .adopt_external_window(new_hwnd, 899, None, Some(&all_wins), Some(8888), 106.0)
+        .expect("cold-launched app must be adopted immediately");
+    assert_eq!(app.active_entity_id.as_deref(), Some(adopted_eid.as_str()));
+    assert_eq!(app.auto_adopted_count, 1);
+
+    let adopted_vis = app
+        .tiler
+        .ops
+        .get_dwm_extended_frame_bounds(new_hwnd)
+        .unwrap();
+    assert!(
+        phys_layout.stage_slot.contains_rect(adopted_vis),
+        "adopted app {:?} escaped stage_slot {:?}",
+        adopted_vis,
+        phys_layout.stage_slot
+    );
+    assert!(
+        !adopted_vis.overlaps_strictly(phys_layout.right_drawer),
+        "adopted app {:?} overlapped right_drawer {:?}",
+        adopted_vis,
+        phys_layout.right_drawer
+    );
+    assert!(
+        app.tiler.ops.sunk_hwnds.contains(&initial_tiled_hwnd),
+        "displaced tiled window {} must be deterministically sunk behind backdrop!",
+        initial_tiled_hwnd
+    );
+
+    // 3. Anti-recursion programmatic grace window: immediate focus echo at t=106.05 MUST NOT re-adopt!
+    assert_eq!(
+        app.guardian.process_event_with_adoption(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 8602, pid: 862 },
+            Some(Rect::new(100.0, 100.0, 880.0, 680.0)),
+            Some(mon.work_area),
+            Some(phys_layout.stage_slot),
+            Some(WindowStyleProbe::standard_resizable()),
+            None,
+            true,
+            106.05,
+        ),
+        WinEventAction::None,
+        "programmatic grace window must suppress recursive external-activation adoption!"
+    );
+
+    // 4. Single-window ReturnEntity restores only that window without losing remaining journals.
+    app.handle_action(ChromeAction::ReturnEntity(adopted_eid.clone()), 107.0);
+    assert!(!app.tiler.journal.contains(&adopted_eid));
+    assert!(!app.tiler.journal.is_empty());
 
     let _ = app.tiler.restore_all_borrowed();
     let _ = std::fs::remove_file(&jpath);

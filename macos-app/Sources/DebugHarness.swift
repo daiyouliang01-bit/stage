@@ -3,13 +3,14 @@ import Darwin
 import Foundation
 import ScreenCaptureKit
 
-// 开发构建专用调试接口（-D MACSTAGE_DEBUG_HARNESS）：保留全部 12 个 /tmp/macstage-* 触发文件与 JSON 自检导出。
+// 开发构建专用调试接口（-D MACSTAGE_DEBUG_HARNESS）：保留全部 12 个 /tmp/macstage-* 触发文件 + Round 3 扩展触发器与遥测导出（BUG-094）。
 #if MACSTAGE_DEBUG_HARNESS
 extension MissionStore {
   private nonisolated static let debugTriggerRank: [String: Int] = Dictionary(uniqueKeysWithValues: [
     "macstage-switch-stage", "macstage-switch-focus", "macstage-switch-ribbon", "macstage-switch-spatial",
     "macstage-ribbon-reorder", "macstage-set-ribbon-cols", "macstage-ribbon-pin", "macstage-ribbon-scroll",
-    "macstage-toggle-ribbon", "macstage-select-entity", "macstage-spatial-peek", "macstage-dump-request",
+    "macstage-toggle-ribbon", "macstage-select-entity", "macstage-spatial-peek",
+    "macstage-reset-cap", "macstage-return-one", "macstage-dump-request",
   ].enumerated().map { ($0.element, $0.offset) })
 
   func startDebugCommandWatcher() {
@@ -72,6 +73,14 @@ extension MissionStore {
     case "macstage-toggle-ribbon": if !arg.isEmpty { focusRibbonEntity(arg) }
     case "macstage-select-entity": if !arg.isEmpty { selectEntity(arg) }
     case "macstage-spatial-peek": if arg == "close" { closeSpatialPeek() } else if !arg.isEmpty { openSpatialPeek(arg) }
+    case "macstage-reset-cap":
+      if arg.isEmpty {
+        if !activeEntityId.isEmpty { resetCapability(for: activeEntityId) }
+      } else {
+        resetCapability(for: arg)
+      }
+    case "macstage-return-one":
+      if !arg.isEmpty { _ = returnSingleBorrowedWindow(arg) }
     case "macstage-dump-request": exportSelfVerificationSnapshot(includeImage: !rawArg.contains("lite"))
     default: break
     }
@@ -128,7 +137,25 @@ extension MissionStore {
     }
 
     let vp = ribbonViewport(), slotQ = perimeterStage.lastStageSlotQuartzRect
-    let knownMinW = Dictionary(ribbonWindowedEntities().compactMap { let w = tilingEngine.knownMinWidth(for: $0); return w > 0 ? ($0.id, Int(w.rounded())) : nil }, uniquingKeysWith: { a, _ in a })
+    let windowed = ribbonWindowedEntities()
+    let knownMinW = Dictionary(windowed.compactMap { let w = tilingEngine.knownMinWidth(for: $0); return w > 0 ? ($0.id, Int(w.rounded())) : nil }, uniquingKeysWith: { a, _ in a })
+    let capBadges = Dictionary(windowed.compactMap { e in capabilityBadge(for: e).map { (e.id, $0) } }, uniquingKeysWith: { a, _ in a })
+    let barWidthPt: Double = {
+      if let b = perimeterStage.activeStageQuartzBounds, b.width > 0 { return Double(b.width) }
+      if let w = tilingEngine.mainMacStageWindow()?.frame.width, w > 0 { return Double(w) }
+      return Double((NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.width ?? 1440)
+    }()
+    let topPart = StageViewMath.topBarPartition(
+      totalWidth: barWidthPt,
+      isStage: viewMode == .stage,
+      isOneCol: ribbonMaxColumns == 1,
+      showQuota: showQuotaStrip,
+      showMarquee: showActivityMarquee,
+      quotaIsEmpty: runningDirectQuotaChips().isEmpty,
+      hasMultiDisplay: availableDisplays.count > 1
+    )
+    let topBarOverflow = (topPart.rightGroupMaxX > topPart.totalWidth + 0.5)
+      || (topPart.leftInfoMaxX > topPart.rightGroupX + 0.5)
     let stateObj: [String: Any] = [
       "timestampMs": Date().timeIntervalSince1970 * 1000.0, "clockText": clockText, "viewMode": viewMode.rawValue,
       "activeEntityId": activeEntityId, "perimeterStageActive": perimeterStage.isActive, "spatialPeekEntityId": spatialPeekEntityId ?? "",
@@ -140,6 +167,17 @@ extension MissionStore {
       "verifiedMinWidthsByBundleId": tilingEngine.verifiedMinWidthByBundleId.mapValues { Int($0.rounded()) },
       "stageSlotQuartz": [Int(slotQ.minX.rounded()), Int(slotQ.minY.rounded()), Int(slotQ.width.rounded()), Int(slotQ.height.rounded())],
       "tiledWindowIds": tilingEngine.tiledWindowIds, "lastTileTiming": tilingEngine.lastTileTimingReport,
+      "columnGap": Int(StageLayout.columnGap), "columnGapPt": Int(StageLayout.columnGap),
+      "drawerGap": Int(StageLayout.drawerGap), "drawerGapPt": Int(StageLayout.drawerGap),
+      "outerPad": Int(StageLayout.outerPad), "barGap": Int(StageLayout.barGap),
+      "lastSwitchLatencyMs": tilingEngine.lastSwitchLatencyMs,
+      "autoAdoptedCount": perimeterStage.autoAdoptedCount, "adoptionCount": perimeterStage.autoAdoptedCount,
+      "persistedCapabilityCount": tilingEngine.persistedCapabilityCount,
+      "activeColumnIndex": perimeterStage.activeColumnIndex ?? -1,
+      "lastAdoptedEntityId": perimeterStage.lastAdoptedEntityId ?? "",
+      "topBarModeSwitchInRightGroup": topPart.modeSwitchInRightGroup,
+      "topBarHasHorizontalOverflow": topBarOverflow,
+      "capabilityBadgesByEntityId": capBadges,
       "onScreenGeometry": onScreenDebug, "foreignWindowsAboveBackdrop": foreignAboveBackdrop,
       "transcriptTurnsByEntity": transcriptSummary, "spatialDisplayStyle": spatialDisplayStyle.rawValue,
       "digestDebugSummary": digestService.lastDebugSummary, "activeStreamCount": captureService.streamPool.activeStreamCount,

@@ -42,9 +42,19 @@ pub struct JournalEntry {
     /// Optional maximized state flag for Windows Win32 restoration.
     #[serde(default)]
     pub was_maximized: Option<bool>,
+    /// Optional minimized state flag (`IsIconic` on Windows / `AXMinimized` on macOS) for `INV-048`.
+    #[serde(default)]
+    pub was_minimized: Option<bool>,
 }
 
 impl JournalEntry {
+    /// Returns `true` if `rect` is Win32's synthetic minimized sentinel (`(-32000, -32000)`),
+    /// which must never be recorded as a window's normal restore bounds (`INV-048`).
+    #[inline]
+    pub fn is_win32_minimized_sentinel(rect: Rect) -> bool {
+        rect.is_finite() && rect.x <= -30_000.0 && rect.y <= -30_000.0
+    }
+
     pub fn is_valid(&self) -> bool {
         !self.entity_id.is_empty()
             && self.x.is_finite()

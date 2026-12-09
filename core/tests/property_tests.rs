@@ -6,9 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
 use macstage_core::capability::{
-    clamp_role_rect, classify_window_role, fit_window_in_slot, observe_actual_frame,
-    plan_adaptive_columns, FrameObservationOutcome, ResizableHint, WindowCapabilities, WindowRole,
-    MAX_UNSETTLED_OBSERVATIONS,
+    clamp_role_rect, classify_foreground_activation, classify_window_role,
+    classify_window_role_with_state, fit_window_in_slot, neighbor_prewarm_ids,
+    observe_actual_frame, plan_adaptive_columns, AdoptionDecision, AdoptionGuard,
+    CapabilityCacheKey, CapabilityStore, ForegroundActivationInput, FrameObservationOutcome,
+    ResizableHint, TilingOp, TilingWavePlanner, WindowCapabilities, WindowPrepAction, WindowRole,
+    WindowStateFlags, MAX_UNSETTLED_OBSERVATIONS,
 };
 use macstage_core::feed::{
     advance_marquee_phase, compare_feed_items, compute_marquee_frame, extract_title_activity,
@@ -17,7 +20,7 @@ use macstage_core::feed::{
 };
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
-use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
+use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout, TopBarPartition};
 use macstage_core::merger::{AgentsConfig, AppProfile, EntityMerger, MergeInput};
 use macstage_core::model::{
     AppWindowInfo, BundleId, CropRoi, DiscoveredAgent, DisplayDescriptor, EntityId, Point, Rect,
@@ -277,8 +280,11 @@ fn prop_bug_002_ribbon_columns_strict_equal_width_zero_overlap() {
                     if pair[0].width != pair[1].width {
                         return Err(format!("unequal column widths: {} vs {}", pair[0].width, pair[1].width));
                     }
-                    if pair[1].min_x() < pair[0].max_x() {
-                        return Err(format!("overlap: {:?} and {:?}", pair[0], pair[1]));
+                    if pair[1].min_x() - pair[0].max_x() < StageLayout::COLUMN_GAP {
+                        return Err(format!(
+                            "inter-column gutter < COLUMN_GAP (6pt): {:?} and {:?}",
+                            pair[0], pair[1]
+                        ));
                     }
                 }
                 if cols.len() >= 2 {
@@ -916,6 +922,7 @@ fn prop_bug_017_021_window_journal_state_machine() {
                             height: 600.0,
                             dpi_scale: Some(1.0),
                             was_maximized: Some(false),
+                            was_minimized: Some(false),
                         };
                         let inserted = journal.record_borrow(entry);
                         model_gen.insert(eid.clone(), journal.current_generation());
@@ -1410,9 +1417,10 @@ fn prop_inv_036_universal_adaptive_slot_containment_idempotence_and_degradation(
                     {
                         return Err(format!("fit {:?} escaped slot {:?}", f1, s));
                     }
-                    // Centering check when strictly smaller than slot (tolerant to ULP at huge coords)
+                    // Centering check when strictly smaller than slot (`.floor()` integer-point centering
+                    // shifts mid by at most `< 1.0pt` plus ULP tolerance at huge coordinates, `BUG-088`)
                     let scale = s.x.abs().max(s.y.abs()).max(s.width).max(s.height).max(1.0);
-                    let tol = 1e-6 * scale;
+                    let tol = 1.0 + 1e-6 * scale;
                     if !f1.is_empty() && ((f1.mid_x() - s.mid_x()).abs() > tol || (f1.mid_y() - s.mid_y()).abs() > tol) {
                         return Err(format!("fit {:?} not centered in {:?}", f1, s));
                     }
@@ -2237,16 +2245,35 @@ fn prop_inv_001d_044_zero_edge_gap_flush_and_4state_top_bar() {
                         return Err("TopDown stage_slot has vertical seam".to_string());
                     }
                 }
-                // Exact 2D area conservation: sum(areas) == vis.width * vis.height
-                let drawer_area = if l.shows_right_drawer {
-                    l.right_drawer.width * l.right_drawer.height
+                // Exact 2D area conservation including crisp `DRAWER_GAP = 4.0` when drawer is open (`INV-045`)
+                let (drawer_area, drawer_gap_area) = if l.shows_right_drawer {
+                    if l.right_drawer.max_x() != vis.max_x() {
+                        return Err(format!("right_drawer not flush with right edge: {:?} in {:?}", l.right_drawer, vis));
+                    }
+                    if l.stage_slot.width > 0.0
+                        && (l.right_drawer.min_x() - l.stage_slot.max_x() - StageLayout::DRAWER_GAP).abs() > 1e-6
+                    {
+                        return Err(format!(
+                            "drawer gap mismatch: got {} expected {}",
+                            l.right_drawer.min_x() - l.stage_slot.max_x(),
+                            StageLayout::DRAWER_GAP
+                        ));
+                    }
+                    (
+                        l.right_drawer.width * l.right_drawer.height,
+                        StageLayout::DRAWER_GAP * l.stage_slot.height,
+                    )
                 } else {
-                    0.0
+                    if l.stage_slot.max_x() != vis.max_x() {
+                        return Err("stage_slot without drawer not flush with right edge".to_string());
+                    }
+                    (0.0, 0.0)
                 };
                 let sum_area = l.top_bar.width * l.top_bar.height
                     + l.ribbon_scroll_bar.width * l.ribbon_scroll_bar.height
                     + l.stage_slot.width * l.stage_slot.height
-                    + drawer_area;
+                    + drawer_area
+                    + drawer_gap_area;
                 let total_area = vis.width * vis.height;
                 if (sum_area - total_area).abs() > 1e-6 * total_area.max(1.0) {
                     return Err(format!("area not conserved: sum={} vs total={}", sum_area, total_area));
@@ -2258,6 +2285,806 @@ fn prop_inv_001d_044_zero_edge_gap_flush_and_4state_top_bar() {
                         vis.height - 84.0,
                         l.stage_slot.height
                     ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+// ===========================================================================
+// Round 3 Shrinking Property-Based Tests (`INV-045`..`INV-051`, `BUG-081`..`BUG-089`)
+// ===========================================================================
+
+/// INV-045 / PROP-BUG-084: Flush outer edges (`OUTER_PAD=0, BAR_GAP=0`), `DRAWER_GAP=4`,
+/// strict `>= COLUMN_GAP (6pt)` inter-column visual gutter (ZERO `[4, 0]` collapse), equal column
+/// widths, exact area bound `k * colW + (k-1) * 6 <= slot.width`, and AppKit<->TopDown symmetry.
+#[test]
+fn prop_inv_045_flush_outer_edges_6pt_column_gutter_and_4pt_drawer_gap() {
+    assert_eq!(StageLayout::OUTER_PAD, 0.0);
+    assert_eq!(StageLayout::MARGIN, 0.0);
+    assert_eq!(StageLayout::BAR_GAP, 0.0);
+    assert_eq!(StageLayout::COLUMN_GAP, 6.0);
+    assert_eq!(StageLayout::DRAWER_GAP, 4.0);
+
+    // Prover `#143` witness: `slotW=1204, minWidths=[600, 600]` MUST return None (no 4pt/0pt collapse!)
+    assert!(StageLayout::fit_ribbon_columns_zero_overlap(
+        Rect::new(0.0, 0.0, 1204.0, 800.0),
+        &[600.0, 600.0],
+        StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+    )
+    .is_none());
+
+    check_property(
+        "INV-045 flush outer edges + strict >= 6pt column gutter + 4pt drawer gap",
+        1000,
+        0x4500,
+        |rng| {
+            let x = rng.gen_f64_range(-3840.0, 3840.0).round();
+            let y = rng.gen_f64_range(-2160.0, 2160.0).round();
+            let w = rng.gen_f64_range(660.0, 5120.0).round();
+            let h = rng.gen_f64_range(400.0, 2880.0).round();
+            let cols = rng.gen_range_usize(1, 5);
+            let mut mins = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                mins.push(rng.gen_f64_range(0.0, 900.0).round());
+            }
+            (Rect::new(x, y, w, h), cols, mins, rng.next_bool())
+        },
+        |(vis, cols, mins, drawer)| {
+            shrink_f64(vis.width)
+                .into_iter()
+                .filter(|&w| w >= 660.0)
+                .map(|w| (Rect::new(vis.x, vis.y, w.round(), vis.height), *cols, mins.clone(), *drawer))
+                .collect()
+        },
+        |(vis, cols, mins, has_drawer)| {
+            for l in [StageLayout::compute(*vis, *has_drawer), StageLayout::compute_top_down(*vis, *has_drawer)] {
+                if l.stage_slot.min_x() != vis.min_x() {
+                    return Err("stage_slot left edge not flush".to_string());
+                }
+                if l.shows_right_drawer {
+                    if l.right_drawer.max_x() != vis.max_x() {
+                        return Err("right_drawer right edge not flush".to_string());
+                    }
+                    let dgap = l.right_drawer.min_x() - l.stage_slot.max_x();
+                    if (dgap - StageLayout::DRAWER_GAP).abs() > 1e-6 {
+                        return Err(format!("drawer gap {} != 4.0", dgap));
+                    }
+                } else if l.stage_slot.max_x() != vis.max_x() {
+                    return Err("stage_slot right edge not flush without drawer".to_string());
+                }
+
+                // `ribbon_columns`
+                let rcols = StageLayout::ribbon_columns(l.stage_slot, *cols);
+                if !rcols.is_empty() {
+                    if rcols[0].min_x() != l.stage_slot.min_x() {
+                        return Err("ribbon_columns left edge not flush".to_string());
+                    }
+                    if rcols.last().unwrap().max_x() != l.stage_slot.max_x() {
+                        return Err("ribbon_columns right edge not flush".to_string());
+                    }
+                    let cw = rcols[0].width;
+                    let used = (rcols.len() as f64) * cw + ((rcols.len() - 1) as f64) * StageLayout::COLUMN_GAP;
+                    if used > l.stage_slot.width + 1e-6 {
+                        return Err(format!("area partition exceeded slot: {} > {}", used, l.stage_slot.width));
+                    }
+                    for p in rcols.windows(2) {
+                        if p[0].width != p[1].width {
+                            return Err("ribbon_columns unequal widths".to_string());
+                        }
+                        if p[1].min_x() - p[0].max_x() < StageLayout::COLUMN_GAP {
+                            return Err(format!("ribbon_columns gutter < 6pt: {} vs {}", p[0].max_x(), p[1].min_x()));
+                        }
+                    }
+                }
+
+                // `fit_ribbon_columns_zero_overlap` & `plan_adaptive_columns`
+                if let Some(fcols) = StageLayout::fit_ribbon_columns_zero_overlap(
+                    l.stage_slot,
+                    mins,
+                    StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+                ) {
+                    if fcols.len() >= 2 {
+                        if fcols[0].min_x() != l.stage_slot.min_x()
+                            || fcols.last().unwrap().max_x() != l.stage_slot.max_x()
+                        {
+                            return Err("fit_ribbon_columns outer edges not flush".to_string());
+                        }
+                        for p in fcols.windows(2) {
+                            if p[0].width != p[1].width {
+                                return Err("fit_ribbon_columns unequal widths".to_string());
+                            }
+                            if p[1].min_x() - p[0].max_x() < StageLayout::COLUMN_GAP {
+                                return Err(format!("fit_ribbon_columns gutter < 6pt: {}", p[1].min_x() - p[0].max_x()));
+                            }
+                        }
+                    }
+                }
+                let caps: Vec<WindowCapabilities> = mins
+                    .iter()
+                    .map(|&mw| {
+                        let mut c = WindowCapabilities::new();
+                        if mw > 0.0 {
+                            c.min_w = Some(mw);
+                        }
+                        c
+                    })
+                    .collect();
+                let plan = plan_adaptive_columns(
+                    l.stage_slot,
+                    &caps,
+                    *cols,
+                    StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+                );
+                for p in plan.column_slots.windows(2) {
+                    if p[1].min_x() - p[0].max_x() < StageLayout::COLUMN_GAP {
+                        return Err("plan_adaptive_columns gutter < 6pt".to_string());
+                    }
+                }
+                for p in plan.fitted_rects.windows(2) {
+                    if p[1].min_x() - p[0].max_x() < StageLayout::COLUMN_GAP {
+                        return Err("plan_adaptive_columns fitted_rects gutter < 6pt".to_string());
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-046 / PROP-BUG-082: Right-grouped unified `44pt` top bar strictly disjoint, zero left/right
+/// overflow across `[660, 5120]pt` (plus adversarial sub-660/NaN/Inf widths), all 4 toggle states,
+/// both Stage & Spatial modes, and `[Spatial|Stage]` mode switch strictly inside the right group!
+#[test]
+fn prop_inv_046_bug_082_right_grouped_44pt_top_bar_non_overflow() {
+    check_property(
+        "INV-046/BUG-082 right-grouped 44pt top bar zero overflow & ordering",
+        1000,
+        0x4600,
+        |rng| {
+            let w = match rng.gen_range_usize(0, 8) {
+                0 => rng.gen_adversarial_f64(-100.0, 5120.0),
+                1 => rng.gen_f64_range(660.0, 1080.0),
+                2 => rng.gen_f64_range(0.0, 659.0),
+                _ => rng.gen_f64_range(660.0, 5120.0),
+            };
+            (
+                w,
+                rng.next_bool(),
+                rng.next_bool(),
+                rng.next_bool(),
+                rng.next_bool(),
+                rng.next_bool(),
+            )
+        },
+        |(w, sq, sm, st, md, qe)| {
+            shrink_f64(*w)
+                .into_iter()
+                .map(|sw| (sw, *sq, *sm, *st, *md, *qe))
+                .collect()
+        },
+        |(w, sq, sm, is_stage, has_multi, quota_empty)| {
+            let p = TopBarPartition::compute(*w, *sq, *sm, *is_stage, *has_multi, *quota_empty);
+            if !p.mode_switch_in_right_group {
+                return Err("mode_switch_in_right_group must always be true".to_string());
+            }
+            if p.bounds.height != 44.0 {
+                return Err(format!("expected 44pt height, got {}", p.bounds.height));
+            }
+            for r in [
+                p.bounds,
+                p.left_info_rect,
+                p.center_rect,
+                p.right_group_rect,
+                p.contextual_actions_rect,
+                p.mode_switch_rect,
+                p.workspace_dock_rect,
+            ] {
+                if !r.is_finite() || r.width < 0.0 || r.height < 0.0 {
+                    return Err(format!("invalid rect in TopBarPartition: {:?}", r));
+                }
+            }
+            // Strict left-to-right non-overlapping containment inside `bounds`
+            if p.left_info_rect.min_x() < p.bounds.min_x()
+                || p.left_info_rect.max_x() > p.center_rect.min_x() + 1e-9
+                || p.center_rect.max_x() > p.right_group_rect.min_x() + 1e-9
+                || p.right_group_rect.max_x() > p.bounds.max_x() + 1e-9
+            {
+                return Err(format!("top bar horizontal ordering/containment violated: {:?}", p));
+            }
+            // Sub-clusters strictly contained & disjoint inside `right_group_rect`
+            if p.contextual_actions_rect.min_x() < p.right_group_rect.min_x() - 1e-9
+                || p.contextual_actions_rect.max_x() > p.mode_switch_rect.min_x() + 1e-9
+                || p.mode_switch_rect.max_x() > p.workspace_dock_rect.min_x() + 1e-9
+                || p.workspace_dock_rect.max_x() > p.right_group_rect.max_x() + 1e-9
+            {
+                return Err(format!("right group sub-cluster overflow: {:?}", p));
+            }
+            if !*sq && p.quota_rect.is_some() {
+                return Err("quota_rect must be None when show_quota=false".to_string());
+            }
+            if !*sm && p.marquee_rect.is_some() {
+                return Err("marquee_rect must be None when show_marquee=false".to_string());
+            }
+            if let (Some(q), Some(m)) = (p.quota_rect, p.marquee_rect) {
+                if q.min_x() < p.center_rect.min_x() - 1e-9
+                    || q.max_x() > m.min_x() + 1e-9
+                    || m.max_x() > p.center_rect.max_x() + 1e-9
+                {
+                    return Err(format!("quota/marquee overlap or escape center: {:?} vs {:?}", q, m));
+                }
+            }
+            // Across the operational range `[660, 5120]pt`, guarantee zero clipping of key controls & center!
+            if w.is_finite() && (660.0..=5120.0).contains(w) {
+                if p.left_info_rect.width < 80.0 {
+                    return Err(format!("left info clipped at w={}: {}", w, p.left_info_rect.width));
+                }
+                if p.mode_switch_rect.width < 78.0 {
+                    return Err(format!("mode switch clipped at w={}: {}", w, p.mode_switch_rect.width));
+                }
+                if p.center_rect.width < 250.0 {
+                    return Err(format!("center starved at w={}: {}", w, p.center_rect.width));
+                }
+                if *sq && p.quota_rect.is_none() {
+                    return Err(format!("quota_rect missing at w={}", w));
+                }
+                if *sm && p.marquee_rect.is_none() {
+                    return Err(format!("marquee_rect missing at w={}", w));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-047 / PROP-BUG-085: Persistent `CapabilityStore` corruption sanitizer, Lyapunov `converged || cm >= 3`
+/// invariant, scale-bucket isolation across all 8 DPIs, TTL expiry, LRU cap, 1-shot warm convergence,
+/// and 1-click `reset_key`.
+#[test]
+fn prop_inv_047_bug_085_persistent_capability_store_sanitization_scale_lru_and_warm_hit() {
+    let scales = [1000u32, 1250, 1500, 1750, 2000, 2250, 2500, 3000];
+
+    check_property(
+        "INV-047/BUG-085 CapabilityStore sanitization, scale isolation, LRU & 1-shot warm hit",
+        600,
+        0x4700,
+        |rng| {
+            let max_entries = rng.gen_range_usize(1, 10);
+            let ttl = rng.gen_f64_range(60.0, 86_400.0);
+            let now = 1_750_000_000.0;
+            let s_idx = rng.gen_range_usize(0, scales.len());
+            let other_idx = (s_idx + 1 + rng.gen_range_usize(0, scales.len() - 1)) % scales.len();
+            let fw = rng.gen_f64_range(200.0, 900.0).round();
+            let fh = rng.gen_f64_range(200.0, 700.0).round();
+            let corrupt_val = rng.gen_adversarial_f64(-1000.0, 100_000.0);
+            let cm = rng.gen_range_usize(0, 20) as u32;
+            (max_entries, ttl, now, scales[s_idx], scales[other_idx], fw, fh, corrupt_val, cm)
+        },
+        |_| vec![],
+        |(max_entries, ttl, now, s1, s2, fw, fh, corrupt_val, cm)| {
+            // 1. Corrupt/adversarial JSON load never panics and enforces Lyapunov invariant!
+            let raw = serde_json::json!({
+                "version": 1,
+                "records": [
+                    {
+                        "appKey": "valid-app",
+                        "displayScaleMilli": *s1,
+                        "capabilities": {
+                            "resizableW": false,
+                            "resizableH": false,
+                            "fixedW": *fw,
+                            "fixedH": *fh,
+                            "settleTolerance": 6.0,
+                            "consecutiveMismatches": *cm,
+                            "converged": false
+                        },
+                        "updatedAt": *now,
+                        "confidence": 1.0
+                    },
+                    {
+                        "appKey": "poison-app",
+                        "displayScaleMilli": *s1,
+                        "capabilities": {
+                            "resizableW": true,
+                            "resizableH": true,
+                            "minW": if corrupt_val.is_finite() { serde_json::json!(-corrupt_val.abs() - 1.0) } else { serde_json::json!("NaN") },
+                            "settleTolerance": 6.0,
+                            "consecutiveMismatches": 0,
+                            "converged": false
+                        },
+                        "updatedAt": *now,
+                        "confidence": 1.0
+                    },
+                    {
+                        "appKey": "stale-app",
+                        "displayScaleMilli": *s1,
+                        "capabilities": {
+                            "resizableW": true,
+                            "resizableH": true,
+                            "minW": 400.0,
+                            "settleTolerance": 6.0,
+                            "consecutiveMismatches": 0,
+                            "converged": true
+                        },
+                        "updatedAt": (*now - *ttl - 10.0).max(0.0),
+                        "confidence": 1.0
+                    }
+                ]
+            });
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let mut store = CapabilityStore::from_json_bytes_with_config(&bytes, *now, *ttl, *max_entries);
+            if store.len() > *max_entries {
+                return Err("LRU cap violated on load".to_string());
+            }
+            if store.get_warm("poison-app", *s1, *now).is_some() {
+                return Err("poisoned negative/corrupt record survived load".to_string());
+            }
+            if store.get_warm("stale-app", *s1, *now).is_some() {
+                return Err("expired TTL record survived load".to_string());
+            }
+            let warm = store
+                .get_warm("valid-app", *s1, *now)
+                .ok_or_else(|| "valid record missing".to_string())?;
+            if *cm >= MAX_UNSETTLED_OBSERVATIONS && !warm.converged {
+                return Err("Lyapunov invariant violated: cm >= 3 with converged == false".to_string());
+            }
+            // 2. Scale-bucket isolation (`s2 != s1`)
+            if store.get_warm("valid-app", *s2, *now).is_some() {
+                return Err(format!("scale-bucket leak: {} hit {}", s1, s2));
+            }
+            // 3. 1-shot warm convergence (`<= 1` frame, 0 bounce!)
+            let slot = Rect::new(0.0, 40.0, 1440.0, 800.0);
+            let (fitted, hit) = store.warm_fit("valid-app", *s1, slot, *now);
+            if !hit || !slot.contains_rect(fitted) {
+                return Err("warm_fit failed or escaped slot".to_string());
+            }
+            let mut c = warm;
+            let out = observe_actual_frame(&mut c, fitted, fitted, ResizableHint::fixed());
+            if out != FrameObservationOutcome::Settled || !c.converged {
+                return Err(format!("warm hit did not settle in 1 frame: {:?}", out));
+            }
+            // 4. LRU cap strictly enforced across inserts + 1-click `reset_key`
+            for i in 0..(*max_entries + 4) {
+                let mut wc = WindowCapabilities::new();
+                wc.min_w = Some(300.0 + i as f64);
+                store.put(&format!("k-{}", i), *s1, wc, *now + i as f64, 0.9);
+                if store.len() > *max_entries {
+                    return Err(format!("LRU cap {} exceeded: {}", max_entries, store.len()));
+                }
+            }
+            store.put("reset-me", *s1, WindowCapabilities::new(), *now + 100.0, 1.0);
+            store.put("reset-me", *s2, WindowCapabilities::new(), *now + 101.0, 1.0);
+            let removed = store.reset_key("reset-me");
+            if removed == 0 || store.get_warm("reset-me", *s1, *now + 102.0).is_some()
+                || store.get_warm("reset-me", *s2, *now + 102.0).is_some()
+            {
+                return Err("reset_key failed to clear all scale buckets".to_string());
+            }
+            if !CapabilityCacheKey::is_valid_scale_milli(CapabilityCacheKey::scale_to_milli(*corrupt_val)) {
+                return Err("scale_to_milli returned out-of-range bucket".to_string());
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-048 / PROP-BUG-086/087: Concurrent per-PID `TilingWavePlanner` race-freedom, FIFO order
+/// preservation, bijection completeness, `WindowStateFlags` prep safety, and `neighbor_prewarm_ids`.
+#[test]
+fn prop_inv_048_bug_086_087_per_pid_tiling_waves_state_flags_and_neighbor_prewarm() {
+    check_property(
+        "INV-048/BUG-086/087 per-PID tiling waves, state flags & neighbor prewarm",
+        800,
+        0x4800,
+        |rng| {
+            let n_ops = rng.gen_range_usize(0, 16);
+            let mut ops = Vec::with_capacity(n_ops);
+            for i in 0..n_ops {
+                let pid = match rng.gen_range_usize(0, 6) {
+                    0 => 0, // test unknown PID serialization too!
+                    k => (k as u32) * 100,
+                };
+                let flags = WindowStateFlags {
+                    is_minimized: rng.gen_range_usize(0, 5) == 0,
+                    is_hidden: rng.gen_range_usize(0, 5) == 0,
+                    is_native_fullscreen: rng.gen_range_usize(0, 7) == 0,
+                    is_utility_palette: rng.gen_range_usize(0, 7) == 0,
+                    is_maximized: rng.gen_range_usize(0, 5) == 0,
+                };
+                ops.push(TilingOp {
+                    entity_id: format!("op-{}", i),
+                    pid,
+                    window_handle: Some((i + 1) as u64),
+                    target_rect: Rect::new((i as f64) * 10.0, 0.0, 500.0, 600.0),
+                    state_flags: flags,
+                    is_sink: rng.gen_range_usize(0, 6) == 0,
+                });
+            }
+            let n_ord = rng.gen_range_usize(0, 20);
+            let ordered: Vec<String> = (0..n_ord).map(|i| format!("ent-{}", i)).collect();
+            let offset = rng.gen_range_usize(0, 25);
+            let vcols = rng.gen_range_usize(0, 5);
+            (ops, ordered, offset, vcols)
+        },
+        |(ops, ordered, offset, vcols)| {
+            shrink_vec(ops, |o| vec![o.clone()])
+                .into_iter()
+                .map(|so| (so, ordered.clone(), *offset, *vcols))
+                .collect()
+        },
+        |(ops, ordered, offset, vcols)| {
+            let plan = TilingWavePlanner::plan_waves(99, ops);
+            let mut scheduled_count = 0usize;
+            let mut seen_entities: HashSet<&str> = HashSet::new();
+            let mut per_pid_seq: HashMap<u32, Vec<String>> = HashMap::new();
+
+            for (w_idx, wave) in plan.waves.iter().enumerate() {
+                if wave.wave_index != w_idx {
+                    return Err("wave_index mismatch".to_string());
+                }
+                let mut pids_in_wave: HashSet<u32> = HashSet::new();
+                let mut zero_pid_in_wave = false;
+                for op in &wave.ops {
+                    if !op.is_sink && !op.state_flags.is_tileable() {
+                        return Err("non-tileable fullscreen/palette op scheduled!".to_string());
+                    }
+                    if op.pid == 0 {
+                        if zero_pid_in_wave {
+                            return Err("two pid==0 ops in same concurrent wave!".to_string());
+                        }
+                        zero_pid_in_wave = true;
+                    } else if !pids_in_wave.insert(op.pid) {
+                        return Err(format!("same-PID race in wave {}: pid={}", w_idx, op.pid));
+                    }
+                    if !seen_entities.insert(op.entity_id.as_str()) {
+                        return Err(format!("duplicate scheduled entity: {}", op.entity_id));
+                    }
+                    per_pid_seq.entry(op.pid).or_default().push(op.entity_id.clone());
+                    scheduled_count += 1;
+                }
+            }
+            for skipped in &plan.skipped_entity_ids {
+                if !seen_entities.insert(skipped.as_str()) {
+                    return Err(format!("entity both scheduled and skipped: {}", skipped));
+                }
+            }
+            // Bijection completeness: every input op accounted for exactly once!
+            if scheduled_count + plan.skipped_entity_ids.len() != ops.len() {
+                return Err("bijection violation: dropped or duplicated op".to_string());
+            }
+            // Per-PID FIFO order preservation across waves!
+            for (&pid, actual_order) in &per_pid_seq {
+                let expected_order: Vec<String> = ops
+                    .iter()
+                    .filter(|o| o.pid == pid && (o.is_sink || o.state_flags.is_tileable()))
+                    .map(|o| o.entity_id.clone())
+                    .collect();
+                if actual_order != &expected_order {
+                    return Err(format!("per-PID FIFO broken for pid {}", pid));
+                }
+            }
+            // State-flag prep safety: fullscreen & utility palettes NEVER return Tile* actions
+            for op in ops {
+                let act = op.state_flags.prep_action();
+                if op.state_flags.is_native_fullscreen && act != WindowPrepAction::SkipNativeFullscreen {
+                    return Err("native fullscreen not skipped".to_string());
+                }
+                if !op.state_flags.is_native_fullscreen
+                    && op.state_flags.is_utility_palette
+                    && act != WindowPrepAction::SkipUtilityPalette
+                {
+                    return Err("utility palette not skipped".to_string());
+                }
+                if op.state_flags.is_utility_palette || op.state_flags.is_native_fullscreen {
+                    let role = classify_window_role_with_state(
+                        true,
+                        false,
+                        false,
+                        false,
+                        Rect::new(0.0, 0.0, 500.0, 400.0),
+                        None,
+                        op.state_flags,
+                    );
+                    if role != WindowRole::Utility {
+                        return Err("palette/fullscreen promoted out of Utility role".to_string());
+                    }
+                }
+            }
+
+            // Predictive `neighbor_prewarm_ids` soundness: subset of ordered, disjoint from visible, <= 2 unique
+            let _ = neighbor_prewarm_ids(ordered, usize::MAX, usize::MAX);
+            let prewarm = neighbor_prewarm_ids(ordered, *offset, *vcols);
+            if prewarm.len() > 2 {
+                return Err(format!("neighbor_prewarm_ids exceeded 2: {:?}", prewarm));
+            }
+            let cols = (*vcols).max(1);
+            let max_off = ordered.len().saturating_sub(cols);
+            let start = (*offset).min(max_off);
+            let end = ordered.len().min(start.saturating_add(cols));
+            let visible_set: HashSet<&str> = ordered[start..end].iter().map(String::as_str).collect();
+            let mut pw_seen: HashSet<&str> = HashSet::new();
+            for id in &prewarm {
+                if visible_set.contains(id.as_str()) {
+                    return Err(format!("prewarm leaked visible ID: {}", id));
+                }
+                if !ordered.contains(id) {
+                    return Err(format!("prewarm invented unknown ID: {}", id));
+                }
+                if !pw_seen.insert(id.as_str()) {
+                    return Err(format!("duplicate prewarm ID: {}", id));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-049 / PROP-BUG-088: Optimal terminal character-grid snapping (`grid_base + k * grid_step <= slot_dim`),
+/// optimal aspect-ratio locked enclosed fitting honoring single-axis `fixed_w/h` & `min/max`,
+/// exact bitwise idempotence `fit(fit(slot, c), c) == fit(slot, c)`, and terminal never false-locking `fixed_h`.
+#[test]
+fn prop_inv_049_bug_088_optimal_grid_and_aspect_fit_bitwise_idempotence_and_terminal_no_lock() {
+    check_property(
+        "INV-049/BUG-088 optimal grid & aspect fitting + bitwise idempotence",
+        1000,
+        0x4900,
+        |rng| {
+            let slot = Rect::new(
+                rng.gen_f64_range(-1000.0, 1000.0).round(),
+                rng.gen_f64_range(-1000.0, 1000.0).round(),
+                rng.gen_f64_range(120.0, 2560.0),
+                rng.gen_f64_range(120.0, 1440.0),
+            );
+            let mode = rng.gen_range_usize(0, 4);
+            let mut caps = WindowCapabilities::new();
+            match mode {
+                0 => {
+                    // Terminal character-grid (fractional and integer steps + chrome base)
+                    caps.grid_step_w = Some(rng.gen_f64_range(2.0, 32.0));
+                    caps.grid_step_h = Some(rng.gen_f64_range(2.0, 32.0));
+                    caps.grid_base_w = Some(rng.gen_f64_range(0.0, 48.0));
+                    caps.grid_base_h = Some(rng.gen_f64_range(0.0, 64.0));
+                }
+                1 => {
+                    // Pure aspect-ratio locked with optional min/max
+                    caps.aspect_ratio = Some(rng.gen_f64_range(0.4, 3.0));
+                    if rng.next_bool() {
+                        caps.min_w = Some(rng.gen_f64_range(100.0, 500.0));
+                    }
+                    if rng.next_bool() {
+                        caps.min_h = Some(rng.gen_f64_range(100.0, 400.0));
+                    }
+                }
+                2 => {
+                    // Single-axis fixed + aspect ratio (`#143` counterexample family!)
+                    caps.aspect_ratio = Some(rng.gen_f64_range(0.5, 2.5));
+                    if rng.next_bool() {
+                        caps.fixed_w = Some(rng.gen_f64_range(150.0, 900.0));
+                    } else {
+                        caps.fixed_h = Some(rng.gen_f64_range(150.0, 900.0));
+                    }
+                }
+                _ => {
+                    // Both fixed or mixed bounds
+                    caps.fixed_w = Some(rng.gen_f64_range(150.0, 800.0));
+                    caps.fixed_h = Some(rng.gen_f64_range(150.0, 800.0));
+                    caps.aspect_ratio = if rng.next_bool() { Some(1.5) } else { None };
+                }
+            }
+            (slot, caps)
+        },
+        |(slot, caps)| {
+            shrink_f64(slot.width)
+                .into_iter()
+                .filter(|&w| w >= 120.0)
+                .map(|w| (Rect::new(slot.x, slot.y, w, slot.height), caps.clone()))
+                .collect()
+        },
+        |(slot, caps)| {
+            let f1 = fit_window_in_slot(*slot, caps);
+            if !slot.contains_rect(f1) {
+                return Err(format!("fitted {:?} escaped slot {:?}", f1, slot));
+            }
+            // Exact bitwise idempotence!
+            let f2 = fit_window_in_slot(f1, caps);
+            if f1 != f2 {
+                return Err(format!("not bitwise idempotent: f1={:?} f2={:?} caps={:?}", f1, f2, caps));
+            }
+            // Single-axis fixed preservation (`#143`)
+            if let Some(fw) = caps.fixed_w {
+                let expected_w = fw.min(slot.width);
+                if (f1.width - expected_w).abs() > 1e-6 {
+                    return Err(format!("fixed_w violated: got {} expected {}", f1.width, expected_w));
+                }
+            }
+            if let Some(fh) = caps.fixed_h {
+                let expected_h = fh.min(slot.height);
+                if (f1.height - expected_h).abs() > 1e-6 {
+                    return Err(format!("fixed_h violated: got {} expected {}", f1.height, expected_h));
+                }
+            }
+            // Terminal grid maximality: adding one more step MUST exceed slot dimension!
+            if caps.aspect_ratio.is_none() && caps.fixed_w.is_none() {
+                if let Some(step) = caps.grid_step_w {
+                    let base = caps.grid_base_w.unwrap_or(0.0);
+                    if slot.width >= base && f1.width >= base {
+                        if f1.width + step <= slot.width - 1e-9 {
+                            return Err(format!(
+                                "grid snap not maximal: f1.w={} + step={} <= slot.w={}",
+                                f1.width, step, slot.width
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-050: Windows `columnGap = 6pt` mixed-DPI physical gutter preservation across ALL 8 DPI
+/// scales (`100%, 125%, 150%, 175%, 200%, 225%, 250%, 300%`) and negative virtual desktop origins!
+#[test]
+fn prop_inv_050_windows_6pt_mixed_dpi_physical_gutter_preservation() {
+    let dpis = [1.0_f64, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+    check_property(
+        "INV-050 Windows 6pt mixed-DPI endpoint-rounded physical gutter",
+        1000,
+        0x5000,
+        |rng| {
+            let scale = dpis[rng.gen_range_usize(0, dpis.len())];
+            let ox = rng.gen_f64_range(-7680.0, 7680.0).round();
+            let oy = rng.gen_f64_range(-4320.0, 4320.0).round();
+            let w = rng.gen_f64_range(660.0, 3840.0).round();
+            let h = rng.gen_f64_range(480.0, 2160.0).round();
+            let cols = rng.gen_range_usize(2, 4); // 2 or 3 cols
+            (scale, ox, oy, Rect::new(0.0, 0.0, w, h), cols)
+        },
+        |_| vec![],
+        |(scale, ox, oy, vis, cols)| {
+            let layout = StageLayout::compute_top_down(*vis, false);
+            let mins = vec![0.0_f64; *cols];
+            if let Some(logical_cols) = StageLayout::fit_ribbon_columns_zero_overlap(
+                layout.stage_slot,
+                &mins,
+                StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+            ) {
+                let phys_cols: Vec<Rect> = logical_cols
+                    .iter()
+                    .map(|&r| StageLayout::logical_to_physical_endpoint_rounded(r, *ox, *oy, *scale, *scale))
+                    .collect();
+                let min_phys_gutter = (StageLayout::COLUMN_GAP * *scale).floor();
+                for pair in phys_cols.windows(2) {
+                    let gap_px = pair[1].min_x() - pair[0].max_x();
+                    if gap_px < min_phys_gutter {
+                        return Err(format!(
+                            "physical gutter violated at scale={} ox={}: gap_px={} < floor(6*scale)={}",
+                            scale, ox, gap_px, min_phys_gutter
+                        ));
+                    }
+                    if pair[0].overlaps_strictly(pair[1]) {
+                        return Err("physical overlap detected!".to_string());
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-051 / PROP-BUG-081 & PROP-BUG-083: External-launch auto-adoption FSM truth-table &
+/// anti-recursion temporal guard + Z-order displaced-window sink across arbitrary stack permutations.
+#[test]
+fn prop_inv_051_bug_081_083_external_adoption_fsm_anti_recursion_and_z_order_sink() {
+    check_property(
+        "INV-051/BUG-081/083 external-launch adoption FSM, anti-recursion & Z-order sink",
+        800,
+        0x5100,
+        |rng| {
+            let role = match rng.gen_range_usize(0, 4) {
+                0 => WindowRole::Main,
+                1 => WindowRole::Sheet,
+                2 => WindowRole::Popup,
+                _ => WindowRole::Utility,
+            };
+            let visible_ids = vec!["tiled-0".to_string(), "tiled-1".to_string()];
+            let visible_pids = vec![100u32, 200u32];
+            let entity_id = match rng.gen_range_usize(0, 4) {
+                0 => Some("tiled-0".to_string()),
+                1 => Some("stranger-new".to_string()),
+                2 => Some("stranger-2".to_string()),
+                _ => None,
+            };
+            let fg_pid = match rng.gen_range_usize(0, 3) {
+                0 => 100,
+                1 => 300,
+                _ => 400,
+            };
+            let inp = ForegroundActivationInput {
+                stage_active: rng.next_bool(),
+                is_own_stage_app: rng.gen_range_usize(0, 5) == 0,
+                is_accessory_or_overlay: rng.gen_range_usize(0, 5) == 0,
+                is_on_stage_display: rng.gen_range_usize(0, 5) != 0,
+                within_programmatic_grace: rng.gen_range_usize(0, 4) == 0,
+                is_manageable_regular_window: rng.gen_range_usize(0, 5) != 0,
+                window_role: role,
+                state_flags: WindowStateFlags {
+                    is_minimized: false,
+                    is_hidden: false,
+                    is_native_fullscreen: rng.gen_range_usize(0, 6) == 0,
+                    is_utility_palette: rng.gen_range_usize(0, 6) == 0,
+                    is_maximized: false,
+                },
+                entity_id,
+                window_id: (rng.gen_range_usize(0, 50) as u64),
+                visible_tiled_entity_ids: visible_ids,
+                visible_tiled_pids: visible_pids,
+                foreground_pid: fg_pid,
+            };
+            // Random Z-order stack of 6 windows including targets 10, 20, backdrop 99, and displaced 30, 40, 50
+            let mut stack = vec![10u64, 20, 30, 40, 50, 99];
+            for i in (1..stack.len()).rev() {
+                let j = rng.gen_range_usize(0, i + 1);
+                stack.swap(i, j);
+            }
+            (inp, stack)
+        },
+        |_| vec![],
+        |(inp, stack)| {
+            let dec = classify_foreground_activation(inp);
+            // Safety invariants: non-manageable/inactive/own/overlay/other-display/fullscreen/palette -> ALWAYS Ignore!
+            let must_ignore = !inp.stage_active
+                || inp.is_own_stage_app
+                || inp.is_accessory_or_overlay
+                || !inp.is_on_stage_display
+                || inp.state_flags.is_native_fullscreen
+                || inp.state_flags.is_utility_palette
+                || inp.window_role == WindowRole::Utility;
+            if must_ignore && dec != AdoptionDecision::IgnoreNonManageable {
+                return Err(format!("must ignore non-manageable activation, got {:?}", dec));
+            }
+            // Anti-recursion: programmatic grace MUST NEVER adopt a new external app!
+            if inp.within_programmatic_grace {
+                if matches!(dec, AdoptionDecision::AdoptNewOrExternalApp { .. }) {
+                    return Err("adopted external app during programmatic grace window!".to_string());
+                }
+            }
+            // Already tiled visible main window -> NEVER re-adopts!
+            if let AdoptionDecision::AdoptNewOrExternalApp { ref entity_id } = dec {
+                if inp.visible_tiled_entity_ids.contains(entity_id) {
+                    return Err("re-adopted already visible tiled entity!".to_string());
+                }
+            }
+
+            // Temporal anti-recursion check on `AdoptionGuard`: immediate burst CANNOT double-adopt!
+            let mut guard = AdoptionGuard::new();
+            let first = guard.evaluate(inp.clone(), 1000.0);
+            if matches!(first, AdoptionDecision::AdoptNewOrExternalApp { .. }) {
+                let echo = guard.evaluate(inp.clone(), 1000.05);
+                if matches!(echo, AdoptionDecision::AdoptNewOrExternalApp { .. }) {
+                    return Err("AdoptionGuard allowed recursive echo adoption at +50ms!".to_string());
+                }
+            }
+
+            // Z-order displaced-window sink (`BUG-083`): EVERY non-target above backdrop is caught!
+            let targets = [10u64, 20u64];
+            let backdrop = 99u64;
+            let to_sink = StageLayout::displaced_windows_above_backdrop(stack, &targets, backdrop);
+            let bd_pos = stack.iter().position(|&w| w == backdrop).unwrap();
+            for &wid in &stack[..bd_pos] {
+                let is_target = targets.contains(&wid);
+                let in_sink = to_sink.contains(&wid);
+                if !is_target && !in_sink {
+                    return Err(format!("displaced wid {} above backdrop missed in stack {:?}", wid, stack));
+                }
+                if is_target && in_sink {
+                    return Err(format!("active target wid {} erroneously sunk!", wid));
+                }
+            }
+            for &wid in &stack[bd_pos..] {
+                if to_sink.contains(&wid) {
+                    return Err(format!("window {} already below backdrop was redundantly sunk!", wid));
                 }
             }
             Ok(())

@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use macstage_core::feed::{compute_marquee_frame, MarqueeFrame};
-use macstage_core::layout::StageLayout;
+use macstage_core::layout::{StageLayout, TopBarDensity, TopBarPartition};
 use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
 use serde::{Deserialize, Serialize};
@@ -143,8 +143,134 @@ pub enum ChromeAction {
     CycleMonitor,
     PasteShelfItem(String),
     TogglePinShelfItem(String),
+    /// Return a single borrowed window back to its pre-stage bounds (`BUG-083` / context menu).
+    ReturnEntity(String),
+    /// Reset persisted & learned window size capability for a single entity/app (`INV-047`).
+    ResetCapability(String),
+    /// Clear all persisted window size capabilities (`--reset-capabilities` / tray menu).
+    ResetAllCapabilities,
+    /// Open workspace settings/tray menu from the right-grouped top bar (`INV-046`).
+    OpenSettingsMenu,
     RestoreAllWindows,
     Quit,
+}
+
+/// Rendered column frame & active-focus accent ring painted onto the Stage backdrop behind
+/// tiled windows, leveraging the `6pt` inter-column gutter so the focused tiled app stands out
+/// effortlessly in 2/3-col mode (`INV-045`, `INV-050`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropColumnFrame {
+    pub entity_id: String,
+    /// Column slot rectangle in Backdrop client physical pixels (relative to monitor work_area origin).
+    pub slot_rect: Rect,
+    /// Crisp focus accent ring expanding into the gutter (`<= floor(gutter / 2)`) without ever
+    /// overlapping an adjacent column's accent ring or escaping the backdrop bounds.
+    pub accent_ring_rect: Rect,
+    /// Crisp top focus highlight strip along the active column's upper edge.
+    pub top_accent_rect: Rect,
+    pub is_active: bool,
+    pub is_pinned: bool,
+}
+
+impl BackdropColumnFrame {
+    /// Builds backdrop column frames and inter-column gutter divider rects in Backdrop client space.
+    ///
+    /// Guarantees:
+    /// - Every `slot_rect`, `accent_ring_rect`, and `top_accent_rect` is strictly contained in
+    ///   `[0, work_area.width] x [0, work_area.height]`.
+    /// - Adjacent columns' `accent_ring_rect`s NEVER overlap even at fractional DPIs (`100%..300%`).
+    pub fn build_frames(
+        work_area: Rect,
+        column_phys_rects: &[(String, Rect)],
+        active_id: Option<&str>,
+        pinned_ids: &[String],
+        dpi_scale: f64,
+    ) -> (Vec<Self>, Vec<Rect>) {
+        if work_area.is_empty() || column_phys_rects.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let scale = if dpi_scale.is_finite() && dpi_scale > 0.25 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        let bounds = Rect::new(0.0, 0.0, work_area.width.max(0.0), work_area.height.max(0.0));
+
+        // Convert to backdrop-local client physical rects sorted left-to-right for gutter calculation.
+        let mut locals: Vec<(String, Rect)> = column_phys_rects
+            .iter()
+            .map(|(eid, r)| {
+                let local = Rect::new(
+                    (r.x - work_area.x).clamp(0.0, bounds.width),
+                    (r.y - work_area.y).clamp(0.0, bounds.height),
+                    r.width.max(0.0),
+                    r.height.max(0.0),
+                );
+                let clipped = bounds.intersection(local).unwrap_or(Rect::ZERO);
+                (eid.clone(), clipped)
+            })
+            .filter(|(_, r)| !r.is_empty())
+            .collect();
+        locals.sort_by(|a, b| a.1.min_x().total_cmp(&b.1.min_x()));
+
+        // Compute minimum physical gutter between adjacent columns so accent rings NEVER overlap.
+        let mut min_gutter = f64::INFINITY;
+        let mut dividers = Vec::new();
+        let div_w = (1.0 * scale).round().clamp(1.0, 2.0);
+        for pair in locals.windows(2) {
+            let gap = (pair[1].1.min_x() - pair[0].1.max_x()).max(0.0);
+            if gap < min_gutter {
+                min_gutter = gap;
+            }
+            if gap >= 2.0 {
+                let mid_x = (pair[0].1.max_x() + (gap - div_w) * 0.5).floor();
+                let top_y = pair[0].1.min_y().min(pair[1].1.min_y());
+                let bot_y = pair[0].1.max_y().max(pair[1].1.max_y());
+                let inset_y = (8.0 * scale).round().min((bot_y - top_y) * 0.15);
+                let div_h = (bot_y - top_y - inset_y * 2.0).max(0.0);
+                if div_h > 0.0 {
+                    if let Some(d) = bounds.intersection(Rect::new(mid_x, top_y + inset_y, div_w, div_h)) {
+                        dividers.push(d);
+                    }
+                }
+            }
+        }
+
+        let desired_outset = (2.0 * scale).round().max(1.0);
+        let safe_outset_x = if min_gutter.is_finite() {
+            desired_outset.min((min_gutter * 0.5).floor()).max(0.0)
+        } else {
+            0.0
+        };
+        let top_bar_h = (2.5 * scale).round().clamp(2.0, 5.0);
+
+        let mut frames = Vec::with_capacity(locals.len());
+        for (eid, slot_rect) in locals {
+            let rx0 = (slot_rect.min_x() - safe_outset_x).max(bounds.min_x());
+            let rx1 = (slot_rect.max_x() + safe_outset_x).min(bounds.max_x());
+            let ry0 = slot_rect.min_y().max(bounds.min_y());
+            let ry1 = slot_rect.max_y().min(bounds.max_y());
+            let accent_ring_rect = Rect::new(rx0, ry0, (rx1 - rx0).max(0.0), (ry1 - ry0).max(0.0));
+            let top_accent_rect = Rect::new(
+                rx0,
+                ry0,
+                (rx1 - rx0).max(0.0),
+                top_bar_h.min(accent_ring_rect.height),
+            );
+            let is_active = active_id == Some(eid.as_str());
+            let is_pinned = pinned_ids.iter().any(|p| p == &eid);
+            frames.push(BackdropColumnFrame {
+                entity_id: eid,
+                slot_rect,
+                accent_ring_rect,
+                top_accent_rect,
+                is_active,
+                is_pinned,
+            });
+        }
+
+        (frames, dividers)
+    }
 }
 
 /// Returns unified single top-bar height via `macstage_core::layout::StageLayout::effective_top_bar_height`
@@ -155,126 +281,156 @@ pub fn effective_top_bar_height(show_quota_strip: bool, show_activity_marquee: b
     StageLayout::effective_top_bar_height(show_quota_strip, show_activity_marquee)
 }
 
-/// Pure geometry partition for the unified single `44pt` top bar (`#116`, `INV-044`):
-/// - Left zone: compact brand + display/theme badge (NO duplicate 1/2/3-col switcher — bottom rail only!).
-/// - Center zone: Quota strip + Activity Marquee cleanly sharing the spacious center according to
-///   `(show_quota_strip, show_activity_marquee)` with strict zero overlap across `[640, 5120]pt`.
-/// - Right zone: Quota & Feed quick-toggle pills (`ToggleQuotaStrip`, `ToggleActivityMarquee`).
+/// Pure geometry partition for the right-grouped unified single `44pt` top bar (`INV-046`, `BUG-082`):
+/// - Left zone: compact brand + online count badge (`left_rect`, zero duplicate `1/2/3` column switcher!).
+/// - Left-to-Center zone: expansive 4-state Quota Strip + Activity Marquee (`quota_rect`, `marquee_rect`)
+///   backed directly by `macstage_core::layout::TopBarPartition`.
+/// - Right Unified Group (`right_group_rect`): `[Actions (Quota/Feed toggles) + [Spatial | Stage] + Theme/Settings]`
+///   strictly non-overlapping and non-overflowing across `[660, 5120]pt` in BOTH Stage and Spatial modes!
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopBarLayout {
+    pub partition: TopBarPartition,
     pub bounds: Rect,
     pub left_rect: Rect,
     pub center_rect: Rect,
     pub quota_rect: Option<Rect>,
     pub marquee_rect: Option<Rect>,
+    pub right_group_rect: Rect,
+    pub mode_switch_rect: Rect,
+    pub spatial_button_rect: Rect,
+    pub stage_button_rect: Rect,
     pub quota_toggle_rect: Rect,
     pub feed_toggle_rect: Rect,
+    pub theme_button_rect: Rect,
+    pub settings_button_rect: Rect,
+    pub mode_switch_in_right_group: bool,
+    pub is_compact: bool,
+    pub density: TopBarDensity,
 }
 
 impl TopBarLayout {
     pub const HEIGHT: f64 = StageLayout::TOP_BAR_HEIGHT;
 
-    /// Computes strictly contained, pairwise-disjoint zones inside a single `44pt` top bar.
+    fn split_horizontal(container: Rect, count: usize, gap: f64) -> Vec<Rect> {
+        if count == 0 || container.width <= 0.0 || container.height <= 0.0 {
+            return vec![Rect::new(container.x, container.y, 0.0, container.height); count];
+        }
+        let n = count as f64;
+        let eff_gap = gap.min((container.width / (n * 2.0)).floor()).max(0.0);
+        let total_gap = eff_gap * (n - 1.0);
+        let item_w = ((container.width - total_gap).max(0.0) / n).floor();
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let x = container.min_x() + (i as f64) * (item_w + eff_gap);
+            let w = if i + 1 == count {
+                (container.max_x() - x).max(0.0)
+            } else {
+                item_w.min((container.max_x() - x).max(0.0))
+            };
+            out.push(Rect::new(x, container.y, w, container.height));
+        }
+        out
+    }
+
+    /// Computes strictly contained, pairwise-disjoint zones inside a single `44pt` top bar
+    /// using default Stage mode options.
     pub fn compute(
         bar_width: f64,
         bar_height: f64,
         show_quota_strip: bool,
         show_activity_marquee: bool,
     ) -> Self {
-        let w = if bar_width.is_finite() {
-            bar_width.max(0.0)
-        } else {
-            0.0
-        };
-        let h = if bar_height.is_finite() && bar_height > 0.0 {
-            bar_height
-        } else {
-            Self::HEIGHT
-        };
-        let bounds = Rect::new(0.0, 0.0, w, h);
-        let pad_x = 12.0_f64.min(w * 0.05);
-        let pad_y = 6.0_f64.min((h - 16.0).max(0.0) * 0.5);
-        let item_h = (h - pad_y * 2.0).max(16.0).min(h);
-        let gap: f64 = 8.0;
+        Self::compute_with_options(
+            bar_width,
+            bar_height,
+            show_quota_strip,
+            show_activity_marquee,
+            true,
+            false,
+            false,
+        )
+    }
 
-        // Right controls: Quota + Feed toggle pills (never duplicate 1/2/3 column buttons here!).
-        let toggle_w: f64 = if w >= 900.0 { 78.0 } else { 66.0 };
-        let right_total = (toggle_w * 2.0 + gap).min((w - pad_x * 2.0).max(0.0));
-        let eff_toggle_w = ((right_total - gap).max(0.0) * 0.5).floor();
-        let right_start = (w - pad_x - (eff_toggle_w * 2.0 + gap)).max(pad_x);
-        let quota_toggle_rect = Rect::new(right_start, pad_y, eff_toggle_w, item_h);
-        let feed_x = (right_start + eff_toggle_w + gap).min(w);
-        let feed_toggle_rect = Rect::new(
-            feed_x,
-            pad_y,
-            eff_toggle_w.min((w - feed_x).max(0.0)),
-            item_h,
+    /// Full right-grouped single `44pt` top-bar partition backed by `macstage_core::layout::TopBarPartition`
+    /// (`INV-046`, `BUG-082`) for both Stage and Spatial modes across `[660, 5120]pt`.
+    pub fn compute_with_options(
+        bar_width: f64,
+        bar_height: f64,
+        show_quota_strip: bool,
+        show_activity_marquee: bool,
+        is_stage_mode: bool,
+        has_multi_display: bool,
+        quota_is_empty: bool,
+    ) -> Self {
+        let partition = TopBarPartition::compute_with_height(
+            bar_width,
+            bar_height,
+            show_quota_strip,
+            show_activity_marquee,
+            is_stage_mode,
+            has_multi_display,
+            quota_is_empty,
         );
 
-        // Left compact status badge ("STAGE · Display · Dusk" — zero column switcher!).
-        let avail_before_right = (right_start - pad_x - gap).max(0.0);
-        let left_base_w: f64 = if w >= 1200.0 {
-            196.0
-        } else if w >= 860.0 {
-            164.0
-        } else {
-            124.0
-        };
-        let left_w = left_base_w.min((avail_before_right * 0.42).floor());
-        let left_rect = Rect::new(pad_x, pad_y, left_w.max(0.0), item_h);
+        let mode_parts = Self::split_horizontal(partition.mode_switch_rect, 2, 2.0);
+        let spatial_button_rect = mode_parts[0];
+        let stage_button_rect = mode_parts[1];
 
-        // Spacious center zone between left badge and right toggles.
-        let center_x = (left_rect.max_x() + gap).min(right_start);
-        let center_max_x = (right_start - gap).max(center_x);
-        let center_w = (center_max_x - center_x).max(0.0);
-        let center_rect = Rect::new(center_x, pad_y, center_w, item_h);
-
-        let (quota_rect, marquee_rect) = if center_w <= 2.0 {
-            (None, None)
-        } else {
-            match (show_quota_strip, show_activity_marquee) {
-                (true, true) => {
-                    let split_gap = 10.0_f64.min(center_w * 0.1);
-                    let usable = (center_w - split_gap).max(0.0);
-                    let q_w = (usable * 0.42).clamp(0.0, usable.min(480.0)).floor();
-                    let m_x = center_x + q_w + split_gap;
-                    let m_w = (center_max_x - m_x).max(0.0);
-                    (
-                        if q_w > 1.0 {
-                            Some(Rect::new(center_x, pad_y, q_w, item_h))
-                        } else {
-                            None
-                        },
-                        if m_w > 1.0 {
-                            Some(Rect::new(m_x, pad_y, m_w, item_h))
-                        } else {
-                            None
-                        },
-                    )
-                }
-                (true, false) => (Some(center_rect), None),
-                (false, true) => (None, Some(center_rect)),
-                (false, false) => (None, None),
-            }
-        };
+        let (quota_toggle_rect, feed_toggle_rect, theme_button_rect, settings_button_rect) =
+            if partition.contextual_actions_rect.width >= 36.0 {
+                let act_parts = Self::split_horizontal(partition.contextual_actions_rect, 2, 4.0);
+                let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 2, 4.0);
+                (act_parts[0], act_parts[1], dock_parts[0], dock_parts[1])
+            } else {
+                // UltraCompact (< 740pt): fold all 4 compact workspace/action controls cleanly inside
+                // `workspace_dock_rect` right beside `[Spatial | Stage]` with zero overflow!
+                let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 4, 2.0);
+                (dock_parts[0], dock_parts[1], dock_parts[2], dock_parts[3])
+            };
 
         Self {
-            bounds,
-            left_rect,
-            center_rect,
-            quota_rect,
-            marquee_rect,
+            partition,
+            bounds: partition.bounds,
+            left_rect: partition.left_info_rect,
+            center_rect: partition.center_rect,
+            quota_rect: partition.quota_rect,
+            marquee_rect: partition.marquee_rect,
+            right_group_rect: partition.right_group_rect,
+            mode_switch_rect: partition.mode_switch_rect,
+            spatial_button_rect,
+            stage_button_rect,
             quota_toggle_rect,
             feed_toggle_rect,
+            theme_button_rect,
+            settings_button_rect,
+            mode_switch_in_right_group: partition.mode_switch_in_right_group,
+            is_compact: partition.is_compact,
+            density: partition.density,
         }
     }
 
-    /// Static clickable control buttons hosted by the Top Bar (never includes `SetColumns`).
+    /// Static clickable control buttons hosted by the Top Bar (all grouped on the RIGHT;
+    /// NEVER includes `SetColumns`, which lives exclusively in the bottom-left of the 40pt rail!).
     pub fn static_control_actions(&self) -> Vec<(Rect, ChromeAction)> {
-        vec![
-            (self.quota_toggle_rect, ChromeAction::ToggleQuotaStrip),
-            (self.feed_toggle_rect, ChromeAction::ToggleActivityMarquee),
-        ]
+        let mut actions = Vec::with_capacity(6);
+        let mut push_non_empty = |r: Rect, act: ChromeAction| {
+            if r.width >= 1.0 && r.height >= 1.0 {
+                actions.push((r, act));
+            }
+        };
+        push_non_empty(self.quota_toggle_rect, ChromeAction::ToggleQuotaStrip);
+        push_non_empty(self.feed_toggle_rect, ChromeAction::ToggleActivityMarquee);
+        push_non_empty(
+            self.spatial_button_rect,
+            ChromeAction::SetViewMode(ViewMode::Spatial),
+        );
+        push_non_empty(
+            self.stage_button_rect,
+            ChromeAction::SetViewMode(ViewMode::Stage),
+        );
+        push_non_empty(self.theme_button_rect, ChromeAction::ToggleTheme);
+        push_non_empty(self.settings_button_rect, ChromeAction::OpenSettingsMenu);
+        actions
     }
 }
 
@@ -581,18 +737,55 @@ impl BottomRailState {
         if viewport.ordered_ids.is_empty() {
             return;
         }
-        let n = viewport.ordered_ids.len();
-        let avail_w = (rail_client.max_x()
-            - pad_x
-            - pills_start_x
-            - gap * ((n.saturating_sub(1)) as f64))
-            .max(60.0);
-        let pill_w = (avail_w / (n as f64)).floor().clamp(64.0, 172.0);
+        let max_pills_right = (rail_client.max_x() - pad_x).max(pills_start_x);
+        let max_pills_zone = (max_pills_right - pills_start_x).max(0.0);
+        if max_pills_zone < 24.0 {
+            return;
+        }
 
-        for (idx, id) in viewport.ordered_ids.iter().enumerate() {
-            let x = pills_start_x + (idx as f64) * (pill_w + gap);
+        // Strict non-overflow width budget (`BUG-082`): fit all pills when they fit cleanly at
+        // >= 56pt; otherwise slice a contiguous viewport window around active/visible items so
+        // NO pill ever clips past `rail_client.max_x() - pad_x`!
+        let min_pill_w = 56.0_f64.min(max_pills_zone);
+        let max_fit = (((max_pills_zone + gap) / (min_pill_w + gap)).floor() as usize).max(1);
+        let n_total = viewport.ordered_ids.len();
+
+        let visible_indices: Vec<usize> = if n_total <= max_fit {
+            (0..n_total).collect()
+        } else {
+            let anchor_idx = active_id
+                .and_then(|aid| viewport.ordered_ids.iter().position(|id| id == aid))
+                .or_else(|| {
+                    viewport
+                        .visible_ids
+                        .first()
+                        .and_then(|vid| viewport.ordered_ids.iter().position(|id| id == vid))
+                })
+                .unwrap_or(0);
+            let mut start = anchor_idx.saturating_sub(max_fit / 2);
+            if start + max_fit > n_total {
+                start = n_total.saturating_sub(max_fit);
+            }
+            (start..(start + max_fit).min(n_total)).collect()
+        };
+
+        let count = visible_indices.len();
+        let avail_w = (max_pills_zone - gap * ((count.saturating_sub(1)) as f64)).max(0.0);
+        let pill_w = if count == 0 {
+            0.0
+        } else {
+            (avail_w / (count as f64)).floor().clamp(1.0, 172.0)
+        };
+
+        for (slot_i, orig_idx) in visible_indices.into_iter().enumerate() {
+            let id = &viewport.ordered_ids[orig_idx];
+            let x = pills_start_x + (slot_i as f64) * (pill_w + gap);
+            let clamped_w = pill_w.min((max_pills_right - x).max(0.0));
+            if clamped_w < 1.0 {
+                break;
+            }
             let y = rail_client.min_y() + pad_y;
-            let is_pinned = idx < viewport.pinned_count;
+            let is_pinned = orig_idx < viewport.pinned_count;
             let is_frozen = viewport.frozen_ids.iter().any(|f| f == id);
             let is_visible_in_stage = viewport.visible_ids.iter().any(|v| v == id);
             let label = labels.get(id).cloned().unwrap_or_else(|| id.clone());
@@ -600,7 +793,7 @@ impl BottomRailState {
                 entity_id: id.clone(),
                 label,
                 quota_badge: None,
-                rect: Rect::new(x, y, pill_w, pill_h),
+                rect: Rect::new(x, y, clamped_w, pill_h),
                 is_visible_in_stage,
                 is_pinned,
                 is_frozen,
@@ -874,6 +1067,9 @@ pub struct ChromeRenderSnapshot {
     pub marquee_gap_px: f64,
     pub marquee_paused: bool,
     pub monitor_label: String,
+    pub online_count: usize,
+    pub backdrop_columns: Vec<BackdropColumnFrame>,
+    pub gutter_dividers: Vec<Rect>,
     pub rail_column_buttons: Vec<(usize, Rect)>,
     pub rail_items: Vec<BottomRailItem>,
     pub shelf_items: Vec<ShelfItem>,
@@ -965,10 +1161,27 @@ pub mod win32 {
     const MENU_QUIT: usize = 2008;
     const MENU_TOGGLE_QUOTA: usize = 2009;
     const MENU_TOGGLE_MARQUEE: usize = 2010;
+    const MENU_RESET_ALL_CAPS: usize = 2011;
+    const MENU_PILL_PIN: usize = 2101;
+    const MENU_PILL_RETURN: usize = 2102;
+    const MENU_PILL_RESET_CAP: usize = 2103;
 
     static RENDER_STATE: OnceLock<Mutex<ChromeRenderSnapshot>> = OnceLock::new();
     static PENDING_ACTIONS: OnceLock<Mutex<Vec<ChromeAction>>> = OnceLock::new();
     static TOP_BAR_HIT_CHIPS: OnceLock<Mutex<Vec<(Rect, ChromeAction)>>> = OnceLock::new();
+    static CONTEXT_MENU_ENTITY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    fn set_context_menu_entity(entity_id: Option<String>) {
+        let cell = CONTEXT_MENU_ENTITY.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = entity_id;
+        }
+    }
+
+    fn take_context_menu_entity() -> Option<String> {
+        let cell = CONTEXT_MENU_ENTITY.get()?;
+        cell.lock().ok()?.clone()
+    }
 
     fn update_top_bar_hit_chips(chips: Vec<(Rect, ChromeAction)>) {
         let cell = TOP_BAR_HIT_CHIPS.get_or_init(|| Mutex::new(Vec::new()));
@@ -1618,6 +1831,22 @@ pub mod win32 {
                     MENU_SHELF => push_action(ChromeAction::ToggleShelf),
                     MENU_TOGGLE_QUOTA => push_action(ChromeAction::ToggleQuotaStrip),
                     MENU_TOGGLE_MARQUEE => push_action(ChromeAction::ToggleActivityMarquee),
+                    MENU_RESET_ALL_CAPS => push_action(ChromeAction::ResetAllCapabilities),
+                    MENU_PILL_PIN => {
+                        if let Some(eid) = take_context_menu_entity() {
+                            push_action(ChromeAction::TogglePinEntity(eid));
+                        }
+                    }
+                    MENU_PILL_RETURN => {
+                        if let Some(eid) = take_context_menu_entity() {
+                            push_action(ChromeAction::ReturnEntity(eid));
+                        }
+                    }
+                    MENU_PILL_RESET_CAP => {
+                        if let Some(eid) = take_context_menu_entity() {
+                            push_action(ChromeAction::ResetCapability(eid));
+                        }
+                    }
                     MENU_RESTORE => push_action(ChromeAction::RestoreAllWindows),
                     MENU_QUIT => {
                         push_action(ChromeAction::Quit);
@@ -1634,10 +1863,16 @@ pub mod win32 {
                 );
                 let x = (lparam & 0xFFFF) as i16 as f64;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
-                if kind_raw == ChromePanelKind::TopBar as isize {
+                if kind_raw == ChromePanelKind::TopBar as isize
+                    || kind_raw == ChromePanelKind::SpatialWall as isize
+                {
                     if msg == WM_LBUTTONUP {
                         if let Some(act) = hit_test_top_bar_action(Point::new(x, y)) {
-                            push_action(act);
+                            if matches!(act, ChromeAction::OpenSettingsMenu) {
+                                show_tray_context_menu(hwnd);
+                            } else {
+                                push_action(act);
+                            }
                         }
                     }
                 } else if kind_raw == ChromePanelKind::BottomRail as isize {
@@ -1668,6 +1903,28 @@ pub mod win32 {
                                 }
                             }
                         }
+                    }
+                }
+                0
+            }
+            WM_RBUTTONUP => {
+                let kind_raw = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                    hwnd,
+                    GWL_USERDATA,
+                );
+                if kind_raw == ChromePanelKind::BottomRail as isize {
+                    let x = (lparam & 0xFFFF) as i16 as f64;
+                    let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
+                    let hit_entity = RENDER_STATE.get().and_then(|cell| {
+                        let snap = cell.lock().ok()?;
+                        snap.rail_items
+                            .iter()
+                            .find(|it| it.rect.contains_point(Point::new(x, y)))
+                            .map(|it| (it.entity_id.clone(), it.is_pinned))
+                    });
+                    if let Some((eid, is_pinned)) = hit_entity {
+                        set_context_menu_entity(Some(eid));
+                        show_pill_context_menu(hwnd, is_pinned);
                     }
                 }
                 0
@@ -1708,9 +1965,39 @@ pub mod win32 {
         add(MENU_SHELF, "Toggle Clipboard Shelf (Ctrl+Alt+S)");
         add(MENU_TOGGLE_QUOTA, "Toggle Quota Strip (Top Bar)");
         add(MENU_TOGGLE_MARQUEE, "Toggle Activity Marquee (Top Bar)");
+        add(MENU_RESET_ALL_CAPS, "Reset Learned Window Size Cache");
         add(MENU_RESTORE, "Restore All Borrowed Windows (Ctrl+Alt+R)");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(MENU_QUIT, "Quit Stage (Ctrl+Alt+Q)");
+
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    unsafe fn show_pill_context_menu(hwnd: HWND, is_pinned: bool) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let add = |id: usize, label: &str| {
+            let w = to_wide(label);
+            AppendMenuW(menu, MF_STRING, id, w.as_ptr());
+        };
+        add(
+            MENU_PILL_PIN,
+            if is_pinned {
+                "Unpin Window from Ribbon"
+            } else {
+                "Pin Window to Ribbon (Warm Gold)"
+            },
+        );
+        add(MENU_PILL_RETURN, "Return Window to Original Position");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(MENU_PILL_RESET_CAP, "Reset Learned Window Size Cache");
 
         let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -1784,18 +2071,26 @@ pub mod win32 {
         let mut hit_chips: Vec<(Rect, ChromeAction)> = Vec::new();
         let bar_w = (rc.right - rc.left).max(1) as f64;
         let bar_h = (rc.bottom - rc.top).max(1) as f64;
-        let layout = super::TopBarLayout::compute(
+        let is_stage_mode = snap.view_mode == macstage_core::model::ViewMode::Stage;
+        let layout = super::TopBarLayout::compute_with_options(
             bar_w,
             bar_h,
             snap.show_quota_strip,
             snap.show_activity_marquee,
+            is_stage_mode,
+            false,
+            snap.quota_items.is_empty(),
         );
 
-        // Unified single 44pt top bar (`#116`, `INV-044`):
-        // - Left: compact brand + monitor/theme badge (NO clock, NO custom-app icons, NO duplicate 1/2/3 column switcher!).
-        // - Center: Quota strip + Activity Marquee share the spacious center with zero overlap across all 4 toggle states.
-        // - Right: compact Quota / Feed quick-toggle pills.
-        let header = format!("STAGE · {} · {}", snap.monitor_label, snap.theme.title());
+        // Right-Grouped Unified single 44pt top bar (`INV-046`, `BUG-082`):
+        // - Left: compact brand + online count (NO clock, NO duplicate 1/2/3 column switcher!).
+        // - Left-to-Center: expansive 4-state Quota Strip + Activity Marquee with zero overlap.
+        // - Right Unified Group: [Actions (Quota/Feed) + [Spatial | Stage] + Theme / Settings].
+        let header = if layout.is_compact {
+            format!("STAGE · {}", snap.online_count)
+        } else {
+            format!("STAGE · {} online", snap.online_count)
+        };
         let mut left_rc = RECT {
             left: layout.left_rect.min_x().round() as i32,
             top: layout.left_rect.min_y().round() as i32,
@@ -1817,6 +2112,9 @@ pub mod win32 {
                            label: &str,
                            act: ChromeAction,
                            hits: &mut Vec<(Rect, ChromeAction)>| {
+            if rect.width < 1.0 || rect.height < 1.0 {
+                return;
+            }
             let left = rect.min_x().round() as i32;
             let top = rect.min_y().round() as i32;
             let right = rect.max_x().round() as i32;
@@ -1840,10 +2138,11 @@ pub mod win32 {
             SelectObject(hdc, old_br);
             DeleteObject(pen);
             DeleteObject(br);
+            let pad = if (right - left) < 44 { 3 } else { 6 };
             let mut tr = RECT {
-                left: left + 6,
+                left: left + pad,
                 top,
-                right: (right - 6).max(left + 6),
+                right: (right - pad).max(left + pad),
                 bottom,
             };
             SetTextColor(
@@ -1864,26 +2163,81 @@ pub mod win32 {
             );
             hits.push((rect, act));
         };
+        let q_label = if layout.quota_toggle_rect.width < 52.0 {
+            "Q"
+        } else if snap.show_quota_strip {
+            "Quota"
+        } else {
+            "Quota ×"
+        };
+        let f_label = if layout.feed_toggle_rect.width < 52.0 {
+            "F"
+        } else if snap.show_activity_marquee {
+            "Feed"
+        } else {
+            "Feed ×"
+        };
+        let sp_label = if layout.spatial_button_rect.width < 46.0 {
+            "Sp"
+        } else {
+            "Spatial"
+        };
+        let st_label = if layout.stage_button_rect.width < 46.0 {
+            "St"
+        } else {
+            "Stage"
+        };
+        let th_label = if layout.theme_button_rect.width < 56.0 {
+            if palette.is_dark { "☾" } else { "☀" }
+        } else {
+            snap.theme.title()
+        };
+        let cfg_label = if layout.settings_button_rect.width < 68.0 {
+            "⚙"
+        } else {
+            "⚙ Menu"
+        };
+
         draw_toggle(
             layout.quota_toggle_rect,
             snap.show_quota_strip,
-            if snap.show_quota_strip {
-                "Quota ON"
-            } else {
-                "Quota OFF"
-            },
+            q_label,
             ChromeAction::ToggleQuotaStrip,
             &mut hit_chips,
         );
         draw_toggle(
             layout.feed_toggle_rect,
             snap.show_activity_marquee,
-            if snap.show_activity_marquee {
-                "Feed ON"
-            } else {
-                "Feed OFF"
-            },
+            f_label,
             ChromeAction::ToggleActivityMarquee,
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.spatial_button_rect,
+            !is_stage_mode,
+            sp_label,
+            ChromeAction::SetViewMode(macstage_core::model::ViewMode::Spatial),
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.stage_button_rect,
+            is_stage_mode,
+            st_label,
+            ChromeAction::SetViewMode(macstage_core::model::ViewMode::Stage),
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.theme_button_rect,
+            false,
+            th_label,
+            ChromeAction::ToggleTheme,
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.settings_button_rect,
+            false,
+            cfg_label,
+            ChromeAction::OpenSettingsMenu,
             &mut hit_chips,
         );
 
@@ -2107,9 +2461,122 @@ pub mod win32 {
             }
             RestoreDC(hdc, saved);
         }
+
+        // Crisp 2px bottom-edge active-column focus indicator on the floating TopBar (`BUG-092`)
+        // so the focused column stands out unmistakably even across dark full-bleed Win32 apps!
+        if is_stage_mode {
+            for col in snap.backdrop_columns.iter().filter(|c| c.is_active) {
+                let accent = if col.is_pinned {
+                    palette.ribbon_pin_tint
+                } else {
+                    palette.accent
+                };
+                let ind_rc = RECT {
+                    left: (col.slot_rect.min_x().round() as i32).clamp(rc.left, rc.right),
+                    top: (rc.bottom - 2).max(rc.top),
+                    right: (col.slot_rect.max_x().round() as i32).clamp(rc.left, rc.right),
+                    bottom: rc.bottom,
+                };
+                if ind_rc.right > ind_rc.left {
+                    let br = CreateSolidBrush(accent.to_colorref());
+                    FillRect(hdc, &ind_rc, br);
+                    DeleteObject(br);
+                }
+            }
+        }
         update_top_bar_hit_chips(hit_chips);
     }
 
+
+    unsafe fn draw_backdrop_contents(
+        hdc: HDC,
+        snap: &ChromeRenderSnapshot,
+        palette: &WinPalette,
+    ) {
+        // 1. Subtle recessed column frame behind each tiled slot (frames fixed/aspect-locked apps).
+        for col in &snap.backdrop_columns {
+            let sr = col.slot_rect;
+            let border = if col.is_active {
+                if col.is_pinned {
+                    palette.ribbon_pin_tint
+                } else {
+                    palette.accent
+                }
+            } else {
+                palette.rim_border
+            };
+            let pen = CreatePen(PS_SOLID, 1, border.to_colorref());
+            let br = CreateSolidBrush(palette.canvas_top.to_colorref());
+            let old_pen = SelectObject(hdc, pen);
+            let old_br = SelectObject(hdc, br);
+            RoundRect(
+                hdc,
+                sr.min_x().round() as i32,
+                sr.min_y().round() as i32,
+                sr.max_x().round() as i32,
+                sr.max_y().round() as i32,
+                4,
+                4,
+            );
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_br);
+            DeleteObject(pen);
+            DeleteObject(br);
+        }
+
+        // 2. Crisp vertical gutter hairlines centered in each 6pt inter-column visual gutter.
+        if !snap.gutter_dividers.is_empty() {
+            let div_br = CreateSolidBrush(palette.rim_border.to_colorref());
+            for d in &snap.gutter_dividers {
+                let dr = RECT {
+                    left: d.min_x().round() as i32,
+                    top: d.min_y().round() as i32,
+                    right: d.max_x().round().max(d.min_x().round() + 1.0) as i32,
+                    bottom: d.max_y().round() as i32,
+                };
+                FillRect(hdc, &dr, div_br);
+            }
+            DeleteObject(div_br);
+        }
+
+        // 3. Crisp active-column focus accent rim & top bar inside the gutter frame (`INV-045`).
+        for col in snap.backdrop_columns.iter().filter(|c| c.is_active) {
+            let accent = if col.is_pinned {
+                palette.ribbon_pin_tint
+            } else {
+                palette.accent
+            };
+            let ring = col.accent_ring_rect;
+            let pen = CreatePen(PS_SOLID, 2, accent.to_colorref());
+            let br = CreateSolidBrush(palette.accent_soft.to_colorref());
+            let old_pen = SelectObject(hdc, pen);
+            let old_br = SelectObject(hdc, br);
+            RoundRect(
+                hdc,
+                ring.min_x().round() as i32,
+                ring.min_y().round() as i32,
+                ring.max_x().round() as i32,
+                ring.max_y().round() as i32,
+                6,
+                6,
+            );
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_br);
+            DeleteObject(pen);
+            DeleteObject(br);
+
+            let top = col.top_accent_rect;
+            let top_rc = RECT {
+                left: top.min_x().round() as i32,
+                top: top.min_y().round() as i32,
+                right: top.max_x().round() as i32,
+                bottom: top.max_y().round().max(top.min_y().round() + 2.0) as i32,
+            };
+            let top_br = CreateSolidBrush(accent.to_colorref());
+            FillRect(hdc, &top_rc, top_br);
+            DeleteObject(top_br);
+        }
+    }
 
     unsafe fn draw_panel_contents(
         hdc: HDC,
@@ -2138,8 +2605,21 @@ pub mod win32 {
         let old_font = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        if kind_raw == ChromePanelKind::TopBar as isize {
+        if kind_raw == ChromePanelKind::Backdrop as isize {
+            draw_backdrop_contents(hdc, snap, palette);
+        } else if kind_raw == ChromePanelKind::TopBar as isize {
             draw_top_bar_contents(hdc, rc, snap, palette);
+        } else if kind_raw == ChromePanelKind::SpatialWall as isize {
+            let top_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: (rc.top + super::TopBarLayout::HEIGHT.round() as i32).min(rc.bottom),
+            };
+            let bg_br = CreateSolidBrush(palette.panel_bg.to_colorref());
+            FillRect(hdc, &top_rc, bg_br);
+            DeleteObject(bg_br);
+            draw_top_bar_contents(hdc, &top_rc, snap, palette);
         } else if kind_raw == ChromePanelKind::BottomRail as isize {
             // Bottom-left 1 | 2 | 3 column switcher (only location in chrome — zero duplicate in Top Bar!)
             for &(cols, r) in &snap.rail_column_buttons {

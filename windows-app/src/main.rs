@@ -14,12 +14,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use macstage_core::capability::CapabilityStore;
 use macstage_core::model::{ThemeTone, ViewMode};
 
 use stage_win::app::{default_quotas_dir, LaunchConfig};
 use stage_win::engine::journal::{
     default_journal_path, install_crash_and_signal_hooks, trigger_emergency_restore,
 };
+use stage_win::engine::tiler::default_capabilities_path;
 use stage_win::platform::dpi::enable_per_monitor_v2_dpi;
 use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::theme::WinPalette;
@@ -29,6 +31,10 @@ enum CliCommand {
     Version,
     Diagnostics { run_self_test: bool, run_bench: bool },
     RestoreWindows { journal_path: PathBuf },
+    ResetCapabilities {
+        capabilities_path: PathBuf,
+        key: Option<String>,
+    },
     LaunchGui {
         config: LaunchConfig,
         smoke_exit_ms: Option<u32>,
@@ -43,8 +49,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     let mut self_test = false;
     let mut bench = false;
     let mut restore_windows = false;
+    let mut reset_capabilities = false;
+    let mut reset_capabilities_key: Option<String> = None;
     let mut smoke_exit_ms: Option<u32> = None;
     let mut journal_path = default_journal_path();
+    let mut capabilities_path = default_capabilities_path();
     let mut agents_config_path: Option<PathBuf> = None;
 
     let mut it = args.into_iter().skip(1);
@@ -55,6 +64,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
             "--self-test" => self_test = true,
             "--bench" => bench = true,
             "--restore-windows" => restore_windows = true,
+            "--reset-capabilities" => reset_capabilities = true,
             "--spatial" => initial_mode = ViewMode::Spatial,
             "--theme" => {
                 let val = it
@@ -91,6 +101,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                     .ok_or_else(|| "Missing path for --journal".to_string())?;
                 journal_path = PathBuf::from(val);
             }
+            "--capabilities" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "Missing path for --capabilities".to_string())?;
+                capabilities_path = PathBuf::from(val);
+            }
             "--agents-config" => {
                 let val = it
                     .next()
@@ -98,7 +114,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                 agents_config_path = Some(PathBuf::from(val));
             }
             other => {
-                if let Some(v) = other.strip_prefix("--theme=") {
+                if let Some(v) = other.strip_prefix("--reset-capabilities=") {
+                    reset_capabilities = true;
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        reset_capabilities_key = Some(trimmed.to_string());
+                    }
+                } else if let Some(v) = other.strip_prefix("--capabilities=") {
+                    capabilities_path = PathBuf::from(v);
+                } else if let Some(v) = other.strip_prefix("--theme=") {
                     theme = WinPalette::parse_theme_arg(v).ok_or_else(|| {
                         format!("Invalid --theme='{}'; expected 'dusk' or 'dawn'", v)
                     })?;
@@ -132,6 +156,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     if restore_windows {
         return Ok(CliCommand::RestoreWindows { journal_path });
     }
+    if reset_capabilities {
+        return Ok(CliCommand::ResetCapabilities {
+            capabilities_path,
+            key: reset_capabilities_key,
+        });
+    }
     if columns_explicit {
         initial_mode = ViewMode::Stage;
     }
@@ -142,6 +172,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
             columns,
             initial_mode,
             journal_path,
+            capabilities_path: Some(capabilities_path),
             agents_config_path,
             quotas_dir: default_quotas_dir(),
         },
@@ -157,17 +188,19 @@ fn print_usage() {
            Stage.exe [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --theme <dusk|dawn>    Select Dusk (dark) or Dawn (light) theme [default: dusk]\n\
-           --columns <1|2|3>      Launch directly into 1, 2, or 3-column equal-width Stage\n\
-           --spatial              Launch into Spatial Card Wall mode (default)\n\
-           --self-test            Run universal stranger-app engine, DPI, DWM & journal suite\n\
-           --bench                Run adaptive tiling, quota & 100-app marquee benchmarks\n\
-           --smoke-exit-ms <MS>   Launch real Win32 GUI smoke check and auto-exit cleanly after MS\n\
-           --restore-windows      Restore all borrowed windows from journal.json and exit\n\
-           --journal <PATH>       Override recovery journal path\n\
-           --agents-config <PATH> Override config/agents.json path\n\
-           -V, --version          Print version\n\
-           -h, --help             Print this help message",
+           --theme <dusk|dawn>       Select Dusk (dark) or Dawn (light) theme [default: dusk]\n\
+           --columns <1|2|3>         Launch directly into 1, 2, or 3-column equal-width Stage\n\
+           --spatial                 Launch into Spatial Card Wall mode (default)\n\
+           --self-test               Run universal stranger-app engine, DPI, DWM & journal suite\n\
+           --bench                   Run adaptive tiling, quota & 100-app marquee benchmarks\n\
+           --smoke-exit-ms <MS>      Launch real Win32 GUI smoke check and auto-exit cleanly after MS\n\
+           --restore-windows         Restore all borrowed windows from journal.json and exit\n\
+           --reset-capabilities[=K]  Clear persisted stranger-app size cache (all or key K) and exit\n\
+           --journal <PATH>          Override recovery journal path\n\
+           --capabilities <PATH>     Override persistent capabilities.json path\n\
+           --agents-config <PATH>    Override config/agents.json path\n\
+           -V, --version             Print version\n\
+           -h, --help                Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -234,6 +267,36 @@ fn main() -> ExitCode {
                 restored,
                 journal_path.display()
             );
+            ExitCode::SUCCESS
+        }
+        CliCommand::ResetCapabilities {
+            capabilities_path,
+            key,
+        } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            if let Some(target_key) = key {
+                let mut store =
+                    CapabilityStore::load_from_disk(&capabilities_path, now).unwrap_or_default();
+                let removed = store.reset_key(&target_key);
+                let _ = store.save_atomic(&capabilities_path);
+                println!(
+                    "Stage Windows capabilities reset: removed {} record(s) for '{}' in {}",
+                    removed,
+                    target_key,
+                    capabilities_path.display()
+                );
+            } else {
+                let existed = capabilities_path.exists();
+                let _ = std::fs::remove_file(&capabilities_path);
+                println!(
+                    "Stage Windows capabilities reset: cleared cache at {} (existed={})",
+                    capabilities_path.display(),
+                    existed
+                );
+            }
             ExitCode::SUCCESS
         }
         CliCommand::LaunchGui {
@@ -332,13 +395,17 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                 dwm_thumbs.clear();
                 let _ = app.sync_stage_tiling(Some(backdrop_raw));
             } else {
-                let cards = app.compute_spatial_cards(
-                    Rect::new(0.0, 0.0, mon.work_area.width, mon.work_area.height),
+                let top_bar_phys_h = (app.effective_top_bar_height() * mon.dpi.factor()).round();
+                let content_rect = Rect::new(
                     0.0,
+                    top_bar_phys_h,
+                    mon.work_area.width,
+                    (mon.work_area.height - top_bar_phys_h).max(120.0),
                 );
+                let cards = app.compute_spatial_cards(content_rect, 0.0);
                 let _ = dwm_thumbs.sync_cards(
                     &cards,
-                    Rect::new(0.0, 0.0, mon.work_area.width, mon.work_area.height),
+                    content_rect,
                     &std::collections::HashMap::new(),
                 );
             }
@@ -389,7 +456,8 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
             needs_sync = true;
         }
 
-        // Process WinEventHook events for Z-order and universal popup safe-zone clamping.
+        // Process WinEventHook events for Z-order, universal popup safe-zone clamping, and
+        // instant external-launch auto-adoption (`BUG-081`, `INV-051`).
         for ev in drain_win_events() {
             if let Some(mon) = app.active_monitor().cloned() {
                 let has_shelf = app.shelf_open && app.desired_columns == 1;
@@ -400,20 +468,61 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                 let parent_rect = style_probe
                     .and_then(|p| p.owner_hwnd)
                     .and_then(|oh| app.tiler.ops.get_dwm_extended_frame_bounds(oh));
-                match app.guardian.process_event_with_role(
+                let is_manageable = !app.tiler.ops.is_cloaked(ev.hwnd)
+                    && style_probe
+                        .map(|p| !p.is_dialog_or_floating_hint() && !p.has_owner())
+                        .unwrap_or(false);
+                match app.guardian.process_event_with_adoption(
                     ev,
                     win_rect,
                     Some(mon.work_area),
                     Some(phys_layout.stage_slot),
                     style_probe,
                     parent_rect,
+                    is_manageable,
+                    now,
                 ) {
                     WinEventAction::ClampPopup { hwnd } => {
                         let _ = app.tiler.clamp_popup_into_safe_zone_with_top_bar(
                             hwnd, &mon, has_shelf, top_bar_h,
                         );
                     }
-                    WinEventAction::SyncZOrder { .. } => {
+                    WinEventAction::AdoptExternalWindow {
+                        hwnd,
+                        pid,
+                        entity_id,
+                    } => {
+                        let fresh = if entity_id.is_none() {
+                            Some(enumerate_windows(self_pid))
+                        } else {
+                            None
+                        };
+                        if app
+                            .adopt_external_window(
+                                hwnd,
+                                pid,
+                                entity_id.as_deref(),
+                                fresh.as_deref(),
+                                Some(backdrop_raw),
+                                now,
+                            )
+                            .is_some()
+                        {
+                            needs_sync = true;
+                        }
+                    }
+                    WinEventAction::SyncZOrder { foreground_hwnd } => {
+                        if let Some(eid) = app
+                            .entities
+                            .iter()
+                            .find(|e| e.window_id == Some(foreground_hwnd))
+                            .map(|e| e.id.clone())
+                        {
+                            app.active_entity_id = Some(eid.clone());
+                            for col in &mut app.backdrop_columns {
+                                col.is_active = col.entity_id == eid;
+                            }
+                        }
                         if let Some(&last_tiled) = app.tiler.active_tiled_hwnds.last() {
                             let _ = app.tiler.ops.bring_backdrop_behind(backdrop_raw, last_tiled);
                         }

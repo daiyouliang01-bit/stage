@@ -7,9 +7,16 @@ import SwiftUI
 struct BorrowJournalEntry: Codable, Equatable, Sendable {
   let entityId: String; let pid: Int; let bundleId: String?; let windowTitle: String; let x, y, width, height: Double
   let windowId: Int?
-  init(entityId: String, pid: Int, bundleId: String?, windowTitle: String, x: Double, y: Double, width: Double, height: Double, windowId: Int? = nil) {
+  let wasMinimized: Bool?
+  let wasHidden: Bool?
+  init(
+    entityId: String, pid: Int, bundleId: String?, windowTitle: String,
+    x: Double, y: Double, width: Double, height: Double,
+    windowId: Int? = nil, wasMinimized: Bool? = nil, wasHidden: Bool? = nil
+  ) {
     self.entityId = entityId; self.pid = pid; self.bundleId = bundleId; self.windowTitle = windowTitle
     self.x = x; self.y = y; self.width = width; self.height = height; self.windowId = windowId
+    self.wasMinimized = wasMinimized; self.wasHidden = wasHidden
   }
 }
 
@@ -42,6 +49,13 @@ struct BorrowJournalStateMachine: Equatable, Sendable {
   mutating func completeDepartingRestore(entityIds: [String]) {
     if entityIds.reduce(false, { activeJournals.removeValue(forKey: $1) != nil || $0 }) { journalEpoch &+= 1 }
   }
+  @discardableResult
+  mutating func popJournal(entityId: String) -> BorrowJournalEntry? {
+    guard let entry = activeJournals.removeValue(forKey: entityId) else { return nil }
+    recentlyRestoredJournals[entityId] = entry
+    journalEpoch &+= 1
+    return entry
+  }
   mutating func lazyUndock() { isBorrowingActive = false; lastUndockRestoredWindows = false }
   mutating func restoreUndock() -> (toRestore: [BorrowJournalEntry], epoch: UInt64) {
     isBorrowingActive = false; lastUndockRestoredWindows = true
@@ -72,9 +86,16 @@ final class WindowTilingEngine: ObservableObject {
   var hasBlockingModalOrSheet = false, isPerimeterModeActive = false, isSpatialPeekActive = false, returnWindowsOnLeave = false
   var isBorrowingActive: Bool { isPerimeterModeActive || isSpatialPeekActive }
   private(set) var lastTileTimingReport = ""
+  private(set) var lastSwitchLatencyMs: Int = 0
+  private(set) var inFlightTilingCount: Int = 0
+  var isTilingInFlight: Bool { inFlightTilingCount > 0 }
   private(set) var capabilityRegistry = CapabilityRegistry()
+  private(set) var capabilityStore = CapabilityStore()
+  private(set) var currentDisplayScaleMilli: Int = WindowTilingEngine.screenScaleMilli(NSScreen.main ?? NSScreen.screens.first)
   private(set) var knownMinWidthByEntityId: [String: CGFloat] = [:], verifiedMinWidthByBundleId: [String: CGFloat] = [:]
   var activeJournalCount: Int { journalState.activeJournals.count }
+  var persistedCapabilityCount: Int { capabilityStore.count }
+  var onNativeFullScreenSkipped: ((_ entityId: String, _ name: String) -> Void)?
 
   nonisolated static let maxCredibleMinWidth: CGFloat = 3200
   static let slowResizeThresholdMs = 800
@@ -86,12 +107,15 @@ final class WindowTilingEngine: ObservableObject {
   private let axTilerQueue = DispatchQueue(label: "macstage.ax.tiler", qos: .userInteractive)
   private let restoreQueue = DispatchQueue(label: "macstage.ax.restore", qos: .userInteractive)
   private let journalIOQueue = DispatchQueue(label: "macstage.journal.io", qos: .utility)
+  private let prewarmQueue = DispatchQueue(label: "macstage.ax.prewarm", qos: .utility)
+  private weak var capabilityStorage: StorageService?
+  private var capabilitySaveWorkItem: DispatchWorkItem?
   private var tilingGeneration = 0
   private nonisolated let generationLock = OSAllocatedUnfairLock(initialState: 0)
   private nonisolated let journalEpochLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
   private struct TileJobSpec {
-    let entityId, bundleId, windowTitle: String; let pid: Int; let windowId: Int?
+    let entityId, bundleId, windowTitle, appName: String; let pid: Int; let windowId: Int?
     let appKitRect: NSRect; let sourceBoundsQuartz: CGRect?; let hasJournal: Bool
     let cachedWin: AXUIElement?; let capabilities: WindowCapabilities
   }
@@ -100,7 +124,7 @@ final class WindowTilingEngine: ObservableObject {
     let sizeBefore: CGSize?; let finalSize: CGSize; let finalScreenRect: NSRect; let fittedAppKitRect: NSRect
     let resolvedWinId: Int?; let timing: String; let winRef: AXUIElement
     let setMs: Int; let sizeSettable: Bool; let sizeErr: AXError; let completedPhase2: Bool
-    let updatedCapabilities: WindowCapabilities
+    let updatedCapabilities: WindowCapabilities; let alreadySettled: Bool
   }
 
   init() {
@@ -126,28 +150,152 @@ final class WindowTilingEngine: ObservableObject {
 
   var usesDedicatedRestoreQueue: Bool { true }
   func borrowedWindowAXRefs() -> [AXUIElement] { Array(borrowedWindowRefs.values) }
-  func capabilities(for entityId: String) -> WindowCapabilities { capabilityRegistry.getOrDefault(entityId) }
+
+  nonisolated static func screenScaleMilli(backingScaleFactor: CGFloat) -> Int {
+    guard backingScaleFactor.isFinite, backingScaleFactor > 0 else { return 2000 }
+    return max(500, min(8000, Int((backingScaleFactor * 1000.0).rounded())))
+  }
+  static func screenScaleMilli(_ screen: NSScreen?) -> Int {
+    screenScaleMilli(backingScaleFactor: screen?.backingScaleFactor ?? 2.0)
+  }
+
+  func setCapabilityStorage(_ storage: StorageService) {
+    capabilityStorage = storage
+  }
+
+  func loadPersistedCapabilities(from data: Data?, currentScaleMilli: Int) {
+    currentDisplayScaleMilli = max(500, min(8000, currentScaleMilli))
+    guard let data, !data.isEmpty else { return }
+    capabilityStore = CapabilityStore.decodeJSON(data, now: Date().timeIntervalSince1970)
+  }
+
+  /// Switch active display-scale bucket without destroying persisted intelligence for other scales (`BUG-091`).
+  func updateDisplayScaleMilli(_ scaleMilli: Int) {
+    let clamped = max(500, min(8000, scaleMilli))
+    guard clamped != currentDisplayScaleMilli else { return }
+    currentDisplayScaleMilli = clamped
+    knownMinWidthByEntityId.removeAll()
+    capabilityRegistry.removeAll()
+  }
+
+  private func sharedBundleBucketKey(entityId: String, bundleId: String) -> String? {
+    guard !entityId.contains("#win-"), !bundleId.isEmpty, !bundleId.lowercased().hasPrefix("unknown.") else { return nil }
+    return bundleId
+  }
+
+  private func resolvedCapabilities(for entityId: String, bundleId: String) -> WindowCapabilities {
+    if let ram = capabilityRegistry.get(entityId) { return ram }
+    let now = Date().timeIntervalSince1970
+    if let warm = capabilityStore.lookup(key: entityId, scaleMilli: currentDisplayScaleMilli, now: now) {
+      capabilityRegistry.set(entityId, warm)
+      if warm.effectiveMinWidth > 0 { knownMinWidthByEntityId[entityId] = warm.effectiveMinWidth }
+      return warm
+    }
+    if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId),
+       let warm = capabilityStore.lookup(key: bKey, scaleMilli: currentDisplayScaleMilli, now: now) {
+      capabilityRegistry.set(entityId, warm)
+      if warm.effectiveMinWidth > 0 { knownMinWidthByEntityId[entityId] = warm.effectiveMinWidth }
+      return warm
+    }
+    return WindowCapabilities()
+  }
+
+  func capabilities(for entityId: String) -> WindowCapabilities { resolvedCapabilities(for: entityId, bundleId: "") }
+
+  func capabilityBadge(for entity: StageEntity) -> String? {
+    resolvedCapabilities(for: entity.id, bundleId: entity.bundleId).constraintBadgeText
+  }
+
+  func capabilityBadge(for entityId: String) -> String? {
+    resolvedCapabilities(for: entityId, bundleId: "").constraintBadgeText
+  }
 
   @discardableResult
   func observeCapability(entityId: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome {
     let outcome = capabilityRegistry.observe(key: entityId, requested: requested, actual: actual, hint: hint)
-    let eff = capabilityRegistry.getOrDefault(entityId).effectiveMinWidth
+    let caps = capabilityRegistry.getOrDefault(entityId)
+    let eff = caps.effectiveMinWidth
     if eff > 0 { knownMinWidthByEntityId[entityId] = eff }
+    if !caps.accessDenied && (caps.converged || caps.observationCount > 0) {
+      capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: Date().timeIntervalSince1970)
+      scheduleCapabilityStoreSave()
+    }
     return outcome
   }
 
+  /// Resets transient per-screen RAM cache only — preserves persisted scale-bucketed `CapabilityStore` (`BUG-091`).
   func clearKnownMinWidths() {
     knownMinWidthByEntityId.removeAll()
     capabilityRegistry.removeAll()
   }
 
+  func resetCapabilities(for entityId: String, bundleId: String) {
+    capabilityRegistry.remove(entityId)
+    knownMinWidthByEntityId.removeValue(forKey: entityId)
+    slowResizeEntityIds.remove(entityId)
+    capabilityStore.reset(key: entityId)
+    if !bundleId.isEmpty {
+      capabilityStore.reset(key: bundleId)
+      if verifiedMinWidthByBundleId.removeValue(forKey: bundleId) != nil { persistVerifiedMinWidths() }
+    }
+    scheduleCapabilityStoreSave(immediate: true)
+  }
+
+  @discardableResult
+  func returnSingleWindow(entityId: String) -> Bool {
+    guard let entry = journalState.popJournal(entityId: entityId) else { return false }
+    let ref = borrowedWindowRefs.removeValue(forKey: entityId)
+    positionReturnedIds.remove(entityId)
+    parkedWindowScreenRects.removeValue(forKey: entityId)
+    latestIncomingIds.remove(entityId)
+    if tiledEntityId == entityId { tiledEntityId = nil }
+    let allowRehide = !journalState.activeJournals.values.contains { $0.pid == entry.pid }
+    syncJournalToDisk()
+    restoreQueue.async { Self.restoreWindow(entry, ref: ref, allowRehide: allowRehide) }
+    return true
+  }
+
   func knownMinWidth(for entity: StageEntity) -> CGFloat {
-    if let cap = capabilityRegistry.get(entity.id) { return cap.effectiveMinWidth }
+    let capW = resolvedCapabilities(for: entity.id, bundleId: entity.bundleId).effectiveMinWidth
+    if capW > 0 { return capW }
     return knownMinWidthByEntityId[entity.id].flatMap { $0 > 0 ? $0 : nil }
       ?? (!entity.bundleId.isEmpty && !entity.id.contains("#win-") ? verifiedMinWidthByBundleId[entity.bundleId].flatMap { $0 > 0 ? $0 : nil } : nil) ?? 0
   }
 
-  private func persistVerifiedMinWidths() { UserDefaults.standard.set(verifiedMinWidthByBundleId.mapValues(Double.init), forKey: Self.verifiedMinWidthKey) }
+  private func persistVerifiedMinWidths() {
+    let snapshot = verifiedMinWidthByBundleId.mapValues(Double.init), key = Self.verifiedMinWidthKey
+    journalIOQueue.async { UserDefaults.standard.set(snapshot, forKey: key) }
+  }
+
+  private func scheduleCapabilityStoreSave(immediate: Bool = false) {
+    capabilitySaveWorkItem?.cancel()
+    capabilitySaveWorkItem = nil
+    guard capabilityStorage != nil else { return }
+    let snapshot = capabilityStore
+    if immediate {
+      journalIOQueue.async { [weak self] in
+        guard let data = snapshot.encodeJSON() else { return }
+        DispatchQueue.main.async { self?.capabilityStorage?.saveCapabilityStore(data) }
+      }
+      return
+    }
+    let work = DispatchWorkItem { [weak self] in
+      let data = snapshot.encodeJSON()
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.capabilitySaveWorkItem = nil
+        if let data { self.capabilityStorage?.saveCapabilityStore(data) }
+      }
+    }
+    capabilitySaveWorkItem = work
+    journalIOQueue.asyncAfter(deadline: .now() + StageTiming.capabilityStoreSaveDebounceSeconds, execute: work)
+  }
+
+  func flushPersistedCapabilitiesIfNeeded() {
+    guard capabilitySaveWorkItem != nil, let storage = capabilityStorage else { return }
+    capabilitySaveWorkItem?.cancel(); capabilitySaveWorkItem = nil
+    if let data = capabilityStore.encodeJSON() { storage.saveCapabilityStore(data) }
+  }
 
   @discardableResult
   private func integrateCapabilities(entityId: String, bundleId: String, caps: WindowCapabilities, slotWidth: CGFloat, isRibbon: Bool, persist: Bool) -> Bool {
@@ -155,6 +303,14 @@ final class WindowTilingEngine: ObservableObject {
     capabilityRegistry.set(entityId, caps)
     let newEff = caps.effectiveMinWidth
     if newEff > 0 { knownMinWidthByEntityId[entityId] = newEff } else { knownMinWidthByEntityId.removeValue(forKey: entityId) }
+    if persist && !caps.accessDenied && (caps.converged || caps.observationCount > 0) {
+      let now = Date().timeIntervalSince1970
+      capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now)
+      if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId) {
+        capabilityStore.upsert(key: bKey, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now)
+      }
+      scheduleCapabilityStoreSave()
+    }
     if persist && !entityId.contains("#win-") && !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.") {
       if newEff >= StageLayout.minRibbonColumnWidth && newEff <= Self.maxCredibleMinWidth {
         if abs((verifiedMinWidthByBundleId[bundleId] ?? 0) - newEff) > 4 {
@@ -165,6 +321,24 @@ final class WindowTilingEngine: ObservableObject {
       }
     }
     return isRibbon && newEff > slotWidth + caps.effectiveToleranceW && newEff > prevEff + 4
+  }
+
+  /// Background utility pre-warming of off-viewport adjacent ribbon neighbors (`BUG-091`).
+  func prewarmNeighbors(_ entities: [StageEntity]) {
+    guard AXIsProcessTrusted(), isPerimeterModeActive, !entities.isEmpty else { return }
+    let gen = tilingGeneration, genLock = generationLock
+    let specs: [(pid: pid_t, windowId: Int?, title: String, hint: CGRect?)] = entities.compactMap { e in
+      guard e.pid > 0 else { return nil }
+      let hint = e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+      return (pid_t(e.pid), e.windowId, e.windowTitle, hint)
+    }
+    guard !specs.isEmpty else { return }
+    prewarmQueue.asyncAfter(deadline: .now() + StageTiming.neighborPrewarmDelaySeconds) {
+      for s in specs {
+        if genLock.withLock({ $0 }) != gen { return }
+        AXWindowGateway.prewarmWindow(pid: s.pid, windowId: s.windowId, windowTitle: s.title, boundsHint: s.hint)
+      }
+    }
   }
 
   func mainMacStageWindow() -> NSWindow? {
@@ -195,7 +369,8 @@ final class WindowTilingEngine: ObservableObject {
       let pid = entity.pid > 0 ? entity.pid : Int(NSRunningApplication.runningApplications(withBundleIdentifier: entity.bundleId).first?.processIdentifier ?? 0)
       guard pid > 0 else { return nil }
       let hint = entity.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-      return TileJobSpec(entityId: entity.id, bundleId: entity.bundleId, windowTitle: entity.windowTitle, pid: pid, windowId: entity.windowId, appKitRect: rect, sourceBoundsQuartz: hint, hasJournal: journalState.activeJournals[entity.id] != nil, cachedWin: borrowedWindowRefs[entity.id], capabilities: capabilityRegistry.getOrDefault(entity.id))
+      let caps = resolvedCapabilities(for: entity.id, bundleId: entity.bundleId)
+      return TileJobSpec(entityId: entity.id, bundleId: entity.bundleId, windowTitle: entity.windowTitle, appName: entity.windowBadge ?? entity.name, pid: pid, windowId: entity.windowId, appKitRect: rect, sourceBoundsQuartz: hint, hasJournal: journalState.activeJournals[entity.id] != nil, cachedWin: borrowedWindowRefs[entity.id], capabilities: caps)
     }
     let incomingIds = Set(jobs.map(\.entityId)); latestIncomingIds = incomingIds
     let departing: [(entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool)] = returnWindowsOnLeave
@@ -203,12 +378,26 @@ final class WindowTilingEngine: ObservableObject {
     let fastIds = jobs.compactMap(\.windowId).filter { $0 > 0 }
     if !fastIds.isEmpty { tiledWindowIds = fastIds }
     let requestedAt = CFAbsoluteTimeGetCurrent(), batchEpoch = journalState.beginBatch()
+    // BUG-099b: Track in-flight programmatic tiling so slow activations (> 0.85s) never trigger recursive external auto-adoption.
+    inFlightTilingCount &+= 1
+    let decrementInFlight: @MainActor () -> Void = { [weak self] in
+      guard let self, self.inFlightTilingCount > 0 else { return }
+      self.inFlightTilingCount -= 1
+    }
 
     axTilerQueue.async { [weak self] in
-      if isStale() { return }
+      if isStale() {
+        DispatchQueue.main.async { decrementInFlight() }
+        return
+      }
       let qWait = Int((CFAbsoluteTimeGetCurrent() - requestedAt) * 1000)
-      let batch = Self.performAXTilingBatch(jobs: jobs, mainScreenH: mainScreenH, activateTargetApp: shouldActivate, backdropWindowNumber: backdropWindowNumber, stageQuartzBounds: stageQuartzBounds, isStale: isStale)
+      let fsSkipped = OSAllocatedUnfairLock<[(String, String)]>(initialState: [])
+      let batch = Self.performAXTilingBatch(jobs: jobs, mainScreenH: mainScreenH, activateTargetApp: shouldActivate, backdropWindowNumber: backdropWindowNumber, stageQuartzBounds: stageQuartzBounds, isStale: isStale) { eid, name in
+        fsSkipped.withLock { $0.append((eid, name)) }
+      }
+      let skippedFullScreens = fsSkipped.withLock { $0 }
       DispatchQueue.main.async {
+        decrementInFlight()
         guard let self else { return }
         let prevEpoch = self.journalState.journalEpoch; var minWChanged = false
         for out in batch.outcomes {
@@ -233,7 +422,7 @@ final class WindowTilingEngine: ObservableObject {
           let toRestore = departing.filter { !(self.tilingGeneration != gen && self.latestIncomingIds.contains($0.entry.entityId)) }
           guard !toRestore.isEmpty else { return }
           self.restoreQueue.async {
-            for item in toRestore { Self.restoreWindow(item.entry, ref: item.ref, positionOnly: item.positionOnly) }
+            for item in toRestore { Self.restoreWindow(item.entry, ref: item.ref, positionOnly: item.positionOnly, allowRehide: false) }
             DispatchQueue.main.async {
               var removed: [String] = []
               for item in toRestore {
@@ -249,13 +438,20 @@ final class WindowTilingEngine: ObservableObject {
 
         let completed = batch.outcomes.filter(\.completedPhase2)
         guard self.tilingGeneration == gen, self.isBorrowingActive else { dispatchDeparting(); return }
+        if let firstFS = skippedFullScreens.first { self.onNativeFullScreenSkipped?(firstFS.0, firstFS.1) }
         var finalIds: [Int] = []
         for out in completed { self.parkedWindowScreenRects[out.job.entityId] = out.finalScreenRect; if let wid = out.resolvedWinId, wid > 0 { finalIds.append(wid) } }
         if !finalIds.isEmpty { self.tiledWindowIds = finalIds }
-        self.lastTileTimingReport = "total=\(Int((CFAbsoluteTimeGetCurrent() - requestedAt) * 1000)) queue=\(qWait) jobs=\(jobs.count) " + (completed.map(\.timing) + batch.missing).joined(separator: " ")
+        let totalMs = max(0, Int((CFAbsoluteTimeGetCurrent() - requestedAt) * 1000))
+        self.lastSwitchLatencyMs = totalMs
+        self.lastTileTimingReport = "total=\(totalMs) queue=\(qWait) jobs=\(jobs.count) " + (completed.map(\.timing) + batch.missing).joined(separator: " ")
         onComplete?(finalIds.isEmpty ? fastIds : finalIds, minWChanged)
         dispatchDeparting()
-        self.settleFramesLater(gen: gen, outcomes: completed, mainScreenH: mainScreenH, isRibbon: jobs.count > 1, onComplete: onComplete)
+        // BUG-086: Only schedule delayed settle polls for windows NOT already warm-converged & settled!
+        let unsettled = completed.filter { !$0.alreadySettled && (!$0.updatedCapabilities.converged || !$0.updatedCapabilities.isSettledFor(current: $0.finalScreenRect, target: $0.fittedAppKitRect)) }
+        if !unsettled.isEmpty {
+          self.settleFramesLater(gen: gen, outcomes: unsettled, mainScreenH: mainScreenH, isRibbon: jobs.count > 1, onComplete: onComplete)
+        }
       }
     }
   }
@@ -316,45 +512,111 @@ final class WindowTilingEngine: ObservableObject {
 
   private nonisolated static func performAXTilingBatch(
     jobs: [TileJobSpec], mainScreenH: CGFloat, activateTargetApp: Bool,
-    backdropWindowNumber: Int?, stageQuartzBounds: CGRect?, isStale: @Sendable () -> Bool
+    backdropWindowNumber: Int?, stageQuartzBounds: CGRect?, isStale: @escaping @Sendable () -> Bool,
+    onFullScreenSkipped: (@Sendable (String, String) -> Void)? = nil
   ) -> (outcomes: [TileJobOutcome], missing: [String]) {
     struct Prepared {
-      let job: TileJobSpec; let t0: CFAbsoluteTime; let pid: pid_t; let winEl: AXUIElement
-      let reopened: Bool; let findMs: Int; let newJournal: BorrowJournalEntry?; let initPos: CGPoint?; let initSize: CGSize?; let needsShrink: Bool
+      let origIndex: Int; let job: TileJobSpec; let t0: CFAbsoluteTime; let pid: pid_t; let winEl: AXUIElement
+      let reopened: Bool; let findMs: Int; let newJournal: BorrowJournalEntry?; let initPos: CGPoint?; let initSize: CGSize?
+      let needsShrink: Bool; let alreadySettled: Bool
       var moved = false, p2 = false, setMs = 0, frameMs = 0, actMs = 0, allMs = 0
       var sizeBefore: CGSize?, actualPos: CGPoint?, actualSize: CGSize = .zero, desiredQ: CGPoint = .zero
       var finalPos: CGPoint = .zero, finalSz: CGSize = .zero, sizeSettable = true, sizeErr: AXError = .success
       var caps: WindowCapabilities; var fittedRect: NSRect
     }
-    var missing: [String] = [], claimedByPid: [pid_t: [AXUIElement]] = [:]
+    var missing: [String] = []
     func ms(_ t: CFAbsoluteTime) -> Int { Int((CFAbsoluteTimeGetCurrent() - t) * 1000) }
     if isStale() || jobs.isEmpty { return ([], missing) }
 
-    var prepared: [Prepared] = []
-    for job in jobs {
-      if isStale() { return ([], missing) }
-      let t0 = CFAbsoluteTimeGetCurrent(), pid = pid_t(job.pid), claimed = claimedByPid[pid] ?? []
-      var reopened = false
-      let validCached: AXUIElement? = job.cachedWin.flatMap { el in
-        guard !claimed.contains(where: { CFEqual($0, el) }), AXWindowGateway.size(of: el) != nil else { return nil }
-        if let wid = job.windowId, wid > 0, let actualWid = AXWindowGateway.windowID(of: el), actualWid != CGWindowID(wid) { return nil }
-        return el
+    // Phase 1 (`BUG-086` / `BUG-087` / `INV-048`): Concurrent per-PID window resolve + state inspect, same-PID strictly serialized!
+    let phase1Groups = TilingWavePlanner.groupByPid(Array(jobs.indices)) { pid_t(jobs[$0].pid) }
+    let p1Lock = NSLock()
+    var collectedPrepared: [Prepared] = [], collectedMissing: [(Int, String)] = []
+    let runPhase1Group: ([Int]) -> Void = { groupIndices in
+      var localPrepared: [Prepared] = [], localMissing: [(Int, String)] = [], claimed: [AXUIElement] = []
+      for idx in groupIndices {
+        if isStale() { return }
+        let job = jobs[idx], t0 = CFAbsoluteTimeGetCurrent(), pid = pid_t(job.pid)
+        var reopened = false
+        // Unhide hidden (`⌘H`) app cleanly BEFORE capturing its normal frame (`BUG-087`).
+        let runApp = NSRunningApplication(processIdentifier: pid)
+        let wasHidden = (runApp?.isHidden == true)
+        if wasHidden {
+          _ = runApp?.unhide()
+          var waited: useconds_t = 0
+          while waited < StageTiming.unhideSettleMaxMicros, NSRunningApplication(processIdentifier: pid)?.isHidden == true {
+            usleep(StageTiming.activeRaisePollStepMicros)
+            waited &+= StageTiming.activeRaisePollStepMicros
+          }
+        }
+        let validCached: AXUIElement? = job.cachedWin.flatMap { el in
+          guard !claimed.contains(where: { CFEqual($0, el) }), AXWindowGateway.size(of: el) != nil else { return nil }
+          if let wid = job.windowId, wid > 0, let actualWid = AXWindowGateway.windowID(of: el), actualWid != CGWindowID(wid) { return nil }
+          return el
+        }
+        var found = validCached ?? AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
+        if found == nil, activateTargetApp {
+          reopened = true; bringAppToFrontSync(pid: pid, bundleId: job.bundleId, winEl: nil)
+          usleep(StageTiming.windowReappearAfterActivateMicros)
+          found = AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
+        }
+        guard let winEl = found else { localMissing.append((idx, "[\(job.entityId) 无窗口 \(AXWindowGateway.windowsDiagnostic(pid: pid))]")); continue }
+        claimed.append(winEl)
+        // Native macOS Fullscreen guard (`BUG-087`): NEVER move, journal, or poison capabilities for native fullscreen Spaces!
+        if AXWindowGateway.isNativeFullScreen(of: winEl) {
+          onFullScreenSkipped?(job.entityId, job.appName)
+          continue
+        }
+        // Unminimize BEFORE reading normal frame so journal captures true normal bounds (`BUG-087`).
+        let wasMinimized = AXWindowGateway.isMinimized(of: winEl)
+        let preFrame = AXWindowGateway.readFrame(of: winEl)
+        if wasMinimized {
+          AXWindowGateway.setBool(winEl, attribute: kAXMinimizedAttribute as CFString, value: false)
+          var waited: useconds_t = 0
+          while waited < StageTiming.unminimizeSettleMaxMicros {
+            let stillMin = AXWindowGateway.isMinimized(of: winEl)
+            let cur = AXWindowGateway.readFrame(of: winEl)
+            if !stillMin, let cur, StageLayout.isManageableWindowSize(width: cur.width, height: cur.height) { break }
+            usleep(StageTiming.activeRaisePollStepMicros)
+            waited &+= StageTiming.activeRaisePollStepMicros
+          }
+        }
+        let f = AXWindowGateway.readFrame(of: winEl) ?? preFrame
+        let axWid = AXWindowGateway.windowID(of: winEl).map(Int.init)
+        let journal = (!job.hasJournal && (f?.width ?? 0) >= StageLayout.minManageableWindowWidth && (f?.height ?? 0) >= StageLayout.minManageableWindowHeight)
+          ? f.map {
+            BorrowJournalEntry(
+              entityId: job.entityId, pid: job.pid, bundleId: job.bundleId, windowTitle: job.windowTitle,
+              x: Double($0.origin.x), y: Double($0.origin.y), width: Double($0.width), height: Double($0.height),
+              windowId: job.windowId ?? axWid,
+              wasMinimized: wasMinimized ? true : nil,
+              wasHidden: wasHidden ? true : nil
+            )
+          } : nil
+        let initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: job.capabilities)
+        let initAppKit = f.map { CGRect(x: $0.minX, y: mainScreenH - $0.maxY, width: $0.width, height: $0.height) }
+        // BUG-099a: Enforce tight <= 1.5pt position tolerance on fast-skip so 3pt gutter shifts (e.g. 720 -> 723) are never skipped.
+        let tightPosHit = initAppKit.map { hypot($0.minX - initFitted.minX, $0.minY - initFitted.minY) <= 1.5 } ?? false
+        let alreadySettled = !wasMinimized && !wasHidden && !reopened && job.capabilities.converged
+          && tightPosHit
+          && (initAppKit.map { job.capabilities.isSettledFor(current: $0, target: initFitted) } ?? false)
+        localPrepared.append(Prepared(
+          origIndex: idx, job: job, t0: t0, pid: pid, winEl: winEl, reopened: reopened, findMs: ms(t0),
+          newJournal: journal, initPos: f?.origin, initSize: f?.size,
+          needsShrink: (f?.width ?? initFitted.width) > initFitted.width + 4,
+          alreadySettled: alreadySettled, caps: job.capabilities, fittedRect: initFitted
+        ))
       }
-      var found = validCached ?? AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
-      if found == nil, activateTargetApp {
-        reopened = true; bringAppToFrontSync(pid: pid, bundleId: job.bundleId, winEl: nil)
-        usleep(StageTiming.windowReappearAfterActivateMicros)
-        found = AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
-      }
-      guard let winEl = found else { missing.append("[\(job.entityId) 无窗口 \(AXWindowGateway.windowsDiagnostic(pid: pid))]"); continue }
-      claimedByPid[pid, default: []].append(winEl)
-      let f = AXWindowGateway.readFrame(of: winEl), axWid = AXWindowGateway.windowID(of: winEl).map(Int.init)
-      let journal = (!job.hasJournal && (f?.width ?? 0) >= StageLayout.minManageableWindowWidth && (f?.height ?? 0) >= StageLayout.minManageableWindowHeight)
-        ? f.map { BorrowJournalEntry(entityId: job.entityId, pid: job.pid, bundleId: job.bundleId, windowTitle: job.windowTitle, x: Double($0.origin.x), y: Double($0.origin.y), width: Double($0.width), height: Double($0.height), windowId: job.windowId ?? axWid) } : nil
-      if AXWindowGateway.bool(of: winEl, attribute: kAXMinimizedAttribute as CFString) == true { AXWindowGateway.setBool(winEl, attribute: kAXMinimizedAttribute as CFString, value: false) }
-      let initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: job.capabilities)
-      prepared.append(Prepared(job: job, t0: t0, pid: pid, winEl: winEl, reopened: reopened, findMs: ms(t0), newJournal: journal, initPos: f?.origin, initSize: f?.size, needsShrink: (f?.width ?? initFitted.width) > initFitted.width + 4, caps: job.capabilities, fittedRect: initFitted))
+      p1Lock.lock(); collectedPrepared.append(contentsOf: localPrepared); collectedMissing.append(contentsOf: localMissing); p1Lock.unlock()
     }
+    if phase1Groups.count > 1 {
+      DispatchQueue.concurrentPerform(iterations: phase1Groups.count) { runPhase1Group(phase1Groups[$0]) }
+    } else if let only = phase1Groups.first {
+      runPhase1Group(only)
+    }
+    if isStale() { return ([], missing) }
+    var prepared = collectedPrepared.sorted { $0.origIndex < $1.origIndex }
+    missing = collectedMissing.sorted { $0.0 < $1.0 }.map(\.1)
 
     func buildOutcomes(cg: [[String: Any]]?) -> [TileJobOutcome] {
       prepared.compactMap { p in
@@ -363,26 +625,32 @@ final class WindowTilingEngine: ObservableObject {
         let wid = axWid ?? ((p.p2 && cg != nil) ? resolveOnScreenCGWindowId(in: cg!, pid: p.pid, preferredWindowId: p.reopened ? nil : p.job.windowId, expectedQuartzOrigin: p.finalPos) : nil)
         let sz = p.p2 ? p.finalSz : (p.actualSize.width > 0 ? p.actualSize : p.fittedRect.size)
         let sr = p.p2 ? NSRect(x: p.finalPos.x, y: mainScreenH - p.finalPos.y - sz.height, width: sz.width, height: sz.height) : p.fittedRect
-        let t = p.p2 ? "[\(p.job.entityId) find=\(p.findMs) set=\(p.setMs) sz=\(Int(sz.width))x\(Int(sz.height)) frame=\(p.frameMs) activate=\(p.actMs) all=\(p.allMs)]" : ""
-        return TileJobOutcome(job: p.job, pid: p.pid, createdJournal: p.newJournal, sizeBefore: p.sizeBefore, finalSize: sz, finalScreenRect: sr, fittedAppKitRect: p.fittedRect, resolvedWinId: wid, timing: t, winRef: p.winEl, setMs: p.setMs, sizeSettable: p.sizeSettable, sizeErr: p.sizeErr, completedPhase2: p.p2, updatedCapabilities: p.caps)
+        let t = p.p2 ? "[\(p.job.entityId) find=\(p.findMs) set=\(p.setMs)\(p.alreadySettled ? "(skip)" : "") sz=\(Int(sz.width))x\(Int(sz.height)) frame=\(p.frameMs) activate=\(p.actMs) all=\(p.allMs)]" : ""
+        return TileJobOutcome(job: p.job, pid: p.pid, createdJournal: p.newJournal, sizeBefore: p.sizeBefore, finalSize: sz, finalScreenRect: sr, fittedAppKitRect: p.fittedRect, resolvedWinId: wid, timing: t, winRef: p.winEl, setMs: p.setMs, sizeSettable: p.sizeSettable, sizeErr: p.sizeErr, completedPhase2: p.p2, updatedCapabilities: p.caps, alreadySettled: p.alreadySettled)
       }
     }
 
+    // Phase 2 (`BUG-086` / `INV-048`): Concurrent per-PID waves with 0ms/0-IPC fast skip for already-settled windows!
     let applyWave: ([Int]) -> Void = { waveIndices in
       guard !waveIndices.isEmpty else { return }
-      var pidOrder: [pid_t] = [], byPid: [pid_t: [Int]] = [:]
-      for i in waveIndices { let pid = prepared[i].pid; if byPid[pid] == nil { pidOrder.append(pid) }; byPid[pid, default: []].append(i) }
-      let groups = pidOrder.compactMap { byPid[$0] }, lock = NSLock()
+      let groups = TilingWavePlanner.groupByPid(waveIndices) { prepared[$0].pid }
+      let lock = NSLock()
       var patches: [(Int, Int, Int, AXWindowGateway.FrameApplyResult, CGPoint, CGPoint?, CGSize, WindowCapabilities, NSRect)] = []
       let runGroup: ([Int]) -> Void = { indices in
         var local: [(Int, Int, Int, AXWindowGateway.FrameApplyResult, CGPoint, CGPoint?, CGSize, WindowCapabilities, NSRect)] = []
         for i in indices {
+          if isStale() { return }
           let p = prepared[i], rect = p.job.appKitRect, tSet = CFAbsoluteTimeGetCurrent()
           var caps = p.caps, fitted = fitWindowInSlot(slot: rect, capabilities: caps), targetQ = appKitToQuartzOrigin(fitted, mainScreenH: mainScreenH)
+          if p.alreadySettled, let curPos = p.initPos, let curSz = p.initSize {
+            let skipped = AXWindowGateway.FrameApplyResult(sizeBefore: curSz, actualPos: curPos, actualSize: curSz, sizeSettable: caps.resizableW || caps.resizableH, positionSettable: true, posErr: .success, sizeErr: .success)
+            local.append((i, 0, ms(p.t0), skipped, targetQ, curPos, curSz, caps, fitted))
+            continue
+          }
           let a = AXWindowGateway.applyFrame(of: p.winEl, pid: p.pid, position: targetQ, size: fitted.size, knownPos: p.initPos, knownSize: p.initSize, timeoutSeconds: 0.6, toleranceW: caps.effectiveToleranceW, toleranceH: caps.effectiveToleranceH)
           var actPos = a.actualPos ?? targetQ, actSz = a.actualSize ?? fitted.size
           let hint = resizableHint(from: a), actualAppKit = CGRect(x: actPos.x, y: mainScreenH - actPos.y - actSz.height, width: actSz.width, height: actSz.height)
-          if caps.observeActualFrame(requested: fitted, actual: actualAppKit, hint: hint) != .settled {
+          if !a.skippedFullScreen && caps.observeActualFrame(requested: fitted, actual: actualAppKit, hint: hint) != .settled {
             let reFitted = fitWindowInSlot(slot: rect, capabilities: caps), reQ = appKitToQuartzOrigin(reFitted, mainScreenH: mainScreenH)
             let needPos = a.positionSettable && hypot(actPos.x - reQ.x, actPos.y - reQ.y) > 4
             let needSz = a.sizeSettable && (abs(actSz.width - reFitted.width) > caps.effectiveToleranceW || abs(actSz.height - reFitted.height) > caps.effectiveToleranceH)
@@ -415,20 +683,38 @@ final class WindowTilingEngine: ObservableObject {
     }
     if isStale() { return (buildOutcomes(cg: nil), missing) }
 
+    // Phase 3 (`BUG-086`): Lightweight raise eliminating serial `openApplication(600ms)+35ms` storm & redundant read-backs!
     let cleanTopWids: Set<Int> = (prepared.count > 1) ? (backdropWindowNumber.map {
       windowIdsCleanlyAboveBackdropSync(backdropWindowNumber: $0, incomingWindowIds: Set(prepared.compactMap(\.job.windowId).filter { $0 > 0 }), stageQuartzBounds: stageQuartzBounds)
     } ?? []) : []
     for i in prepared.indices {
       if isStale() { break }
       let p = prepared[i], tAct = CFAbsoluteTimeGetCurrent()
+      let isFocused = (i == prepared.count - 1)
       let clean = prepared.count > 1 && (p.job.windowId.map { $0 > 0 && cleanTopWids.contains($0) } ?? false)
-      AXWindowGateway.setBool(p.winEl, attribute: kAXMainAttribute as CFString, value: true)
-      _ = AXUIElementPerformAction(p.winEl, kAXRaiseAction as CFString)
-      if activateTargetApp && (i == prepared.count - 1 || p.reopened || !clean) {
-        bringAppToFrontSync(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, forceActivate: p.reopened)
+      if !clean || isFocused || p.reopened || !p.alreadySettled {
+        AXWindowGateway.setBool(p.winEl, attribute: kAXMainAttribute as CFString, value: true)
+        _ = AXUIElementPerformAction(p.winEl, kAXRaiseAction as CFString)
       }
-      prepared[i].finalPos = AXWindowGateway.position(of: p.winEl) ?? p.actualPos ?? p.desiredQ
-      prepared[i].finalSz = AXWindowGateway.size(of: p.winEl) ?? p.actualSize
+      if activateTargetApp {
+        if isFocused {
+          bringFocusedAppToFrontFast(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, forceOpenFallback: p.reopened)
+        } else if p.reopened {
+          bringAppToFrontSync(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, forceActivate: true)
+        } else if !clean {
+          let axApp = AXUIElementCreateApplication(p.pid); AXWindowGateway.applyTimeout(axApp, seconds: 0.4)
+          AXWindowGateway.setBool(axApp, attribute: kAXFrontmostAttribute as CFString, value: true)
+          _ = NSRunningApplication(processIdentifier: p.pid)?.activate()
+          _ = AXUIElementPerformAction(p.winEl, kAXRaiseAction as CFString)
+        }
+      }
+      if !p.reopened, let pos = p.actualPos, p.actualSize.width > 0 {
+        prepared[i].finalPos = pos
+        prepared[i].finalSz = p.actualSize
+      } else {
+        prepared[i].finalPos = AXWindowGateway.position(of: p.winEl) ?? p.actualPos ?? p.desiredQ
+        prepared[i].finalSz = AXWindowGateway.size(of: p.winEl) ?? p.actualSize
+      }
       prepared[i].actMs = ms(tAct); prepared[i].allMs = ms(p.t0); prepared[i].p2 = true
     }
     let cg = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -476,6 +762,36 @@ final class WindowTilingEngine: ObservableObject {
     NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, e in ok.withLock { $0 = (e == nil) }; sem.signal() }
     _ = sem.wait(timeout: .now() + .milliseconds(waitTimeoutMillis))
     if !ok.withLock({ $0 }) { running?.activate() }
+  }
+
+  private nonisolated static func bringFocusedAppToFrontFast(pid: pid_t, bundleId: String, winEl: AXUIElement, forceOpenFallback: Bool) {
+    let axApp = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(axApp, seconds: 0.5)
+    let raiseWin = {
+      AXWindowGateway.setBool(winEl, attribute: kAXMainAttribute as CFString, value: true)
+      AXWindowGateway.setBool(winEl, attribute: kAXFocusedAttribute as CFString, value: true)
+      _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+    }
+    if !forceOpenFallback, NSRunningApplication(processIdentifier: pid)?.isActive == true { raiseWin(); return }
+    AXWindowGateway.setBool(axApp, attribute: kAXFrontmostAttribute as CFString, value: true)
+    _ = NSRunningApplication(processIdentifier: pid)?.activate()
+    raiseWin()
+    var waited: useconds_t = 0
+    while waited < StageTiming.activeRaiseSettleMicros {
+      if !forceOpenFallback, NSRunningApplication(processIdentifier: pid)?.isActive == true { return }
+      if waited == 6_000, NSRunningApplication(processIdentifier: pid)?.isActive != true {
+        openOrActivateApp(pid: pid, bundleId: bundleId, waitTimeoutMillis: 250)
+        AXWindowGateway.setBool(axApp, attribute: kAXFrontmostAttribute as CFString, value: true)
+        _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+        if NSRunningApplication(processIdentifier: pid)?.isActive == true { return }
+      }
+      usleep(StageTiming.activeRaisePollStepMicros)
+      waited &+= StageTiming.activeRaisePollStepMicros
+    }
+    if forceOpenFallback && NSRunningApplication(processIdentifier: pid)?.isActive != true {
+      openOrActivateApp(pid: pid, bundleId: bundleId, waitTimeoutMillis: StageTiming.openApplicationTimeoutMillis)
+      AXWindowGateway.setBool(axApp, attribute: kAXFrontmostAttribute as CFString, value: true)
+      _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+    }
   }
 
   private nonisolated static func bringAppToFrontSync(pid: pid_t, bundleId: String, winEl: AXUIElement?, forceActivate: Bool = false) {
@@ -528,8 +844,9 @@ final class WindowTilingEngine: ObservableObject {
           let groups = Array(byPid.values), failLock = NSLock()
           var unrestored: [String: BorrowJournalEntry] = [:]
           let runRestore: ([(entry: BorrowJournalEntry, ref: AXUIElement?)]) -> Void = { items in
-            for x in items {
-              if !Self.restoreWindow(x.entry, ref: x.ref, timeoutSeconds: policy.timeoutSeconds, retryDelayMicros: policy.retryDelayMicros) {
+            for (idx, x) in items.enumerated() {
+              let isLastForPid = (idx == items.count - 1)
+              if !Self.restoreWindow(x.entry, ref: x.ref, timeoutSeconds: policy.timeoutSeconds, retryDelayMicros: policy.retryDelayMicros, allowRehide: isLastForPid) {
                 failLock.withLock { unrestored[x.entry.entityId] = x.entry }
               }
             }
@@ -550,7 +867,7 @@ final class WindowTilingEngine: ObservableObject {
   }
 
   @discardableResult
-  private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000) -> Bool {
+  private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000, allowRehide: Bool = true) -> Bool {
     let pid = pid_t(entry.pid)
     guard shouldRestoreWindow(expectedBundleId: entry.bundleId, runningBundleId: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) else { return true }
     guard let axWin = ref.flatMap({ AXWindowGateway.size(of: $0) != nil ? $0 : nil })
@@ -561,6 +878,13 @@ final class WindowTilingEngine: ObservableObject {
       return AXWindowGateway.withEnhancedUIDisabled(pid: pid) { AXWindowGateway.setPosition(of: axWin, to: pos) } == .success
     }
     let res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: CGSize(width: entry.width, height: entry.height), retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: retryDelayMicros > 0)
+    // BUG-087: Restore original minimized / hidden state for strict borrow-and-return bijection!
+    if entry.wasMinimized == true {
+      AXWindowGateway.setBool(axWin, attribute: kAXMinimizedAttribute as CFString, value: true)
+    }
+    if entry.wasHidden == true && allowRehide {
+      _ = NSRunningApplication(processIdentifier: pid)?.hide()
+    }
     return res.posErr == .success || res.sizeErr == .success || (!res.positionSettable && !res.sizeSettable)
   }
 

@@ -46,6 +46,16 @@ enum SystemStrangerAppTests {
     propBug077_LargeBatchQuitPartialRestoreJournalSafety()
     propBug079_UnifiedSingle44ptTopBarCenterAndNoDupColSwitcher()
     propBug080_SpatialHiddenTitlebarZeroBackdropOcclusion()
+    propBug082_RightGroupedTopBarAndBottomRailPartitionZeroOverflow()
+    propBug086_FastSkipToleranceAndConcurrentWaveWiring()
+    propBug087_BorrowJournalMinimizedHiddenFullscreenBijection()
+    propBug090_SingleWindowReturnScaleIsolationAndTooltips()
+    propBug092_FocusRimAndTopBarActiveIndicatorGeometry()
+    propBug093_094_MainActorDeChurnAndDebugHarnessTelemetryContract()
+    propBug096_UnclippedModeSwitchAndDockCapsuleBudgets()
+    propBug097_1440ptUnclippedContextControlsAndComposerVerticalClearance()
+    propBug098_ForegroundManageableWindowPreferenceAndColdLaunchRetries()
+    propBug099_TightFastSkipInFlightGraceAndChromeSettled()
   }
 
   // MARK: - PROP-BUG-052 (AXWindowHandleCache LRU/TTL/PID Validation & _AXUIElementGetWindow)
@@ -1917,6 +1927,1196 @@ enum SystemStrangerAppTests {
         ]
         for tok in requiredTokens where !appSrc.contains(tok) {
           return "BUG-080 regression in MacStageApp.swift: missing `\(tok)`"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-082 (Right-Grouped 44pt Top Bar & Bottom Rail Zero Horizontal Overflow [660..5120]pt, INV-046)
+
+  private struct RightTopBarCase: CustomStringConvertible {
+    let width: Double
+    let isStage: Bool
+    let isOneCol: Bool
+    let showQuota: Bool
+    let showMarquee: Bool
+    let quotaIsEmpty: Bool
+    let hasMultiDisplay: Bool
+    let dockEnabled: Bool
+    let maxInlineDock: Int
+    let hasScrollRange: Bool
+    let hasReturnFront: Bool
+    var description: String {
+      "w=\(width) stage=\(isStage) 1c=\(isOneCol) sq=\(showQuota) sm=\(showMarquee) qEmpty=\(quotaIsEmpty) md=\(hasMultiDisplay) dock=\(dockEnabled)(\(maxInlineDock))"
+    }
+  }
+
+  private static func propBug082_RightGroupedTopBarAndBottomRailPartitionZeroOverflow() {
+    let seeds: [RightTopBarCase] = [
+      // Exact #142 / #143 narrow & breakpoint witnesses
+      RightTopBarCase(width: 660, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 10, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 660, isStage: false, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: true, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 6, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 720, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 819, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: false),
+      RightTopBarCase(width: 820, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: false),
+      RightTopBarCase(width: 1040, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 1120, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 1380, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 8, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 5120, isStage: false, isOneCol: false, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 10, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: 200, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 4, hasScrollRange: true, hasReturnFront: true),
+      RightTopBarCase(width: .nan, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: false, dockEnabled: true, maxInlineDock: -5, hasScrollRange: false, hasReturnFront: false),
+      RightTopBarCase(width: .infinity, isStage: false, isOneCol: false, showQuota: false, showMarquee: false, quotaIsEmpty: true, hasMultiDisplay: true, dockEnabled: true, maxInlineDock: 99, hasScrollRange: true, hasReturnFront: true),
+    ]
+
+    let headerSrc = readRepoFile("macos-app/Sources/AmbientHeaderView.swift")
+
+    PBT.forAll(
+      "PROP-BUG-082",
+      "StageViewMath.topBarPartition & bottomRailPartition guarantee zero horizontal overflow across [660,5120]pt, 4 toggle states, Stage/Spatial & right-grouped [空间|舞台] (INV-046)",
+      iterations: 400,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let w: Double = rng.nextInt(in: 0...7) == 0
+          ? rng.nextAdversarialDouble(in: -100...5120)
+          : rng.choose([660, 680, 720, 819, 820, 860, 900, 1039, 1040, 1119, 1120, 1379, 1380, 1440, 1920, 2560, 5120, rng.nextDouble(in: 660...5120)])
+        return RightTopBarCase(
+          width: w, isStage: rng.nextBool(), isOneCol: rng.nextBool(),
+          showQuota: rng.nextBool(), showMarquee: rng.nextBool(),
+          quotaIsEmpty: rng.nextBool(), hasMultiDisplay: rng.nextBool(),
+          dockEnabled: rng.nextBool(), maxInlineDock: rng.nextInt(in: -2...12),
+          hasScrollRange: rng.nextBool(), hasReturnFront: rng.nextBool()
+        )
+      },
+      shrink: { c in
+        var out: [RightTopBarCase] = []
+        if c.width.isFinite && c.width > 660 {
+          out.append(RightTopBarCase(
+            width: max(660, (c.width * 0.5).rounded()), isStage: c.isStage, isOneCol: c.isOneCol,
+            showQuota: c.showQuota, showMarquee: c.showMarquee, quotaIsEmpty: c.quotaIsEmpty,
+            hasMultiDisplay: c.hasMultiDisplay, dockEnabled: c.dockEnabled,
+            maxInlineDock: c.maxInlineDock, hasScrollRange: c.hasScrollRange, hasReturnFront: c.hasReturnFront
+          ))
+        }
+        return out
+      },
+      property: { c in
+        let p = StageViewMath.topBarPartition(
+          totalWidth: c.width, isStage: c.isStage, isOneCol: c.isOneCol,
+          showQuota: c.showQuota, showMarquee: c.showMarquee,
+          quotaIsEmpty: c.quotaIsEmpty, hasMultiDisplay: c.hasMultiDisplay
+        )
+        let scalars = [p.totalWidth, p.padX, p.clusterGap, p.leftInfoX, p.leftInfoWidth, p.feedX, p.feedWidth, p.rightGroupX, p.rightGroupWidth, p.modeSwitchX, p.modeSwitchWidth, p.workspaceDockWidth, p.contextualActionsWidth, p.composerWidth]
+        if scalars.contains(where: { !$0.isFinite || $0 < 0 }) {
+          return "topBarPartition emitted non-finite or negative value: \(p)"
+        }
+        // 1. Mode switch ALWAYS inside right group
+        if !p.modeSwitchInRightGroup {
+          return "modeSwitchInRightGroup == false!"
+        }
+        // 2. Strict horizontal ordering & zero left/right overflow
+        if p.leftInfoX < -1e-6 || p.leftInfoMaxX > p.feedX + 1e-6 || p.feedMaxX > p.rightGroupX + 1e-6 || p.rightGroupMaxX > p.totalWidth + 1e-6 {
+          return "topBarPartition horizontal overflow/overlap: left=[\(p.leftInfoX)..\(p.leftInfoMaxX)] feed=[\(p.feedX)..\(p.feedMaxX)] right=[\(p.rightGroupX)..\(p.rightGroupMaxX)] W=\(p.totalWidth)"
+        }
+        if p.modeSwitchX < p.rightGroupX - 1e-6 || p.modeSwitchX + p.modeSwitchWidth > p.rightGroupMaxX + 1e-6 {
+          return "modeSwitch [\(p.modeSwitchX)..\(p.modeSwitchX + p.modeSwitchWidth)] escaped rightGroup [\(p.rightGroupX)..\(p.rightGroupMaxX)]"
+        }
+        if p.modeSwitchX < p.feedMaxX - 1e-6 {
+          return "modeSwitch placed left of center feed band!"
+        }
+        // 3. Quota & Marquee strictly inside feed band and disjoint
+        if p.quotaRect != .zero {
+          if Double(p.quotaRect.minX) < p.feedX - 1e-6 || Double(p.quotaRect.maxX) > p.feedMaxX + 1e-6 {
+            return "quotaRect \(p.quotaRect) escaped feed band [\(p.feedX)..\(p.feedMaxX)]"
+          }
+        }
+        if p.marqueeRect != .zero {
+          if Double(p.marqueeRect.minX) < p.feedX - 1e-6 || Double(p.marqueeRect.maxX) > p.feedMaxX + 1e-6 {
+            return "marqueeRect \(p.marqueeRect) escaped feed band [\(p.feedX)..\(p.feedMaxX)]"
+          }
+        }
+        if p.quotaRect != .zero && p.marqueeRect != .zero && p.quotaRect.maxX > p.marqueeRect.minX + 1e-6 {
+          return "quotaRect \(p.quotaRect) overlapped marqueeRect \(p.marqueeRect)"
+        }
+        // 4. Tight admitted display guarantee [660, 5120]pt: never clip traffic lights, [空间|舞台] >= 74pt, feed >= 160pt!
+        if c.width.isFinite && c.width >= 660 && c.width <= 5120 {
+          if p.modeSwitchWidth < 74 { return "modeSwitchWidth \(p.modeSwitchWidth) < 74pt at W=\(c.width)" }
+          if p.feedWidth < 160 { return "center feed crushed to \(p.feedWidth)pt < 160pt at W=\(c.width)" }
+          if c.showQuota && p.quotaRect == .zero { return "quotaRect vanished at W=\(c.width)" }
+          if c.showMarquee && p.marqueeRect == .zero { return "marqueeRect vanished at W=\(c.width)" }
+          if !c.showQuota && p.quotaRect != .zero { return "quotaRect shown when showQuota==false" }
+          if !c.showMarquee && p.marqueeRect != .zero { return "marqueeRect shown when showMarquee==false" }
+        }
+
+        // 5. Bottom rail non-overflow budget across [660, 5120]pt
+        let bot = StageViewMath.bottomRailPartition(
+          totalWidth: c.width, dockEnabled: c.dockEnabled, maxInlineDockApps: c.maxInlineDock,
+          hasScrollRange: c.hasScrollRange, hasReturnFront: c.hasReturnFront
+        )
+        if !bot.fixedChromeWidth.isFinite || !bot.minTrackWidth.isFinite || bot.fixedChromeWidth < 0 || bot.minTrackWidth < 0 {
+          return "bottomRailPartition emitted non-finite/negative width: \(bot)"
+        }
+        if bot.fixedChromeWidth + bot.minTrackWidth > bot.totalWidth + 1e-6 {
+          return "bottomRailPartition overflowed totalWidth: \(bot)"
+        }
+        if c.width.isFinite && c.width >= 660 && c.width <= 5120 && bot.minTrackWidth < 200 - 1e-6 {
+          return "bottomRailPartition crushed track to \(bot.minTrackWidth)pt < 200pt at W=\(c.width)"
+        }
+
+        // 6. Structural checks on AmbientHeaderView: right-grouped mode switch after Quota & Marquee, leading alignment (no center overflow!)
+        let modeIdx = headerSrc.range(of: "ViewMode.allCases")?.lowerBound
+        let quotaIdx = headerSrc.range(of: "LiveAppQuotaStripView")?.lowerBound
+        let tickerIdx = headerSrc.range(of: "AgentTickerView")?.lowerBound
+        guard let m = modeIdx, let q = quotaIdx, let t = tickerIdx, m > q && m > t else {
+          return "BUG-082 regression: ViewMode.allCases ([空间|舞台]) must render AFTER LiveAppQuotaStripView & AgentTickerView in right group"
+        }
+        if !headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .leading)")
+            || headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .center)") {
+          return "BUG-082 regression: AmbientHeaderView outer bar must use alignment: .leading (not .center) to prevent left clipping!"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-086-ax (AXWindowGateway 0ms/0-IPC Fast-Skip Predicate & Concurrent Per-PID Wave Wiring)
+
+  private static func propBug086_FastSkipToleranceAndConcurrentWaveWiring() {
+    let gwSrc = readRepoFile("macos-app/Sources/AXWindowGateway.swift")
+    let engSrc = readRepoFile("macos-app/Sources/WindowTilingEngine.swift")
+
+    PBT.forAll(
+      "PROP-BUG-086-ax",
+      "AXWindowGateway.isWithinFastSkipTolerance short-circuits settled frames before EnhancedUI IPC & WindowTilingEngine uses per-PID concurrent waves",
+      iterations: 250,
+      generate: { rng in
+        let tx = rng.nextCGFloat(in: 0...2000).rounded()
+        let ty = rng.nextCGFloat(in: 0...1200).rounded()
+        let tw = rng.nextCGFloat(in: 200...1600).rounded()
+        let th = rng.nextCGFloat(in: 200...1000).rounded()
+        let dx = rng.nextInt(in: 0...5) == 0 ? rng.nextAdversarialCGFloat(in: -20...20) : rng.nextCGFloat(in: -10...10)
+        let dy = rng.nextCGFloat(in: -10...10)
+        let dw = rng.nextCGFloat(in: -20...20)
+        let dh = rng.nextCGFloat(in: -20...20)
+        let tolW = rng.choose([CGFloat.nan, -1, 4, 6, 16, 32])
+        let tolH = rng.choose([CGFloat.nan, 0, 6, 18, 32])
+        return (CGPoint(x: tx, y: ty), CGSize(width: tw, height: th), CGPoint(x: tx + dx, y: ty + dy), CGSize(width: tw + dw, height: th + dh), tolW, tolH)
+      },
+      property: { (tPos, tSize, kPos, kSize, tolW, tolH) in
+        // Nil knownPos/knownSize -> never skip
+        if AXWindowGateway.isWithinFastSkipTolerance(knownPos: nil, knownSize: kSize, targetPos: tPos, targetSize: tSize, toleranceW: tolW, toleranceH: tolH) {
+          return "fast-skip returned true with nil knownPos!"
+        }
+        if AXWindowGateway.isWithinFastSkipTolerance(knownPos: kPos, knownSize: nil, targetPos: tPos, targetSize: tSize, toleranceW: tolW, toleranceH: tolH) {
+          return "fast-skip returned true with nil knownSize!"
+        }
+        // Exact match -> always skip!
+        if !AXWindowGateway.isWithinFastSkipTolerance(knownPos: tPos, knownSize: tSize, targetPos: tPos, targetSize: tSize, toleranceW: tolW, toleranceH: tolH) {
+          return "exact settled frame failed fast-skip!"
+        }
+        let got = AXWindowGateway.isWithinFastSkipTolerance(knownPos: kPos, knownSize: kSize, targetPos: tPos, targetSize: tSize, toleranceW: tolW, toleranceH: tolH)
+        let finite = kPos.x.isFinite && kPos.y.isFinite && kSize.width.isFinite && kSize.height.isFinite
+        if !finite && got {
+          return "non-finite known frame falsely fast-skipped!"
+        }
+        if finite && hypot(kPos.x - tPos.x, kPos.y - tPos.y) > AXWindowGateway.fastSkipPositionTolerance + 0.01 && got {
+          return "position delta > \(AXWindowGateway.fastSkipPositionTolerance)pt falsely fast-skipped!"
+        }
+        // Structural guard: fast-skip MUST precede withEnhancedUIDisabled in applyFrame
+        guard let skipIdx = gwSrc.range(of: "isWithinFastSkipTolerance(")?.lowerBound,
+              let euiIdx = gwSrc.range(of: "return withEnhancedUIDisabled(")?.lowerBound,
+              skipIdx < euiIdx else {
+          return "AXWindowGateway.applyFrame does not run fast-skip BEFORE withEnhancedUIDisabled!"
+        }
+        if !engSrc.contains("TilingWavePlanner.groupByPid") {
+          return "WindowTilingEngine missing TilingWavePlanner.groupByPid per-PID concurrent wave execution!"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-087 (BorrowJournalEntry wasMinimized/wasHidden Round-Trip Bijection & AXFullScreen Non-Poisoning, INV-048)
+
+  private enum SimWinState: CaseIterable, CustomStringConvertible {
+    case normal, minimized, hidden, nativeFullScreen
+    var description: String {
+      switch self {
+      case .normal: return "normal"
+      case .minimized: return "minimized"
+      case .hidden: return "hidden"
+      case .nativeFullScreen: return "nativeFullScreen"
+      }
+    }
+  }
+
+  private static func propBug087_BorrowJournalMinimizedHiddenFullscreenBijection() {
+    let gwSrc = readRepoFile("macos-app/Sources/AXWindowGateway.swift")
+    let engSrc = readRepoFile("macos-app/Sources/WindowTilingEngine.swift")
+
+    struct StateTraceCase: CustomStringConvertible {
+      let states: [SimWinState]
+      let staleAfterIndex: Int?
+      var description: String { "states=\(states) staleAfter=\(String(describing: staleAfterIndex))" }
+    }
+
+    var allSeeds: [StateTraceCase] = []
+    for s0 in SimWinState.allCases {
+      for s1 in SimWinState.allCases {
+        allSeeds.append(StateTraceCase(states: [s0, s1], staleAfterIndex: nil))
+        allSeeds.append(StateTraceCase(states: [s0, s1], staleAfterIndex: 0))
+      }
+    }
+
+    PBT.forAll(
+      "PROP-BUG-087",
+      "BorrowJournalEntry preserves backward-compatible wasMinimized/wasHidden Codable bijection & native AXFullScreen never poisons journal or capabilities (INV-048)",
+      iterations: 150,
+      adversarialSeeds: allSeeds,
+      generate: { rng in
+        let n = rng.nextInt(in: 1...4)
+        let sts = (0..<n).map { _ in rng.choose(SimWinState.allCases) }
+        let stale: Int? = rng.nextBool() ? rng.nextInt(in: 0...(n - 1)) : nil
+        return StateTraceCase(states: sts, staleAfterIndex: stale)
+      },
+      property: { c in
+        // 1. Backward-compatible Codable decode: legacy JSON WITHOUT wasMinimized / wasHidden MUST decode cleanly!
+        let legacyJSON = #"{"entityId":"app-old","pid":123,"bundleId":"com.old.app","windowTitle":"Doc","x":50,"y":60,"width":800,"height":600,"windowId":77}"#
+        guard let legacyEntry = try? JSONDecoder().decode(BorrowJournalEntry.self, from: Data(legacyJSON.utf8)),
+              legacyEntry.wasMinimized == nil && legacyEntry.wasHidden == nil else {
+          return "legacy BorrowJournalEntry JSON failed backward-compatible decode!"
+        }
+
+        // 2. Exhaustive borrow -> (optional stale abort) -> restore bijection across {normal, minimized, hidden, nativeFullScreen}
+        var live: [(rect: CGRect, state: SimWinState)] = c.states.enumerated().map { i, st in
+          (CGRect(x: CGFloat(100 + i * 90), y: CGFloat(80 + i * 40), width: 760, height: 540), st)
+        }
+        let orig = live
+        var fsm = BorrowJournalStateMachine()
+        var capsReg = CapabilityRegistry()
+        var movedIndices: [Int] = []
+
+        for (i, st) in c.states.enumerated() {
+          if let cut = c.staleAfterIndex, i > cut { break }
+          let eid = "e-\(i)"
+          if st == .nativeFullScreen {
+            // Native fullscreen guard: NEVER journal, NEVER move, NEVER observe into capability registry!
+            continue
+          }
+          let origRect = live[i].rect
+          let entry = BorrowJournalEntry(
+            entityId: eid, pid: 1000 + i, bundleId: "com.stranger.s\(i)", windowTitle: "W\(i)",
+            x: Double(origRect.minX), y: Double(origRect.minY),
+            width: Double(origRect.width), height: Double(origRect.height),
+            windowId: 500 + i,
+            wasMinimized: st == .minimized ? true : nil,
+            wasHidden: st == .hidden ? true : nil
+          )
+          // Verify JSON round-trip preserves exact wasMinimized/wasHidden flags
+          guard let encoded = try? JSONEncoder().encode(entry),
+                let decoded = try? JSONDecoder().decode(BorrowJournalEntry.self, from: encoded),
+                decoded == entry else {
+            return "BorrowJournalEntry Codable round-trip mutated \(entry)"
+          }
+          _ = fsm.recordBorrow(decoded)
+          let tileRect = CGRect(x: CGFloat(i * 480), y: 40, width: 474, height: 800)
+          _ = capsReg.observe(key: eid, requested: tileRect, actual: tileRect)
+          live[i] = (tileRect, .normal)
+          movedIndices.append(i)
+        }
+
+        // Check invariants before restore
+        for i in movedIndices {
+          if fsm.activeJournals["e-\(i)"] == nil { return "moved window e-\(i) missing from journal!" }
+        }
+        for (i, st) in c.states.enumerated() where st == .nativeFullScreen {
+          if fsm.activeJournals["e-\(i)"] != nil || capsReg.get("e-\(i)") != nil || live[i] != orig[i] {
+            return "nativeFullScreen window e-\(i) was mutated or poisoned journal/capabilities!"
+          }
+        }
+
+        // Restore all borrowed entries -> MUST reproduce exact original (rect, state) bijection!
+        let (toRestore, _) = fsm.restoreUndock()
+        for entry in toRestore {
+          guard let idx = Int(entry.entityId.dropFirst(2)) else { continue }
+          let restoredState: SimWinState = (entry.wasMinimized == true) ? .minimized : ((entry.wasHidden == true) ? .hidden : .normal)
+          live[idx] = (CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height), restoredState)
+        }
+        for i in 0..<orig.count {
+          if live[i] != orig[i] {
+            return "borrow-return bijection failed at idx \(i): restored=\(live[i]) != orig=\(orig[i])"
+          }
+        }
+
+        // 3. Structural wiring guards in AXWindowGateway & WindowTilingEngine
+        if !gwSrc.contains("isNativeFullScreen(of:") || !gwSrc.contains("skippedFullScreen") {
+          return "AXWindowGateway missing native AXFullScreen guard"
+        }
+        if !engSrc.contains("wasMinimized") || !engSrc.contains("wasHidden") || !engSrc.contains("isNativeFullScreen") {
+          return "WindowTilingEngine missing wasMinimized / wasHidden / isNativeFullScreen wiring"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-090 (Single-Window popJournal Bijection, Scale-Bucket Persistence Survival & Rich Bottom-Rail Tooltips)
+
+  @MainActor
+  private static func propBug090_SingleWindowReturnScaleIsolationAndTooltips() {
+    let stageViewsSrc = readRepoFile("macos-app/Sources/StageViews.swift")
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+
+    PBT.forAll(
+      "PROP-BUG-090",
+      "BorrowJournalStateMachine.popJournal removes strictly 1 window, updateDisplayScaleMilli preserves other DPI buckets & bottom rail exposes contextMenu + rich tooltips",
+      iterations: 150,
+      generate: { rng -> (Int, Int) in
+        let n = rng.nextInt(in: 1...8)
+        let popIdx = rng.nextInt(in: 0...(n - 1))
+        return (n, popIdx)
+      },
+      property: { pair in
+        let (n, popIdx) = pair
+        // 1. BorrowJournalStateMachine.popJournal(entityId:) single-window return bijection
+        var fsm = BorrowJournalStateMachine()
+        for i in 0..<n {
+          _ = fsm.recordBorrow(BorrowJournalEntry(
+            entityId: "win-\(i)", pid: 2000 + i, bundleId: "com.app.\(i)", windowTitle: "Doc \(i)",
+            x: Double(i * 40), y: 50, width: 600, height: 500, windowId: 100 + i,
+            wasMinimized: i % 2 == 0 ? true : nil, wasHidden: i % 3 == 0 ? true : nil
+          ))
+        }
+        let epochBefore = fsm.journalEpoch
+        let targetId = "win-\(popIdx)"
+        guard let popped = fsm.popJournal(entityId: targetId) else {
+          return "popJournal(\(targetId)) returned nil for active entry"
+        }
+        if popped.entityId != targetId { return "popJournal returned wrong entry \(popped.entityId)" }
+        if fsm.journalEpoch <= epochBefore { return "popJournal did not increment journalEpoch" }
+        if fsm.activeJournals.count != n - 1 || fsm.activeJournals[targetId] != nil {
+          return "popJournal left wrong active journal set: count=\(fsm.activeJournals.count)"
+        }
+        for i in 0..<n where i != popIdx {
+          if fsm.activeJournals["win-\(i)"] == nil {
+            return "popJournal accidentally removed sibling win-\(i)!"
+          }
+        }
+        // Second pop of same ID returns nil and does not bump epoch
+        let epochMid = fsm.journalEpoch
+        if fsm.popJournal(entityId: targetId) != nil || fsm.journalEpoch != epochMid {
+          return "second popJournal(\(targetId)) did not cleanly no-op"
+        }
+
+        // 2. WindowTilingEngine scale-bucket survival across display scale switch (2000 -> 1000 -> 2000, BUG-091)
+        if n == 2 && popIdx == 0 {
+          let engine = WindowTilingEngine()
+          engine.updateDisplayScaleMilli(2000)
+          let calcEnt = StageEntity(
+            id: "app-calc", baseId: "app-calc", pid: 400, name: "Calculator", kind: .desktopApp,
+            bundleId: "com.apple.calculator", appPath: nil, cliCommand: nil, cwd: nil, modeLabel: "桌面应用",
+            windowId: 88, windowTitle: "Calculator", windowBounds: nil, windowBadge: nil, windowCount: 1,
+            isActive: true, lastActiveAt: 0, isRunning: true, isStreaming: false, unreadCount: 0, summary: "", activeSubId: ""
+          )
+          _ = engine.observeCapability(
+            entityId: calcEnt.id,
+            requested: CGRect(x: 0, y: 0, width: 1170, height: 760),
+            actual: CGRect(x: 0, y: 0, width: 232, height: 322),
+            hint: .fixed
+          )
+          // Switch to 1x external display, then switch back to 2x Retina -> 2000 bucket MUST survive!
+          engine.updateDisplayScaleMilli(1000)
+          engine.updateDisplayScaleMilli(2000)
+          let restoredMinW = engine.knownMinWidth(for: calcEnt)
+          if abs(restoredMinW - 232) > 1.0 {
+            return "BUG-091 regression: scale switch 2000->1000->2000 wiped 2000 capability (got minW=\(restoredMinW))"
+          }
+          // Reset clears both RAM and CapabilityStore for that app
+          engine.resetCapabilities(for: calcEnt.id, bundleId: calcEnt.bundleId)
+          if engine.knownMinWidth(for: calcEnt) != 0 {
+            return "BUG-090 regression: resetCapabilities did not clear knownMinWidth"
+          }
+        }
+
+        // 3. Rich tooltip formatter & structural wiring checks
+        let tip = StageViewMath.ribbonPillTooltip(name: "Blender", windowBadge: "Scene.blend", windowTitle: "Scene.blend — Blender", capabilityBadge: "最小宽 920pt")
+        if !tip.contains("Blender") || !tip.contains("Scene.blend") || !tip.contains("最小宽 920pt") {
+          return "ribbonPillTooltip dropped rich metadata: \(tip)"
+        }
+        if !stageViewsSrc.contains("resetWindowCapabilities") || !stageViewsSrc.contains("returnSingleBorrowedWindow") || !stageViewsSrc.contains(".contextMenu") {
+          return "StageViews.swift missing BUG-090 per-pill contextMenu (resetWindowCapabilities / returnSingleBorrowedWindow)"
+        }
+        if perimSrc.contains("clearKnownMinWidths()") {
+          return "BUG-091 regression: PerimeterStageController still calls destructive clearKnownMinWidths() on display change!"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-092 (Active-Column Top-Bar 2pt Indicator & 6pt Gutter Focus Rim Geometry)
+
+  private static func propBug092_FocusRimAndTopBarActiveIndicatorGeometry() {
+    PBT.forAll(
+      "PROP-BUG-092",
+      "StageViewMath.activeColumnIndicatorSegment & gutterFocusSpecs align strictly to active well and stay inside 6pt gutter without intruding into neighbor windows",
+      iterations: 300,
+      generate: { rng -> (CGFloat, Int, Int) in
+        let slotW = rng.nextCGFloat(in: 720...3840).rounded()
+        let cols = rng.nextInt(in: 1...3)
+        let activeIdx = rng.nextInt(in: 0...(cols - 1))
+        return (slotW, cols, activeIdx)
+      },
+      property: { triple in
+        let (slotW, cols, activeIdx) = triple
+        let slot = CGRect(x: 0, y: 40, width: slotW, height: 800)
+        let wells = StageLayout.ribbonColumns(in: slot, count: cols)
+        guard wells.count == cols else { return "failed to build \(cols) columns in \(slotW)" }
+        let ids = (0..<cols).map { "col-\($0)" }
+        let activeId = ids[activeIdx]
+
+        // 1. Top-bar 2pt active indicator strictly matches active well [minX, maxX] inside [0, slotW]
+        guard let seg = StageViewMath.activeColumnIndicatorSegment(
+          wells: wells, wellEntityIds: ids, activeEntityId: activeId, topBarWidth: Double(slotW)
+        ) else {
+          return "activeColumnIndicatorSegment returned nil for valid active well \(activeIdx)"
+        }
+        let w = wells[activeIdx]
+        if abs(seg.minX - w.minX) > 1e-6 || abs(seg.maxX - w.maxX) > 1e-6 || abs(seg.height - 2.0) > 1e-6 {
+          return "indicator \(seg) misaligned with active well \(w)"
+        }
+        if seg.minX < 0 || seg.maxX > slotW + 1e-6 {
+          return "indicator \(seg) escaped topBarWidth \(slotW)"
+        }
+
+        // 2. Gutter focus specs strictly inside [well[i].maxX, well[i+1].minX], never intruding into neighbor window!
+        let specs = StageViewMath.gutterFocusSpecs(wells: wells, wellEntityIds: ids, activeEntityId: activeId)
+        if specs.count != max(0, cols - 1) {
+          return "gutterFocusSpecs count \(specs.count) != \(max(0, cols - 1))"
+        }
+        for (i, sp) in specs.enumerated() {
+          let gStart = Double(wells[i].maxX), gEnd = Double(wells[i + 1].minX)
+          if sp.hairlineX < gStart - 1e-6 || sp.hairlineX > gEnd + 1e-6 {
+            return "hairlineX \(sp.hairlineX) escaped gutter [\(gStart)..\(gEnd)]"
+          }
+          if let rim = sp.activeRimRect {
+            if Double(rim.minX) < gStart - 1e-6 || Double(rim.maxX) > gEnd + 1e-6 {
+              return "activeRimRect \(rim) intruded into adjacent window outside gutter [\(gStart)..\(gEnd)]!"
+            }
+            if rim.width > 2.0 + 1e-6 {
+              return "activeRimRect width \(rim.width) > 2pt!"
+            }
+          } else if activeIdx == i || activeIdx == i + 1 {
+            return "missing activeRimRect in gutter \(i) adjacent to active column \(activeIdx)"
+          }
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-093 / PROP-BUG-094 (MainActor De-Churn, DebugHarness Telemetry Contract & verify_stage.py Round 3 Gates)
+
+  private static func propBug093_094_MainActorDeChurnAndDebugHarnessTelemetryContract() {
+    PBT.forAll(
+      "PROP-BUG-093-094",
+      "MissionStore+Stage removes main-thread switch churn, DebugHarness preserves all 12 triggers + exports Round 3 telemetry & verify_stage.py checks 6pt gutter + auto-adoption",
+      iterations: 1,
+      generate: { _ in 0 },
+      property: { _ in
+        let stageStoreSrc = readRepoFile("macos-app/Sources/MissionStore+Stage.swift")
+        let harnessSrc = readRepoFile("macos-app/Sources/DebugHarness.swift")
+        let verifySrc = readRepoFile("scripts/verify_stage.py")
+
+        // BUG-093: precomputedFit reuse + debounced background focusUsage save
+        if !stageStoreSrc.contains("precomputedFit: fitted") || !stageStoreSrc.contains("focusUsageSaveDebounceSeconds") {
+          return "BUG-093 regression in MissionStore+Stage.swift: missing precomputedFit or debounced focusUsage save"
+        }
+
+        // BUG-094: ALL 12 original /tmp/macstage-* triggers preserved + new macstage-reset-cap & macstage-return-one
+        let requiredTriggers = [
+          "macstage-switch-stage", "macstage-switch-focus", "macstage-switch-ribbon", "macstage-switch-spatial",
+          "macstage-ribbon-reorder", "macstage-set-ribbon-cols", "macstage-ribbon-pin", "macstage-ribbon-scroll",
+          "macstage-toggle-ribbon", "macstage-select-entity", "macstage-spatial-peek", "macstage-dump-request",
+          "macstage-reset-cap", "macstage-return-one",
+        ]
+        for trig in requiredTriggers where !harnessSrc.contains("\"\(trig)\"") {
+          return "DebugHarness.swift missing required trigger `\(trig)`"
+        }
+
+        // BUG-094: All Round 3 telemetry fields exported in /tmp/macstage-verify-state.json
+        let requiredTelemetry = [
+          "\"columnGap\"", "\"drawerGap\"", "\"lastSwitchLatencyMs\"", "\"autoAdoptedCount\"",
+          "\"persistedCapabilityCount\"", "\"activeColumnIndex\"", "\"lastAdoptedEntityId\"",
+          "\"topBarModeSwitchInRightGroup\"", "\"capabilityBadgesByEntityId\"",
+        ]
+        for key in requiredTelemetry where !harnessSrc.contains(key) {
+          return "DebugHarness.swift missing Round 3 telemetry key \(key)"
+        }
+
+        // BUG-094: verify_stage.py enforces 6pt gutter (>=4pt tolerance), 4pt drawer gap, 44pt topbar & auto-adoption
+        let requiredVerifyTokens = [
+          "VALID_TOP_BAR_HEIGHTS = {44}",
+          "EXPECTED_COLUMN_GAP_PT = 6",
+          "MIN_VISUAL_COLUMN_GAP_PT = 4",
+          "EXPECTED_DRAWER_GAP_PT = 4",
+          "verify_external_launch_auto_adoption",
+          "lastSwitchLatencyMs",
+        ]
+        for tok in requiredVerifyTokens where !verifySrc.contains(tok) {
+          return "scripts/verify_stage.py missing Round 3 live verification gate `\(tok)`"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-096 ([空间|舞台] Mode-Switch & Workspace-Dock Unclipped Capsule Budgets Across [660..5120]pt)
+
+  @MainActor
+  private static func propBug096_UnclippedModeSwitchAndDockCapsuleBudgets() {
+    let palette = StagePalette(theme: .dusk)
+    func measureModeSwitch(tier0: Bool) -> CGSize {
+      let view = HStack(spacing: 2) {
+        ForEach(ViewMode.allCases, id: \.self) { mode in
+          let selected = (mode == .stage)
+          Button(mode.title) {}
+            .buttonStyle(.plain)
+            .stagePill(
+              fg: selected ? palette.onAccent : palette.textSecondary,
+              bg: selected ? palette.accent : .clear,
+              size: tier0 ? 11 : 11.5,
+              weight: selected ? .semibold : .medium,
+              hPad: tier0 ? 7.5 : 9,
+              vPad: tier0 ? 4 : 4.5
+            )
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+      }
+      .padding(2.5)
+      .stageCapsule(palette: palette, material: true)
+      let hv = NSHostingView(rootView: view)
+      hv.layoutSubtreeIfNeeded()
+      return hv.fittingSize
+    }
+
+    let fitCompact = measureModeSwitch(tier0: true)
+    let fitStandard = measureModeSwitch(tier0: false)
+    let headerSrc = readRepoFile("macos-app/Sources/AmbientHeaderView.swift")
+
+    struct ModeBudgetCase: CustomStringConvertible {
+      let width: Double
+      let isStage: Bool
+      let isOneCol: Bool
+      let showQuota: Bool
+      let showMarquee: Bool
+      let hasMultiDisplay: Bool
+      var description: String { "w=\(width) stage=\(isStage) 1c=\(isOneCol) sq=\(showQuota) sm=\(showMarquee) md=\(hasMultiDisplay)" }
+    }
+
+    let seeds: [ModeBudgetCase] = [
+      ModeBudgetCase(width: 660, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 819, isStage: false, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 820, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 1120, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 1440, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: false),
+      ModeBudgetCase(width: 1440, isStage: true, isOneCol: false, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 1440, isStage: false, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+      ModeBudgetCase(width: 2560, isStage: true, isOneCol: true, showQuota: true, showMarquee: true, hasMultiDisplay: true),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-096",
+      "TopBarPartition allocates unclipped [空间|舞台] modeSwitchWidth (>=96pt standard / >=88pt compact, >= real NSHostingView fittingSize) & workspaceDockWidth with zero ellipsis or border slice",
+      iterations: 300,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        ModeBudgetCase(
+          width: rng.choose([660, 720, 819, 820, 1024, 1120, 1280, 1380, 1440, 1512, 1640, 1920, 2560, 5120, rng.nextDouble(in: 660...5120)]),
+          isStage: rng.nextBool(), isOneCol: rng.nextBool(),
+          showQuota: rng.nextBool(), showMarquee: rng.nextBool(),
+          hasMultiDisplay: rng.nextBool()
+        )
+      },
+      shrink: { c in
+        var out: [ModeBudgetCase] = []
+        if c.width > 660 {
+          out.append(ModeBudgetCase(width: max(660, (c.width * 0.5).rounded()), isStage: c.isStage, isOneCol: c.isOneCol, showQuota: c.showQuota, showMarquee: c.showMarquee, hasMultiDisplay: c.hasMultiDisplay))
+        }
+        return out
+      },
+      property: { c in
+        let p = StageViewMath.topBarPartition(
+          totalWidth: c.width, isStage: c.isStage, isOneCol: c.isOneCol,
+          showQuota: c.showQuota, showMarquee: c.showMarquee,
+          quotaIsEmpty: false, hasMultiDisplay: c.hasMultiDisplay
+        )
+        // 1. Standard widths (>=820pt) MUST give >= 96pt (102pt); compact [660, 820) MUST give >= 88pt!
+        if c.width >= 820 {
+          if p.modeSwitchWidth < 96.0 {
+            return "BUG-096 regression: modeSwitchWidth=\(p.modeSwitchWidth) < 96pt at W=\(c.width) (truncates '空间' to '...')"
+          }
+          if Double(fitStandard.width) > p.modeSwitchWidth {
+            return "BUG-096 regression: real NSHostingView [空间|舞台] width=\(fitStandard.width) exceeds modeSwitchWidth=\(p.modeSwitchWidth) at W=\(c.width)"
+          }
+        } else if c.width >= 660 {
+          if p.modeSwitchWidth < 88.0 {
+            return "BUG-096 regression: compact modeSwitchWidth=\(p.modeSwitchWidth) < 88pt at W=\(c.width)"
+          }
+          if Double(fitCompact.width) > p.modeSwitchWidth {
+            return "BUG-096 regression: real compact NSHostingView [空间|舞台] width=\(fitCompact.width) exceeds modeSwitchWidth=\(p.modeSwitchWidth) at W=\(c.width)"
+          }
+        }
+        // 2. Vertical fitting height must stay strictly inside 42pt outer frame (zero vertical border slice)
+        if fitCompact.height > 42.0 || fitStandard.height > 42.0 {
+          return "modeSwitch capsule height (\(fitCompact.height), \(fitStandard.height)) exceeds 42pt frame!"
+        }
+        // 3. WorkspaceDock must preserve unclipped slack (incl. multi-display icon) AND never overflow screen
+        let minDock = (p.tier == 0 ? 166.0 : (p.tier == 1 ? 206.0 : (p.tier == 2 ? 252.0 : 306.0))) + (c.hasMultiDisplay ? (p.tier == 0 ? 24.0 : 26.0) : 0.0)
+        if c.width >= 660 && p.workspaceDockWidth < minDock - 1e-6 {
+          return "workspaceDockWidth=\(p.workspaceDockWidth) < required \(minDock) at W=\(c.width)"
+        }
+        if p.rightGroupMaxX > p.totalWidth + 1e-6 || p.leftInfoMaxX > p.feedX + 1e-6 || p.feedMaxX > p.rightGroupX + 1e-6 {
+          return "widened modeSwitch/dock caused TopBarPartition horizontal overflow at W=\(c.width): \(p)"
+        }
+        if !headerSrc.contains(".fixedSize(horizontal: true, vertical: false)") {
+          return "BUG-096 regression: AmbientHeaderView missing .fixedSize(horizontal: true, vertical: false) on inner mode/action pills"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-097 (1440pt Unclipped Contextual Controls, Wide-Screen Inline Composer Threshold & Vertical Clearance)
+
+  @MainActor
+  private static func propBug097_1440ptUnclippedContextControlsAndComposerVerticalClearance() {
+    let palette = StagePalette(theme: .dusk)
+    let store = MissionStore()
+    let sampleEnt = StageEntity(
+      id: "app-chrome", baseId: "app-chrome", pid: 4242, name: "Google Chrome", kind: .desktopApp,
+      bundleId: "com.google.Chrome", appPath: nil, cliCommand: nil, cwd: nil, modeLabel: "桌面应用",
+      windowId: 101, windowTitle: "Stage", windowBounds: nil, windowBadge: nil, windowCount: 1,
+      isActive: true, lastActiveAt: 0, isRunning: true, isStreaming: false, unreadCount: 0, summary: "", activeSubId: ""
+    )
+
+    // Measure REAL SwiftUI 1-col contextual cluster at 1440pt ([paperplane 24] + [收起中转篮] + [前置原窗口 24] + [采集访达])
+    let ctx1440View = HStack(spacing: 5) {
+      Image(systemName: "paperplane.fill")
+        .font(.system(size: 10, weight: .semibold)).foregroundColor(palette.accent)
+        .stageIconCircle(palette: palette, size: 24, fill: palette.cardElevatedBg, border: true)
+      Label("收起中转篮", systemImage: "sidebar.right")
+        .font(.system(size: 10.5, weight: .medium)).foregroundColor(palette.accent)
+        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 7.5).padding(.vertical, 4.5)
+        .stageCapsule(palette: palette, fill: palette.accentSoft)
+      Image(systemName: "arrow.up.forward.app")
+        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(palette.textSecondary)
+        .stageIconCircle(palette: palette, size: 24, fill: palette.cardElevatedBg, border: true)
+      Label("采集访达", systemImage: "doc.viewfinder")
+        .font(.system(size: 10.5, weight: .medium)).foregroundColor(palette.textPrimary)
+        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 7.5).padding(.vertical, 4.5)
+        .stageCapsule(palette: palette)
+    }
+    let ctxHV = NSHostingView(rootView: ctx1440View)
+    ctxHV.layoutSubtreeIfNeeded()
+    let ctx1440Fit = ctxHV.fittingSize
+
+    // Measure REAL inline FloatingHUDComposer vertical height inside 42pt frame
+    let compView = FloatingHUDComposer(entity: sampleEnt, compact: true, shortPlaceholder: true)
+      .environmentObject(store)
+      .frame(width: 220)
+    let compHV = NSHostingView(rootView: compView)
+    compHV.layoutSubtreeIfNeeded()
+    let compFit = compHV.fittingSize
+
+    let headerSrc = readRepoFile("macos-app/Sources/AmbientHeaderView.swift")
+
+    struct ComposerCtxCase: CustomStringConvertible {
+      let width: Double
+      let isStage: Bool
+      let isOneCol: Bool
+      let hasMultiDisplay: Bool
+      var description: String { "w=\(width) stage=\(isStage) 1c=\(isOneCol) md=\(hasMultiDisplay)" }
+    }
+
+    let seeds: [ComposerCtxCase] = [
+      ComposerCtxCase(width: 1380, isStage: true, isOneCol: true, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1440, isStage: true, isOneCol: true, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1440, isStage: true, isOneCol: true, hasMultiDisplay: true),
+      ComposerCtxCase(width: 1440, isStage: true, isOneCol: false, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1512, isStage: true, isOneCol: true, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1639, isStage: true, isOneCol: true, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1640, isStage: true, isOneCol: true, hasMultiDisplay: false),
+      ComposerCtxCase(width: 1640, isStage: true, isOneCol: false, hasMultiDisplay: true),
+      ComposerCtxCase(width: 2560, isStage: true, isOneCol: true, hasMultiDisplay: true),
+      ComposerCtxCase(width: 1640, isStage: false, isOneCol: true, hasMultiDisplay: false),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-097",
+      "1440pt 1-col contextual actions fit real NSHostingView unclipped (no '收起中...'), inline composer activates only at >=1640pt (>=220pt) with Capsule clip & 42pt vertical clearance",
+      iterations: 250,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        ComposerCtxCase(
+          width: rng.choose([1120, 1280, 1380, 1440, 1512, 1639, 1640, 1728, 1920, 2560, 5120, rng.nextDouble(in: 1120...5120)]),
+          isStage: rng.nextBool(), isOneCol: rng.nextBool(), hasMultiDisplay: rng.nextBool()
+        )
+      },
+      shrink: { c in
+        var out: [ComposerCtxCase] = []
+        if c.width > 1440 {
+          out.append(ComposerCtxCase(width: 1440, isStage: c.isStage, isOneCol: c.isOneCol, hasMultiDisplay: c.hasMultiDisplay))
+        }
+        return out
+      },
+      property: { c in
+        let p = StageViewMath.topBarPartition(
+          totalWidth: c.width, isStage: c.isStage, isOneCol: c.isOneCol,
+          showQuota: true, showMarquee: true, quotaIsEmpty: false, hasMultiDisplay: c.hasMultiDisplay
+        )
+        // 1. Inline composer MUST stay folded (< 1640pt, incl. 1440pt MacBook Retina!) and open roomy >= 220pt at >= 1640pt in Stage mode
+        if c.width < 1640.0 || !c.isStage {
+          if p.composerWidth != 0 {
+            return "BUG-097 regression: inline composerWidth=\(p.composerWidth) activated prematurely at W=\(c.width), isStage=\(c.isStage)"
+          }
+        } else {
+          if p.composerWidth < 220.0 {
+            return "BUG-097 regression: wide-screen inline composerWidth=\(p.composerWidth) < 220pt at W=\(c.width)"
+          }
+        }
+        // 2. At >= 1380pt in 1-col Stage, contextualActionsWidth MUST exceed real measured NSHostingView width of [paperplane + 收起中转篮 + 前置 + 采集访达]!
+        if c.isStage && c.isOneCol && c.width >= 1380.0 && p.composerWidth == 0 {
+          if Double(ctx1440Fit.width) > p.contextualActionsWidth {
+            return "BUG-097 regression: real 1-col contextual actions width=\(ctx1440Fit.width) exceeds contextualActionsWidth=\(p.contextualActionsWidth) at W=\(c.width) (truncates '收起中转篮'!)"
+          }
+        }
+        // 3. At 1440pt single-display 1-col Stage, freeing composer MUST leave generous >= 580pt center feed for Quota + Marquee!
+        if c.isStage && c.isOneCol && !c.hasMultiDisplay && abs(c.width - 1440.0) < 1e-6 {
+          if p.feedWidth < 580.0 {
+            return "BUG-097 regression: 1440pt 1-col center feedWidth=\(p.feedWidth) < 580pt"
+          }
+        }
+        // 4. Vertical clearance: contextual pills & FloatingHUDComposer must fit inside 42pt frame height with zero top/bottom chop!
+        if ctx1440Fit.height > 42.0 {
+          return "1-col contextual cluster height=\(ctx1440Fit.height) exceeds 42pt vertical budget"
+        }
+        if compFit.height > 42.0 {
+          return "BUG-097 regression: FloatingHUDComposer height=\(compFit.height) exceeds 42pt vertical budget (would clip flat top/bottom!)"
+        }
+        // 5. Structural guards on AmbientHeaderView: 42pt vertical cluster frames + Capsule clip on FloatingHUDComposer
+        if !headerSrc.contains("height: 42, alignment: .trailing)") || !headerSrc.contains("height: 42, alignment: .center)") {
+          return "BUG-097 regression: AmbientHeaderView right clusters missing 42pt vertical clearance"
+        }
+        if !headerSrc.contains(".clipShape(Capsule())") {
+          return "BUG-097 regression: AmbientHeaderView inline FloatingHUDComposer missing .clipShape(Capsule())"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-098 (External Cold-Launch Manageable-Window Selection Over L0 Popovers & Stepped 2.5s Cold-Launch Retries)
+
+  private struct ForegroundCGWindowCase: CustomStringConvertible {
+    let candidates: [(wid: Int, rect: CGRect)]
+    let belongsToTiledApp: Bool
+    let mainWindowIds: Set<Int>
+    let stageBounds: CGRect
+    var description: String {
+      let cs = candidates.map { "w\($0.wid)(\(Int($0.rect.width.isFinite ? $0.rect.width : -1))x\(Int($0.rect.height.isFinite ? $0.rect.height : -1)))" }.joined(separator: ",")
+      return "tiled=\(belongsToTiledApp) main=\(mainWindowIds.sorted()) cands=[\(cs)]"
+    }
+  }
+
+  private static func propBug098_ForegroundManageableWindowPreferenceAndColdLaunchRetries() {
+    let stage = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    // Exact live macOS 27.0.1 Calculator witness (#180):
+    // untitled 328x101 L0 tooltip/popover sits in front of real 230x408 AXStandardWindow!
+    let macOS27CalcWitness = ForegroundCGWindowCase(
+      candidates: [
+        (wid: 18529, rect: CGRect(x: 510, y: 141, width: 328, height: 101)),
+        (wid: 18524, rect: CGRect(x: 470, y: 234, width: 230, height: 408)),
+      ],
+      belongsToTiledApp: false, mainWindowIds: [], stageBounds: stage
+    )
+    // Multi-display external launch: small popover + secondary-screen window + stage-screen window
+    let multiDisplayWitness = ForegroundCGWindowCase(
+      candidates: [
+        (wid: 10, rect: CGRect(x: 200, y: 100, width: 200, height: 60)),
+        (wid: 11, rect: CGRect(x: 1600, y: 100, width: 800, height: 600)),
+        (wid: 12, rect: CGRect(x: 300, y: 120, width: 640, height: 480)),
+      ],
+      belongsToTiledApp: false, mainWindowIds: [], stageBounds: stage
+    )
+    // Already-tiled app with real child dialog (260x140) above main window -> preserve child popup!
+    let tiledWithPopupWitness = ForegroundCGWindowCase(
+      candidates: [
+        (wid: 20, rect: CGRect(x: 400, y: 200, width: 328, height: 40)),  // tiny strip (<120x80) -> skip
+        (wid: 21, rect: CGRect(x: 420, y: 220, width: 260, height: 140)), // real child dialog (>=120x80) -> pick!
+        (wid: 22, rect: CGRect(x: 0, y: 74, width: 1170, height: 726)),   // tiled main window
+      ],
+      belongsToTiledApp: true, mainWindowIds: [22], stageBounds: stage
+    )
+    // Adversarial NaN/Inf/tiny/zero-wid candidates
+    let adversarialBad = ForegroundCGWindowCase(
+      candidates: [
+        (wid: 0, rect: CGRect(x: 100, y: 100, width: 800, height: 600)),
+        (wid: 30, rect: CGRect(x: CGFloat.nan, y: 100, width: 800, height: 600)),
+        (wid: 31, rect: CGRect(x: 100, y: 100, width: 40, height: 15)),
+        (wid: 32, rect: CGRect(x: 100, y: 100, width: 328, height: 101)),
+      ],
+      belongsToTiledApp: false, mainWindowIds: [], stageBounds: stage
+    )
+
+    let seeds = [macOS27CalcWitness, multiDisplayWitness, tiledWithPopupWitness, adversarialBad]
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+    let stageStoreSrc = readRepoFile("macos-app/Sources/MissionStore+Stage.swift")
+
+    PBT.forAll(
+      "PROP-BUG-098",
+      "selectForegroundCGWindow prefers manageable on-stage windows over macOS 27 L0 popovers (Calculator 328x101 + 230x408) & stepped cold-launch retries cover >=2.0s without resetting backoff",
+      iterations: 350,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let n = rng.nextInt(in: 0...8)
+        var cands: [(wid: Int, rect: CGRect)] = []
+        var mains: Set<Int> = []
+        for i in 0..<n {
+          let wid = rng.nextInt(in: 0...8) == 0 ? 0 : (100 + i)
+          let rect: CGRect
+          switch rng.nextInt(in: 0...5) {
+          case 0: // sub-manageable popover/tooltip (like Calculator 328x101)
+            rect = CGRect(x: rng.nextCGFloat(in: 0...1000).rounded(), y: rng.nextCGFloat(in: 50...600).rounded(),
+                          width: rng.choose([80, 140, 260, 328]), height: rng.choose([30, 60, 95, 101]))
+          case 1: // manageable on-stage window (like Calculator 230x408 or Settings 715x680)
+            rect = CGRect(x: rng.nextCGFloat(in: 0...900).rounded(), y: rng.nextCGFloat(in: 40...400).rounded(),
+                          width: rng.choose([160, 230, 540, 715, 1170]), height: rng.choose([110, 322, 408, 680, 726]))
+            if rng.nextBool() { mains.insert(wid) }
+          case 2: // manageable off-stage secondary display window
+            rect = CGRect(x: 1600 + rng.nextCGFloat(in: 0...400).rounded(), y: 80, width: 800, height: 600)
+          case 3: // tiny ghost (<60x20)
+            rect = CGRect(x: 100, y: 100, width: rng.choose([1, 30, 59]), height: rng.choose([1, 10, 19]))
+          case 4: // adversarial non-finite
+            rect = CGRect(x: CGFloat.nan, y: 0, width: 500, height: 400)
+          default: // real popup (>=120x80)
+            rect = CGRect(x: 200, y: 200, width: rng.choose([120, 260, 380]), height: rng.choose([80, 100, 150]))
+          }
+          cands.append((wid: wid, rect: rect))
+        }
+        return ForegroundCGWindowCase(candidates: cands, belongsToTiledApp: rng.nextBool(), mainWindowIds: mains, stageBounds: stage)
+      },
+      shrink: { c in
+        PBTShrink.array(c.candidates).map {
+          ForegroundCGWindowCase(candidates: $0, belongsToTiledApp: c.belongsToTiledApp, mainWindowIds: c.mainWindowIds, stageBounds: c.stageBounds)
+        }
+      },
+      property: { c in
+        let picked = PerimeterStageController.selectForegroundCGWindow(
+          candidates: c.candidates, belongsToTiledApp: c.belongsToTiledApp,
+          mainWindowIds: c.mainWindowIds, stageBounds: c.stageBounds
+        )
+        let valid = c.candidates.filter { $0.wid > 0 && StageLayout.isFiniteRect($0.rect) && $0.rect.width >= 60 && $0.rect.height >= 20 }
+        if valid.isEmpty {
+          if picked != nil { return "selectForegroundCGWindow returned \(picked!) despite zero valid candidates" }
+        } else {
+          guard let p = picked else { return "selectForegroundCGWindow returned nil despite \(valid.count) valid candidates" }
+          if !valid.contains(where: { $0.wid == p.wid && $0.rect == p.rect }) {
+            return "picked window \(p) was not in valid candidate list"
+          }
+          if !c.belongsToTiledApp {
+            let manageable = valid.filter { StageLayout.isManageableWindowSize(width: $0.rect.width, height: $0.rect.height) }
+            if !manageable.isEmpty {
+              // MUST NEVER return a sub-manageable popover when ANY manageable window exists!
+              if !StageLayout.isManageableWindowSize(width: p.rect.width, height: p.rect.height) {
+                return "BUG-098 regression: sub-manageable popover \(p) shadowed manageable window(s) \(manageable)!"
+              }
+              // Prefer an on-stage manageable window whenever one exists!
+              let onStage = manageable.filter { StageLayout.isForeignWindowInStage(windowRect: $0.rect, stageBounds: c.stageBounds) }
+              if !onStage.isEmpty && !StageLayout.isForeignWindowInStage(windowRect: p.rect, stageBounds: c.stageBounds) {
+                return "BUG-098 regression: picked off-stage window \(p) instead of on-stage manageable window \(onStage[0])"
+              }
+            }
+          } else {
+            let real = valid.filter { c.mainWindowIds.contains($0.wid) || ($0.rect.width >= WindowCapabilities.minPopupWidth && $0.rect.height >= WindowCapabilities.minPopupHeight) }
+            if !real.isEmpty {
+              let isReal = c.mainWindowIds.contains(p.wid) || (p.rect.width >= WindowCapabilities.minPopupWidth && p.rect.height >= WindowCapabilities.minPopupHeight)
+              if !isReal { return "belongsToTiledApp picked sub-popup strip \(p) instead of real popup/main \(real[0])" }
+            }
+          }
+        }
+
+        // End-to-end witness check: macOS 27 Calculator (328x101 popover + 230x408 main) -> selects 18524 -> auto-adopts!
+        if c.candidates.count == 2 && c.candidates[0].wid == 18529 && c.candidates[1].wid == 18524 && !c.belongsToTiledApp {
+          guard let sel = picked, sel.wid == 18524 else {
+            return "macOS 27 Calculator witness did not pick main window 18524 (got \(String(describing: picked)))"
+          }
+          let role = classifyWindowRole(isMainCandidate: true, hasOwner: false, isDialogOrFloating: false, isSheet: false, rect: sel.rect, parentRect: nil)
+          let dec = classifyForegroundActivation(ForegroundActivationInput(
+            frontPid: 777, frontBundleId: "com.apple.calculator",
+            isOwnApp: false, isRegularActivationPolicy: true, isTransientSystemOverlay: false,
+            hasBlockingModal: false, isInProgrammaticGraceWindow: false, isWithinAntiThrashCooldown: false,
+            isOnStageDisplay: StageLayout.isForeignWindowInStage(windowRect: sel.rect, stageBounds: stage),
+            belongsToTiledApp: false, windowRole: role, frontWindowId: sel.wid,
+            matchedEntityId: nil, isVisibleInCurrentRibbon: false
+          ))
+          if dec != .adoptNewOrExternalApp(entityId: nil, pid: 777, bundleId: "com.apple.calculator") {
+            return "macOS 27 Calculator end-to-end adoption returned \(dec) instead of .adoptNewOrExternalApp!"
+          }
+        }
+
+        // 98-B stepped cold-launch retry schedule invariants
+        let retries = StageTiming.coldLaunchRetryDelaysSeconds
+        let launchChecks = StageTiming.externalLaunchCheckDelaysSeconds
+        if retries.count < 5 || retries.first != 0.0 || retries.contains(where: { !$0.isFinite || $0 < 0 }) {
+          return "BUG-098-B regression: invalid coldLaunchRetryDelaysSeconds=\(retries)"
+        }
+        let totalRetrySec = retries.reduce(0, +)
+        if totalRetrySec < 2.0 || totalRetrySec > 5.0 {
+          return "BUG-098-B regression: coldLaunchRetryDelaysSeconds total=\(totalRetrySec)s outside [2.0, 5.0]s"
+        }
+        if launchChecks.count < 2 || launchChecks.contains(where: { !$0.isFinite || $0 <= 0 }) {
+          return "BUG-098-B regression: invalid externalLaunchCheckDelaysSeconds=\(launchChecks)"
+        }
+        if !perimSrc.contains("selectForegroundCGWindow(") || !perimSrc.contains("externalLaunchCheckDelaysSeconds") {
+          return "BUG-098 regression: PerimeterStageController missing selectForegroundCGWindow or externalLaunchCheckDelaysSeconds wiring"
+        }
+        if !stageStoreSrc.contains("coldLaunchRetryDelaysSeconds") || !stageStoreSrc.contains("coldLaunchAdoptPid") {
+          return "BUG-098-B regression: MissionStore+Stage missing stepped coldLaunchRetryDelaysSeconds or in-flight coldLaunchAdoptPid dedup"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-099 (Tight 1.5pt Fast-Skip Guard, In-Flight Programmatic Grace & Verify Chrome Settling)
+
+  private struct Bug099Case: CustomStringConvertible {
+    let tx: CGFloat
+    let ty: CGFloat
+    let tw: CGFloat
+    let th: CGFloat
+    let dx: CGFloat
+    let dy: CGFloat
+    let dw: CGFloat
+    let dh: CGFloat
+    let tolW: CGFloat
+    let tolH: CGFloat
+    let lastSwitchAt: CFAbsoluteTime
+    let elapsed: Double
+    let graceSeconds: TimeInterval
+    let isTilingInFlight: Bool
+    var description: String {
+      "posDelta=(\(dx),\(dy)) szDelta=(\(dw),\(dh)) last=\(lastSwitchAt) dt=\(elapsed) grace=\(graceSeconds) inFlight=\(isTilingInFlight)"
+    }
+  }
+
+  private static func propBug099_TightFastSkipInFlightGraceAndChromeSettled() {
+    let gwSrc = readRepoFile("macos-app/Sources/AXWindowGateway.swift")
+    let engSrc = readRepoFile("macos-app/Sources/WindowTilingEngine.swift")
+    let perimSrc = readRepoFile("macos-app/Sources/PerimeterStageController.swift")
+    let verifyPySrc = readRepoFile("scripts/verify_stage.py")
+
+    let seeds: [Bug099Case] = [
+      // Exact live macOS 27 witness (#188): B1b #8 Finder at x=720 vs target x=723 (3pt shift eroded 6pt gutter to 3pt) + A4 Chrome 1028ms > 850ms while Notes tiling is in-flight!
+      Bug099Case(
+        tx: 723, ty: 74, tw: 717, th: 727, dx: -3.0, dy: 0.0, dw: 0.0, dh: 0.0, tolW: 6, tolH: 6,
+        lastSwitchAt: 1000.0, elapsed: 1.028, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: true
+      ),
+      // 1pt diagonal WindowServer rounding (hypot == sqrt(2) ~= 1.414 <= 1.5pt) must STILL fast-skip!
+      Bug099Case(
+        tx: 723, ty: 74, tw: 717, th: 727, dx: 1.0, dy: 1.0, dw: 0.0, dh: 0.0, tolW: 6, tolH: 6,
+        lastSwitchAt: 1000.0, elapsed: 0.40, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false
+      ),
+      // Just outside 1.5pt threshold (dx=1.51) must NOT fast-skip; expired grace with !inFlight allows genuine user adoption!
+      Bug099Case(
+        tx: 723, ty: 74, tw: 717, th: 727, dx: 1.51, dy: 0.0, dw: 0.0, dh: 0.0, tolW: 32, tolH: 32,
+        lastSwitchAt: 1000.0, elapsed: 0.90, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false
+      ),
+      // Clock skew / zero / NaN timestamps with inFlight=true vs inFlight=false
+      Bug099Case(
+        tx: 0, ty: 74, tw: 717, th: 727, dx: 2.0, dy: 0.0, dw: 0.0, dh: 0.0, tolW: .nan, tolH: -1,
+        lastSwitchAt: 0.0, elapsed: -5.0, graceSeconds: .nan, isTilingInFlight: true
+      ),
+      Bug099Case(
+        tx: 0, ty: 74, tw: 717, th: 727, dx: -2.0, dy: 1.0, dw: 0.0, dh: 0.0, tolW: 16, tolH: 16,
+        lastSwitchAt: 1000.0, elapsed: -0.25, graceSeconds: 0.85, isTilingInFlight: false
+      ),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-099",
+      "Tight 1.5pt fast-skip prevents 3pt gutter erosion (99a), in-flight programmatic grace blocks slow-activation boomerang adoption (99b) & verify_stage waits for chrome animateIn settle (99c)",
+      iterations: 350,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let dx: CGFloat = rng.nextInt(in: 0...4) == 0
+          ? rng.choose([-3.0, -2.0, -1.51, -1.0, 0.0, 1.0, 1.51, 2.0, 3.0, .nan])
+          : rng.nextCGFloat(in: -6.0...6.0)
+        let dy: CGFloat = rng.nextInt(in: 0...4) == 0
+          ? rng.choose([-3.0, -1.0, 0.0, 1.0, 3.0])
+          : rng.nextCGFloat(in: -4.0...4.0)
+        let dw: CGFloat = rng.nextInt(in: 0...2) == 0 ? 0.0 : rng.nextCGFloat(in: -12.0...12.0)
+        let dh: CGFloat = rng.nextInt(in: 0...2) == 0 ? 0.0 : rng.nextCGFloat(in: -12.0...12.0)
+        let lastAt: CFAbsoluteTime = rng.nextInt(in: 0...6) == 0
+          ? rng.choose([0.0, -10.0, .nan, .infinity])
+          : rng.nextDouble(in: 100.0...5000.0)
+        let dt: Double = rng.nextInt(in: 0...5) == 0
+          ? rng.choose([-1.0, 0.0, 0.4, 0.849, 0.85, 1.028, 3.0, .nan])
+          : rng.nextDouble(in: -0.5...2.5)
+        let grace: TimeInterval = rng.nextInt(in: 0...5) == 0
+          ? rng.choose([0.0, -0.5, .nan, StageTiming.programmaticSwitchGraceSeconds])
+          : rng.nextDouble(in: 0.1...2.0)
+        return Bug099Case(
+          tx: rng.nextCGFloat(in: 0...1440).rounded(),
+          ty: rng.nextCGFloat(in: 44...400).rounded(),
+          tw: rng.nextCGFloat(in: 320...1440).rounded(),
+          th: rng.nextCGFloat(in: 300...900).rounded(),
+          dx: dx, dy: dy, dw: dw, dh: dh,
+          tolW: rng.choose([.nan, -1, 4, 6, 16, 32, 64]),
+          tolH: rng.choose([.nan, 0, 6, 18, 32, 64]),
+          lastSwitchAt: lastAt,
+          elapsed: dt,
+          graceSeconds: grace,
+          isTilingInFlight: rng.nextBool()
+        )
+      },
+      shrink: { c in
+        var out: [Bug099Case] = []
+        if c.dx.isFinite && abs(c.dx) > 1.5 {
+          out.append(Bug099Case(
+            tx: c.tx, ty: c.ty, tw: c.tw, th: c.th, dx: c.dx > 0 ? 2.0 : -2.0, dy: 0, dw: 0, dh: 0,
+            tolW: c.tolW, tolH: c.tolH, lastSwitchAt: c.lastSwitchAt, elapsed: c.elapsed,
+            graceSeconds: c.graceSeconds, isTilingInFlight: c.isTilingInFlight
+          ))
+        }
+        if c.dw != 0 || c.dh != 0 {
+          out.append(Bug099Case(
+            tx: c.tx, ty: c.ty, tw: c.tw, th: c.th, dx: c.dx, dy: c.dy, dw: 0, dh: 0,
+            tolW: c.tolW, tolH: c.tolH, lastSwitchAt: c.lastSwitchAt, elapsed: c.elapsed,
+            graceSeconds: c.graceSeconds, isTilingInFlight: c.isTilingInFlight
+          ))
+        }
+        return out
+      },
+      property: { c in
+        // 1. BUG-099a: fastSkipPositionTolerance == 1.5 (absorbs 1pt sqrt(2) rounding, NEVER skips 3pt shift!)
+        if abs(AXWindowGateway.fastSkipPositionTolerance - 1.5) > 1e-9 {
+          return "BUG-099a regression: AXWindowGateway.fastSkipPositionTolerance=\(AXWindowGateway.fastSkipPositionTolerance) != 1.5"
+        }
+        // Exact B1b #8 witness: Finder at x=720 vs target x=723 (3pt shift) MUST NOT fast-skip!
+        if AXWindowGateway.isWithinFastSkipTolerance(
+          knownPos: CGPoint(x: 720, y: 74), knownSize: CGSize(width: 717, height: 727),
+          targetPos: CGPoint(x: 723, y: 74), targetSize: CGSize(width: 717, height: 727),
+          toleranceW: 6, toleranceH: 6
+        ) {
+          return "BUG-099a witness regression: 3pt shift (720 -> 723) was fast-skipped, collapsing 6pt gutter to 3pt!"
+        }
+        // 1pt diagonal WindowServer rounding (hypot == sqrt(2) <= 1.5) MUST STILL fast-skip!
+        if !AXWindowGateway.isWithinFastSkipTolerance(
+          knownPos: CGPoint(x: 724, y: 75), knownSize: CGSize(width: 717, height: 727),
+          targetPos: CGPoint(x: 723, y: 74), targetSize: CGSize(width: 717, height: 727),
+          toleranceW: 6, toleranceH: 6
+        ) {
+          return "BUG-099a regression: 1pt diagonal WindowServer rounding (sqrt(2) <= 1.5pt) lost fast-skip!"
+        }
+
+        let tPos = CGPoint(x: c.tx, y: c.ty)
+        let tSize = CGSize(width: c.tw, height: c.th)
+        let kPos = CGPoint(x: c.tx + c.dx, y: c.ty + c.dy)
+        let kSize = CGSize(width: c.tw + c.dw, height: c.th + c.dh)
+        let skipped = AXWindowGateway.isWithinFastSkipTolerance(
+          knownPos: kPos, knownSize: kSize, targetPos: tPos, targetSize: tSize,
+          toleranceW: c.tolW, toleranceH: c.tolH
+        )
+        let allFinite = kPos.x.isFinite && kPos.y.isFinite && kSize.width.isFinite && kSize.height.isFinite
+        if !allFinite && skipped {
+          return "non-finite frame falsely fast-skipped: \(c)"
+        }
+        if allFinite {
+          let dist = hypot(kPos.x - tPos.x, kPos.y - tPos.y)
+          if dist > AXWindowGateway.fastSkipPositionTolerance + 1e-6 && skipped {
+            return "BUG-099a regression: posDist=\(dist) > \(AXWindowGateway.fastSkipPositionTolerance) falsely fast-skipped (\(c))"
+          }
+          if dist <= AXWindowGateway.fastSkipPositionTolerance - 1e-6
+              && abs(kSize.width - tSize.width) <= 3.0 - 1e-6
+              && abs(kSize.height - tSize.height) <= 3.0 - 1e-6
+              && !skipped {
+            return "tight 1pt rounding case failed to fast-skip (\(c))"
+          }
+        }
+
+        // 2. BUG-099b: In-flight programmatic tiling grace predicate + end-to-end boomerang prevention!
+        let chromeLateGrace = PerimeterStageController.isInProgrammaticSwitchGrace(
+          now: 1001.028, lastSwitchAt: 1000.0, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: true
+        )
+        if !chromeLateGrace {
+          return "BUG-099b witness regression: slow Chrome activation (1028ms > 850ms) while Notes tiling is in-flight was NOT protected by grace!"
+        }
+        let chromeDecision = classifyForegroundActivation(ForegroundActivationInput(
+          frontPid: 404, frontBundleId: "com.google.Chrome",
+          isOwnApp: false, isRegularActivationPolicy: true, isTransientSystemOverlay: false,
+          hasBlockingModal: false, isInProgrammaticGraceWindow: chromeLateGrace,
+          isWithinAntiThrashCooldown: false, isOnStageDisplay: true,
+          belongsToTiledApp: false, windowRole: .main, frontWindowId: 9001,
+          matchedEntityId: "app-chrome", isVisibleInCurrentRibbon: false
+        ))
+        if chromeDecision != .ignoreNonManageable {
+          return "BUG-099b witness regression: late Chrome activation boomerang-adopted over Notes (\(chromeDecision))!"
+        }
+        // Once tiling finishes AND post-completion grace elapses, genuine external launch MUST still auto-adopt!
+        let afterGrace = PerimeterStageController.isInProgrammaticSwitchGrace(
+          now: 1002.0 + StageTiming.programmaticSwitchGraceSeconds + 0.05,
+          lastSwitchAt: 1002.0, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false
+        )
+        if afterGrace {
+          return "BUG-099b regression: programmatic grace never expired after completion + graceSeconds!"
+        }
+        let userDecision = classifyForegroundActivation(ForegroundActivationInput(
+          frontPid: 505, frontBundleId: "com.apple.calculator",
+          isOwnApp: false, isRegularActivationPolicy: true, isTransientSystemOverlay: false,
+          hasBlockingModal: false, isInProgrammaticGraceWindow: afterGrace,
+          isWithinAntiThrashCooldown: false, isOnStageDisplay: true,
+          belongsToTiledApp: false, windowRole: .main, frontWindowId: 9002,
+          matchedEntityId: nil, isVisibleInCurrentRibbon: false
+        ))
+        if userDecision != .adoptNewOrExternalApp(entityId: nil, pid: 505, bundleId: "com.apple.calculator") {
+          return "BUG-099b regression: genuine external launch blocked after grace expiry (\(userDecision))!"
+        }
+
+        // Generalized randomized equivalence for isInProgrammaticSwitchGrace
+        let now = c.lastSwitchAt + c.elapsed
+        let gotGrace = PerimeterStageController.isInProgrammaticSwitchGrace(
+          now: now, lastSwitchAt: c.lastSwitchAt, graceSeconds: c.graceSeconds, isTilingInFlight: c.isTilingInFlight
+        )
+        let expectGrace: Bool = {
+          if c.isTilingInFlight { return true }
+          guard now.isFinite, c.lastSwitchAt.isFinite, c.graceSeconds.isFinite,
+                c.lastSwitchAt > 0, c.graceSeconds > 0 else { return false }
+          let dt = now - c.lastSwitchAt
+          return dt >= 0 && dt < c.graceSeconds
+        }()
+        if gotGrace != expectGrace {
+          return "isInProgrammaticSwitchGrace mismatch: got \(gotGrace) != expected \(expectGrace) for \(c)"
+        }
+
+        // 3. Structural wiring checks across 99a / 99b / 99c
+        if !gwSrc.contains("fastSkipPositionTolerance: CGFloat = 1.5") || !gwSrc.contains("> Self.fastSkipPositionTolerance") {
+          return "BUG-099a regression: AXWindowGateway missing fastSkipPositionTolerance = 1.5 wiring"
+        }
+        if !engSrc.contains("var isTilingInFlight: Bool") || !engSrc.contains("inFlightTilingCount") || !engSrc.contains("<= 1.5") {
+          return "BUG-099a/b regression: WindowTilingEngine missing isTilingInFlight counter or <= 1.5 Phase 1 fast-skip guard"
+        }
+        if !perimSrc.contains("isInProgrammaticSwitchGrace(")
+            || !perimSrc.contains("store.tilingEngine.isTilingInFlight")
+            || !perimSrc.contains("self.markProgrammaticSwitch()") {
+          return "BUG-099b regression: PerimeterStageController missing isTilingInFlight grace or onComplete markProgrammaticSwitch()"
+        }
+        if !verifyPySrc.contains("def chrome_settled(") || !verifyPySrc.contains("chrome_settled(d,") {
+          return "BUG-099c regression: scripts/verify_stage.py missing chrome_settled() animateIn settle guard"
         }
         return nil
       }

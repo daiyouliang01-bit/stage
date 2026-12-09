@@ -25,6 +25,8 @@ enum CorePropertyTests {
     propBug015_AgentActivityFeedUniqueIDsLimitsAndThinking()
     propBug016_FileTailReaderCRLFZeroAndBoundary()
     propInv030_AppProfileAndMarkdownHelpers()
+    propBug084_FlushOuterSixPtColumnGutterAndFourPtDrawerGap()
+    propBug091_RibbonNeighborPrewarmIds()
   }
 
   // MARK: - PROP-BUG-001 (FocusRailOrder — Strict Weak Ordering, INV-014, INV-015)
@@ -260,8 +262,8 @@ enum CorePropertyTests {
             return "stageSlot has edge gap: slot=\(l.stageSlot) top=\(l.topBar) bot=\(l.ribbonScrollBar)"
           }
           if l.showsRightDrawer {
-            if abs(l.rightDrawer.minX - l.stageSlot.maxX) > 1e-6 || abs(l.rightDrawer.maxX - v.maxX) > 1e-6 {
-              return "rightDrawer not flush: slot=\(l.stageSlot) drawer=\(l.rightDrawer) vis=\(v)"
+            if abs((l.rightDrawer.minX - l.stageSlot.maxX) - StageLayout.drawerGap) > 1e-6 || abs(l.rightDrawer.maxX - v.maxX) > 1e-6 {
+              return "rightDrawer gap/flush violated: slot=\(l.stageSlot) drawer=\(l.rightDrawer) vis=\(v)"
             }
           } else if abs(l.stageSlot.maxX - v.maxX) > 1e-6 {
             return "stageSlot right edge not flush: \(l.stageSlot) in \(v)"
@@ -280,7 +282,7 @@ enum CorePropertyTests {
           let totalArea = l.topBar.width * l.topBar.height
             + l.ribbonScrollBar.width * l.ribbonScrollBar.height
             + l.stageSlot.width * l.stageSlot.height
-            + (l.showsRightDrawer ? l.rightDrawer.width * l.rightDrawer.height : 0)
+            + (l.showsRightDrawer ? (l.rightDrawer.width + StageLayout.drawerGap) * l.rightDrawer.height : 0)
           let expectedArea = v.width * v.height
           if abs(totalArea - expectedArea) > max(1.0, expectedArea * 1e-9) {
             return "2D area conservation violated: sum=\(totalArea) vs W*H=\(expectedArea)"
@@ -337,7 +339,9 @@ enum CorePropertyTests {
         if fixedCols.count > 1 {
           if Set(fixedCols.map(\.width)).count != 1 { return "ribbonColumns(count:) not equal width" }
           for (a, b) in zip(fixedCols, fixedCols.dropFirst()) {
-            if a.maxX > b.minX + 1e-6 { return "ribbonColumns(count:) overlapped" }
+            if b.minX - a.maxX < StageLayout.columnGap - 1e-6 {
+              return "ribbonColumns(count:) violated 6pt gutter: gap=\(b.minX - a.maxX)"
+            }
           }
           if fixedCols.last!.maxX > c.slot.maxX + 1e-6 { return "ribbonColumns(count:) exceeded slot" }
         }
@@ -372,7 +376,9 @@ enum CorePropertyTests {
             return "\(label) outside slot \(c.slot): \(cols)"
           }
           for (a, b) in zip(cols, cols.dropFirst()) {
-            if a.maxX > b.minX + 1e-6 { return "\(label) overlap: \(a) vs \(b)" }
+            if b.minX - a.maxX < StageLayout.columnGap - 1e-6 {
+              return "\(label) violated >= 6pt gutter: \(a) vs \(b) (gap=\(b.minX - a.maxX))"
+            }
           }
         }
 
@@ -1727,6 +1733,210 @@ enum CorePropertyTests {
         // MarkdownLite.codeBlocks never crashes and preserves content
         let blocks = MarkdownLite.codeBlocks("```swift\n\(text)\n```\n\(text)")
         if blocks.isEmpty { return "MarkdownLite.codeBlocks returned empty on non-empty input" }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-084 (Flush 0pt Outer Edges, >= 6pt Inter-Column Visual Gutter, 4pt Drawer Gap, No [4,0] Collapse & validColumns minGap, INV-045)
+
+  private struct GutterLayoutCase: CustomStringConvertible {
+    let slot: CGRect
+    let minWidths: [CGFloat]
+    let rejectGapTest: CGFloat
+    var description: String {
+      "slot=(\(slot.minX),\(slot.minY),\(slot.width)x\(slot.height)) mins=\(minWidths) testGap=\(rejectGapTest)"
+    }
+  }
+
+  private static func propBug084_FlushOuterSixPtColumnGutterAndFourPtDrawerGap() {
+    let seeds: [GutterLayoutCase] = [
+      // Exact #143 prover counterexample: slotW=1204, minWidths=[600,600] MUST return nil (NEVER collapse gutter to 4pt/0pt!)
+      GutterLayoutCase(slot: CGRect(x: 0, y: 40, width: 1204, height: 800), minWidths: [600, 600], rejectGapTest: 4.0),
+      // Exact feasible threshold: slotW=1206, minWidths=[600,600] -> [600,600] with exact 6pt gutter!
+      GutterLayoutCase(slot: CGRect(x: 0, y: 40, width: 1206, height: 800), minWidths: [600, 600], rejectGapTest: 5.99),
+      // Odd widths with flush right edge (no 1pt outer right gap!)
+      GutterLayoutCase(slot: CGRect(x: 0, y: 40, width: 1441, height: 812), minWidths: [400, 400], rejectGapTest: 0.0),
+      GutterLayoutCase(slot: CGRect(x: -1920, y: 40, width: 1919, height: 996), minWidths: [300, 450, 350], rejectGapTest: 3.5),
+      GutterLayoutCase(slot: CGRect(x: 1440, y: 40, width: 1417, height: 800), minWidths: [468, 468, 468], rejectGapTest: 5.5),
+      // Unfeasible 3-col under 6pt gutter: (1416 - 12)/3 = 468 < 470 -> MUST return nil!
+      GutterLayoutCase(slot: CGRect(x: 0, y: 40, width: 1416, height: 670), minWidths: [470, 470, 470], rejectGapTest: 2.0),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-084",
+      "StageLayout enforces 0pt outer edges, 4pt drawerGap, strict >=6pt columnGap (no [4,0] collapse) & validColumns(minGap:6) rejection (INV-045)",
+      iterations: 350,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let sx = rng.nextCGFloat(in: -2560...2560).rounded()
+        let sy = rng.nextCGFloat(in: 0...200).rounded()
+        let sw = rng.nextCGFloat(in: 480...5120).rounded()
+        let sh = rng.nextCGFloat(in: 300...2160).rounded()
+        let n = rng.nextInt(in: 1...4)
+        let mins = (0..<n).map { _ in rng.nextCGFloat(in: 0...900).rounded() }
+        let testGap = rng.choose([CGFloat(0), 1.0, 2.0, 4.0, 5.0, 5.99, 6.0, 7.0])
+        return GutterLayoutCase(slot: CGRect(x: sx, y: sy, width: sw, height: sh), minWidths: mins, rejectGapTest: testGap)
+      },
+      shrink: { c in
+        var out: [GutterLayoutCase] = []
+        if c.minWidths.count > 2 {
+          out.append(GutterLayoutCase(slot: c.slot, minWidths: Array(c.minWidths.dropLast()), rejectGapTest: c.rejectGapTest))
+        }
+        if c.slot.width > 660 {
+          let w2 = max(660, (c.slot.width * 0.5).rounded())
+          out.append(GutterLayoutCase(slot: CGRect(x: c.slot.minX, y: c.slot.minY, width: w2, height: c.slot.height), minWidths: c.minWidths, rejectGapTest: c.rejectGapTest))
+        }
+        return out
+      },
+      property: { c in
+        // 1. Exact Round 3 geometry constants
+        if StageLayout.outerPad != 0 || StageLayout.margin != 0 || StageLayout.gap != 0 || StageLayout.barGap != 0 {
+          return "outer/bar seam constants drifted from 0"
+        }
+        if StageLayout.columnGap != 6 || StageLayout.drawerGap != 4 {
+          return "columnGap=\(StageLayout.columnGap) drawerGap=\(StageLayout.drawerGap) != (6, 4)"
+        }
+
+        // 2. Necessary & sufficient feasibility under strict 6pt gutter (no [4,0] collapse!)
+        let n = c.minWidths.count
+        let reqW = max(StageLayout.minRibbonColumnWidth, c.minWidths.reduce(CGFloat(0)) { max($0, ceil(max(0, $1))) })
+        let fitted = StageLayout.fitRibbonColumnsZeroOverlap(in: c.slot, minWidths: c.minWidths)
+        let exactFeasible: Bool
+        if n == 1 {
+          exactFeasible = c.slot.width >= reqW
+        } else {
+          let totalGaps = StageLayout.columnGap * CGFloat(n - 1)
+          exactFeasible = c.slot.width >= totalGaps && floor((c.slot.width - totalGaps) / CGFloat(n)) >= reqW
+        }
+
+        if exactFeasible {
+          guard let cols = fitted else {
+            return "feasible strict-6pt layout returned nil: slotW=\(c.slot.width), reqW=\(reqW), n=\(n)"
+          }
+          if cols.count != n { return "column count mismatch \(cols.count) != \(n)" }
+          if Set(cols.map(\.width)).count != 1 { return "non-equal column widths: \(cols.map(\.width))" }
+          if abs(cols.first!.minX - c.slot.minX) > 1e-6 {
+            return "left outer edge not flush 0pt: \(cols.first!.minX) vs \(c.slot.minX)"
+          }
+          if n >= 2 && abs(cols.last!.maxX - c.slot.maxX) > 1e-6 {
+            return "right outer edge not flush 0pt: \(cols.last!.maxX) vs \(c.slot.maxX)"
+          }
+          for (a, b) in zip(cols, cols.dropFirst()) {
+            let gutter = b.minX - a.maxX
+            if gutter < StageLayout.columnGap - 1e-6 {
+              return "inter-column gutter collapsed below 6pt: \(gutter) in \(cols)"
+            }
+          }
+        } else if fitted != nil {
+          return "infeasible strict-6pt layout silently collapsed gutter instead of returning nil: slotW=\(c.slot.width), mins=\(c.minWidths), got=\(fitted!)"
+        }
+
+        // 3. validColumns(minGap: 6) strictly rejects any adjacent gap < 6pt (BUG-094)
+        let syntheticSlot = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        let syntheticCols = [
+          CGRect(x: 0, y: 0, width: 400, height: 600),
+          CGRect(x: 400 + c.rejectGapTest, y: 0, width: 400, height: 600),
+        ]
+        let validated = StageLayout.validColumns(syntheticCols, in: syntheticSlot, minGap: StageLayout.columnGap)
+        if c.rejectGapTest < StageLayout.columnGap {
+          if validated != nil {
+            return "validColumns(minGap: 6) accepted gap=\(c.rejectGapTest) < 6!"
+          }
+        } else {
+          if validated == nil {
+            return "validColumns(minGap: 6) rejected valid gap=\(c.rejectGapTest) >= 6!"
+          }
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-091 (RibbonStrip.neighborPrewarmIds Validity & Bounds Safety)
+
+  private struct PrewarmCase: CustomStringConvertible {
+    let allIds: [String]
+    let pinnedIds: [String]
+    let cap: Int
+    let offset: Int
+    let rawFreeSlots: Int
+    var description: String {
+      "n=\(allIds.count) pins=\(pinnedIds.count) cap=\(cap) off=\(offset) free=\(rawFreeSlots)"
+    }
+  }
+
+  private static func propBug091_RibbonNeighborPrewarmIds() {
+    let seeds: [PrewarmCase] = [
+      PrewarmCase(allIds: ["a", "b", "c", "d", "e"], pinnedIds: ["a"], cap: 2, offset: 0, rawFreeSlots: 1),
+      PrewarmCase(allIds: ["a", "b", "c", "d", "e"], pinnedIds: ["a"], cap: 2, offset: 1, rawFreeSlots: 1),
+      PrewarmCase(allIds: ["a", "b", "c", "d", "e"], pinnedIds: ["a"], cap: 2, offset: 3, rawFreeSlots: 1),
+      PrewarmCase(allIds: ["a", "b"], pinnedIds: [], cap: 3, offset: 0, rawFreeSlots: 3),
+      PrewarmCase(allIds: [], pinnedIds: [], cap: 2, offset: 0, rawFreeSlots: 2),
+      PrewarmCase(allIds: ["a", "b", "c", "d"], pinnedIds: ["a", "b"], cap: 2, offset: -5, rawFreeSlots: 0),
+      PrewarmCase(allIds: ["a", "b", "c", "d"], pinnedIds: ["a"], cap: 2, offset: 99, rawFreeSlots: -3),
+      PrewarmCase(allIds: ["a", "b", "c", "d"], pinnedIds: ["a"], cap: 2, offset: 0, rawFreeSlots: Int.max),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-091",
+      "RibbonStrip.neighborPrewarmIds returns <=2 unique off-viewport adjacent scrollable IDs with zero visible overlap or overflow",
+      iterations: 300,
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let n = rng.nextInt(in: 0...12)
+        let ids = (0..<n).map { "app-\($0)" }
+        let pins = rng.subset(ids, maxCount: min(3, n))
+        let cap = rng.choose([0, 1, 2, 3, 4])
+        let off = rng.nextInt(in: -3...12)
+        let free = rng.choose([-1, 0, 1, 2, 3, 10])
+        return PrewarmCase(allIds: ids, pinnedIds: pins, cap: cap, offset: off, rawFreeSlots: free)
+      },
+      shrink: { c in
+        PBTShrink.array(c.allIds).map { PrewarmCase(allIds: $0, pinnedIds: c.pinnedIds, cap: c.cap, offset: c.offset, rawFreeSlots: c.rawFreeSlots) }
+      },
+      property: { c in
+        let vp = RibbonStrip.viewport(allIds: c.allIds, pinnedIds: c.pinnedIds, cap: c.cap, offset: c.offset)
+        let prewarm = RibbonStrip.neighborPrewarmIds(viewport: vp)
+        let visibleSet = Set(vp.visibleIds)
+        let scrollSet = Set(vp.scrollableIds)
+
+        if prewarm.count > 2 {
+          return "neighborPrewarmIds returned >2 entries: \(prewarm)"
+        }
+        if Set(prewarm).count != prewarm.count {
+          return "neighborPrewarmIds returned duplicates: \(prewarm)"
+        }
+        for id in prewarm {
+          if visibleSet.contains(id) {
+            return "neighborPrewarmIds leaked visible ID '\(id)' (visible=\(vp.visibleIds))"
+          }
+          if !scrollSet.contains(id) {
+            return "neighborPrewarmIds returned non-scrollable ID '\(id)' (scrollable=\(vp.scrollableIds))"
+          }
+        }
+        // Check exact expected right & left neighbors when in bounds
+        let nextIdx = vp.offset + vp.freeSlots
+        if vp.freeSlots > 0 && nextIdx >= 0 && nextIdx < vp.scrollableIds.count {
+          let rightId = vp.scrollableIds[nextIdx]
+          if !visibleSet.contains(rightId) && !prewarm.contains(rightId) {
+            return "missed right neighbor '\(rightId)' at idx \(nextIdx) (got \(prewarm))"
+          }
+        }
+        let prevIdx = vp.offset - 1
+        if vp.freeSlots > 0 && prevIdx >= 0 && prevIdx < vp.scrollableIds.count {
+          let leftId = vp.scrollableIds[prevIdx]
+          if !visibleSet.contains(leftId) && !prewarm.contains(leftId) {
+            return "missed left neighbor '\(leftId)' at idx \(prevIdx) (got \(prewarm))"
+          }
+        }
+        // Overload safety (incl. Int.max freeSlots!)
+        let overload = RibbonStrip.neighborPrewarmIds(
+          ordered: vp.orderedIds, offset: vp.offset, freeSlots: c.rawFreeSlots, pinnedCount: vp.pinnedCount
+        )
+        if overload.count > 2 || Set(overload).count != overload.count {
+          return "neighborPrewarmIds(ordered:...) returned invalid result: \(overload)"
+        }
         return nil
       }
     )

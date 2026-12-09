@@ -7,9 +7,9 @@ pub mod spatial;
 pub mod theme;
 
 pub use chrome::{
-    effective_top_bar_height, BottomRailItem, BottomRailState, ChromeAction, ChromePanelKind,
-    ChromeRenderSnapshot, ClipboardShelf, HotkeyId, MarqueeSegment, MarqueeState, ShelfItem,
-    ShelfItemKind, TopBarLayout, NON_ACTIVATING_PANEL_EX_STYLE,
+    effective_top_bar_height, BackdropColumnFrame, BottomRailItem, BottomRailState, ChromeAction,
+    ChromePanelKind, ChromeRenderSnapshot, ClipboardShelf, HotkeyId, MarqueeSegment, MarqueeState,
+    ShelfItem, ShelfItemKind, TopBarLayout, NON_ACTIVATING_PANEL_EX_STYLE,
 };
 pub use spatial::{
     compute_spatial_grid, compute_thumbnail_projection, hit_test_card, DwmThumbnailBackend,

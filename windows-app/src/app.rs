@@ -28,8 +28,8 @@ use crate::platform::windows::{
     process_stem_from_path, windows_to_running_apps, DiscoveredWindow, RawHwnd,
 };
 use crate::ui::chrome::{
-    BottomRailState, ChromeAction, ChromeRenderSnapshot, ClipboardShelf, MarqueeSegment,
-    MarqueeState,
+    BackdropColumnFrame, BottomRailState, ChromeAction, ChromeRenderSnapshot, ClipboardShelf,
+    MarqueeSegment, MarqueeState,
 };
 use crate::ui::spatial::{compute_spatial_grid, SpatialCardLayout, SpatialGridConfig};
 use crate::ui::theme::WinPalette;
@@ -41,6 +41,7 @@ pub struct LaunchConfig {
     pub columns: usize,
     pub initial_mode: ViewMode,
     pub journal_path: PathBuf,
+    pub capabilities_path: Option<PathBuf>,
     pub agents_config_path: Option<PathBuf>,
     pub quotas_dir: Option<PathBuf>,
 }
@@ -70,6 +71,10 @@ pub struct StageApp<O: Win32WindowOps> {
     pub pinned_ids: Vec<String>,
     pub ribbon_offset: usize,
     pub active_entity_id: Option<String>,
+    pub backdrop_columns: Vec<BackdropColumnFrame>,
+    pub gutter_dividers: Vec<Rect>,
+    pub auto_adopted_count: usize,
+    pub last_adopted_entity_id: Option<String>,
     pub extra_quota_dirs: Vec<PathBuf>,
     pub quota_accounts: Vec<QuotaAccountInfo>,
     pub token_speeds: Vec<TokenSpeedSample>,
@@ -102,6 +107,11 @@ impl<O: Win32WindowOps> StageApp<O> {
             extra_quota_dirs.push(qdir);
         }
 
+        let tiler = match cfg.capabilities_path {
+            Some(caps_path) => StageTiler::with_capabilities_path(ops, cfg.journal_path, caps_path),
+            None => StageTiler::new(ops, cfg.journal_path),
+        };
+
         Self {
             self_pid,
             theme: cfg.theme,
@@ -124,6 +134,10 @@ impl<O: Win32WindowOps> StageApp<O> {
             pinned_ids: Vec::new(),
             ribbon_offset: 0,
             active_entity_id: None,
+            backdrop_columns: Vec::new(),
+            gutter_dividers: Vec::new(),
+            auto_adopted_count: 0,
+            last_adopted_entity_id: None,
             extra_quota_dirs,
             quota_accounts: Vec::new(),
             token_speeds: Vec::new(),
@@ -136,7 +150,7 @@ impl<O: Win32WindowOps> StageApp<O> {
             marquee: MarqueeState::new(38.0),
             bottom_rail: BottomRailState::default(),
             shelf: ClipboardShelf::new(),
-            tiler: StageTiler::new(ops, cfg.journal_path),
+            tiler,
             guardian: WinEventGuardian::new(self_pid),
             should_quit: false,
         }
@@ -476,6 +490,27 @@ impl<O: Win32WindowOps> StageApp<O> {
         );
         self.ribbon_offset = res.fitted.viewport.offset;
 
+        // Build crisp backdrop active-column focus rings & inter-column gutter dividers (`INV-045`, `BUG-092`).
+        let col_phys_pairs: Vec<(String, Rect)> = res
+            .plans
+            .iter()
+            .map(|p| {
+                (
+                    p.entity_id.clone(),
+                    monitor.logical_to_physical(p.logical_column_rect),
+                )
+            })
+            .collect();
+        let (backdrop_cols, gutter_divs) = BackdropColumnFrame::build_frames(
+            monitor.work_area,
+            &col_phys_pairs,
+            self.active_entity_id.as_deref(),
+            &self.pinned_ids,
+            monitor.dpi.factor(),
+        );
+        self.backdrop_columns = backdrop_cols;
+        self.gutter_dividers = gutter_divs;
+
         // Refresh 40pt bottom rail pill layout (including matched universal quota badges!).
         let phys_layout =
             monitor.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
@@ -507,12 +542,88 @@ impl<O: Win32WindowOps> StageApp<O> {
             item.quota_badge = self.matched_quotas_by_entity.get(&item.entity_id).cloned();
         }
 
+        let entity_by_hwnd: HashMap<RawHwnd, String> = self
+            .entities
+            .iter()
+            .filter_map(|e| e.window_id.map(|h| (h, e.id.clone())))
+            .collect();
+        let visible_tiled_pids: Vec<u32> = res
+            .plans
+            .iter()
+            .filter_map(|p| self.entities_by_id.get(&p.entity_id).map(|e| e.pid))
+            .collect();
         self.guardian.update_active_sets(
             true,
             self.tiler.active_tiled_hwnds.iter().copied(),
             std::iter::empty(),
         );
+        self.guardian.update_adoption_context(
+            entity_by_hwnd,
+            res.fitted.viewport.visible_ids.clone(),
+            visible_tiled_pids,
+        );
         Some(res)
+    }
+
+    /// Immediately auto-adopts a newly opened or externally activated regular Windows app into the
+    /// active Stage slot (`BUG-081`, `INV-051`), tiles it inside `stage_slot` (ZERO overlap with
+    /// `right_drawer`), and deterministically sinks every displaced window behind `backdrop_hwnd`!
+    pub fn adopt_external_window(
+        &mut self,
+        hwnd: RawHwnd,
+        pid: u32,
+        known_entity_id: Option<&str>,
+        refreshed_windows: Option<&[DiscoveredWindow]>,
+        backdrop_hwnd: Option<RawHwnd>,
+        now_secs: f64,
+    ) -> Option<String> {
+        if self.view_mode != ViewMode::Stage {
+            return None;
+        }
+        if let Some(wins) = refreshed_windows {
+            self.refresh_windows(wins, Some(hwnd), now_secs);
+        }
+        let eid = known_entity_id
+            .filter(|id| self.entities_by_id.contains_key(*id))
+            .map(str::to_string)
+            .or_else(|| {
+                self.entities
+                    .iter()
+                    .find(|e| e.window_id == Some(hwnd))
+                    .map(|e| e.id.clone())
+            })
+            .or_else(|| {
+                if pid == 0 {
+                    None
+                } else {
+                    self.entities
+                        .iter()
+                        .find(|e| e.pid == pid && e.window_id.is_some())
+                        .map(|e| e.id.clone())
+                }
+            })?;
+
+        self.guardian.mark_programmatic_switch(now_secs);
+        self.active_entity_id = Some(eid.clone());
+        let bumped = FocusRailOrder::bump(self.focus_usage.get(&eid), now_secs);
+        self.focus_usage.insert(eid.clone(), bumped);
+
+        let vp = RibbonStrip::viewport(
+            &self.base_order_ids,
+            &self.pinned_ids,
+            self.desired_columns,
+            self.ribbon_offset,
+        );
+        self.ribbon_offset = RibbonStrip::offset_to_include_in_viewport(&eid, &vp);
+
+        let mon_opt = self.active_monitor().cloned();
+        if let Some(ent) = self.entities_by_id.get(&eid).cloned() {
+            let _ = self.tiler.prepare_window_for_focus(&ent, mon_opt.as_ref());
+        }
+        let _ = self.sync_stage_tiling(backdrop_hwnd);
+        self.auto_adopted_count = self.auto_adopted_count.saturating_add(1);
+        self.last_adopted_entity_id = Some(eid.clone());
+        Some(eid)
     }
 
     /// Computes Spatial Card Wall card positions for the active monitor.
@@ -531,13 +642,17 @@ impl<O: Win32WindowOps> StageApp<O> {
     pub fn handle_action(&mut self, action: ChromeAction, now_secs: f64) {
         match action {
             ChromeAction::SetViewMode(mode) => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 self.view_mode = mode;
                 if mode == ViewMode::Spatial {
                     self.pinned_monitor_id = None;
                     self.guardian.stage_active = false;
+                    self.backdrop_columns.clear();
+                    self.gutter_dividers.clear();
                 }
             }
             ChromeAction::SetColumns(cols) => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 self.desired_columns = cols.clamp(1, 3);
                 self.view_mode = ViewMode::Stage;
                 if self.desired_columns > 1 {
@@ -561,7 +676,11 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.rebuild_marquee_segments(now_secs);
             }
             ChromeAction::SelectEntity(id) => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 self.active_entity_id = Some(id.clone());
+                for col in &mut self.backdrop_columns {
+                    col.is_active = col.entity_id == id;
+                }
                 let bumped = FocusRailOrder::bump(self.focus_usage.get(&id), now_secs);
                 self.focus_usage.insert(id.clone(), bumped);
                 let vp = RibbonStrip::viewport(
@@ -571,18 +690,25 @@ impl<O: Win32WindowOps> StageApp<O> {
                     self.ribbon_offset,
                 );
                 self.ribbon_offset = RibbonStrip::offset_to_include_in_viewport(&id, &vp);
-                if let Some(hwnd) = self.entities_by_id.get(&id).and_then(|e| e.window_id) {
-                    if self.tiler.ops.is_iconic(hwnd) {
-                        let _ = self.tiler.ops.restore_window(hwnd);
+                if let Some(ent) = self.entities_by_id.get(&id).cloned() {
+                    if let Some(hwnd) = ent.window_id {
+                        if self.view_mode == ViewMode::Stage {
+                            let mon = self.active_monitor().cloned();
+                            let _ = self.tiler.prepare_window_for_focus(&ent, mon.as_ref());
+                        } else if self.tiler.ops.is_iconic(hwnd) {
+                            let _ = self.tiler.ops.restore_window(hwnd);
+                        }
+                        let _ = self.tiler.ops.set_foreground(hwnd);
                     }
-                    let _ = self.tiler.ops.set_foreground(hwnd);
                 }
             }
             ChromeAction::TogglePinEntity(id) => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 let (next_pinned, _) = RibbonStrip::toggle_pin(&id, &self.pinned_ids);
                 self.pinned_ids = next_pinned;
             }
             ChromeAction::ReorderRibbon { from_id, to_index } => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 let res = RibbonStrip::reorder(
                     &self.base_order_ids,
                     &self.pinned_ids,
@@ -593,6 +719,7 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.pinned_ids = res.pinned_ids;
             }
             ChromeAction::ScrollRibbon(delta) => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 let vp = RibbonStrip::viewport(
                     &self.base_order_ids,
                     &self.pinned_ids,
@@ -602,9 +729,11 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.ribbon_offset = RibbonStrip::step_in_viewport(&vp, delta);
             }
             ChromeAction::ScrollRibbonToFront => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 self.ribbon_offset = 0;
             }
             ChromeAction::CycleMonitor => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 let cur = self.active_monitor().map(|m| m.id);
                 if let Some(next) = next_stage_monitor(&self.monitors, cur) {
                     let next_id = next.id;
@@ -619,10 +748,28 @@ impl<O: Win32WindowOps> StageApp<O> {
             ChromeAction::PasteShelfItem(_id) => {
                 // On Windows GUI loop, `win32::write_clipboard_and_paste` delivers this item.
             }
+            ChromeAction::ReturnEntity(id) => {
+                self.guardian.mark_programmatic_switch(now_secs);
+                let cur_gen = self.tiler.journal.current_generation();
+                let _ = self.tiler.return_single_window(&id, cur_gen);
+            }
+            ChromeAction::ResetCapability(id) => {
+                let bundle = self.entities_by_id.get(&id).map(|e| e.bundle_id.clone());
+                let _ = self.tiler.reset_capability(&id, bundle.as_deref());
+            }
+            ChromeAction::ResetAllCapabilities => {
+                let _ = self.tiler.reset_all_capabilities();
+            }
+            ChromeAction::OpenSettingsMenu => {
+                // Handled directly via Win32 popup context menu in `chrome::win32::panel_wnd_proc`.
+            }
             ChromeAction::RestoreAllWindows => {
+                self.guardian.mark_programmatic_switch(now_secs);
                 let _ = self.tiler.restore_all_borrowed();
                 self.view_mode = ViewMode::Spatial;
                 self.pinned_monitor_id = None;
+                self.backdrop_columns.clear();
+                self.gutter_dividers.clear();
             }
             ChromeAction::Quit => {
                 let _ = self.tiler.restore_all_borrowed();
@@ -663,6 +810,9 @@ impl<O: Win32WindowOps> StageApp<O> {
             marquee_gap_px: self.marquee.gap_px,
             marquee_paused: self.marquee.paused_on_hover,
             monitor_label,
+            online_count: self.entities.len(),
+            backdrop_columns: self.backdrop_columns.clone(),
+            gutter_dividers: self.gutter_dividers.clone(),
             rail_column_buttons: self.bottom_rail.column_buttons.clone(),
             rail_items: self.bottom_rail.items.clone(),
             shelf_items: self.shelf.items().cloned().collect(),

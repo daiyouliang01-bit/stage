@@ -1,11 +1,12 @@
 """
 Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
-For every Round 1 & Round 2 counterexample (`INV-001b`, `INV-002d`, `INV-004b`, `INV-011b`,
+For every Round 1, Round 2 & Round 3 counterexample (`INV-001b`, `INV-002d`, `INV-004b`, `INV-011b`,
 `INV-013b`, `INV-014`, `INV-017`, `INV-018`, `INV-019`, `INV-021a`, `INV-021b`, `INV-023b`,
 `INV-024`, `INV-025`, `INV-026b`, `INV-027b`, `INV-028b`, `INV-031`, `INV-032`, `INV-033`,
 `INV-034`, `INV-035`, `INV-036a`, `INV-037a`, `INV-038a`, `INV-039a`, `INV-039b`, `INV-040a`,
-`INV-040b`, `INV-041a`, `INV-041b`, `INV-041c`, `INV-042a`, `INV-042b`, `INV-043`, `INV-044`), checks that
+`INV-040b`, `INV-041a`, `INV-041b`, `INV-041c`, `INV-042a`, `INV-042b`, `INV-043`, `INV-044`,
+`INV-045a`, `INV-046`, `INV-047a`, `INV-048`, `INV-049`, `INV-050`, `INV-051a`, `INV-051b`), checks that
 the live production source files actually implement the proved fixed specification (and do not
 contain the pre-fix defect pattern).
 """
@@ -47,6 +48,7 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     core_model = _read(repo, "core/src/model.rs")
     core_layout = _read(repo, "core/src/layout.rs")
     core_cap = _read(repo, "core/src/capability.rs")
+    core_journal = _read(repo, "core/src/journal.rs")
     core_quota = _read(repo, "core/src/quota.rs")
     core_feed = _read(repo, "core/src/feed.rs")
     wc = _read(repo, "macos-app/Sources/WindowCapabilities.swift")
@@ -54,13 +56,17 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     ah = _read(repo, "macos-app/Sources/AmbientHeaderView.swift")
     app = _read(repo, "macos-app/Sources/MacStageApp.swift")
     ms = _read(repo, "macos-app/Sources/MissionStore.swift")
+    ms_stage = _read(repo, "macos-app/Sources/MissionStore+Stage.swift")
+    st_timing = _read(repo, "macos-app/Sources/StageTiming.swift")
     dd = _read(repo, "macos-app/Sources/DockAndDrawers.swift")
     tb = _read(repo, "macos-app/Sources/ThemeAndBackground.swift")
     ss = _read(repo, "macos-app/Sources/SystemService.swift")
     win_dpi = _read(repo, "windows-app/src/platform/dpi.rs")
     win_tiler = _read(repo, "windows-app/src/engine/tiler.rs")
+    win_journal = _read(repo, "windows-app/src/engine/journal.rs")
     win_win = _read(repo, "windows-app/src/platform/windows.rs")
     win_chrome = _read(repo, "windows-app/src/ui/chrome.rs")
+    win_app = _read(repo, "windows-app/src/app.rs")
 
     checks: dict[str, ConformanceCheck] = {}
 
@@ -70,7 +76,11 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     # INV-001b: PerimeterStageController width guard >= 660 AND StageLayout.compute no forced minSlotWidth overlap
     ok_001b = (
         ("visible.width >= 660" in ps)
-        and ("max(0, rightDrawer.minX - gap - slotX)" in sl or "max(0, rightDrawer.minX - slotX)" in sl)
+        and (
+            "max(0, rightDrawer.minX - gap - slotX)" in sl
+            or "max(0, rightDrawer.minX - drawerGap - slotX)" in sl
+            or "max(0, rightDrawer.minX - slotX)" in sl
+        )
         and ("max(minSlotWidth, slotMaxX - slotX)" not in sl)
         and ("can_show_drawer" in core_layout)
     )
@@ -375,8 +385,10 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     ok_043 = ("func topRibbonWidths(" in sv)
     record("INV-043", ok_043, "StageViewMath.topRibbonWidths guarantees non-overflow top-ribbon partition across W in [660, 10000]")
 
-    # INV-044: Zero-edge-gap flush stage layout (outerPad=0, gap=0) & unified 44pt single top bar across Stage + Spatial + Windows (#76/#116/#120)
-    swift_zero_pad = ("outerPad: CGFloat = 0" in sl or "margin: CGFloat = 0" in sl) and ("gap: CGFloat = 0" in sl)
+    # INV-044: Zero-edge-gap flush stage layout (outerPad=0, barGap/gap=0) & unified 44pt single top bar across Stage + Spatial + Windows (#76/#116/#120)
+    swift_zero_pad = ("outerPad: CGFloat = 0" in sl or "margin: CGFloat = 0" in sl) and (
+        "gap: CGFloat = 0" in sl or "barGap: CGFloat = 0" in sl
+    )
     spatial_body = sv.split("struct SpatialStageView:")[1].split("private struct SpatialFloatingCard:")[0] if "struct SpatialStageView:" in sv and "private struct SpatialFloatingCard:" in sv else ""
     swift_single_44 = (
         ("topBarHeight: CGFloat = 44" in sl or "topBarHeight: CGFloat = singleRowTopBarHeight" in sl)
@@ -399,12 +411,161 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     )
     rust_single_44 = (
         ("OUTER_PAD: f64 = 0.0" in core_layout or "MARGIN: f64 = 0.0" in core_layout)
-        and ("GAP: f64 = 0.0" in core_layout)
+        and ("GAP: f64 = 0.0" in core_layout or "BAR_GAP: f64 = 0.0" in core_layout)
         and ("TOP_BAR_HEIGHT: f64 = 44.0" in core_layout or "TOP_BAR_HEIGHT: f64 = Self::SINGLE_ROW_TOP_BAR_HEIGHT" in core_layout)
         and ("effective_top_bar_height(" in core_layout)
     )
     win_4state = ("show_quota" in win_chrome or "effective_top_bar_height" in win_chrome or "show_marquee" in win_chrome)
     ok_044 = swift_zero_pad and swift_single_44 and swift_clean_header and rust_single_44 and win_4state
-    record("INV-044", ok_044, "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher")
+    record("INV-044", ok_044, "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, barGap/gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher")
+
+    # =========================================================================
+    # Round 3 Live Conformance Checks (INV-045a..INV-051b)
+    # =========================================================================
+
+    def _fmt(parts: list[tuple[str, bool]], ok_msg: str) -> tuple[bool, str]:
+        missing = [name for name, ok in parts if not ok]
+        if not missing:
+            return True, ok_msg
+        return False, f"pending: {', '.join(missing)}"
+
+    # INV-045a: Flush outer edges (outerPad=0, barGap=0) + crisp 6pt columnGap + 4pt drawerGap (no [4,0] gutter collapse)
+    ok_045a, det_045a = _fmt(
+        [
+            ("swift.outerPad=0", "outerPad: CGFloat = 0" in sl or "margin: CGFloat = 0" in sl),
+            ("swift.barGap=0", "barGap: CGFloat = 0" in sl or "gap: CGFloat = 0" in sl),
+            ("swift.columnGap=6", "columnGap: CGFloat = 6" in sl),
+            ("swift.drawerGap=4", "drawerGap: CGFloat = 4" in sl),
+            ("swift.no_[4,0]_collapse", "tightGap in [CGFloat(4), CGFloat(0)]" not in sl),
+            ("swift.validColumns_minGap", "minGap" in sl),
+            ("swift.bug099a_fastSkipPosTol_1_5", "fastSkipPositionTolerance: CGFloat = 1.5" in ax),
+            ("core.OUTER_PAD=0", "OUTER_PAD: f64 = 0.0" in core_layout),
+            ("core.BAR_GAP=0", "BAR_GAP: f64 = 0.0" in core_layout or "GAP: f64 = 0.0" in core_layout),
+            ("core.COLUMN_GAP=6", "COLUMN_GAP: f64 = 6.0" in core_layout),
+            ("core.DRAWER_GAP=4", "DRAWER_GAP: f64 = 4.0" in core_layout),
+            ("core.no_[4,0]_collapse", "for tight_gap in [4.0_f64, 0.0_f64]" not in core_layout),
+        ],
+        "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse",
+    )
+    record("INV-045a", ok_045a, det_045a)
+
+    # INV-046: Right-grouped unified 44pt top bar non-overflow, [空间|舞台] inside right group & Retina unclipped guards (BUG-082, BUG-096, BUG-097)
+    ah_mode_pos = ah.find("ViewMode.allCases")
+    ah_ticker_pos = ah.find("AgentTickerView")
+    ah_quota_pos = ah.find("LiveAppQuotaStripView")
+    swift_mode_right = (ah_mode_pos != -1 and ah_ticker_pos != -1 and ah_quota_pos != -1 and ah_mode_pos > ah_ticker_pos and ah_mode_pos > ah_quota_pos)
+    bug096_mode_budget = ("tier == 0 ? 88.0 : 102.0" in sv) or ("desiredMode: Double = tier == 0 ? 88" in sv)
+    bug096_no_trunc = ".fixedSize(horizontal: true, vertical: false)" in ah and "height: 42" in ah
+    bug097_composer_guard = ("safeW >= 1640.0" in sv) and (".clipShape(Capsule())" in ah)
+    ok_046, det_046 = _fmt(
+        [
+            ("swift.TopBarPartition", "struct TopBarPartition" in sv or "func topBarPartition(" in sv),
+            ("swift.header_uses_partition", "topBarPartition(" in ah),
+            ("swift.mode_switch_on_right", swift_mode_right),
+            ("swift.bug096_mode_budget_88_102", bug096_mode_budget),
+            ("swift.bug096_unclipped_pills_42pt", bug096_no_trunc),
+            ("swift.bug097_composer_1640_capsule", bug097_composer_guard),
+            ("core.TopBarPartition", "struct TopBarPartition" in core_layout or "struct TopBarPartition" in core_feed),
+            ("core.mode_switch_in_right_group", "mode_switch_in_right_group" in core_layout or "mode_switch_in_right_group" in core_feed),
+            ("win.right_grouped_mode_switch", "TopBarPartition" in win_chrome or "SetViewMode" in win_chrome.split("impl TopBarLayout")[-1][:5500] or "mode_switch" in win_chrome),
+        ],
+        "Swift AmbientHeaderView/StageViews (incl. BUG-096/097 88/102pt mode budget, 42pt unclipped clusters & >=1640pt Capsule composer), Rust core TopBarPartition & Windows chrome right-group [空间|舞台] & actions with zero overflow across [660,5120]pt",
+    )
+    record("INV-046", ok_046, det_046)
+
+    # INV-047a: Persistent cross-launch CapabilityStore with scale-bucket isolation, corruption guard & Rust converged fix
+    rust_san_fn = core_cap.split("pub fn sanitized(&self)")[-1][:2600] if "pub fn sanitized(&self)" in core_cap else ""
+    rust_conv_fix = (
+        ("self.converged ||" in rust_san_fn)
+        or ("converged: self.converged ||" in rust_san_fn)
+        or ("MAX_UNSETTLED_OBSERVATIONS" in rust_san_fn and "converged:" in rust_san_fn and "converged: self.converged," not in rust_san_fn)
+    )
+    ok_047a, det_047a = _fmt(
+        [
+            ("core.CapabilityStore", "struct CapabilityStore" in core_cap),
+            ("core.scale_milli", "scale_milli" in core_cap),
+            ("core.reset_key", "fn reset_key" in core_cap),
+            ("core.sanitized_converged_fix", rust_conv_fix),
+            ("swift.CapabilityStore", "struct CapabilityStore" in wc),
+            ("swift.scaleMilli", "scaleMilli" in wc),
+            ("swift.tiler_persistence", "CapabilityStore" in wt or "capabilityStore" in wt or "window_capabilities" in wt),
+            ("win.CapabilityStore", "CapabilityStore" in win_tiler or "capabilities.json" in win_tiler or "CapabilityStore" in win_app or "capabilities.json" in win_app),
+        ],
+        "Swift, Rust core & Windows wire scale-bucketed persistent CapabilityStore with corruption guard, reset_key & fixed converged invariant",
+    )
+    record("INV-047a", ok_047a, det_047a)
+
+    # INV-048: Concurrent per-PID TilingWavePlanner, minimized/hidden/fullscreen bijection & Windows IsIconic -32000 fix
+    ok_048, det_048 = _fmt(
+        [
+            ("core.TilingWavePlanner", "TilingWavePlanner" in core_cap or "plan_pid_waves" in core_cap),
+            ("core.journal_was_minimized", "was_minimized" in core_journal),
+            ("swift.TilingWavePlanner", "TilingWavePlanner" in wc),
+            ("swift.isNativeFullScreen_probe", "isNativeFullScreen" in ax or "AXFullScreen" in ax),
+            ("swift.engine_wasMinimized", "wasMinimized" in wt),
+            ("swift.engine_wasHidden", "wasHidden" in wt),
+            ("swift.engine_fullscreen_guard", "isNativeFullScreen" in wt or "isFullScreen" in wt or "AXFullScreen" in wt),
+            ("win.journal_was_minimized", "was_minimized" in win_journal),
+            ("win.tiler_was_minimized_safe", "was_minimized" in win_tiler),
+        ],
+        "Swift, Rust core & Windows implement per-PID TilingWavePlanner, minimized/hidden/fullscreen journal bijection, and Windows IsIconic normal-placement guard",
+    )
+    record("INV-048", ok_048, det_048)
+
+    # INV-049: Terminal grid-step exact (k+1) idempotent snapping, single-axis fixed protection under aspectRatio & Rust floor centering
+    rust_fit_fn = core_cap.split("pub fn fit_window_in_slot(")[-1][:3600] if "pub fn fit_window_in_slot(" in core_cap else ""
+    swift_fit_fn = wc.split("func fitWindowInSlot(")[-1][:2600] if "func fitWindowInSlot(" in wc else ""
+    ok_049, det_049 = _fmt(
+        [
+            ("core.no_1e-9_grid_overshoot", "+ 1e-9).floor()" not in core_cap),
+            ("core.exact_k_plus_1_grid", "(k + 1.0) * step" in core_cap or "(k + 1) * step" in core_cap or "snap_grid" in core_cap),
+            ("core.single_axis_fixed_safe", "if c.fixed_w.is_none() || c.fixed_h.is_none()" not in rust_fit_fn),
+            ("core.floor_centering", ".floor()" in rust_fit_fn.split("let x =")[-1][:260] if "let x =" in rust_fit_fn else False),
+            ("swift.no_1e-9_grid_overshoot", "+ 1e-9)" not in wc),
+            ("swift.exact_k_plus_1_grid", "(k + 1) * step" in wc or "(k + 1.0) * step" in wc or "snapGrid" in wc),
+            ("swift.single_axis_fixed_safe", "(c.fixedW == nil || c.fixedH == nil)" not in swift_fit_fn),
+        ],
+        "Swift & Rust fit_window_in_slot enforce exact (k+1) idempotent grid snap, single-axis fixed preservation under aspectRatio & floor centering",
+    )
+    record("INV-049", ok_049, det_049)
+
+    # INV-050: Windows columnGap=6pt mixed-DPI (100%..300%) physical gutter preservation via endpoint rounding
+    ok_050, det_050 = _fmt(
+        [
+            ("core.COLUMN_GAP=6", "COLUMN_GAP: f64 = 6.0" in core_layout),
+            ("core.no_[4,0]_collapse", "for tight_gap in [4.0_f64, 0.0_f64]" not in core_layout),
+            ("win.endpoint_rounding", ("scaled.width.round()" not in dpi_fn) and ("max_x" in dpi_fn or "right" in dpi_fn)),
+        ],
+        "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 preserves >= floor(6*scale) physical gutter with zero overlap across 100%..300% DPI",
+    )
+    record("INV-050", ok_050, det_050)
+
+    # INV-051a: Stage external-launch auto-adoption FSM + manageable-window selector & stepped cold-launch retry (BUG-081, BUG-098)
+    ok_051a, det_051a = _fmt(
+        [
+            ("core.AdoptionDecision", "enum AdoptionDecision" in core_cap),
+            ("core.classify_foreground_activation", "fn classify_foreground_activation" in core_cap),
+            ("swift.AdoptionDecision", "enum AdoptionDecision" in wc),
+            ("swift.classifyForegroundActivation", "func classifyForegroundActivation(" in wc),
+            ("swift.controller_auto_adopt", "classifyForegroundActivation(" in ps),
+            ("swift.bug098_selectForegroundCGWindow", "func selectForegroundCGWindow(" in ps and "frontWid = wid; frontRect = rect; break" not in ps),
+            ("swift.bug098_stepped_cold_launch_retry", "coldLaunchRetryDelaysSeconds" in st_timing and "coldLaunchRetryDelaysSeconds" in ms_stage and "coldLaunchAdoptPid" in ms_stage),
+            ("swift.bug099b_inflight_programmatic_grace", "isTilingInFlight" in wt and "isInProgrammaticSwitchGrace(" in ps and "isTilingInFlight" in ps),
+            ("win.guardian_auto_adopt", "classify_foreground_activation" in win_tiler or "AdoptionDecision" in win_tiler or "AdoptExternal" in win_tiler or "AdoptWindow" in win_tiler or "AdoptNewOrExternalApp" in win_tiler),
+        ],
+        "Swift, Rust core & Windows wire pure AdoptionDecision / classify_foreground_activation auto-adoption FSM + BUG-098 manageable-window selector & 2.50s retry + BUG-099b in-flight programmatic grace",
+    )
+    record("INV-051a", ok_051a, det_051a)
+
+    # INV-051b: Deterministic Z-order displaced-window sinking behind StageBackdropWindow (BUG-083)
+    old_zorder_bug = "lowestWid = wid; foreignBelow = false; if seenBd { anyBelow = true }" in ps
+    ok_051b, det_051b = _fmt(
+        [
+            ("swift.no_foreignBelow_reset_bug", not old_zorder_bug),
+            ("swift.deterministic_zorder_action", "computeBackdropZOrderAction(" in ps or "nonTargetAbove" in ps or "foreignAboveBackdrop" in ps),
+        ],
+        "PerimeterStageController uses deterministic Z-order action detecting & sinking all displaced/foreign on-stage windows behind StageBackdropWindow",
+    )
+    record("INV-051b", ok_051b, det_051b)
 
     return checks

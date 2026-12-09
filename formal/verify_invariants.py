@@ -4,8 +4,8 @@ Stage (MacStage) Formal Methods & Implicit Invariant Verification Suite.
 
 Executes Z3 SMT proofs (QF_LRA, QF_LIA, QF_LIRA, QF_NIA, QF_NRA, QF_BV, QF_FP IEEE-754),
 exhaustive finite-state / permutation bounded model checkers, AND live source conformance
-checks against `macos-app/Sources/`, `core/src/`, and `windows-app/src/` across all 44 invariant groups
-(70 machine-checked formal verification obligations).
+checks against `macos-app/Sources/`, `core/src/`, and `windows-app/src/` across all 51 invariant groups
+(80 machine-checked formal verification obligations).
 
 Usage:
   formal/.venv/bin/python formal/verify_invariants.py
@@ -33,6 +33,7 @@ import proof_merger_tail
 import proof_quota_feed
 import proof_state_machines
 import proof_universal
+import proof_round3
 import verify_source_conformance
 from proof_geometry import ProofResult
 
@@ -47,6 +48,7 @@ def run_suite() -> tuple[list[ProofResult], float]:
         proof_quota_feed,
         proof_state_machines,
         proof_universal,
+        proof_round3,
     ):
         all_results.extend(mod.run_all())
     elapsed = time.perf_counter() - t0

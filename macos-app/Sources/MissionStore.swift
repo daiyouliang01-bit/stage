@@ -135,6 +135,8 @@ final class MissionStore: ObservableObject {
   var pendingDeminiaturizeMode: ViewMode? = nil, originalSystemDarkMode: Bool? = nil, appearanceSyncGeneration = 0
   var cachedRibbonViewportKey = "", cachedRibbonOrderedKey = "", cachedRibbonViewport: RibbonStrip.Viewport?, cachedRibbonOrdered: [StageEntity] = []
   var ipcWatcherTask: Task<Void, Never>?, spatialPersistTask: Task<Void, Never>?
+  var focusUsageSaveTask: Task<Void, Never>?, coldLaunchAdoptTask: Task<Void, Never>?
+  var coldLaunchAdoptPid: pid_t = 0
   var spatialPeekActivateObserver: NSObjectProtocol?, systemThemeObserver: NSObjectProtocol?
   var ribbonGlobalKeyMonitor: Any?, ribbonLocalKeyMonitor: Any?
 
@@ -148,7 +150,11 @@ final class MissionStore: ObservableObject {
   var monitorWakeObserverCount: Int { monitorWakeWorkspaceObservers.count + monitorWakeDefaultObservers.count }
   var hasScreenParamsObserver: Bool { screenParamsObserver != nil }
 
-  init() { seedInitialWorkbenches(); seedDefaultShortcuts(includeInstalledOptional: false) }
+  init() {
+    tilingEngine.setCapabilityStorage(storage)
+    seedInitialWorkbenches()
+    seedDefaultShortcuts(includeInstalledOptional: false)
+  }
 
   private func schedulePerimeterSync() { DispatchQueue.main.async { [weak self] in self?.syncPerimeterIfActive() } }
 
@@ -181,14 +187,15 @@ final class MissionStore: ObservableObject {
   func shutdown() {
     guard !hasShutDown else { return }
     hasShutDown = true; hasStarted = false
-    [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask].forEach { $0?.cancel() }
-    initialLoadTask = nil; pollTask = nil; monitorSleepTask = nil; ipcWatcherTask = nil; spatialPersistTask = nil; toastClearTask = nil
+    [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask].forEach { $0?.cancel() }
+    initialLoadTask = nil; pollTask = nil; monitorSleepTask = nil; ipcWatcherTask = nil; spatialPersistTask = nil; toastClearTask = nil; focusUsageSaveTask = nil; coldLaunchAdoptTask = nil; coldLaunchAdoptPid = 0
     monitorWakeWorkspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; monitorWakeWorkspaceObservers.removeAll()
     (monitorWakeDefaultObservers + [screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver].compactMap { $0 })
       .forEach { NotificationCenter.default.removeObserver($0) }
     monitorWakeDefaultObservers.removeAll()
     screenParamsObserver = nil; terminateObserver = nil; deminiaturizeObserver = nil; spatialPeekActivateObserver = nil
     removeRibbonShortcutMonitors(); removeSystemAppearanceObserver(); restoreSystemAppearanceOnExitIfNeeded()
+    tilingEngine.flushPersistedCapabilitiesIfNeeded()
     perimeterStage.shutdown(waitTimeoutSeconds: 1.2)
     captureService.stop(); digestService.stop(); transcriptService.stop(); appCardService.stop(); shelfService.stop(); storage.close()
   }
@@ -349,6 +356,9 @@ final class MissionStore: ObservableObject {
     if let v = get([String: CropROI].self, "crop_rois") { customCropROIs = v }
     if let v = get([String: SendKeyStyle].self, "send_key_styles") { sendKeyStyles = v }
     if let v = get([String: String].self, "window_aliases") { windowAliases = v }
+    // BUG-085: Load persisted scale-bucketed CapabilityStore from SQLite startup snapshot (0 extra roundtrips).
+    let scaleMilli = WindowTilingEngine.screenScaleMilli(NSScreen.main ?? NSScreen.screens.first)
+    tilingEngine.loadPersistedCapabilities(from: raw[StorageService.capabilityStoreKey], currentScaleMilli: scaleMilli)
   }
 
   static func resolvedAppPath(bundleId: String, fallback: String) -> String { AppBundleLocator.appPath(bundleId: bundleId, fallbackPath: fallback) ?? fallback }

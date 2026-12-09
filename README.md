@@ -8,7 +8,7 @@
 [![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-amber)](LICENSE)
 
-> **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit (with a shared Rust `core/` and native Win32/DWM `Stage.exe` client for Windows). Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views sharing a **unified single `44pt` flush zero-edge-gap top bar** (with 4-state Quota/Marquee toggles): a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows) with universal zero-config stranger-app adaptation, a `40pt` drag-to-reorder bottom rail, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
+> **English Overview**: **MacStage** is a native macOS desktop and AI Agent workspace built with SwiftUI + AppKit (with a shared Rust `core/` and native Win32/DWM `Stage.exe` client for Windows). Instead of constantly switching windows with `⌘Tab`, it brings all running desktop apps and AI agents together into two seamless views sharing a **right-grouped unified `44pt` flush top bar** (synced across Stage & Spatial, with 4-state Quota/Marquee toggles): a **Spatial Card Wall** for overview and a **Unified Stage** (`1 / 2 / 3` strictly equal-width, zero-overlap real OS windows with crisp `6pt` inter-column gutter, `4pt` drawer gap, and `0pt` flush outer edges) featuring instant External-Launch Auto-Adoption, zero-sandwich Z-order protection, cross-restart SQLite `CapabilityStore` learning, concurrent per-PID tiling waves with 0-IPC settled skip, lossless minimized/fullscreen borrow-return, a `40pt` drag-to-reorder bottom rail, and dual `Dusk / Dawn` themes. Zero external servers, zero open network ports, and 100% local data storage.
 
 [界面与功能图览](#界面与功能图览) · [核心特性](#核心特性) · [演示视频](#演示视频--demo-video) · [性能优化实测](#性能优化实测) · [通用兼容性](#其他电脑--不同-app-能正常使用吗) · [构建与运行](#构建与运行) · [模块架构](#模块架构) · [跨平台架构](#跨平台架构macos--共享-rust-核心--独立-windows-客户端) · [参与贡献](#参与贡献--contributing) · [授权协议](#开源与授权协议个人免费--商用收费)
 
@@ -53,9 +53,9 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
   </tr>
 </table>
 
-- **调度真实系统窗口**：切入舞台后隐藏主窗，以全屏背景窗与四周非激活浮动面板（ADR-0004）托底，中间直接调用 macOS Accessibility API 平铺**真实 App 窗口**（点击不抢焦点，原汁原味保留每个 App 的快捷键、滚动与右键）。
-- **1 栏中转篮 + 2/3 栏严格等宽自动降栏**：1 栏聚焦时右侧常驻「中转篮 & 剪贴板」，支持一键采集访达文件或跨 App 投递；切至 2/3 栏时自动学习并记忆各 App 最小宽度（例如「系统设置」固定 `740pt`），在 `1440pt` 屏幕下遇超宽窗口自动降为严格等宽 `2→1` 或 `3→2`，绝不遮挡或大小眼。
-- **全屏底板覆盖 & 夹心层自愈**：舞台背景窗自动延伸至屏幕最底端（覆盖 Dock 下方桌面壁纸），后台巡检若发现其他窗口夹入主副平铺窗之间会自动静默重整 Z 序。
+- **调度真实系统窗口 & 极速平滑切窗**：切入舞台后隐藏主窗，以全屏背景窗与四周非激活浮动面板（ADR-0004）托底，中间直接调用 macOS Accessibility API 平铺**真实 App 窗口**（点击不抢焦点，原汁原味保留每个 App 的快捷键、滚动与右键）。采用 **`6pt` 栏间呼吸缝隙 / `4pt` 右侧中转篮间距 / `0pt` 外缘贴边** 几何规范，结合**并发按 PID 平铺波次**与 **0-IPC 稳态跳过**，macOS 27 真机实测切窗延迟低至 **`min=27ms, p50=187ms`**。
+- **1 栏中转篮 + 2/3 栏严格等宽自动降栏 + 跨重启学习**：1 栏聚焦时右侧常驻「中转篮 & 剪贴板」，支持一键采集访达文件或跨 App 投递；切至 2/3 栏时由**跨重启 SQLite `CapabilityStore`** 自动学习并持久化各 App 最小宽度与能力画像（例如「系统设置」固定 `740pt`），在 `1440pt` 屏幕下遇超宽窗口自动降为严格等宽 `2→1` 或 `3→2`，绝不遮挡或大小眼。
+- **新开应用即时自动接管、零夹心 Z 序 & 最小化/全屏无损借还**：内置 **External-Launch Auto-Adoption 状态机**，从 Dock / Spotlight / 终端新启动的应用瞬间自动纳入舞台并精准落槽；**零夹心层（zero-sandwich）Z 序引擎**实时防止非活跃窗夹入平铺窗之间，并支持**最小化/全屏窗口无损借还**（真机验证 **`0` 泄漏**）。
 
 ### 3. 顶栏实时本地额度双跑马灯 & Dusk / Dawn 双主题
 
@@ -74,7 +74,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
   </tr>
 </table>
 
-- **统一单层 `44pt` 零边距顶栏（空间 & 舞台一致）+ 4 态额度/跑马灯切换**：空间模式与统一舞台共享同一套 `44pt` 贴边零缝隙顶栏（取消冗余顶栏分栏切换、时钟与自绘 Dock），居中提供 **4 态切换**（双开 / 仅额度 / 仅动态 / 双收起）；无需任何外部聚合服务，直读本机 Antigravity / Claude / Codex 与多目录模糊兼容 `quotas.d/*.json` 的剩余配额与真实生成速度（`tok/s` 分色显示），自动无碰撞匹配陌生 App，右侧衔接反刷屏公平调度的多 App 通用动态跑马灯，悬停即停查看详情。
+- **右对齐分组统一 `44pt` 零外缘顶栏（空间 & 舞台完全同步）+ 4 态额度/跑马灯切换**：空间模式与统一舞台共享同一套**右分组 `44pt` 贴边零外缘顶栏**（控件布局与状态实时同步，取消冗余顶栏分栏切换、时钟与自绘 Dock），支持 **4 态切换**（双开 / 仅额度 / 仅动态 / 双收起）；无需任何外部聚合服务，直读本机 Antigravity / Claude / Codex 与多目录模糊兼容 `quotas.d/*.json` 的剩余配额与真实生成速度（`tok/s` 分色显示），自动无碰撞匹配陌生 App，衔接反刷屏公平调度的多 App 通用动态跑马灯，悬停即停查看详情。
 - **Dusk / Dawn 双主题与上下栏可选动态背景**：内置星云暗夜（Dusk）与晨光浅色（Dawn）预渲染 HEVC 背景，支持同步跟随系统外观；设置页提供 **「舞台上下栏动态背景」** 可选开关（默认关闭）——开启后**共享同一套播放器**仅在顶栏与底栏呈现柔和流动光影，中间 App 区域保持静态以降低 `WindowServer` 合成功耗。
 
 ### 4. `40pt` 统一底栏 · 双击置顶 GPU 流光 & 程序坞接管（方案 A）
@@ -102,7 +102,8 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 | **后台闲置 CPU** | `top 72.9%` / `ps ~107%` | **静默段 `top 0.1%–1.7%` / `ps 0.0%`** \* | **-98%**：失焦停 `SCStream`、后台动画/跑马灯卸载（`0` 帧空转）、Claude AX 探针仅前台 + 15s 限流 |
 | **物理内存（RSS）** | `214 MB` | **`75.7 MB`** | **-64%**：消除第 2 套 HEVC 解码器、OCR 缩略图真降采样与 `autoreleasepool` 及时释放 |
 | **上下文切换（CSW）** | `~4,600 / s` | **`~37–165 / s`**（静默段） | **-96%–99%**：会话 `inode + offset` 增量追加读尾（免全量重复解析）、OCR 帧像素与语义双判重 |
-| **工程质量门禁** | — | **`400` 单元测试 + `91/91` 属性测试（覆盖 `80` 项 Bug-to-Property）+ `70/70` Z3/BMC 形式化证明** | `swift build` **0 源码警告**、`core/`（`35/35`）与 `windows-app/`（`21/21` + `14/14 --self-test`）全绿 |
+| **切窗响应 & 零泄漏实测** | — | **macOS 27 真机 `min=27ms, p50=187ms`，`0` 泄漏** | 并发按 PID 平铺波次 + **0-IPC 稳态跳过** + 跨重启 SQLite `CapabilityStore` + 零夹心 Z 序 + 最小化/全屏无损借还 |
+| **工程质量门禁** | — | **`407` 单元测试 + `110` Swift 缩减属性测试（覆盖 `BUG-001..099`）+ `80/80` Z3/BMC 形式化证明 & `44/44` 源码一致性核验** | `swift build` **0 源码警告**、`core/`（`46/46`）与 `windows-app/`（`26/26` + `18/18 --self-test`）全绿 |
 
 > \* 注：切至其他应用进入后台闲置时，静默期 `top %CPU` 为 `0.1%–1.7%`，每隔 ~8–10 秒有一次短暂周期巡检脉冲（`28.9%–35.3%`）后立即回落至 `0.1%`。
 
@@ -111,13 +112,13 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 ## 核心特性
 
 - **统一双视图：`空间` + `统一舞台（1 / 2 / 3 栏）`**
-  - **空间模式（`ViewMode.spatial`）**：自适应卡片墙，支持「原生会话流 / 实景画面」切换、自动排布与居中匀速状态跑马灯；单击放大交互，双击直接进入舞台。
-  - **统一舞台（`ViewMode.stage`）**：隐藏主窗并铺开全屏星云/晨光背景窗与四周非激活浮动面板（ADR-0004）；中间槽位直接调度**真实系统窗口**进行 `1 / 2 / 3` 栏**严格等宽零重叠**并排，自动学习并记忆各 App 最小宽度，窗口较宽时自动降栏绝不相互遮盖。
-- **统一单层 `44pt` 零边距顶栏与通用额度/动态双跑马灯**
-  - **空间与舞台共享单层 `44pt` 贴边顶栏**：零外缘缝隙、去冗余控件，居中支持 **4 态额度/跑马灯切换**与单/双排胶囊视图；
+  - **空间模式（`ViewMode.spatial`）**：自适应卡片墙，支持「原生会话流 / 实景画面」切换、自动排布与匀速状态跑马灯；单击放大交互，双击直接进入舞台。
+  - **统一舞台（`ViewMode.stage`）**：隐藏主窗并铺开全屏星云/晨光背景窗与四周非激活浮动面板（ADR-0004）；中间槽位直接调度**真实系统窗口**进行 `1 / 2 / 3` 栏**严格等宽零重叠**并排（**`6pt` 栏间缝隙 / `4pt` drawerGap / `0pt` 外缘贴边**），结合**并发按 PID 平铺波次**、**0-IPC 稳态跳过**、**External-Launch Auto-Adoption 即时接管 FSM**、**零夹心 Z 序**与**最小化/全屏无损借还**，窗口较宽时自动降栏绝不相互遮盖。
+- **右分组统一单层 `44pt` 零外缘顶栏与通用额度/动态双跑马灯**
+  - **空间与舞台同步共享右分组 `44pt` 贴边顶栏**：零外缘缝隙、去冗余控件，支持 **4 态额度/跑马灯切换**与单/双排胶囊视图；
   - 严格直读本机缓存及多目录模糊 Schema `quotas.d/*.json` 的订阅额度与真实输出速度（`tok/s` 分色显示），配合无碰撞陌生 App 自动匹配与反刷屏公平多 App 动态跑马灯，统一 `28 pt/s` 匀速滚动并支持对称柔和淡入淡出与悬停暂停。
-- **零配置通用陌生 App 自适应引擎**
-  - 基于 `_AXUIElementGetWindow` 稳定句柄缓存、**Lyapunov 零振荡窗口能力学习**与多窗非劫持归属判定，零白名单自适应 Electron / SwiftUI / Qt / 固定宽 / 紧凑型迷你窗等任意未知 App，并兼容 macOS 27 `pid == -1` 异常恢复。
+- **零配置通用陌生 App 自适应引擎 & 跨重启持久化**
+  - 基于 `_AXUIElementGetWindow` 稳定句柄缓存、**跨重启 SQLite `CapabilityStore`**（Lyapunov 零振荡窗口能力学习与缩放分桶缓存）与多窗非劫持归属判定，零白名单自适应 Electron / SwiftUI / Qt / 固定宽 / 紧凑型迷你窗等任意未知 App，并兼容 macOS 27 `pid == -1` 异常恢复。
 - **`40pt` 统一底栏与自由拖排**
   - 最左下角提供 macOS **Apps** 启动键与**程序坞接管（方案 A）**入口（点击弹出系统 Dock 应用网格 + 未打开常用 App 纯图标自动让位）；
   - `[1栏 | 2栏 | 3栏]` 快捷切换 + 中段同心胶囊全量 App 轨道（支持**单击冰蓝选中、双击暖金 GPU 流光置顶排第 1 位、自由拖拽排序**与跨锁区固定/解锁）+ 右侧同心细滑块与页码胶囊。
@@ -161,7 +162,7 @@ https://github.com/user-attachments/assets/db9d2fe9-c13d-4be4-ade9-2b58a75b9604
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 1. 跑纯逻辑与全模块系统测试（400 单元用例 + 91 属性测试，覆盖 BUG-001..080）
+# 1. 跑纯逻辑与全模块系统测试（407 单元用例 + 110 Swift 缩减属性测试，覆盖 BUG-001..099）
 ./scripts/test.sh
 
 # 2. 首次在本机创建 /Applications/MacStage.app 并启动（默认 ad-hoc 签名 "-"）
@@ -226,8 +227,8 @@ flowchart TD
 ## 跨平台架构（macOS + 共享 Rust 核心 + 独立 Windows 客户端）
 
 MacStage 采用 **macOS 与 Windows 各自独立原生客户端 + Rust 共享纯逻辑核心** 架构，不在 macOS 端牺牲原生体验去做强制 UI 统一：
-- **[`core/`](core/)**（`macstage-core`）：跨平台共享 Rust 核心与 C-ABI，含 **35 组**等价性与属性测试（零警告）及统一陌生 App 能力学习/模糊额度/反刷屏跑马灯引擎；
-- **[`windows-app/`](windows-app/)**：原生 Rust + Win32 / DWM Windows 10/11 客户端（`Stage.exe`），含 **21 组**引擎/DPI/UIPI/UWP 测试与 **`14/14` 真机 `--self-test`**，支持通过 [`scripts/build-windows.sh`](scripts/build-windows.sh) 本地交叉编译，并由 [Windows CI](.github/workflows/windows.yml) 在真机 `windows-latest` Runner 上执行完整构建、Win32 GUI 冒烟验证并产出便携版 `Stage.exe` / ZIP 与 MSIX 打包产物；
+- **[`core/`](core/)**（`macstage-core`）：跨平台共享 Rust 核心与 C-ABI，含 **46 组**等价性与属性测试（零警告）及统一陌生 App 能力学习/模糊额度/反刷屏跑马灯/6pt 栏间几何引擎；
+- **[`windows-app/`](windows-app/)**：原生 Rust + Win32 / DWM Windows 10/11 客户端（`Stage.exe`），含 **26 组**引擎/DPI/UIPI/UWP 测试与 **`18/18` 真机 `--self-test`**，支持通过 [`scripts/build-windows.sh`](scripts/build-windows.sh) 本地交叉编译，并由 [Windows CI](.github/workflows/windows.yml) 在真机 `windows-latest` Runner 上执行完整构建、Win32 GUI 冒烟验证并产出便携版 `Stage.exe` / ZIP 与 MSIX 打包产物；
 - 详细架构映射与演进路线见 [docs/MULTIPLATFORM_ROADMAP.md](docs/MULTIPLATFORM_ROADMAP.md)。
 
 ---
