@@ -27,6 +27,7 @@ enum CorePropertyTests {
     propInv030_AppProfileAndMarkdownHelpers()
     propBug084_FlushOuterSixPtColumnGutterAndFourPtDrawerGap()
     propBug091_RibbonNeighborPrewarmIds()
+    propBug103_Symmetric44ptChromeAndDegenerateHeights()
   }
 
   // MARK: - PROP-BUG-001 (FocusRailOrder — Strict Weak Ordering, INV-014, INV-015)
@@ -1936,6 +1937,152 @@ enum CorePropertyTests {
         )
         if overload.count > 2 || Set(overload).count != overload.count {
           return "neighborPrewarmIds(ordered:...) returned invalid result: \(overload)"
+        }
+        return nil
+      }
+    )
+  }
+
+  // MARK: - PROP-BUG-103 (Symmetric 44pt <-> 44pt Chrome & Degenerate H < 88 Parity)
+
+  private struct SymmetricChromeCase: CustomStringConvertible {
+    let originX: CGFloat
+    let originY: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+    let hasRightDrawer: Bool
+    var description: String {
+      "vis=(\(originX),\(originY),\(width)x\(height)) drawer=\(hasRightDrawer)"
+    }
+  }
+
+  private static func propBug103_Symmetric44ptChromeAndDegenerateHeights() {
+    let seeds: [SymmetricChromeCase] = [
+      SymmetricChromeCase(originX: 0, originY: 0, width: 1440, height: 0, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 1440, height: 1, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 20, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 43, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 44, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 45, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 60, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 87, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 87.5, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 88, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 800, height: 88.5, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 1440, height: 120, hasRightDrawer: true),
+      SymmetricChromeCase(originX: -1920, originY: -400, width: 1920, height: 1080, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 5120, height: 2160, hasRightDrawer: false),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 0, height: 88, hasRightDrawer: true),
+      SymmetricChromeCase(originX: .nan, originY: 0, width: 1440, height: 900, hasRightDrawer: true),
+      SymmetricChromeCase(originX: 0, originY: 0, width: 1440, height: .infinity, hasRightDrawer: false),
+    ]
+
+    PBT.forAll(
+      "PROP-BUG-103",
+      "StageLayout enforces symmetric 44pt top/bottom chrome, H>=88 => stageSlot.height==H-88 & degenerate H<88 top-first allocation with zero overlap",
+      adversarialSeeds: seeds,
+      generate: { rng in
+        let h: CGFloat
+        switch rng.nextInt(in: 0...4) {
+        case 0, 1:
+          // Degenerate height band [0, 120]
+          h = rng.nextCGFloat(in: 0...120)
+        case 2:
+          // Exact integer heights near 0..120
+          h = CGFloat(rng.nextInt(in: 0...120))
+        default:
+          // Normal display heights [120, 2160]
+          h = rng.nextCGFloat(in: 120...2160).rounded()
+        }
+        let w = rng.nextInt(in: 0...7) == 0 ? rng.nextCGFloat(in: 0...320) : rng.nextCGFloat(in: 320...5120).rounded()
+        let ox = rng.nextCGFloat(in: -2560...2560).rounded()
+        let oy = rng.nextCGFloat(in: -1440...1440).rounded()
+        return SymmetricChromeCase(originX: ox, originY: oy, width: w, height: h, hasRightDrawer: rng.nextBool())
+      },
+      shrink: { c in
+        var out: [SymmetricChromeCase] = []
+        if c.height.isFinite && c.height > 0 {
+          for nh in PBTShrink.cgFloat(c.height) where nh >= 0 {
+            out.append(SymmetricChromeCase(originX: c.originX, originY: c.originY, width: c.width, height: nh, hasRightDrawer: c.hasRightDrawer))
+          }
+        }
+        if c.originX != 0 || c.originY != 0 {
+          out.append(SymmetricChromeCase(originX: 0, originY: 0, width: c.width, height: c.height, hasRightDrawer: c.hasRightDrawer))
+        }
+        return out
+      },
+      property: { c in
+        // 1. Symmetric 44pt <-> 44pt chrome constants
+        if StageLayout.topBarHeight != 44 || StageLayout.singleRowTopBarHeight != 44 || StageLayout.twoRowTopBarHeight != 44 {
+          return "BUG-103 regression: topBarHeight constants != 44"
+        }
+        if StageLayout.ribbonScrollBarHeight != 44 {
+          return "BUG-103 regression: ribbonScrollBarHeight=\(StageLayout.ribbonScrollBarHeight) != 44"
+        }
+        if StageLayout.barGap != 0 || StageLayout.ribbonScrollBarGap != 0 {
+          return "BUG-103 regression: vertical bar gaps must be 0"
+        }
+
+        let vis = CGRect(x: c.originX, y: c.originY, width: c.width, height: c.height)
+        let l = StageLayout.compute(visible: vis, hasRightDrawer: c.hasRightDrawer)
+
+        // 2. All rects finite & non-negative
+        for r in [l.topBar, l.ribbonScrollBar, l.stageSlot, l.rightDrawer, l.leftRail] {
+          if !isFiniteRect(r) || r.width < 0 || r.height < 0 {
+            return "BUG-103 regression: non-finite or negative rect \(r) for \(c)"
+          }
+        }
+
+        // 3. Zero vertical or horizontal overlap
+        if rectsOverlap(l.topBar, l.ribbonScrollBar) {
+          return "BUG-103 regression: topBar \(l.topBar) overlapped ribbonScrollBar \(l.ribbonScrollBar) for \(c)"
+        }
+        if rectsOverlap(l.stageSlot, l.topBar) || rectsOverlap(l.stageSlot, l.ribbonScrollBar) {
+          return "BUG-103 regression: stageSlot \(l.stageSlot) overlapped chrome bars for \(c)"
+        }
+        if l.showsRightDrawer && (rectsOverlap(l.stageSlot, l.rightDrawer) || rectsOverlap(l.rightDrawer, l.topBar) || rectsOverlap(l.rightDrawer, l.ribbonScrollBar)) {
+          return "BUG-103 regression: rightDrawer \(l.rightDrawer) overlapped stage/bars for \(c)"
+        }
+
+        guard isFiniteRect(vis) else { return nil }
+        let v = vis.standardized
+        let H = v.height
+
+        // 4. Height conservation bound & ordering
+        if l.topBar.height + l.stageSlot.height + l.ribbonScrollBar.height > H + 1e-6 {
+          return "BUG-103 regression: sum of bar+slot heights \(l.topBar.height + l.stageSlot.height + l.ribbonScrollBar.height) > H=\(H)"
+        }
+        if l.ribbonScrollBar.maxY > l.topBar.minY + 1e-6 {
+          return "BUG-103 regression: ribbonScrollBar.maxY=\(l.ribbonScrollBar.maxY) > topBar.minY=\(l.topBar.minY)"
+        }
+
+        // 5. Normal H >= 88 vs Degenerate H < 88 parity
+        if H >= 88.0 {
+          if abs(l.topBar.height - 44.0) > 1e-6 {
+            return "BUG-103 regression: H=\(H) >= 88 but topBar.height=\(l.topBar.height) != 44"
+          }
+          if abs(l.ribbonScrollBar.height - 44.0) > 1e-6 {
+            return "BUG-103 regression: H=\(H) >= 88 but ribbonScrollBar.height=\(l.ribbonScrollBar.height) != 44"
+          }
+          if abs(l.stageSlot.height - (H - 88.0)) > 1e-6 {
+            return "BUG-103 regression: H=\(H) >= 88 but stageSlot.height=\(l.stageSlot.height) != \(H - 88.0)"
+          }
+          if abs(l.topBar.minY - l.stageSlot.maxY) > 1e-6 || abs(l.stageSlot.minY - l.ribbonScrollBar.maxY) > 1e-6 {
+            return "BUG-103 regression: vertical seam detected at H=\(H)"
+          }
+        } else {
+          // Degenerate H < 88: topBar allocated first, then ribbonScrollBar, stageSlot == 0
+          let expTop = min(44.0, H)
+          let expBot = min(44.0, max(0.0, H - expTop))
+          if abs(l.topBar.height - expTop) > 1e-6 {
+            return "BUG-103 regression: degenerate H=\(H) expected topBar.height=\(expTop), got \(l.topBar.height)"
+          }
+          if abs(l.ribbonScrollBar.height - expBot) > 1e-6 {
+            return "BUG-103 regression: degenerate H=\(H) expected ribbonScrollBar.height=\(expBot), got \(l.ribbonScrollBar.height)"
+          }
+          if l.stageSlot.height > 1e-6 {
+            return "BUG-103 regression: degenerate H=\(H) < 88 produced non-zero stageSlot.height=\(l.stageSlot.height)"
+          }
         }
         return nil
       }

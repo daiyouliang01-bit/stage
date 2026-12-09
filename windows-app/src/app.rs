@@ -29,7 +29,7 @@ use crate::platform::windows::{
 };
 use crate::ui::chrome::{
     BackdropColumnFrame, BottomRailState, ChromeAction, ChromeRenderSnapshot, ClipboardShelf,
-    MarqueeSegment, MarqueeState,
+    MarqueeSegment, MarqueeState, UnifiedMode,
 };
 use crate::ui::spatial::{compute_spatial_grid, SpatialCardLayout, SpatialGridConfig};
 use crate::ui::theme::WinPalette;
@@ -304,6 +304,7 @@ impl<O: Win32WindowOps> StageApp<O> {
         self.universal_feed.ingest(&universal_signals, now_secs);
         self.last_universal_signals = universal_signals;
         self.rebuild_marquee_segments(now_secs);
+        self.sync_bottom_rail_layout();
     }
 
     /// Scans a specific `quotas.d` directory through `macstage_core::quota::parse_universal_quota_json`
@@ -464,6 +465,56 @@ impl<O: Win32WindowOps> StageApp<O> {
         Some(entity_id)
     }
 
+    /// Returns the canonical unified 4-state switcher mode (`[⊞ | 1 | 2 | 3]`).
+    #[inline]
+    pub fn unified_mode(&self) -> UnifiedMode {
+        UnifiedMode::from_state(self.view_mode, self.desired_columns)
+    }
+
+    /// Refreshes the symmetric `44pt` bottom rail layout (active in BOTH Spatial and Stage modes!).
+    pub fn sync_bottom_rail_layout(&mut self) {
+        let Some(monitor) = self.active_monitor().cloned() else {
+            return;
+        };
+        let has_shelf = self.shelf_open && self.desired_columns == 1;
+        let top_bar_h = self.effective_top_bar_height();
+        let phys_layout =
+            monitor.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
+        let rail_client = Rect::new(
+            0.0,
+            0.0,
+            phys_layout.ribbon_scroll_bar.width,
+            phys_layout.ribbon_scroll_bar.height,
+        );
+        let vp = RibbonStrip::viewport(
+            &self.base_order_ids,
+            &self.pinned_ids,
+            self.desired_columns,
+            self.ribbon_offset,
+        );
+        let labels: HashMap<String, String> = self
+            .entities
+            .iter()
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        let streaming: HashSet<String> = self
+            .entities
+            .iter()
+            .filter(|e| e.is_streaming)
+            .map(|e| e.id.clone())
+            .collect();
+        self.bottom_rail.layout_pills(
+            rail_client,
+            &vp,
+            &labels,
+            self.active_entity_id.as_deref(),
+            &streaming,
+        );
+        for item in &mut self.bottom_rail.items {
+            item.quota_badge = self.matched_quotas_by_entity.get(&item.entity_id).cloned();
+        }
+    }
+
     /// Executes an atomic tiling pass on the active monitor if currently in `ViewMode::Stage`.
     pub fn sync_stage_tiling(&mut self, backdrop_hwnd: Option<RawHwnd>) -> Option<TileBatchResult> {
         if self.view_mode != ViewMode::Stage {
@@ -511,7 +562,7 @@ impl<O: Win32WindowOps> StageApp<O> {
         self.backdrop_columns = backdrop_cols;
         self.gutter_dividers = gutter_divs;
 
-        // Refresh 40pt bottom rail pill layout (including matched universal quota badges!).
+        // Refresh symmetric 44pt bottom rail pill layout (including matched universal quota badges!).
         let phys_layout =
             monitor.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
         let rail_client = Rect::new(
@@ -641,6 +692,28 @@ impl<O: Win32WindowOps> StageApp<O> {
     /// Applies a UI/hotkey/tray action cleanly and updates stage layout or window restoration.
     pub fn handle_action(&mut self, action: ChromeAction, now_secs: f64) {
         match action {
+            ChromeAction::SelectUnifiedMode(mode) => {
+                self.guardian.mark_programmatic_switch(now_secs);
+                match mode.canonical() {
+                    UnifiedMode::Spatial => {
+                        // Preserves `desired_columns` (`ribbon_max_columns`) across Spatial <-> Stage!
+                        self.view_mode = ViewMode::Spatial;
+                        self.pinned_monitor_id = None;
+                        self.guardian.stage_active = false;
+                        self.backdrop_columns.clear();
+                        self.gutter_dividers.clear();
+                        self.sync_bottom_rail_layout();
+                    }
+                    UnifiedMode::Stage(cols) => {
+                        self.desired_columns = cols.clamp(1, 3);
+                        self.view_mode = ViewMode::Stage;
+                        if self.desired_columns > 1 {
+                            self.shelf_open = false;
+                        }
+                        self.sync_bottom_rail_layout();
+                    }
+                }
+            }
             ChromeAction::SetViewMode(mode) => {
                 self.guardian.mark_programmatic_switch(now_secs);
                 self.view_mode = mode;
@@ -650,14 +723,19 @@ impl<O: Win32WindowOps> StageApp<O> {
                     self.backdrop_columns.clear();
                     self.gutter_dividers.clear();
                 }
+                self.sync_bottom_rail_layout();
             }
             ChromeAction::SetColumns(cols) => {
-                self.guardian.mark_programmatic_switch(now_secs);
-                self.desired_columns = cols.clamp(1, 3);
-                self.view_mode = ViewMode::Stage;
-                if self.desired_columns > 1 {
-                    self.shelf_open = false;
-                }
+                self.handle_action(
+                    ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(cols.clamp(1, 3))),
+                    now_secs,
+                );
+            }
+            ChromeAction::OpenExplorer => {
+                let _ = self.tiler.ops.open_explorer();
+            }
+            ChromeAction::OpenDownloads => {
+                let _ = self.tiler.ops.open_downloads();
             }
             ChromeAction::ToggleTheme => {
                 self.theme = WinPalette::toggle(self.theme);
@@ -753,6 +831,29 @@ impl<O: Win32WindowOps> StageApp<O> {
                 let cur_gen = self.tiler.journal.current_generation();
                 let _ = self.tiler.return_single_window(&id, cur_gen);
             }
+            ChromeAction::QuitEntity(id) => {
+                if let Some(ent) = self.entities_by_id.get(&id).cloned() {
+                    if ent.pid != 0 && ent.pid != self.self_pid {
+                        if let Some(hwnd) = ent.window_id {
+                            self.guardian.mark_programmatic_switch(now_secs);
+                            if self
+                                .tiler
+                                .quit_entity_window(&id, ent.pid, self.self_pid, hwnd)
+                            {
+                                self.entities.retain(|e| e.id != id);
+                                self.entities_by_id.remove(&id);
+                                self.pinned_ids.retain(|p| p != &id);
+                                self.base_order_ids.retain(|b| b != &id);
+                                self.backdrop_columns.retain(|c| c.entity_id != id);
+                                if self.active_entity_id.as_deref() == Some(id.as_str()) {
+                                    self.active_entity_id = self.base_order_ids.first().cloned();
+                                }
+                                self.sync_bottom_rail_layout();
+                            }
+                        }
+                    }
+                }
+            }
             ChromeAction::ResetCapability(id) => {
                 let bundle = self.entities_by_id.get(&id).map(|e| e.bundle_id.clone());
                 let _ = self.tiler.reset_capability(&id, bundle.as_deref());
@@ -813,6 +914,7 @@ impl<O: Win32WindowOps> StageApp<O> {
             online_count: self.entities.len(),
             backdrop_columns: self.backdrop_columns.clone(),
             gutter_dividers: self.gutter_dividers.clone(),
+            rail_mode_buttons: self.bottom_rail.mode_buttons.clone(),
             rail_column_buttons: self.bottom_rail.column_buttons.clone(),
             rail_items: self.bottom_rail.items.clone(),
             shelf_items: self.shelf.items().cloned().collect(),

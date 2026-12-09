@@ -86,7 +86,7 @@ pub struct StageLayout {
     pub top_bar: Rect,
     pub left_rail: Rect,
     pub right_drawer: Rect,
-    /// Unified 40pt bottom control & drag-to-reorder ribbon bar.
+    /// Unified 44pt symmetric bottom control & drag-to-reorder ribbon bar.
     pub ribbon_scroll_bar: Rect,
     /// Main stage slot split into 1/2/3 equal-width real-window columns.
     pub stage_slot: Rect,
@@ -118,7 +118,9 @@ impl StageLayout {
     pub const TOP_BAR_HEIGHT: f64 = 44.0;
     pub const LEFT_RAIL_WIDTH: f64 = 74.0;
     pub const RIGHT_DRAWER_WIDTH: f64 = 266.0;
-    pub const RIBBON_SCROLL_BAR_HEIGHT: f64 = 40.0;
+    /// Unified `44pt` bottom control & ribbon bar height (100% symmetric with `TOP_BAR_HEIGHT = 44.0`,
+    /// yielding exact integer physical pixels across all 8 Windows DPIs `100%..300%`).
+    pub const RIBBON_SCROLL_BAR_HEIGHT: f64 = 44.0;
     pub const RIBBON_SCROLL_BAR_GAP: f64 = 0.0;
     pub const MIN_SLOT_WIDTH: f64 = 360.0;
     pub const MIN_SLOT_HEIGHT: f64 = 240.0;
@@ -158,17 +160,21 @@ impl StageLayout {
             Self::TOP_BAR_HEIGHT
         };
         let top_h = req_top_h.min(inner_h);
-        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT.min((inner_h - top_h).max(0.0));
+        let top_y = vis.max_y() - Self::OUTER_PAD - top_h;
+        let bot_y = vis.min_y() + Self::OUTER_PAD;
+        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT
+            .min((inner_h - top_h).max(0.0))
+            .min((top_y - bot_y).max(0.0));
 
         let top_bar = Rect::new(
             vis.min_x() + Self::OUTER_PAD,
-            vis.max_y() - Self::OUTER_PAD - top_h,
+            top_y,
             bar_w,
             top_h,
         );
         let ribbon_scroll_bar = Rect::new(
             vis.min_x() + Self::OUTER_PAD,
-            vis.min_y() + Self::OUTER_PAD,
+            bot_y,
             bar_w,
             bot_h,
         );
@@ -247,17 +253,22 @@ impl StageLayout {
             Self::TOP_BAR_HEIGHT
         };
         let top_h = req_top_h.min(inner_h);
-        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT.min((inner_h - top_h).max(0.0));
+        let top_y = vis.min_y() + Self::OUTER_PAD;
+        let top_max_y = top_y + top_h;
+        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT
+            .min((inner_h - top_h).max(0.0))
+            .min((vis.max_y() - Self::OUTER_PAD - top_max_y).max(0.0));
+        let bot_y = (vis.max_y() - Self::OUTER_PAD - bot_h).max(top_max_y);
 
         let top_bar = Rect::new(
             vis.min_x() + Self::OUTER_PAD,
-            vis.min_y() + Self::OUTER_PAD,
+            top_y,
             bar_w,
             top_h,
         );
         let ribbon_scroll_bar = Rect::new(
             vis.min_x() + Self::OUTER_PAD,
-            vis.max_y() - Self::OUTER_PAD - bot_h,
+            bot_y,
             bar_w,
             bot_h,
         );
@@ -837,18 +848,19 @@ impl StageLayout {
 pub enum TopBarDensity {
     /// Wide displays (`>= 1240pt`): full labels, contextual actions, and expansive quota & marquee.
     Regular,
-    /// Medium displays (`900..1240pt`): icon-collapsed secondary actions, full mode switch & workspace dock.
+    /// Medium displays (`900..1240pt`): icon-collapsed secondary actions, compact folder utility & workspace dock.
     Compact,
-    /// Narrow displays (`< 900pt`, down through `660pt` floor): icon-only right dock + compact mode switch,
-    /// guaranteeing traffic lights, online count, and `[Spatial|Stage]` never clip off-screen.
+    /// Narrow displays (`< 900pt`, down through `660pt` floor): icon-only right dock + compact `[Finder/Explorer | Downloads]`
+    /// utility pill, guaranteeing traffic lights, online count, and utility controls never clip off-screen.
     UltraCompact,
 }
 
 /// Pure non-overlapping horizontal partition of the right-grouped unified `44pt` top bar
-/// (`INV-046`, `BUG-082`):
+/// (`INV-046`, `BUG-082`, Round 4):
 /// - Left/Center zone: `[TrafficLights + Online]` followed by expansive 4-state `[Quota | Marquee]`.
-/// - Right unified group: `[ContextualActions + Spatial/Stage Switch + Workspace Dock]` anchored flush
-///   to the right padding edge (`mode_switch_in_right_group == true` ALWAYS).
+/// - Right unified group: `[ContextualActions + [Finder/Explorer | Downloads] Utility + Workspace Dock]`
+///   anchored flush to the right padding edge (`utility_in_right_group == true` ALWAYS; mode switching
+///   lives exclusively in the unified `44pt` bottom rail `[⊞ | 1 | 2 | 3]`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopBarPartition {
@@ -867,17 +879,21 @@ pub struct TopBarPartition {
     pub right_group_x: f64,
     /// Total width of the unified right group (`right_group_x + right_group_width <= bounds.max_x()`).
     pub right_group_width: f64,
-    /// Full bounding rect of `[ContextualActions + Spatial/Stage Switch + Workspace Dock]`.
+    /// Full bounding rect of `[ContextualActions + FolderUtility + Workspace Dock]`.
     pub right_group_rect: Rect,
     /// Contextual action sub-rect inside `right_group_rect` (may collapse to 0 width on narrow screens).
     pub contextual_actions_rect: Rect,
-    /// `[Spatial | Stage]` mode switcher sub-rect strictly contained inside `right_group_rect`.
-    pub mode_switch_rect: Rect,
+    /// Leading X coordinate of the compact `[Finder/Explorer | Downloads]` folder-utility pill.
+    pub utility_x: f64,
+    /// Width of the compact `[Finder/Explorer | Downloads]` folder-utility pill (`60..=68pt` for `W >= 660pt`).
+    pub utility_width: f64,
+    /// Compact `[Finder/Explorer | Downloads]` folder-utility pill sub-rect strictly contained inside `right_group_rect`.
+    pub utility_rect: Rect,
     /// Workspace dock (`[书签耳/Agent/任务/多屏/主题/⌘K/设置]` or Windows workspace controls)
     /// strictly contained inside `right_group_rect`.
     pub workspace_dock_rect: Rect,
-    /// Invariant: `[Spatial | Stage]` mode switcher always resides in the unified right group.
-    pub mode_switch_in_right_group: bool,
+    /// Invariant: `[Finder/Explorer | Downloads]` folder utility always resides in the unified right group.
+    pub utility_in_right_group: bool,
     /// True when density is `Compact` or `UltraCompact`.
     pub is_compact: bool,
     /// Selected responsive density tier.
@@ -975,7 +991,7 @@ impl TopBarPartition {
         let left_info_x = inner_min_x;
         let left_info_rect = Rect::new(left_info_x, pad_y, left_w, item_h);
 
-        // Unified right group (`[ContextualActions + Spatial|Stage Switch + Workspace Dock]`).
+        // Unified right group (`[ContextualActions + [Finder/Explorer | Downloads] Utility + Workspace Dock]`).
         let desired_ctx: f64 = match density {
             TopBarDensity::Regular => {
                 if is_stage_mode {
@@ -989,10 +1005,11 @@ impl TopBarPartition {
                 if w >= 740.0 { 48.0 } else { 0.0 }
             }
         };
-        let desired_mode: f64 = match density {
-            TopBarDensity::Regular => 94.0,
-            TopBarDensity::Compact => 86.0,
-            TopBarDensity::UltraCompact => 78.0,
+        // Compact `[Finder/Explorer | Downloads]` folder-utility pill (`60..=68pt` across all densities).
+        let desired_utility: f64 = match density {
+            TopBarDensity::Regular => 68.0,
+            TopBarDensity::Compact => 64.0,
+            TopBarDensity::UltraCompact => 60.0,
         };
         let desired_dock: f64 = match density {
             TopBarDensity::Regular => 236.0 + if has_multi_display { 26.0 } else { 0.0 },
@@ -1007,9 +1024,9 @@ impl TopBarPartition {
             rem_after_left
         };
 
-        // Allocate strictly inside `max_right` in priority order: ModeSwitch -> WorkspaceDock -> ContextualActions.
-        let mode_w = desired_mode.min(max_right);
-        let r1 = (max_right - mode_w).max(0.0);
+        // Allocate strictly inside `max_right` in priority order: FolderUtility -> WorkspaceDock -> ContextualActions.
+        let util_w = desired_utility.min(max_right);
+        let r1 = (max_right - util_w).max(0.0);
         let dock_gap = if desired_dock > 0.0 && r1 > sub_gap {
             sub_gap
         } else {
@@ -1028,22 +1045,22 @@ impl TopBarPartition {
             0.0
         };
 
-        let right_w = (ctx_w + ctx_gap + mode_w + dock_gap + dock_w).min(rem_after_left);
+        let right_w = (ctx_w + ctx_gap + util_w + dock_gap + dock_w).min(rem_after_left);
         let right_group_x = (inner_max_x - right_w).max(left_info_rect.max_x());
         let right_group_width = (inner_max_x - right_group_x).max(0.0);
         let right_group_rect = Rect::new(right_group_x, pad_y, right_group_width, item_h);
 
         // Partition sub-rects strictly inside `right_group_rect`:
-        // `[ContextualActions] [ModeSwitch] [WorkspaceDock]`
+        // `[ContextualActions] [FolderUtility] [WorkspaceDock]`
         let ctx_w_final = ctx_w.min(right_group_width);
         let contextual_actions_rect = Rect::new(right_group_x, pad_y, ctx_w_final, item_h);
-        let mode_x = (contextual_actions_rect.max_x()
+        let utility_x = (contextual_actions_rect.max_x()
             + if ctx_w_final > 0.0 { ctx_gap } else { 0.0 })
         .min(right_group_rect.max_x());
-        let mode_w_final = mode_w.min((right_group_rect.max_x() - mode_x).max(0.0));
-        let mode_switch_rect = Rect::new(mode_x, pad_y, mode_w_final, item_h);
-        let dock_x = (mode_switch_rect.max_x()
-            + if dock_w > 0.0 && mode_w_final > 0.0 { dock_gap } else { 0.0 })
+        let utility_width = util_w.min((right_group_rect.max_x() - utility_x).max(0.0));
+        let utility_rect = Rect::new(utility_x, pad_y, utility_width, item_h);
+        let dock_x = (utility_rect.max_x()
+            + if dock_w > 0.0 && utility_width > 0.0 { dock_gap } else { 0.0 })
         .min(right_group_rect.max_x());
         let dock_w_final = dock_w.min((right_group_rect.max_x() - dock_x).max(0.0));
         let workspace_dock_rect = Rect::new(dock_x, pad_y, dock_w_final, item_h);
@@ -1097,11 +1114,252 @@ impl TopBarPartition {
             right_group_width,
             right_group_rect,
             contextual_actions_rect,
-            mode_switch_rect,
+            utility_x,
+            utility_width,
+            utility_rect,
             workspace_dock_rect,
-            mode_switch_in_right_group: true,
+            utility_in_right_group: true,
             is_compact,
             density,
+        }
+    }
+}
+
+/// Pure non-overflow, strictly monotonic horizontal partition for the unified `44pt` bottom rail
+/// (Round 4 parity across macOS & Windows):
+/// - Left cluster: optional compact Dock toggle/inline dock (`DEFAULT_MAX_INLINE_DOCK_APPS = 0`)
+///   followed by the unified **`[⊞ | 1 | 2 | 3]`** 4-state mode switcher (`switcher_rect`).
+/// - Center track: widened monotonic App track (`app_track_rect`), guaranteeing:
+///   * Zero dead slider when `!has_scroll_range` (`show_slider_track == false`, `slider_width == 0.0`).
+///   * `app_track_width >= max(240.0, 0.55 * W)` for ALL `W >= 1000` (and `>= 240.0` for `W >= 660`).
+///   * Monotonic non-decreasing growth (`W1 <= W2 => app_track_width(W1) <= app_track_width(W2)`)
+///     across ALL `W in [660, 5120]` for every `(dock_enabled, max_inline_dock_apps, has_scroll_range, has_return_front)`.
+///   * Zero overflow (`fixed_chrome_width + app_track_width <= total_width`, all rects contained & disjoint)
+///     for ALL `W >= 0` (and panic-free/finite on negative/NaN/Inf widths).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BottomRailPartition {
+    pub bounds: Rect,
+    pub total_width: f64,
+    pub height: f64,
+    pub pad_x: f64,
+    pub item_spacing: f64,
+    /// Leading X of the unified `[⊞ | 1 | 2 | 3]` 4-state switcher.
+    pub switcher_x: f64,
+    /// Width of the unified `[⊞ | 1 | 2 | 3]` 4-state switcher.
+    pub switcher_width: f64,
+    /// Bounding rect of the unified `[⊞ | 1 | 2 | 3]` 4-state switcher.
+    pub switcher_rect: Rect,
+    /// Leading X of the widened monotonic App track.
+    pub app_track_x: f64,
+    /// Width of the widened monotonic App track.
+    pub app_track_width: f64,
+    /// Bounding rect of the widened monotonic App track.
+    pub app_track_rect: Rect,
+    /// Number of inline Dock app icons granted (`0` by default).
+    pub max_inline_dock_count: usize,
+    /// Total horizontal width reserved for the optional Dock cluster (`0.0` when `!dock_enabled`).
+    pub dock_cluster_width: f64,
+    /// True iff `has_scroll_range` and the rail has room for the scroll slider track.
+    pub show_slider_track: bool,
+    /// Width of the scroll slider track (`0.0` whenever `!show_slider_track` / `!has_scroll_range`).
+    pub slider_width: f64,
+    /// True iff `has_return_front` and the rail has room for the return-to-front trigger.
+    pub show_return_front_button: bool,
+    /// Total non-app-track chrome width (`fixed_chrome_width + app_track_width == total_width`).
+    pub fixed_chrome_width: f64,
+}
+
+impl BottomRailPartition {
+    pub const HEIGHT: f64 = StageLayout::RIBBON_SCROLL_BAR_HEIGHT;
+    pub const DEFAULT_MAX_INLINE_DOCK_APPS: usize = 0;
+    const SWITCHER_WIDTH: f64 = 124.0;
+    const DOCK_TOGGLE_WIDTH: f64 = 28.0;
+    const DOCK_ICON_STRIDE: f64 = 28.0;
+    const DIVIDER_AND_GAP: f64 = 9.0;
+    const ARROWS_WIDTH: f64 = 44.0;
+    const RANGE_PILL_WIDTH: f64 = 40.0;
+    const RETURN_FRONT_WIDTH: f64 = 26.0;
+
+    /// Computes the widened, strictly monotonic `44pt` bottom rail partition.
+    #[inline]
+    pub fn compute(
+        total_width: f64,
+        dock_enabled: bool,
+        max_inline_dock_apps: usize,
+        has_scroll_range: bool,
+        has_return_front: bool,
+    ) -> Self {
+        Self::compute_with_height(
+            total_width,
+            Self::HEIGHT,
+            dock_enabled,
+            max_inline_dock_apps,
+            has_scroll_range,
+            has_return_front,
+        )
+    }
+
+    /// Explicit-height variant of [`Self::compute`] (supports physical DPI-scaled rail heights).
+    pub fn compute_with_height(
+        total_width: f64,
+        rail_height: f64,
+        dock_enabled: bool,
+        max_inline_dock_apps: usize,
+        has_scroll_range: bool,
+        has_return_front: bool,
+    ) -> Self {
+        let safe_w = if total_width.is_finite() && total_width > 0.0 {
+            total_width.min(1_000_000.0)
+        } else {
+            0.0
+        };
+        let safe_h = if rail_height.is_finite() && rail_height > 0.0 {
+            rail_height.min(10_000.0)
+        } else {
+            Self::HEIGHT
+        };
+        let bounds = Rect::new(0.0, 0.0, safe_w, safe_h);
+        let pad_y = 6.0_f64.min((safe_h - 16.0).max(0.0) * 0.5);
+        let item_h = (safe_h - pad_y * 2.0).max(0.0).min(safe_h);
+
+        let pad_x = 10.0_f64.min((safe_w * 0.04).floor());
+        let item_spacing = 8.0_f64.min((safe_w * 0.02).floor());
+        let inner_min_x = pad_x;
+        let inner_max_x = (safe_w - pad_x).max(inner_min_x);
+        let inner_w = (inner_max_x - inner_min_x).max(0.0);
+
+        let req_dock = if dock_enabled {
+            max_inline_dock_apps.min(10)
+        } else {
+            0
+        };
+
+        // Smooth inline-dock width reservation above 1000pt (slope 0.25) so `app_track_width`
+        // NEVER drops across integer icon thresholds and stays >= 0.55 * W for ALL W >= 1000!
+        let inline_zone_w = if req_dock > 0 && safe_w >= 1000.0 {
+            ((safe_w - 1000.0) * 0.25).min((req_dock as f64) * Self::DOCK_ICON_STRIDE)
+        } else {
+            0.0
+        };
+        let max_inline_dock_count = if inline_zone_w > 0.0 {
+            ((inline_zone_w / Self::DOCK_ICON_STRIDE).floor() as usize).min(req_dock)
+        } else {
+            0
+        };
+
+        let dock_gap = if dock_enabled { 6.0_f64.min(item_spacing) } else { 0.0 };
+        let desired_dock_w = if dock_enabled {
+            Self::DOCK_TOGGLE_WIDTH + inline_zone_w
+        } else {
+            0.0
+        };
+
+        // Never show a dead slider when `!has_scroll_range`!
+        // When `has_scroll_range`, grow slider smoothly from 56pt (@660pt) to 96pt (@1060pt+, slope 0.10).
+        let mut show_slider_track = has_scroll_range && safe_w >= 660.0;
+        let mut slider_width = if show_slider_track {
+            56.0 + ((safe_w - 660.0).max(0.0) * 0.10).min(40.0)
+        } else {
+            0.0
+        };
+        let mut show_return_front_button = has_return_front && safe_w >= 540.0;
+        let show_scroll_nav = has_scroll_range && safe_w >= 460.0;
+
+        let measure_right = |nav: bool, slider: bool, sw: f64, ret: bool| -> f64 {
+            let mut rw = 0.0;
+            if nav {
+                rw += Self::ARROWS_WIDTH + 6.0 + Self::RANGE_PILL_WIDTH;
+                if slider && sw > 0.0 {
+                    rw += 6.0 + sw;
+                }
+            }
+            if ret {
+                if rw > 0.0 {
+                    rw += 6.0;
+                }
+                rw += Self::RETURN_FRONT_WIDTH;
+            }
+            if rw > 0.0 {
+                rw += item_spacing;
+            }
+            rw
+        };
+
+        // For narrow degenerate widths `< 660pt`, progressively drop optional right chrome cleanly.
+        let base_left_desired = desired_dock_w
+            + if desired_dock_w > 0.0 { dock_gap } else { 0.0 }
+            + Self::SWITCHER_WIDTH
+            + Self::DIVIDER_AND_GAP;
+        let mut right_w = measure_right(
+            show_scroll_nav,
+            show_slider_track,
+            slider_width,
+            show_return_front_button,
+        );
+        if safe_w < 660.0 {
+            if show_slider_track && base_left_desired + right_w > inner_w {
+                show_slider_track = false;
+                slider_width = 0.0;
+                right_w = measure_right(show_scroll_nav, false, 0.0, show_return_front_button);
+            }
+            if show_return_front_button && base_left_desired + right_w > inner_w {
+                show_return_front_button = false;
+                right_w = measure_right(show_scroll_nav, false, 0.0, false);
+            }
+            if show_scroll_nav && base_left_desired + right_w > inner_w {
+                right_w = 0.0;
+            }
+        }
+
+        // Lay out strictly left-to-right inside `[inner_min_x, inner_max_x]` with zero overflow.
+        let dock_cluster_width = desired_dock_w.min(inner_w);
+        let eff_dock_gap = if dock_cluster_width > 0.0 {
+            dock_gap.min((inner_w - dock_cluster_width).max(0.0))
+        } else {
+            0.0
+        };
+        let switcher_x = (inner_min_x + dock_cluster_width + eff_dock_gap).min(inner_max_x);
+        let switcher_width = Self::SWITCHER_WIDTH.min((inner_max_x - switcher_x).max(0.0));
+        let switcher_rect = Rect::new(switcher_x, pad_y, switcher_width, item_h);
+
+        let after_switcher = switcher_rect.max_x();
+        let rem_after_switcher = (inner_max_x - after_switcher).max(0.0);
+        let eff_divider = if switcher_width > 0.0 && rem_after_switcher > Self::DIVIDER_AND_GAP {
+            Self::DIVIDER_AND_GAP
+        } else {
+            0.0
+        };
+        let app_track_x = (after_switcher + eff_divider).min(inner_max_x);
+        let avail_for_track_and_right = (inner_max_x - app_track_x).max(0.0);
+        let clamped_right_w = right_w.min(avail_for_track_and_right);
+        if clamped_right_w < right_w {
+            show_slider_track = false;
+            slider_width = 0.0;
+            show_return_front_button = false;
+        }
+        let app_track_width = (avail_for_track_and_right - clamped_right_w).max(0.0);
+        let app_track_rect = Rect::new(app_track_x, pad_y, app_track_width, item_h);
+        let fixed_chrome_width = (safe_w - app_track_width).max(0.0);
+
+        Self {
+            bounds,
+            total_width: safe_w,
+            height: safe_h,
+            pad_x,
+            item_spacing,
+            switcher_x,
+            switcher_width,
+            switcher_rect,
+            app_track_x,
+            app_track_width,
+            app_track_rect,
+            max_inline_dock_count,
+            dock_cluster_width,
+            show_slider_track,
+            slider_width,
+            show_return_front_button,
+            fixed_chrome_width,
         }
     }
 }

@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use macstage_core::capability::WindowRole;
+use macstage_core::capability::{WindowCapabilities, WindowRole};
 use macstage_core::feed::{compute_marquee_frame, UniversalActivityFeed, UniversalAppSignal};
-use macstage_core::layout::{DwmBorderInsets, StageLayout};
+use macstage_core::layout::{BottomRailPartition, DwmBorderInsets, StageLayout};
 use macstage_core::model::{CropRoi, Rect, Size, ThemeTone, ViewMode};
 use macstage_core::quota::{match_entity_to_quota, parse_universal_quota_json, QuotaEntityQuery};
 
@@ -31,7 +31,11 @@ use crate::platform::windows::{
     classify_runtime_kind, should_manage_window, DiscoveredWindow, WindowRuntimeKind,
     WindowStyleProbe,
 };
-use crate::ui::chrome::{BackdropColumnFrame, ChromeAction, ShelfItemKind, TopBarLayout};
+use crate::ui::chrome::{
+    bottom_rail_visible_in_mode, spatial_window_rect, BackdropColumnFrame, ChromeAction,
+    ShelfItemKind, TopBarLayout, UnifiedMode,
+};
+use crate::ui::theme::{Rgba, WinPalette};
 use crate::ui::spatial::{
     compute_thumbnail_projection, DwmThumbnailBackend, DwmThumbnailManager, ThumbnailProjection,
 };
@@ -829,22 +833,35 @@ pub fn run_self_test() -> SelfTestReport {
     .all(|&(q, m)| {
         let h = StageLayout::effective_top_bar_height(q, m);
         let tb = TopBarLayout::compute_with_options(1440.0, h, q, m, true, false, false);
-        let no_col_dup = !tb
+        let no_mode_or_col_dup = !tb.static_control_actions().iter().any(|(_, a)| {
+            matches!(
+                a,
+                ChromeAction::SetColumns(_)
+                    | ChromeAction::SetViewMode(_)
+                    | ChromeAction::SelectUnifiedMode(_)
+            )
+        });
+        let has_folder_utils = tb
             .static_control_actions()
             .iter()
-            .any(|(_, a)| matches!(a, ChromeAction::SetColumns(_)));
+            .any(|(_, a)| matches!(a, ChromeAction::OpenExplorer))
+            && tb
+                .static_control_actions()
+                .iter()
+                .any(|(_, a)| matches!(a, ChromeAction::OpenDownloads));
         let center_disjoint = match (tb.quota_rect, tb.marquee_rect) {
             (Some(qr), Some(mr)) => qr.max_x() <= mr.min_x() && !qr.overlaps_strictly(mr),
             _ => true,
         };
-        let right_grouped = tb.mode_switch_in_right_group
+        let right_grouped = tb.utility_in_right_group
             && tb.left_rect.max_x() <= tb.right_group_rect.min_x()
-            && tb.right_group_rect.contains_rect(tb.mode_switch_rect)
+            && tb.right_group_rect.contains_rect(tb.utility_rect)
             && tb.bounds.contains_rect(tb.right_group_rect);
         (h - 44.0).abs() < 1e-6
             && tb.quota_rect.is_some() == q
             && tb.marquee_rect.is_some() == m
-            && no_col_dup
+            && no_mode_or_col_dup
+            && has_folder_utils
             && center_disjoint
             && right_grouped
     });
@@ -865,11 +882,13 @@ pub fn run_self_test() -> SelfTestReport {
         && (l_one.top_bar.min_x() - 0.0).abs() < 1e-6
         && (l_one.top_bar.min_y() - 0.0).abs() < 1e-6
         && (l_one.top_bar.height - 44.0).abs() < 1e-6
+        && (l_one.ribbon_scroll_bar.height - 44.0).abs() < 1e-6
         && (l_one.stage_slot.min_y() - l_one.top_bar.max_y()).abs() < 1e-6
         && (l_one.ribbon_scroll_bar.min_y() - l_one.stage_slot.max_y()).abs() < 1e-6
-        && (l_one.stage_slot.height - (local_work.height - 84.0)).abs() < 1e-6
+        && (l_one.stage_slot.height - (local_work.height - 88.0)).abs() < 1e-6
         && phys_drawer_gap >= expected_drawer_gap_px
         && (l_phys.stage_slot.min_y() - l_phys.top_bar.max_y()).abs() <= 1.0
+        && app.bottom_rail.mode_buttons.len() == 4
         && app.bottom_rail.column_buttons.len() == 3;
     check(
         "dpi_sanitization_flush_outer_drawer_gap_and_right_grouped_44pt_top_bar",
@@ -1101,6 +1120,161 @@ pub fn run_self_test() -> SelfTestReport {
         "round3_external_launch_auto_adoption_and_displaced_sink",
         adopt_ok,
         "External newly launched app was not auto-adopted inside stage_slot or failed to sink displaced app behind backdrop",
+    );
+
+    // 17. Round 4: 44pt top/bottom symmetry (exact integer px across all 8 DPIs) + always-visible bottom rail.
+    let sym_8dpi_ok = [100u32, 125, 150, 175, 200, 225, 250, 300]
+        .iter()
+        .all(|&pct| {
+            let scale = pct as f64 / 100.0;
+            let expected_px = 44.0 * scale;
+            let mon = WinMonitor::simulated(
+                r"\\.\DISPLAY1",
+                Rect::new(0.0, 0.0, (1920.0 * scale).round(), (1080.0 * scale).round()),
+                (40.0 * scale).round(),
+                pct,
+                true,
+            );
+            let pl = mon.compute_physical_stage_layout(false);
+            let sp = spatial_window_rect(mon.work_area, &pl);
+            (expected_px - expected_px.round()).abs() < 1e-12
+                && (pl.top_bar.height - expected_px).abs() < 1e-6
+                && (pl.ribbon_scroll_bar.height - expected_px).abs() < 1e-6
+                && !sp.overlaps_strictly(pl.ribbon_scroll_bar)
+                && (sp.max_y() - pl.ribbon_scroll_bar.min_y()).abs() <= 1.0
+        })
+        && bottom_rail_visible_in_mode(ViewMode::Spatial)
+        && bottom_rail_visible_in_mode(ViewMode::Stage);
+    check(
+        "round4_44pt_top_bottom_symmetry_8_dpis_and_always_visible_rail",
+        sym_8dpi_ok,
+        "44pt top/bottom physical symmetry across 8 DPIs or Spatial non-overlap violated",
+    );
+
+    // 18. Round 4: Liquid Glass WCAG 2.1 AA/AAA Dusk & Dawn palette exact RGB & contrast verification.
+    let dusk = WinPalette::for_tone(ThemeTone::Dusk);
+    let dawn = WinPalette::for_tone(ThemeTone::Gallery);
+    let palette_ok = dusk.canvas_top == Rgba::from_hex(0x0B0D13)
+        && dusk.panel_bg == Rgba::from_hex(0x14161F)
+        && dusk.card_bg == Rgba::from_hex(0x1A1D27)
+        && dusk.card_elevated_bg == Rgba::from_hex(0x20232E)
+        && dusk.text_primary == Rgba::from_hex(0xF7F6F3)
+        && dusk.text_secondary == Rgba::from_hex(0xBEC2CE)
+        && dusk.text_muted == Rgba::from_hex(0x9197A6)
+        && dusk.accent == Rgba::from_hex(0xECC182)
+        && dusk.on_accent == Rgba::from_hex(0x110F0C)
+        && dusk.live_green == Rgba::from_hex(0x49DA91)
+        && dusk.urgent_amber == Rgba::from_hex(0xF9B04D)
+        && dusk.danger_red == Rgba::from_hex(0xFA716B)
+        && dusk.ribbon_select_tint == Rgba::from_hex(0x60CDFF)
+        && dusk.ribbon_pin_tint == Rgba::from_hex(0xFCBF4B)
+        && dawn.canvas_top == Rgba::from_hex(0xF8F6F2)
+        && dawn.panel_bg == Rgba::from_hex(0xFCFBFA)
+        && dawn.card_bg == Rgba::from_hex(0xFFFDFB)
+        && dawn.card_elevated_bg == Rgba::from_hex(0xFFFFFE)
+        && dawn.text_primary == Rgba::from_hex(0x191A1F)
+        && dawn.text_secondary == Rgba::from_hex(0x4F5057)
+        && dawn.text_muted == Rgba::from_hex(0x66676E)
+        && dawn.accent == Rgba::from_hex(0x935412)
+        && dawn.on_accent == Rgba::from_hex(0xFFFEFC)
+        && dawn.live_green == Rgba::from_hex(0x0F733D)
+        && dawn.urgent_amber == Rgba::from_hex(0x975102)
+        && dawn.danger_red == Rgba::from_hex(0xBC2624)
+        && dawn.ribbon_select_tint == Rgba::from_hex(0x0C60BE)
+        && dawn.ribbon_pin_tint == Rgba::from_hex(0x955203)
+        && dusk.text_primary.contrast_ratio(dusk.card_elevated_bg) >= 7.0
+        && dusk.text_muted.contrast_ratio(dusk.card_elevated_bg) >= 4.5
+        && dusk.accent.contrast_ratio(dusk.on_accent) >= 7.0
+        && dawn.text_primary.contrast_ratio(dawn.panel_bg) >= 7.0
+        && dawn.text_muted.contrast_ratio(dawn.panel_bg) >= 4.5
+        && dawn.accent.contrast_ratio(dawn.on_accent) >= 4.5;
+    check(
+        "round4_liquid_glass_wcag_palette_dusk_and_dawn",
+        palette_ok,
+        "Liquid Glass WCAG 2.1 AA/AAA palette RGB tokens or contrast ratios failed",
+    );
+
+    // 19. Round 4: Widened monotonic BottomRailPartition + unified [⊞|1|2|3] mode bijection + [Explorer|Downloads].
+    let rail_mono_ok = {
+        let p_no_scroll = BottomRailPartition::compute(1440.0, false, 0, false, false);
+        let p_1000 = BottomRailPartition::compute(1000.0, true, 6, true, true);
+        let p_1440 = BottomRailPartition::compute(1440.0, true, 6, true, true);
+        !p_no_scroll.show_slider_track
+            && p_no_scroll.slider_width == 0.0
+            && p_1000.app_track_width >= 550.0
+            && p_1440.app_track_width >= p_1000.app_track_width
+    };
+    app.handle_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(3)), 1_700_000_700.0);
+    let in_stage3 = app.unified_mode() == UnifiedMode::Stage(3) && app.desired_columns == 3;
+    app.handle_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial), 1_700_000_701.0);
+    let in_spatial_kept_3 =
+        app.unified_mode() == UnifiedMode::Spatial && app.desired_columns == 3;
+    app.handle_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(2)), 1_700_000_702.0);
+    let jumped_stage2 = app.unified_mode() == UnifiedMode::Stage(2) && app.desired_columns == 2;
+    app.handle_action(ChromeAction::OpenExplorer, 1_700_000_703.0);
+    app.handle_action(ChromeAction::OpenDownloads, 1_700_000_704.0);
+    let utils_ok = app.tiler.ops.explorer_opens == 1 && app.tiler.ops.downloads_opens == 1;
+    check(
+        "round4_unified_mode_bijection_monotonic_rail_and_folder_utilities",
+        rail_mono_ok && in_stage3 && in_spatial_kept_3 && jumped_stage2 && utils_ok,
+        "Unified 4-state mode bijection, widened monotonic BottomRailPartition, or Explorer/Downloads utility failed",
+    );
+
+    // 20. Round 4: BUG-101 reconciled_with_live_window_size self-heal & safe QuitEntity (with own-PID guard).
+    let mut qq_caps = WindowCapabilities::new();
+    qq_caps.fixed_w = Some(320.0);
+    qq_caps.fixed_h = Some(448.0);
+    qq_caps.resizable_w = false;
+    qq_caps.resizable_h = false;
+    let mut calc_caps = WindowCapabilities::new();
+    calc_caps.fixed_w = Some(230.0);
+    calc_caps.fixed_h = Some(408.0);
+    calc_caps.resizable_w = false;
+    calc_caps.resizable_h = false;
+    let mut sys_caps = WindowCapabilities::new();
+    sys_caps.min_w = Some(740.0);
+    let bug101_ok = qq_caps.reconciled_with_live_window_size(820.0, 580.0) == WindowCapabilities::new()
+        && calc_caps.reconciled_with_live_window_size(230.0, 408.0) == calc_caps
+        && sys_caps.reconciled_with_live_window_size(860.0, 620.0) == sys_caps;
+
+    let j_quit = std::env::temp_dir().join(format!("stage-selftest-quit-{}.json", nonce));
+    let mut q_ops = MockWin32Ops::default();
+    let qv = Rect::new(80.0, 80.0, 800.0, 600.0);
+    q_ops.insert(MockWindowState::new(8401, qv, win11_insets));
+    q_ops.insert(MockWindowState::new(8402, qv, win11_insets));
+    let dq_ext = DiscoveredWindow::simulated(
+        8401, 841, "Notepad", "Notes", "Notepad", qv, win11_insets, mon_100.dpi, WindowStyleProbe::standard_resizable(), false,
+    );
+    let mut q_app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: j_quit.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        q_ops,
+    );
+    q_app.set_monitors(vec![mon_100.clone()]);
+    q_app.refresh_windows(&[dq_ext], Some(8401), 200.0);
+    let _ = q_app.sync_stage_tiling(None);
+    let ext_eid = q_app.entities[0].id.clone();
+    // Own-PID guard test: direct call with self_pid MUST refuse!
+    let self_pid_refused = !q_app.tiler.quit_entity_window("own", 9999, 9999, 8402)
+        && q_app.tiler.ops.is_window(8402);
+    q_app.handle_action(ChromeAction::QuitEntity(ext_eid.clone()), 201.0);
+    let quit_ok = self_pid_refused
+        && !q_app.tiler.journal.contains(&ext_eid)
+        && q_app.tiler.ops.closed_hwnds.contains(&8401)
+        && !q_app.tiler.ops.is_window(8401);
+    let _ = std::fs::remove_file(&j_quit);
+    check(
+        "round4_bug101_self_heal_and_safe_quit_entity",
+        bug101_ok && quit_ok,
+        "BUG-101 capability reconciliation or safe QuitEntity (own-PID guard + journal pop + WM_CLOSE) failed",
     );
 
     let _ = std::fs::remove_file(&journal_path);

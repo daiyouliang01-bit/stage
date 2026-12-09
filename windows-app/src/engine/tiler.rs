@@ -206,6 +206,18 @@ pub trait Win32WindowOps {
     fn probe_style(&self, _hwnd: RawHwnd) -> Option<WindowStyleProbe> {
         None
     }
+    /// Safely closes an external window via `WM_CLOSE` (with own-PID protection).
+    fn close_window(&mut self, _hwnd: RawHwnd) -> bool {
+        false
+    }
+    /// Opens Windows File Explorer (`explorer.exe`).
+    fn open_explorer(&mut self) -> bool {
+        false
+    }
+    /// Opens the user's Windows Downloads folder (`explorer.exe shell:Downloads`).
+    fn open_downloads(&mut self) -> bool {
+        false
+    }
 }
 
 /// Native Windows implementation backed directly by `user32.dll` and `dwmapi.dll`.
@@ -535,6 +547,40 @@ impl Win32WindowOps for RealWin32Ops {
             Some(WindowStyleProbe::from_raw(style, ex_style, owner_hwnd))
         }
     }
+
+    fn close_window(&mut self, hwnd: RawHwnd) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE,
+        };
+        if hwnd == 0 {
+            return false;
+        }
+        let h = hwnd as usize as HWND;
+        unsafe {
+            if IsWindow(h) == 0 {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(h, &mut pid);
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return false;
+            }
+            PostMessageW(h, WM_CLOSE, 0, 0) != 0
+        }
+    }
+
+    fn open_explorer(&mut self) -> bool {
+        std::process::Command::new("explorer.exe").spawn().is_ok()
+    }
+
+    fn open_downloads(&mut self) -> bool {
+        std::process::Command::new("explorer.exe")
+            .arg("shell:Downloads")
+            .spawn()
+            .is_ok()
+    }
 }
 
 /// Deterministic simulated Win32 window state supporting EVERY stranger-app constraint
@@ -631,6 +677,9 @@ pub struct MockWin32Ops {
     pub restore_calls: usize,
     pub minimize_calls: usize,
     pub style_probe_calls: usize,
+    pub closed_hwnds: Vec<RawHwnd>,
+    pub explorer_opens: usize,
+    pub downloads_opens: usize,
 }
 
 impl MockWin32Ops {
@@ -834,6 +883,36 @@ impl Win32WindowOps for MockWin32Ops {
 
     fn probe_style(&self, hwnd: RawHwnd) -> Option<WindowStyleProbe> {
         self.windows.get(&hwnd).map(|w| w.style_probe)
+    }
+
+    fn close_window(&mut self, hwnd: RawHwnd) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        if let Some(w) = self.windows.get(&hwnd) {
+            if w.is_elevated {
+                return false;
+            }
+            self.windows.remove(&hwnd);
+            self.closed_hwnds.push(hwnd);
+            self.sunk_hwnds.remove(&hwnd);
+            if self.foreground_hwnd == Some(hwnd) {
+                self.foreground_hwnd = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_explorer(&mut self) -> bool {
+        self.explorer_opens += 1;
+        true
+    }
+
+    fn open_downloads(&mut self) -> bool {
+        self.downloads_opens += 1;
+        true
     }
 }
 
@@ -1556,8 +1635,24 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
 
             let hint = self.resizable_hint_for(hwnd);
-            let (mut caps_snapshot, was_warm_hit) =
+            let (mut caps_snapshot, mut was_warm_hit) =
                 self.lookup_warm_capabilities(entity_id, &entity.bundle_id, scale_milli, now);
+            // BUG-101 self-heal: if a replacement main window contradicts stale cached login/splash
+            // bounds (`fixed_w/h`, `min_w/h`, `max_w/h`, `aspect_ratio`, or `access_denied`), reset
+            // cleanly so the new main window fits full-slot while preserving genuine fixed/min apps.
+            let reconciled = caps_snapshot
+                .reconciled_with_live_window_size(current_logical.width, current_logical.height);
+            if reconciled != caps_snapshot {
+                caps_snapshot = reconciled;
+                was_warm_hit = false;
+                self.capabilities.remove(entity_id);
+                self.capability_store.reset_key_for_scale(entity_id, scale_milli);
+                if !entity.bundle_id.is_empty() {
+                    self.capability_store
+                        .reset_key_for_scale(&entity.bundle_id, scale_milli);
+                }
+                store_dirty = true;
+            }
             if was_warm_hit && !warm_hits.iter().any(|x| x == entity_id) {
                 warm_hits.push(entity_id.clone());
             }
@@ -2032,6 +2127,29 @@ impl<O: Win32WindowOps> StageTiler<O> {
             .journal
             .mark_returned_if_generation(entity_id, expected_generation);
         ok
+    }
+
+    /// Safely quits an external app window via `WM_CLOSE` with strict own-PID guard, cleanly
+    /// popping its borrow-journal entry and active tiling state so Stage never restores a closed HWND.
+    pub fn quit_entity_window(
+        &mut self,
+        entity_id: &str,
+        pid: u32,
+        self_pid: u32,
+        hwnd: RawHwnd,
+    ) -> bool {
+        if pid == 0 || pid == self_pid || hwnd == 0 {
+            return false;
+        }
+        let closed = self.ops.close_window(hwnd);
+        if !closed && self.ops.is_window(hwnd) {
+            return false;
+        }
+        let _ = self.journal.pop_for_quit(entity_id);
+        self.active_tiled_hwnds.retain(|&h| h != hwnd);
+        self.active_tiled_entity_ids.retain(|id| id != entity_id);
+        self.last_settled_slot.remove(&hwnd);
+        closed
     }
 
     /// Restores EVERY borrowed window currently tracked by the journal (and clears the journal file).

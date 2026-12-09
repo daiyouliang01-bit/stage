@@ -1,14 +1,17 @@
-//! Non-activating floating Win32 chrome panels, 40pt drag/pin bottom rail, ambient quota &
-//! activity marquee bar, 1-column clipboard shelf (`WM_CLIPBOARDUPDATE`), system tray
-//! (`Shell_NotifyIconW`), global hotkeys (`RegisterHotKey`), and GDI+ double-buffered rendering.
+//! Non-activating floating Win32 chrome panels, 44pt symmetric drag/pin bottom rail with unified
+//! `[⊞ | 1 | 2 | 3]` mode switcher, ambient quota & activity marquee bar with `[Explorer | Downloads]`
+//! utility pill, 1-column clipboard shelf (`WM_CLIPBOARDUPDATE`), system tray (`Shell_NotifyIconW`),
+//! global hotkeys (`RegisterHotKey`), and GDI+ double-buffered rendering.
 
 use std::collections::VecDeque;
 
 use macstage_core::feed::{compute_marquee_frame, MarqueeFrame};
-use macstage_core::layout::{StageLayout, TopBarDensity, TopBarPartition};
+use macstage_core::layout::{BottomRailPartition, StageLayout, TopBarDensity, TopBarPartition};
 use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
 use serde::{Deserialize, Serialize};
+
+pub use crate::ui::theme::WinPalette;
 
 /// Win32 extended styles guaranteeing Stage chrome panels NEVER steal keyboard focus from the
 /// active external app (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`).
@@ -126,11 +129,92 @@ impl HotkeyId {
     }
 }
 
+/// Unified 4-state mode switcher (`[⊞ | 1 | 2 | 3]`) anchored at the bottom-left of the `44pt`
+/// bottom rail (always visible in BOTH Spatial and Stage modes, Round 4 parity):
+/// - `Spatial` (`⊞`): switches to Spatial Card Wall while preserving `desired_columns` (`ribbon_max_columns`).
+/// - `Stage(1 | 2 | 3)`: switches directly to 1-, 2-, or 3-column Stage mode (even from Spatial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnifiedMode {
+    Spatial,
+    Stage(usize),
+}
+
+impl UnifiedMode {
+    pub const ALL: [UnifiedMode; 4] = [
+        Self::Spatial,
+        Self::Stage(1),
+        Self::Stage(2),
+        Self::Stage(3),
+    ];
+
+    /// Projects `(view_mode, desired_columns)` onto the canonical 4-state switcher value.
+    #[inline]
+    pub fn from_state(view_mode: ViewMode, columns: usize) -> Self {
+        match view_mode {
+            ViewMode::Spatial => Self::Spatial,
+            ViewMode::Stage => Self::Stage(columns.clamp(1, 3)),
+        }
+    }
+
+    #[inline]
+    pub const fn canonical(self) -> Self {
+        match self {
+            Self::Spatial => Self::Spatial,
+            Self::Stage(c) => {
+                if c <= 1 {
+                    Self::Stage(1)
+                } else if c == 2 {
+                    Self::Stage(2)
+                } else {
+                    Self::Stage(3)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spatial => "⊞",
+            Self::Stage(1) => "1",
+            Self::Stage(2) => "2",
+            Self::Stage(3) => "3",
+            Self::Stage(_) => "2",
+        }
+    }
+}
+
+/// Returns `true`: the `44pt` bottom rail is ALWAYS visible in BOTH Spatial and Stage modes.
+#[inline]
+pub const fn bottom_rail_visible_in_mode(_view_mode: ViewMode) -> bool {
+    true
+}
+
+/// Computes the Spatial Card Wall window rectangle positioned strictly above the `44pt` symmetric
+/// bottom rail (`sp.max_y() == layout.ribbon_scroll_bar.min_y()`) so Spatial NEVER overlaps or
+/// gets clipped by the bottom rail at any DPI or fractional physical work-area height.
+#[inline]
+pub fn spatial_window_rect(work_area: Rect, layout: &StageLayout) -> Rect {
+    let wa = work_area.sanitized();
+    let bottom_y = if layout.ribbon_scroll_bar.height > 0.0 {
+        layout.ribbon_scroll_bar.min_y().clamp(wa.min_y(), wa.max_y())
+    } else {
+        wa.max_y()
+    };
+    Rect::new(wa.x, wa.y, wa.width, (bottom_y - wa.min_y()).max(0.0))
+}
+
 /// High-level user action emitted by chrome panels, tray menu, spatial wall, or global hotkeys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
+    /// Unified 4-state bottom-rail switcher (`[⊞ | 1 | 2 | 3]`).
+    SelectUnifiedMode(UnifiedMode),
     SetViewMode(ViewMode),
     SetColumns(usize),
+    /// Open Windows File Explorer from the top bar utility pill.
+    OpenExplorer,
+    /// Open the user's Windows Downloads folder from the top bar utility pill.
+    OpenDownloads,
     ToggleTheme,
     ToggleShelf,
     ToggleQuotaStrip,
@@ -145,6 +229,8 @@ pub enum ChromeAction {
     TogglePinShelfItem(String),
     /// Return a single borrowed window back to its pre-stage bounds (`BUG-083` / context menu).
     ReturnEntity(String),
+    /// Safely quit/close an external app window via `WM_CLOSE` (with own-PID guard & journal pop).
+    QuitEntity(String),
     /// Reset persisted & learned window size capability for a single entity/app (`INV-047`).
     ResetCapability(String),
     /// Clear all persisted window size capabilities (`--reset-capabilities` / tray menu).
@@ -281,11 +367,11 @@ pub fn effective_top_bar_height(show_quota_strip: bool, show_activity_marquee: b
     StageLayout::effective_top_bar_height(show_quota_strip, show_activity_marquee)
 }
 
-/// Pure geometry partition for the right-grouped unified single `44pt` top bar (`INV-046`, `BUG-082`):
-/// - Left zone: compact brand + online count badge (`left_rect`, zero duplicate `1/2/3` column switcher!).
+/// Pure geometry partition for the right-grouped unified single `44pt` top bar (`INV-046`, `BUG-082`, Round 4):
+/// - Left zone: compact brand + online count badge (`left_rect`, zero duplicate mode/column switcher!).
 /// - Left-to-Center zone: expansive 4-state Quota Strip + Activity Marquee (`quota_rect`, `marquee_rect`)
 ///   backed directly by `macstage_core::layout::TopBarPartition`.
-/// - Right Unified Group (`right_group_rect`): `[Actions (Quota/Feed toggles) + [Spatial | Stage] + Theme/Settings]`
+/// - Right Unified Group (`right_group_rect`): `[Actions (Quota/Feed toggles) + [Explorer | Downloads] + Theme/Settings]`
 ///   strictly non-overlapping and non-overflowing across `[660, 5120]pt` in BOTH Stage and Spatial modes!
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopBarLayout {
@@ -296,14 +382,14 @@ pub struct TopBarLayout {
     pub quota_rect: Option<Rect>,
     pub marquee_rect: Option<Rect>,
     pub right_group_rect: Rect,
-    pub mode_switch_rect: Rect,
-    pub spatial_button_rect: Rect,
-    pub stage_button_rect: Rect,
+    pub utility_rect: Rect,
+    pub explorer_button_rect: Rect,
+    pub downloads_button_rect: Rect,
     pub quota_toggle_rect: Rect,
     pub feed_toggle_rect: Rect,
     pub theme_button_rect: Rect,
     pub settings_button_rect: Rect,
-    pub mode_switch_in_right_group: bool,
+    pub utility_in_right_group: bool,
     pub is_compact: bool,
     pub density: TopBarDensity,
 }
@@ -311,7 +397,7 @@ pub struct TopBarLayout {
 impl TopBarLayout {
     pub const HEIGHT: f64 = StageLayout::TOP_BAR_HEIGHT;
 
-    fn split_horizontal(container: Rect, count: usize, gap: f64) -> Vec<Rect> {
+    pub(crate) fn split_horizontal(container: Rect, count: usize, gap: f64) -> Vec<Rect> {
         if count == 0 || container.width <= 0.0 || container.height <= 0.0 {
             return vec![Rect::new(container.x, container.y, 0.0, container.height); count];
         }
@@ -352,7 +438,7 @@ impl TopBarLayout {
     }
 
     /// Full right-grouped single `44pt` top-bar partition backed by `macstage_core::layout::TopBarPartition`
-    /// (`INV-046`, `BUG-082`) for both Stage and Spatial modes across `[660, 5120]pt`.
+    /// (`INV-046`, `BUG-082`, Round 4) for both Stage and Spatial modes across `[660, 5120]pt`.
     pub fn compute_with_options(
         bar_width: f64,
         bar_height: f64,
@@ -372,9 +458,9 @@ impl TopBarLayout {
             quota_is_empty,
         );
 
-        let mode_parts = Self::split_horizontal(partition.mode_switch_rect, 2, 2.0);
-        let spatial_button_rect = mode_parts[0];
-        let stage_button_rect = mode_parts[1];
+        let util_parts = Self::split_horizontal(partition.utility_rect, 2, 2.0);
+        let explorer_button_rect = util_parts[0];
+        let downloads_button_rect = util_parts[1];
 
         let (quota_toggle_rect, feed_toggle_rect, theme_button_rect, settings_button_rect) =
             if partition.contextual_actions_rect.width >= 36.0 {
@@ -383,7 +469,7 @@ impl TopBarLayout {
                 (act_parts[0], act_parts[1], dock_parts[0], dock_parts[1])
             } else {
                 // UltraCompact (< 740pt): fold all 4 compact workspace/action controls cleanly inside
-                // `workspace_dock_rect` right beside `[Spatial | Stage]` with zero overflow!
+                // `workspace_dock_rect` right beside `[Explorer | Downloads]` with zero overflow!
                 let dock_parts = Self::split_horizontal(partition.workspace_dock_rect, 4, 2.0);
                 (dock_parts[0], dock_parts[1], dock_parts[2], dock_parts[3])
             };
@@ -396,21 +482,21 @@ impl TopBarLayout {
             quota_rect: partition.quota_rect,
             marquee_rect: partition.marquee_rect,
             right_group_rect: partition.right_group_rect,
-            mode_switch_rect: partition.mode_switch_rect,
-            spatial_button_rect,
-            stage_button_rect,
+            utility_rect: partition.utility_rect,
+            explorer_button_rect,
+            downloads_button_rect,
             quota_toggle_rect,
             feed_toggle_rect,
             theme_button_rect,
             settings_button_rect,
-            mode_switch_in_right_group: partition.mode_switch_in_right_group,
+            utility_in_right_group: partition.utility_in_right_group,
             is_compact: partition.is_compact,
             density: partition.density,
         }
     }
 
     /// Static clickable control buttons hosted by the Top Bar (all grouped on the RIGHT;
-    /// NEVER includes `SetColumns`, which lives exclusively in the bottom-left of the 40pt rail!).
+    /// NEVER duplicates mode/column switching, which lives exclusively in the `44pt` bottom rail!).
     pub fn static_control_actions(&self) -> Vec<(Rect, ChromeAction)> {
         let mut actions = Vec::with_capacity(6);
         let mut push_non_empty = |r: Rect, act: ChromeAction| {
@@ -420,14 +506,8 @@ impl TopBarLayout {
         };
         push_non_empty(self.quota_toggle_rect, ChromeAction::ToggleQuotaStrip);
         push_non_empty(self.feed_toggle_rect, ChromeAction::ToggleActivityMarquee);
-        push_non_empty(
-            self.spatial_button_rect,
-            ChromeAction::SetViewMode(ViewMode::Spatial),
-        );
-        push_non_empty(
-            self.stage_button_rect,
-            ChromeAction::SetViewMode(ViewMode::Stage),
-        );
+        push_non_empty(self.explorer_button_rect, ChromeAction::OpenExplorer);
+        push_non_empty(self.downloads_button_rect, ChromeAction::OpenDownloads);
         push_non_empty(self.theme_button_rect, ChromeAction::ToggleTheme);
         push_non_empty(self.settings_button_rect, ChromeAction::OpenSettingsMenu);
         actions
@@ -668,7 +748,7 @@ impl MarqueeState {
     }
 }
 
-/// One rendered pill inside the 40pt bottom ribbon rail.
+/// One rendered pill inside the `44pt` symmetric bottom ribbon rail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BottomRailItem {
     pub entity_id: String,
@@ -684,11 +764,16 @@ pub struct BottomRailItem {
     pub is_streaming: bool,
 }
 
-/// Drag-to-reorder, double-click warm-gold pin, and bottom-left `1 | 2 | 3` column switcher
-/// state machine for the 40pt bottom rail (single authoritative location for column switching!).
-#[derive(Debug, Clone, Default)]
+/// Drag-to-reorder, double-click warm-gold pin, and bottom-left unified `[⊞ | 1 | 2 | 3]`
+/// 4-state mode switcher state machine for the `44pt` bottom rail (always visible in BOTH
+/// Spatial and Stage modes, backed directly by `macstage_core::layout::BottomRailPartition`!).
+#[derive(Debug, Clone)]
 pub struct BottomRailState {
-    /// Segmented `1 | 2 | 3` column switcher buttons anchored at the bottom-left of the 40pt rail.
+    /// Latest Round 4 `BottomRailPartition` governing switcher & widened monotonic App track.
+    pub partition: BottomRailPartition,
+    /// Unified 4-state `[⊞ | 1 | 2 | 3]` mode switcher buttons anchored at bottom-left.
+    pub mode_buttons: Vec<(UnifiedMode, Rect)>,
+    /// Stage `1 | 2 | 3` subset of [`Self::mode_buttons`] for column inspection.
     pub column_buttons: Vec<(usize, Rect)>,
     pub items: Vec<BottomRailItem>,
     pub dragging_id: Option<String>,
@@ -699,12 +784,37 @@ pub struct BottomRailState {
     pub last_click_ms: u64,
 }
 
+impl Default for BottomRailState {
+    fn default() -> Self {
+        Self {
+            partition: BottomRailPartition::compute(
+                0.0,
+                false,
+                BottomRailPartition::DEFAULT_MAX_INLINE_DOCK_APPS,
+                false,
+                false,
+            ),
+            mode_buttons: Vec::new(),
+            column_buttons: Vec::new(),
+            items: Vec::new(),
+            dragging_id: None,
+            drag_origin_x: 0.0,
+            drag_current_x: 0.0,
+            drag_moved: false,
+            last_click_id: None,
+            last_click_ms: 0,
+        }
+    }
+}
+
 impl BottomRailState {
+    pub const HEIGHT: f64 = StageLayout::RIBBON_SCROLL_BAR_HEIGHT;
     pub const DOUBLE_CLICK_MS: u64 = 380;
     pub const DRAG_THRESHOLD_PX: f64 = 6.0;
 
-    /// Computes bottom-left `1 | 2 | 3` column switcher rects and horizontal entity pill rects
-    /// inside a 40pt bottom rail client rect (strictly pairwise disjoint!).
+    /// Computes bottom-left unified `[⊞ | 1 | 2 | 3]` 4-state switcher rects and widened
+    /// monotonic horizontal entity pill rects inside a `44pt` bottom rail client rect via
+    /// `BottomRailPartition` (strictly contained & pairwise disjoint!).
     pub fn layout_pills(
         &mut self,
         rail_client: Rect,
@@ -713,39 +823,60 @@ impl BottomRailState {
         active_id: Option<&str>,
         streaming_ids: &std::collections::HashSet<String>,
     ) {
+        self.mode_buttons.clear();
         self.column_buttons.clear();
         self.items.clear();
+        let has_scroll_range = viewport.max_offset > 0;
+        let has_return_front = viewport.offset > 0;
+        let part = BottomRailPartition::compute_with_height(
+            rail_client.width,
+            rail_client.height,
+            false,
+            BottomRailPartition::DEFAULT_MAX_INLINE_DOCK_APPS,
+            has_scroll_range,
+            has_return_front,
+        );
+        self.partition = part;
         if rail_client.is_empty() {
             return;
         }
-        let pad_x = 12.0;
-        let pad_y = 5.0;
+
+        // Offset `BottomRailPartition` rects by `rail_client` origin.
+        let switcher_rect = Rect::new(
+            rail_client.min_x() + part.switcher_rect.x,
+            rail_client.min_y() + part.switcher_rect.y,
+            part.switcher_rect.width,
+            part.switcher_rect.height,
+        );
+        let app_track_rect = Rect::new(
+            rail_client.min_x() + part.app_track_rect.x,
+            rail_client.min_y() + part.app_track_rect.y,
+            part.app_track_rect.width,
+            part.app_track_rect.height,
+        );
+
+        // Unified 4-state `[⊞ | 1 | 2 | 3]` switcher strictly inside `switcher_rect`.
+        let sw_parts = TopBarLayout::split_horizontal(switcher_rect, 4, 2.0);
+        for (mode, r) in UnifiedMode::ALL.into_iter().zip(sw_parts.into_iter()) {
+            self.mode_buttons.push((mode, r));
+            if let UnifiedMode::Stage(cols) = mode {
+                self.column_buttons.push((cols, r));
+            }
+        }
+
+        if viewport.ordered_ids.is_empty() || app_track_rect.width < 24.0 {
+            return;
+        }
         let gap = 6.0;
-        let pill_h = (rail_client.height - pad_y * 2.0).max(20.0);
+        let pills_start_x = app_track_rect.min_x();
+        let max_pills_right = app_track_rect.max_x();
+        let max_pills_zone = app_track_rect.width;
+        let pill_y = app_track_rect.min_y();
+        let pill_h = app_track_rect.height.max(1.0);
 
-        // Bottom-left 1 / 2 / 3 column switcher (only place in chrome where column buttons live!).
-        let btn_w = if rail_client.width >= 320.0 { 30.0 } else { 24.0 };
-        let btn_gap = 4.0;
-        let mut cursor_x = rail_client.min_x() + pad_x;
-        for col in 1..=3usize {
-            let r = Rect::new(cursor_x, rail_client.min_y() + pad_y, btn_w, pill_h);
-            self.column_buttons.push((col, r));
-            cursor_x += btn_w + btn_gap;
-        }
-        let pills_start_x = cursor_x + 8.0;
-
-        if viewport.ordered_ids.is_empty() {
-            return;
-        }
-        let max_pills_right = (rail_client.max_x() - pad_x).max(pills_start_x);
-        let max_pills_zone = (max_pills_right - pills_start_x).max(0.0);
-        if max_pills_zone < 24.0 {
-            return;
-        }
-
-        // Strict non-overflow width budget (`BUG-082`): fit all pills when they fit cleanly at
-        // >= 56pt; otherwise slice a contiguous viewport window around active/visible items so
-        // NO pill ever clips past `rail_client.max_x() - pad_x`!
+        // Strict non-overflow width budget (`BUG-082`): fit all pills cleanly inside widened
+        // `app_track_rect` at >= 56pt; otherwise slice a contiguous viewport window around active/visible
+        // items so NO pill ever overflows `app_track_rect.max_x()`!
         let min_pill_w = 56.0_f64.min(max_pills_zone);
         let max_fit = (((max_pills_zone + gap) / (min_pill_w + gap)).floor() as usize).max(1);
         let n_total = viewport.ordered_ids.len();
@@ -774,7 +905,7 @@ impl BottomRailState {
         let pill_w = if count == 0 {
             0.0
         } else {
-            (avail_w / (count as f64)).floor().clamp(1.0, 172.0)
+            (avail_w / (count as f64)).floor().clamp(1.0, 184.0)
         };
 
         for (slot_i, orig_idx) in visible_indices.into_iter().enumerate() {
@@ -784,7 +915,6 @@ impl BottomRailState {
             if clamped_w < 1.0 {
                 break;
             }
-            let y = rail_client.min_y() + pad_y;
             let is_pinned = orig_idx < viewport.pinned_count;
             let is_frozen = viewport.frozen_ids.iter().any(|f| f == id);
             let is_visible_in_stage = viewport.visible_ids.iter().any(|v| v == id);
@@ -793,7 +923,7 @@ impl BottomRailState {
                 entity_id: id.clone(),
                 label,
                 quota_badge: None,
-                rect: Rect::new(x, y, clamped_w, pill_h),
+                rect: Rect::new(x, pill_y, clamped_w, pill_h),
                 is_visible_in_stage,
                 is_pinned,
                 is_frozen,
@@ -801,6 +931,13 @@ impl BottomRailState {
                 is_streaming: streaming_ids.contains(id),
             });
         }
+    }
+
+    pub fn hit_test_mode_button(&self, pt: Point) -> Option<UnifiedMode> {
+        self.mode_buttons
+            .iter()
+            .find(|(_, r)| r.contains_point(pt))
+            .map(|(mode, _)| *mode)
     }
 
     pub fn hit_test_column_button(&self, pt: Point) -> Option<usize> {
@@ -816,7 +953,7 @@ impl BottomRailState {
 
     /// Starts a potential click or drag gesture on mouse-down.
     pub fn on_pointer_down(&mut self, pt: Point) -> Option<String> {
-        if self.hit_test_column_button(pt).is_some() {
+        if self.hit_test_mode_button(pt).is_some() {
             self.dragging_id = None;
             self.drag_moved = false;
             return None;
@@ -842,12 +979,14 @@ impl BottomRailState {
         self.drag_moved
     }
 
-    /// Finishes mouse-up: emits `SetColumns(1|2|3)` on bottom-left column buttons, `ReorderRibbon`
-    /// if dragged across slots, `TogglePinEntity` on double-click (warm-gold pin!), or
-    /// `SelectEntity` on single click.
+    /// Finishes mouse-up: emits `SelectUnifiedMode([⊞|1|2|3])` on bottom-left switcher buttons,
+    /// `ReorderRibbon` if dragged across slots, `TogglePinEntity` on double-click (warm-gold pin!),
+    /// or `SelectEntity` on single click.
     pub fn on_pointer_up(&mut self, pt: Point, now_ms: u64) -> Option<ChromeAction> {
         let Some(from_id) = self.dragging_id.take() else {
-            return self.hit_test_column_button(pt).map(ChromeAction::SetColumns);
+            return self
+                .hit_test_mode_button(pt)
+                .map(ChromeAction::SelectUnifiedMode);
         };
         let was_drag = self.drag_moved;
         self.drag_moved = false;
@@ -1070,6 +1209,7 @@ pub struct ChromeRenderSnapshot {
     pub online_count: usize,
     pub backdrop_columns: Vec<BackdropColumnFrame>,
     pub gutter_dividers: Vec<Rect>,
+    pub rail_mode_buttons: Vec<(UnifiedMode, Rect)>,
     pub rail_column_buttons: Vec<(usize, Rect)>,
     pub rail_items: Vec<BottomRailItem>,
     pub shelf_items: Vec<ShelfItem>,
@@ -1100,9 +1240,9 @@ pub mod win32 {
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
         GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RestoreDC, RoundRect, SaveDC,
         SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-        FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-        TRANSPARENT,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::Graphics::GdiPlus::{
         GdipCreateFromHDC, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
@@ -1141,7 +1281,7 @@ pub mod win32 {
     };
 
     use super::{
-        ChromeAction, ChromePanelKind, ChromeRenderSnapshot, HotkeyId,
+        ChromeAction, ChromePanelKind, ChromeRenderSnapshot, HotkeyId, UnifiedMode,
         NON_ACTIVATING_PANEL_EX_STYLE,
     };
     use crate::ui::theme::WinPalette;
@@ -1165,6 +1305,7 @@ pub mod win32 {
     const MENU_PILL_PIN: usize = 2101;
     const MENU_PILL_RETURN: usize = 2102;
     const MENU_PILL_RESET_CAP: usize = 2103;
+    const MENU_PILL_QUIT: usize = 2104;
 
     static RENDER_STATE: OnceLock<Mutex<ChromeRenderSnapshot>> = OnceLock::new();
     static PENDING_ACTIONS: OnceLock<Mutex<Vec<ChromeAction>>> = OnceLock::new();
@@ -1479,18 +1620,21 @@ pub mod win32 {
                         ShowWindow(self.spatial_hwnd, SW_HIDE);
                     }
                 } else {
-                    for hwnd in [
-                        self.backdrop_hwnd,
-                        self.top_bar_hwnd,
-                        self.bottom_rail_hwnd,
-                        self.shelf_hwnd,
-                    ] {
+                    for hwnd in [self.backdrop_hwnd, self.top_bar_hwnd, self.shelf_hwnd] {
                         if !hwnd.is_null() {
                             ShowWindow(hwnd, SW_HIDE);
                         }
                     }
+                    // Round 4: keep the symmetric 44pt bottom rail ALWAYS visible in Spatial mode too!
+                    position_window(
+                        self.bottom_rail_hwnd,
+                        layout.ribbon_scroll_bar,
+                        HWND_TOPMOST,
+                        true,
+                    );
                     if !self.spatial_hwnd.is_null() {
-                        position_window(self.spatial_hwnd, work_area, HWND_NOTOPMOST, true);
+                        let sp_rect = super::spatial_window_rect(work_area, layout);
+                        position_window(self.spatial_hwnd, sp_rect, HWND_NOTOPMOST, true);
                     }
                 }
 
@@ -1791,11 +1935,17 @@ pub mod win32 {
                 if let Some(hk) = HotkeyId::from_raw(wparam as i32) {
                     let action = match hk {
                         HotkeyId::SpatialMode => {
-                            ChromeAction::SetViewMode(macstage_core::model::ViewMode::Spatial)
+                            ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial)
                         }
-                        HotkeyId::Stage1Col => ChromeAction::SetColumns(1),
-                        HotkeyId::Stage2Col => ChromeAction::SetColumns(2),
-                        HotkeyId::Stage3Col => ChromeAction::SetColumns(3),
+                        HotkeyId::Stage1Col => {
+                            ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(1))
+                        }
+                        HotkeyId::Stage2Col => {
+                            ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(2))
+                        }
+                        HotkeyId::Stage3Col => {
+                            ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(3))
+                        }
                         HotkeyId::CycleTheme => ChromeAction::ToggleTheme,
                         HotkeyId::ToggleShelf => ChromeAction::ToggleShelf,
                         HotkeyId::ScrollLeft => ChromeAction::ScrollRibbon(-1),
@@ -1821,12 +1971,18 @@ pub mod win32 {
             }
             WM_COMMAND => {
                 match wparam & 0xFFFF {
-                    MENU_SPATIAL => push_action(ChromeAction::SetViewMode(
-                        macstage_core::model::ViewMode::Spatial,
-                    )),
-                    MENU_COL1 => push_action(ChromeAction::SetColumns(1)),
-                    MENU_COL2 => push_action(ChromeAction::SetColumns(2)),
-                    MENU_COL3 => push_action(ChromeAction::SetColumns(3)),
+                    MENU_SPATIAL => {
+                        push_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial))
+                    }
+                    MENU_COL1 => {
+                        push_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(1)))
+                    }
+                    MENU_COL2 => {
+                        push_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(2)))
+                    }
+                    MENU_COL3 => {
+                        push_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(3)))
+                    }
                     MENU_THEME => push_action(ChromeAction::ToggleTheme),
                     MENU_SHELF => push_action(ChromeAction::ToggleShelf),
                     MENU_TOGGLE_QUOTA => push_action(ChromeAction::ToggleQuotaStrip),
@@ -1840,6 +1996,11 @@ pub mod win32 {
                     MENU_PILL_RETURN => {
                         if let Some(eid) = take_context_menu_entity() {
                             push_action(ChromeAction::ReturnEntity(eid));
+                        }
+                    }
+                    MENU_PILL_QUIT => {
+                        if let Some(eid) = take_context_menu_entity() {
+                            push_action(ChromeAction::QuitEntity(eid));
                         }
                     }
                     MENU_PILL_RESET_CAP => {
@@ -1880,12 +2041,12 @@ pub mod win32 {
                         if let Ok(snap) = cell.lock() {
                             let pt = Point::new(x, y);
                             if msg == WM_LBUTTONUP {
-                                if let Some(&(cols, _)) = snap
-                                    .rail_column_buttons
+                                if let Some(&(mode, _)) = snap
+                                    .rail_mode_buttons
                                     .iter()
                                     .find(|(_, r)| r.contains_point(pt))
                                 {
-                                    push_action(ChromeAction::SetColumns(cols));
+                                    push_action(ChromeAction::SelectUnifiedMode(mode));
                                     return 0;
                                 }
                             }
@@ -1996,6 +2157,7 @@ pub mod win32 {
             },
         );
         add(MENU_PILL_RETURN, "Return Window to Original Position");
+        add(MENU_PILL_QUIT, "Quit App (Close Window)");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(MENU_PILL_RESET_CAP, "Reset Learned Window Size Cache");
 
@@ -2177,15 +2339,15 @@ pub mod win32 {
         } else {
             "Feed ×"
         };
-        let sp_label = if layout.spatial_button_rect.width < 46.0 {
-            "Sp"
+        let ex_label = if layout.explorer_button_rect.width < 46.0 {
+            "📁"
         } else {
-            "Spatial"
+            "Files"
         };
-        let st_label = if layout.stage_button_rect.width < 46.0 {
-            "St"
+        let dl_label = if layout.downloads_button_rect.width < 46.0 {
+            "⬇"
         } else {
-            "Stage"
+            "DL"
         };
         let th_label = if layout.theme_button_rect.width < 56.0 {
             if palette.is_dark { "☾" } else { "☀" }
@@ -2213,17 +2375,17 @@ pub mod win32 {
             &mut hit_chips,
         );
         draw_toggle(
-            layout.spatial_button_rect,
-            !is_stage_mode,
-            sp_label,
-            ChromeAction::SetViewMode(macstage_core::model::ViewMode::Spatial),
+            layout.explorer_button_rect,
+            false,
+            ex_label,
+            ChromeAction::OpenExplorer,
             &mut hit_chips,
         );
         draw_toggle(
-            layout.stage_button_rect,
-            is_stage_mode,
-            st_label,
-            ChromeAction::SetViewMode(macstage_core::model::ViewMode::Stage),
+            layout.downloads_button_rect,
+            false,
+            dl_label,
+            ChromeAction::OpenDownloads,
             &mut hit_chips,
         );
         draw_toggle(
@@ -2561,16 +2723,17 @@ pub mod win32 {
             DeleteObject(bg_br);
             draw_top_bar_contents(hdc, &top_rc, snap, palette);
         } else if kind_raw == ChromePanelKind::BottomRail as isize {
-            // Bottom-left 1 | 2 | 3 column switcher (only location in chrome — zero duplicate in Top Bar!)
-            for &(cols, r) in &snap.rail_column_buttons {
-                let is_sel = snap.columns == cols;
+            // Bottom-left unified 4-state `[⊞ | 1 | 2 | 3]` mode switcher (only location in chrome!)
+            let active_mode = UnifiedMode::from_state(snap.view_mode, snap.columns);
+            for &(mode, r) in &snap.rail_mode_buttons {
+                let is_sel = active_mode == mode;
                 let border_color = if is_sel {
                     palette.accent
                 } else {
                     palette.rim_border
                 };
                 let fill = if is_sel {
-                    palette.card_elevated_bg
+                    palette.accent
                 } else {
                     palette.card_bg
                 };
@@ -2593,27 +2756,26 @@ pub mod win32 {
                 DeleteObject(br);
 
                 let mut tr = RECT {
-                    left: r.min_x().round() as i32 + 6,
+                    left: r.min_x().round() as i32,
                     top: r.min_y().round() as i32,
-                    right: r.max_x().round() as i32 - 4,
+                    right: r.max_x().round() as i32,
                     bottom: r.max_y().round() as i32,
                 };
                 SetTextColor(
                     hdc,
                     if is_sel {
-                        palette.accent.to_colorref()
+                        palette.on_accent.to_colorref()
                     } else {
                         palette.text_secondary.to_colorref()
                     },
                 );
-                let lbl = format!("{}", cols);
-                let w_lbl = to_wide(&lbl);
+                let w_lbl = to_wide(mode.label());
                 DrawTextW(
                     hdc,
                     w_lbl.as_ptr(),
                     -1,
                     &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
             for item in &snap.rail_items {

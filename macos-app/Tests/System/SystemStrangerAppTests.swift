@@ -1975,7 +1975,7 @@ enum SystemStrangerAppTests {
 
     PBT.forAll(
       "PROP-BUG-082",
-      "StageViewMath.topBarPartition & bottomRailPartition guarantee zero horizontal overflow across [660,5120]pt, 4 toggle states, Stage/Spatial & right-grouped [空间|舞台] (INV-046)",
+      "StageViewMath.topBarPartition & bottomRailPartition guarantee zero horizontal overflow across [660,5120]pt, 4 toggle states, Stage/Spatial & right-grouped [访达|下载] utility (INV-046)",
       iterations: 400,
       adversarialSeeds: seeds,
       generate: { rng in
@@ -2008,23 +2008,23 @@ enum SystemStrangerAppTests {
           showQuota: c.showQuota, showMarquee: c.showMarquee,
           quotaIsEmpty: c.quotaIsEmpty, hasMultiDisplay: c.hasMultiDisplay
         )
-        let scalars = [p.totalWidth, p.padX, p.clusterGap, p.leftInfoX, p.leftInfoWidth, p.feedX, p.feedWidth, p.rightGroupX, p.rightGroupWidth, p.modeSwitchX, p.modeSwitchWidth, p.workspaceDockWidth, p.contextualActionsWidth, p.composerWidth]
+        let scalars = [p.totalWidth, p.padX, p.clusterGap, p.leftInfoX, p.leftInfoWidth, p.feedX, p.feedWidth, p.rightGroupX, p.rightGroupWidth, p.utilityX, p.utilityWidth, p.workspaceDockWidth, p.contextualActionsWidth, p.composerWidth]
         if scalars.contains(where: { !$0.isFinite || $0 < 0 }) {
           return "topBarPartition emitted non-finite or negative value: \(p)"
         }
-        // 1. Mode switch ALWAYS inside right group
-        if !p.modeSwitchInRightGroup {
-          return "modeSwitchInRightGroup == false!"
+        // 1. Utility pill ([访达|下载]) ALWAYS inside right group (and compat aliases match)
+        if !p.utilityInRightGroup || !p.modeSwitchInRightGroup || p.modeSwitchX != p.utilityX || p.modeSwitchWidth != p.utilityWidth {
+          return "utilityInRightGroup == false or compat alias drifted: \(p)"
         }
         // 2. Strict horizontal ordering & zero left/right overflow
         if p.leftInfoX < -1e-6 || p.leftInfoMaxX > p.feedX + 1e-6 || p.feedMaxX > p.rightGroupX + 1e-6 || p.rightGroupMaxX > p.totalWidth + 1e-6 {
           return "topBarPartition horizontal overflow/overlap: left=[\(p.leftInfoX)..\(p.leftInfoMaxX)] feed=[\(p.feedX)..\(p.feedMaxX)] right=[\(p.rightGroupX)..\(p.rightGroupMaxX)] W=\(p.totalWidth)"
         }
-        if p.modeSwitchX < p.rightGroupX - 1e-6 || p.modeSwitchX + p.modeSwitchWidth > p.rightGroupMaxX + 1e-6 {
-          return "modeSwitch [\(p.modeSwitchX)..\(p.modeSwitchX + p.modeSwitchWidth)] escaped rightGroup [\(p.rightGroupX)..\(p.rightGroupMaxX)]"
+        if p.utilityX < p.rightGroupX - 1e-6 || p.utilityX + p.utilityWidth > p.rightGroupMaxX + 1e-6 {
+          return "utility [\(p.utilityX)..\(p.utilityX + p.utilityWidth)] escaped rightGroup [\(p.rightGroupX)..\(p.rightGroupMaxX)]"
         }
-        if p.modeSwitchX < p.feedMaxX - 1e-6 {
-          return "modeSwitch placed left of center feed band!"
+        if p.utilityX < p.feedMaxX - 1e-6 {
+          return "utility pill placed left of center feed band!"
         }
         // 3. Quota & Marquee strictly inside feed band and disjoint
         if p.quotaRect != .zero {
@@ -2040,9 +2040,9 @@ enum SystemStrangerAppTests {
         if p.quotaRect != .zero && p.marqueeRect != .zero && p.quotaRect.maxX > p.marqueeRect.minX + 1e-6 {
           return "quotaRect \(p.quotaRect) overlapped marqueeRect \(p.marqueeRect)"
         }
-        // 4. Tight admitted display guarantee [660, 5120]pt: never clip traffic lights, [空间|舞台] >= 74pt, feed >= 160pt!
+        // 4. Tight admitted display guarantee [660, 5120]pt: never clip traffic lights, [访达|下载] >= 74pt, feed >= 160pt!
         if c.width.isFinite && c.width >= 660 && c.width <= 5120 {
-          if p.modeSwitchWidth < 74 { return "modeSwitchWidth \(p.modeSwitchWidth) < 74pt at W=\(c.width)" }
+          if p.utilityWidth < 74 { return "utilityWidth \(p.utilityWidth) < 74pt at W=\(c.width)" }
           if p.feedWidth < 160 { return "center feed crushed to \(p.feedWidth)pt < 160pt at W=\(c.width)" }
           if c.showQuota && p.quotaRect == .zero { return "quotaRect vanished at W=\(c.width)" }
           if c.showMarquee && p.marqueeRect == .zero { return "marqueeRect vanished at W=\(c.width)" }
@@ -2065,12 +2065,18 @@ enum SystemStrangerAppTests {
           return "bottomRailPartition crushed track to \(bot.minTrackWidth)pt < 200pt at W=\(c.width)"
         }
 
-        // 6. Structural checks on AmbientHeaderView: right-grouped mode switch after Quota & Marquee, leading alignment (no center overflow!)
-        let modeIdx = headerSrc.range(of: "ViewMode.allCases")?.lowerBound
+        // 6. Structural checks on AmbientHeaderView (Round 4): right-grouped [访达|下载] after Quota & Marquee, ZERO top-bar ViewMode.allCases, leading alignment (no center overflow!)
+        if headerSrc.contains("ViewMode.allCases") {
+          return "BUG-082 / Round 4 regression: legacy top-bar ViewMode.allCases ([空间|舞台]) re-introduced in AmbientHeaderView.swift!"
+        }
+        let utilCallIdx = headerSrc.range(of: "folderUtilityPill(")?.lowerBound
+        let finderIdx = headerSrc.range(of: "openFinderFolder")?.lowerBound
+        let downloadsIdx = headerSrc.range(of: "DownloadsPopoverView")?.lowerBound
         let quotaIdx = headerSrc.range(of: "LiveAppQuotaStripView")?.lowerBound
         let tickerIdx = headerSrc.range(of: "AgentTickerView")?.lowerBound
-        guard let m = modeIdx, let q = quotaIdx, let t = tickerIdx, m > q && m > t else {
-          return "BUG-082 regression: ViewMode.allCases ([空间|舞台]) must render AFTER LiveAppQuotaStripView & AgentTickerView in right group"
+        guard let u = utilCallIdx, let f = finderIdx, let d = downloadsIdx, let q = quotaIdx, let t = tickerIdx,
+              u > q && u > t && f > q && d > q else {
+          return "BUG-082 regression: [访达|下载] folderUtilityPill (openFinderFolder + DownloadsPopoverView) must render AFTER LiveAppQuotaStripView & AgentTickerView in right group"
         }
         if !headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .leading)")
             || headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .center)") {
@@ -2473,38 +2479,44 @@ enum SystemStrangerAppTests {
     )
   }
 
-  // MARK: - PROP-BUG-096 ([空间|舞台] Mode-Switch & Workspace-Dock Unclipped Capsule Budgets Across [660..5120]pt)
+  // MARK: - PROP-BUG-096 ([访达|下载] Folder Utility Pill & Workspace-Dock Unclipped Capsule Budgets Across [660..5120]pt)
 
   @MainActor
   private static func propBug096_UnclippedModeSwitchAndDockCapsuleBudgets() {
     let palette = StagePalette(theme: .dusk)
-    func measureModeSwitch(tier0: Bool) -> CGSize {
-      let view = HStack(spacing: 2) {
-        ForEach(ViewMode.allCases, id: \.self) { mode in
-          let selected = (mode == .stage)
-          Button(mode.title) {}
-            .buttonStyle(.plain)
-            .stagePill(
-              fg: selected ? palette.onAccent : palette.textSecondary,
-              bg: selected ? palette.accent : .clear,
-              size: tier0 ? 11 : 11.5,
-              weight: selected ? .semibold : .medium,
-              hPad: tier0 ? 7.5 : 9,
-              vPad: tier0 ? 4 : 4.5
-            )
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-        }
+    func measureFolderUtilityPill(tier0: Bool) -> CGSize {
+      let utilSeg: (String, String, Bool) -> AnyView = { title, icon, active in
+        AnyView(
+          HStack(spacing: 2.5) {
+            Image(systemName: icon).font(.system(size: 10.5, weight: active ? .semibold : .medium))
+            if !tier0 { Text(title) }
+          }
+          .stagePill(
+            fg: active ? palette.onAccent : palette.textPrimary,
+            bg: active ? palette.accent : .clear,
+            size: 10.5,
+            weight: active ? .semibold : .medium,
+            hPad: tier0 ? 8 : 5,
+            vPad: 4
+          )
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
+        )
       }
-      .padding(2.5)
+      let view = HStack(spacing: 1.5) {
+        Button {} label: { utilSeg("访达", "folder", false) }.buttonStyle(.plain)
+        Rectangle().fill(palette.rimBorder.opacity(0.6)).frame(width: 0.75, height: 14)
+        Button {} label: { utilSeg("下载", "arrow.down.circle", true) }.buttonStyle(.plain)
+      }
+      .padding(2)
       .stageCapsule(palette: palette, material: true)
       let hv = NSHostingView(rootView: view)
       hv.layoutSubtreeIfNeeded()
       return hv.fittingSize
     }
 
-    let fitCompact = measureModeSwitch(tier0: true)
-    let fitStandard = measureModeSwitch(tier0: false)
+    let fitCompact = measureFolderUtilityPill(tier0: true)
+    let fitStandard = measureFolderUtilityPill(tier0: false)
     let headerSrc = readRepoFile("macos-app/Sources/AmbientHeaderView.swift")
 
     struct ModeBudgetCase: CustomStringConvertible {
@@ -2530,7 +2542,7 @@ enum SystemStrangerAppTests {
 
     PBT.forAll(
       "PROP-BUG-096",
-      "TopBarPartition allocates unclipped [空间|舞台] modeSwitchWidth (>=96pt standard / >=88pt compact, >= real NSHostingView fittingSize) & workspaceDockWidth with zero ellipsis or border slice",
+      "TopBarPartition allocates unclipped [访达|下载] utilityWidth (>=96pt standard / >=88pt compact, >= real NSHostingView fittingSize) & workspaceDockWidth with zero ellipsis or border slice",
       iterations: 300,
       adversarialSeeds: seeds,
       generate: { rng in
@@ -2554,25 +2566,28 @@ enum SystemStrangerAppTests {
           showQuota: c.showQuota, showMarquee: c.showMarquee,
           quotaIsEmpty: false, hasMultiDisplay: c.hasMultiDisplay
         )
+        if !p.utilityInRightGroup {
+          return "BUG-096 regression: utilityInRightGroup == false at W=\(c.width)"
+        }
         // 1. Standard widths (>=820pt) MUST give >= 96pt (102pt); compact [660, 820) MUST give >= 88pt!
         if c.width >= 820 {
-          if p.modeSwitchWidth < 96.0 {
-            return "BUG-096 regression: modeSwitchWidth=\(p.modeSwitchWidth) < 96pt at W=\(c.width) (truncates '空间' to '...')"
+          if p.utilityWidth < 96.0 {
+            return "BUG-096 regression: utilityWidth=\(p.utilityWidth) < 96pt at W=\(c.width) (truncates '[访达|下载]')"
           }
-          if Double(fitStandard.width) > p.modeSwitchWidth {
-            return "BUG-096 regression: real NSHostingView [空间|舞台] width=\(fitStandard.width) exceeds modeSwitchWidth=\(p.modeSwitchWidth) at W=\(c.width)"
+          if Double(fitStandard.width) > p.utilityWidth {
+            return "BUG-096 regression: real NSHostingView [访达|下载] width=\(fitStandard.width) exceeds utilityWidth=\(p.utilityWidth) at W=\(c.width)"
           }
         } else if c.width >= 660 {
-          if p.modeSwitchWidth < 88.0 {
-            return "BUG-096 regression: compact modeSwitchWidth=\(p.modeSwitchWidth) < 88pt at W=\(c.width)"
+          if p.utilityWidth < 88.0 {
+            return "BUG-096 regression: compact utilityWidth=\(p.utilityWidth) < 88pt at W=\(c.width)"
           }
-          if Double(fitCompact.width) > p.modeSwitchWidth {
-            return "BUG-096 regression: real compact NSHostingView [空间|舞台] width=\(fitCompact.width) exceeds modeSwitchWidth=\(p.modeSwitchWidth) at W=\(c.width)"
+          if Double(fitCompact.width) > p.utilityWidth {
+            return "BUG-096 regression: real compact NSHostingView [访达|下载] width=\(fitCompact.width) exceeds utilityWidth=\(p.utilityWidth) at W=\(c.width)"
           }
         }
         // 2. Vertical fitting height must stay strictly inside 42pt outer frame (zero vertical border slice)
         if fitCompact.height > 42.0 || fitStandard.height > 42.0 {
-          return "modeSwitch capsule height (\(fitCompact.height), \(fitStandard.height)) exceeds 42pt frame!"
+          return "utility pill capsule height (\(fitCompact.height), \(fitStandard.height)) exceeds 42pt frame!"
         }
         // 3. WorkspaceDock must preserve unclipped slack (incl. multi-display icon) AND never overflow screen
         let minDock = (p.tier == 0 ? 166.0 : (p.tier == 1 ? 206.0 : (p.tier == 2 ? 252.0 : 306.0))) + (c.hasMultiDisplay ? (p.tier == 0 ? 24.0 : 26.0) : 0.0)
@@ -2580,10 +2595,12 @@ enum SystemStrangerAppTests {
           return "workspaceDockWidth=\(p.workspaceDockWidth) < required \(minDock) at W=\(c.width)"
         }
         if p.rightGroupMaxX > p.totalWidth + 1e-6 || p.leftInfoMaxX > p.feedX + 1e-6 || p.feedMaxX > p.rightGroupX + 1e-6 {
-          return "widened modeSwitch/dock caused TopBarPartition horizontal overflow at W=\(c.width): \(p)"
+          return "widened utility/dock caused TopBarPartition horizontal overflow at W=\(c.width): \(p)"
         }
-        if !headerSrc.contains(".fixedSize(horizontal: true, vertical: false)") {
-          return "BUG-096 regression: AmbientHeaderView missing .fixedSize(horizontal: true, vertical: false) on inner mode/action pills"
+        if !headerSrc.contains(".fixedSize(horizontal: true, vertical: false)")
+            || !headerSrc.contains("openFinderFolder")
+            || !headerSrc.contains("DownloadsPopoverView") {
+          return "BUG-096 regression: AmbientHeaderView missing unclipped [访达|下载] folderUtilityPill or .fixedSize(horizontal: true, vertical: false)"
         }
         return nil
       }
@@ -3179,9 +3196,10 @@ enum SystemStrangerAppTests {
           return "BUG-100 regression: PerimeterStageController still paints colored edge lines around app windows!"
         }
         if !perimSrc.contains("BUG-100: Borderless spring-gliding ambient spotlight")
-            || !perimSrc.contains(".blur(radius: 14)")
+            || !perimSrc.contains("RadialGradient(")
+            || perimSrc.contains(".blur(radius: 14)")
             || !perimSrc.contains("RoundedRectangle(cornerRadius: 12, style: .continuous)") {
-          return "BUG-100 regression: missing borderless ambient spotlight or rounded smooth transition veil"
+          return "BUG-100 regression: top-bar spotlight must use GPU-native RadialGradient (zero offscreen .blur(radius: 14)) with rounded smooth transition veil"
         }
         if !stageViewsSrc.contains("BUG-100: Liquid spring-gliding glass focus capsule")
             || !stageViewsSrc.contains(".animation(.spring(response: 0.32, dampingFraction: 0.82), value: activeIdx)") {

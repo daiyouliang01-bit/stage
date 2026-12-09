@@ -1,237 +1,107 @@
 import ApplicationServices
 import Cocoa
-import Foundation
-
 enum SendKeyStyle: String, Codable, CaseIterable {
   case enter, cmdEnter, pasteOnly
-  var shortLabel: String { switch self { case .enter: "⏎ 发送"; case .cmdEnter: "⌘⏎ 发送"; case .pasteOnly: "仅填入" } }
-  var next: SendKeyStyle { switch self { case .enter: .cmdEnter; case .cmdEnter: .pasteOnly; case .pasteOnly: .enter } }
+  var shortLabel: String { self == .enter ? "⏎ 发送" : (self == .cmdEnter ? "⌘⏎ 发送" : "仅填入") }
+  var next: SendKeyStyle { self == .enter ? .cmdEnter : (self == .cmdEnter ? .pasteOnly : .enter) }
 }
-
 @MainActor
 enum DirectInputInjector {
-  private static var isInjecting = false
-  private static var transactionWaiters: [CheckedContinuation<Void, Never>] = []
-
-  private static func withSerialTransaction<T>(_ body: () async -> T) async -> T {
-    if isInjecting { await withCheckedContinuation { transactionWaiters.append($0) } }
-    isInjecting = true
-    defer { if transactionWaiters.isEmpty { isInjecting = false } else { transactionWaiters.removeFirst().resume() } }
+  private static var isInjecting = false, waiters: [CheckedContinuation<Void, Never>] = []
+  private static func withSerial<T>(_ body: () async -> T) async -> T {
+    if isInjecting { await withCheckedContinuation { waiters.append($0) } }
+    isInjecting = true; defer { if waiters.isEmpty { isInjecting = false } else { waiters.removeFirst().resume() } }
     return await body()
   }
-
-  /// BUG-024: Skip restoring pasteboard if external changeCount advanced.
-  nonisolated static func shouldRestorePasteboard(currentChangeCount: Int, expectedChangeCount: Int, snapshotIsEmpty: Bool) -> Bool {
-    !snapshotIsEmpty && currentChangeCount == expectedChangeCount
-  }
-
-  private nonisolated static func capturePasteboardSnapshotOffMain(expectedChangeCount: Int, maxTotalBytes: Int = 32 * 1024 * 1024) -> [[(String, Data)]] {
-    let pb = NSPasteboard.general
-    guard pb.changeCount == expectedChangeCount, let items = pb.pasteboardItems else { return [] }
-    var total = 0, snapshot: [[(String, Data)]] = []
-    for item in items {
-      var pairs: [(String, Data)] = []
-      for type in item.types {
-        if let data = item.data(forType: type) {
-          total += data.count
-          if total > maxTotalBytes { return [] }
-          pairs.append((type.rawValue, data))
-        }
-      }
-      if !pairs.isEmpty { snapshot.append(pairs) }
-    }
-    return snapshot
-  }
-
-  private static func schedulePasteboardRestore(snapshot: [[(String, Data)]], expectedChangeCount: Int, shelf: ClipboardShelfService?) {
-    guard !snapshot.isEmpty else { return }
-    Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 450_000_000)
-      let pb = NSPasteboard.general
-      guard shouldRestorePasteboard(currentChangeCount: pb.changeCount, expectedChangeCount: expectedChangeCount, snapshotIsEmpty: snapshot.isEmpty) else { return }
-      pb.clearContents()
-      let items: [NSPasteboardItem] = snapshot.map { pairs in
-        let item = NSPasteboardItem()
-        for (raw, d) in pairs { item.setData(d, forType: NSPasteboard.PasteboardType(raw)) }
-        return item
-      }
-      if !items.isEmpty { pb.writeObjects(items); shelf?.markInternalClipboardWrite() }
-    }
-  }
-
-  static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
-    prompt ? AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) : AXIsProcessTrusted()
-  }
-  static func openAccessibilitySettings() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
-  }
+  nonisolated static func shouldRestorePasteboard(currentChangeCount: Int, expectedChangeCount: Int, snapshotIsEmpty: Bool) -> Bool { !snapshotIsEmpty && currentChangeCount == expectedChangeCount }
+  static func isAccessibilityTrusted(prompt: Bool = false) -> Bool { prompt ? AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) : AXIsProcessTrusted() }
+  static func openAccessibilitySettings() { if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) } }
   static func resetAndPromptAccessibility() {
-    Task.detached(priority: .utility) {
-      let proc = Process(); proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); proc.arguments = ["reset", "Accessibility", BundleID.macStage]
-      try? proc.run(); proc.waitUntilExit()
-      await MainActor.run { _ = isAccessibilityTrusted(prompt: true); openAccessibilitySettings() }
-    }
+    Task.detached(priority: .utility) { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); p.arguments = ["reset", "Accessibility", BundleID.macStage]; try? p.run(); p.waitUntilExit(); await MainActor.run { _ = isAccessibilityTrusted(prompt: true); openAccessibilitySettings() } }
   }
   nonisolated static func resolveTargetPid(bundleId: String, pid: Int? = nil, windowId: Int? = nil, runningByPid: (pid_t) -> Bool, pidForBundle: (String) -> pid_t?, pidForWindow: (Int) -> pid_t?) -> pid_t? {
     if let pid, pid > 0, runningByPid(pid_t(pid)) { return pid_t(pid) }
-    let trimmed = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.lowercased().hasPrefix("unknown."), let parsed = pid_t(trimmed.dropFirst(8)), parsed > 0, runningByPid(parsed) { return parsed }
-    if let wid = windowId, wid > 0, let owner = pidForWindow(wid), owner > 0, runningByPid(owner) { return owner }
-    if !trimmed.isEmpty && !trimmed.lowercased().hasPrefix("unknown."), let p = pidForBundle(trimmed), p > 0, runningByPid(p) { return p }
-    return nil
+    let t = bundleId.trimmingCharacters(in: .whitespacesAndNewlines), l = t.lowercased()
+    if l.hasPrefix("unknown."), let p = pid_t(t.dropFirst(8)), p > 0, runningByPid(p) { return p }
+    if let wid = windowId, wid > 0, let p = pidForWindow(wid), p > 0, runningByPid(p) { return p }
+    if !t.isEmpty && !l.hasPrefix("unknown."), let p = pidForBundle(t), p > 0, runningByPid(p) { return p }; return nil
   }
-  private nonisolated static func ownerPidForCGWindow(_ windowId: Int) -> pid_t? {
-    guard windowId > 0, let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]], let owner = list.first?[kCGWindowOwnerPID as String] as? Int32, owner > 0 else { return nil }
-    return pid_t(owner)
-  }
-
-  static func injectAndSend(text: String, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) {
-    await performSend(bundleId: bundleId, keyStyle: keyStyle, shelf: shelf, windowTitle: windowTitle, windowBounds: windowBounds, returnFocusToMacStage: returnFocusToMacStage, elevateMacStage: elevateMacStage, pid: pid, windowId: windowId) { $0.setString(text, forType: .string) }
-  }
-  static func sendImage(_ image: NSImage, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) {
-    await performSend(bundleId: bundleId, keyStyle: keyStyle, shelf: shelf, windowTitle: windowTitle, windowBounds: windowBounds, returnFocusToMacStage: returnFocusToMacStage, elevateMacStage: elevateMacStage, pid: pid, windowId: windowId) { $0.writeObjects([image]) }
-  }
-  static func sendFileURL(_ fileURL: URL, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) {
-    await performSend(bundleId: bundleId, keyStyle: keyStyle, shelf: shelf, windowTitle: windowTitle, windowBounds: windowBounds, returnFocusToMacStage: returnFocusToMacStage, elevateMacStage: elevateMacStage, pid: pid, windowId: windowId) { $0.writeObjects([fileURL as NSURL]) }
-  }
-
-  private static func performSend(
-    bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService?,
-    windowTitle: String?, windowBounds: WindowBounds?, returnFocusToMacStage: Bool, elevateMacStage: Bool,
-    pid: Int?, windowId: Int?, writePayload: (NSPasteboard) -> Void
-  ) async -> (ok: Bool, needsAuth: Bool) {
-    await withSerialTransaction {
-      let pb = NSPasteboard.general, preChange = pb.changeCount
-      let snapshot = await Task.detached(priority: .userInitiated) { Self.capturePasteboardSnapshotOffMain(expectedChangeCount: preChange) }.value
-      pb.clearContents(); writePayload(pb)
-      let expectedChange = pb.changeCount; shelf?.markInternalClipboardWrite()
-      let res = await pasteAndOptionallySend(bundleId: bundleId, keyStyle: keyStyle, windowTitle: windowTitle, windowBounds: windowBounds, returnFocusToMacStage: returnFocusToMacStage, elevateMacStage: elevateMacStage, pid: pid, windowId: windowId)
-      schedulePasteboardRestore(snapshot: snapshot, expectedChangeCount: expectedChange, shelf: shelf)
-      return res
-    }
-  }
-
-  private static func pasteAndOptionallySend(bundleId: String, keyStyle: SendKeyStyle, windowTitle: String?, windowBounds: WindowBounds?, returnFocusToMacStage: Bool, elevateMacStage: Bool, pid explicitPid: Int?, windowId: Int?) async -> (ok: Bool, needsAuth: Bool) {
-    guard isAccessibilityTrusted(prompt: false) else { _ = isAccessibilityTrusted(prompt: true); openAccessibilitySettings(); return (false, true) }
-    let resolvedPid = Self.resolveTargetPid(
-      bundleId: bundleId, pid: explicitPid, windowId: windowId,
-      runningByPid: { NSRunningApplication(processIdentifier: $0) != nil },
-      pidForBundle: { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first?.processIdentifier },
-      pidForWindow: { Self.ownerPidForCGWindow($0) }
-    )
-    guard let pid = resolvedPid, let targetApp = NSRunningApplication(processIdentifier: pid) else {
-      if !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown."),
-         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-        _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+  static func injectAndSend(text: String, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) { await send(bundleId, keyStyle, shelf, windowTitle, windowBounds, returnFocusToMacStage, elevateMacStage, pid, windowId) { $0.setString(text, forType: .string) } }
+  static func sendImage(_ image: NSImage, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) { await send(bundleId, keyStyle, shelf, windowTitle, windowBounds, returnFocusToMacStage, elevateMacStage, pid, windowId) { $0.writeObjects([image]) } }
+  static func sendFileURL(_ fileURL: URL, bundleId: String, keyStyle: SendKeyStyle, shelf: ClipboardShelfService? = nil, windowTitle: String? = nil, windowBounds: WindowBounds? = nil, returnFocusToMacStage: Bool = true, elevateMacStage: Bool = true, pid: Int? = nil, windowId: Int? = nil) async -> (ok: Bool, needsAuth: Bool) { await send(bundleId, keyStyle, shelf, windowTitle, windowBounds, returnFocusToMacStage, elevateMacStage, pid, windowId) { $0.writeObjects([fileURL as NSURL]) } }
+  private static func send(_ bundleId: String, _ keyStyle: SendKeyStyle, _ shelf: ClipboardShelfService?, _ title: String?, _ bounds: WindowBounds?, _ returnFocus: Bool, _ elevate: Bool, _ explicitPid: Int?, _ windowId: Int?, write: (NSPasteboard) -> Void) async -> (ok: Bool, needsAuth: Bool) {
+    await withSerial {
+      let pb = NSPasteboard.general, pre = pb.changeCount
+      let snap = await Task.detached(priority: .userInitiated) { Self.snapshotPasteboard(expected: pre) }.value
+      pb.clearContents(); write(pb); let exp = pb.changeCount; shelf?.markInternalClipboardWrite()
+      defer { if !snap.isEmpty { Task { @MainActor in try? await Task.sleep(nanoseconds: 450_000_000); guard shouldRestorePasteboard(currentChangeCount: pb.changeCount, expectedChangeCount: exp, snapshotIsEmpty: false) else { return }; pb.clearContents(); let its = snap.map { ps -> NSPasteboardItem in let it = NSPasteboardItem(); ps.forEach { it.setData($0.1, forType: .init($0.0)) }; return it }; if !its.isEmpty { pb.writeObjects(its); shelf?.markInternalClipboardWrite() } } } }
+      guard isAccessibilityTrusted(prompt: false) else { _ = isAccessibilityTrusted(prompt: true); openAccessibilitySettings(); return (false, true) }
+      let resolved = Self.resolveTargetPid(bundleId: bundleId, pid: explicitPid, windowId: windowId, runningByPid: { NSRunningApplication(processIdentifier: $0) != nil }, pidForBundle: { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first?.processIdentifier }, pidForWindow: { wid in CGWindowSnapshot.captureOnScreen(layerZeroOnly: false).first { $0.wid == CGWindowID(wid) && $0.pid > 0 }?.pid })
+      guard let pid = resolved, let app = NSRunningApplication(processIdentifier: pid) else {
+        if !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown."), let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) { _ = try? await NSWorkspace.shared.openApplication(at: u, configuration: .init()) }
+        return (false, false)
       }
-      return (false, false)
+      let elevated = NSApp.windows.filter { elevate && $0.isVisible && !($0 is NSPanel) && !$0.styleMask.contains(.fullScreen) }.map { ($0, $0.level) }
+      elevated.forEach { $0.0.level = .floating }; defer { elevated.forEach { $0.0.level = $0.1 } }
+      NSApp.windows.filter { $0 is NSPanel && $0.isKeyWindow }.forEach { $0.makeFirstResponder(nil); $0.resignKey() }
+      let rect = bounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+      let preFocused = await Task.detached(priority: .userInitiated) { Self.focusComposer(pid: pid, title: title, bounds: rect, wid: windowId, raise: true) }.value
+      await activateApp(app, pid: pid); try? await Task.sleep(nanoseconds: 90_000_000)
+      await Task.detached(priority: .userInitiated) { if !Self.hasEditableFocus(pid: pid) && !preFocused { _ = Self.focusComposer(pid: pid, title: title, bounds: rect, wid: windowId, raise: false) } }.value
+      let isFront: () -> Bool = { let f = NSWorkspace.shared.frontmostApplication, frontPid = f?.processIdentifier; return frontPid == pid || (frontPid == -1 && !bundleId.isEmpty && f?.bundleIdentifier == bundleId) }
+      guard isFront() else { return (false, false) }
+      postKey(0x09, flags: .maskCommand)
+      if keyStyle != .pasteOnly { try? await Task.sleep(nanoseconds: 75_000_000); guard isFront() else { return (false, false) }; postKey(0x24, flags: keyStyle == .cmdEnter ? .maskCommand : []) }
+      try? await Task.sleep(nanoseconds: 90_000_000); if returnFocus { NSApp.activate(ignoringOtherApps: true) }
+      return (true, false)
     }
-    var elevated: [(NSWindow, NSWindow.Level)] = []
-    for win in NSApp.windows where elevateMacStage && win.isVisible && !(win is NSPanel) && !win.styleMask.contains(.fullScreen) {
-      elevated.append((win, win.level)); win.level = .floating
-    }
-    defer { for (win, prev) in elevated { win.level = prev } }
-    for win in NSApp.windows where win is NSPanel && win.isKeyWindow { win.makeFirstResponder(nil); win.resignKey() }
-
-    let boundsRect = windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-    let preFocused = await Task.detached(priority: .userInitiated) { Self.focusWindowComposer(pid: pid, windowTitle: windowTitle, boundsHint: boundsRect, windowId: windowId, raise: true) }.value
-    await activateTargetAppReliably(targetApp, pid: pid)
-    try? await Task.sleep(nanoseconds: 90_000_000)
-    await Task.detached(priority: .userInitiated) { Self.verifyOrRefocusComposer(pid: pid, windowTitle: windowTitle, boundsHint: boundsRect, windowId: windowId, preFocused: preFocused) }.value
-
-    let isFrontTarget: () -> Bool = {
-      let f = NSWorkspace.shared.frontmostApplication
-      return f?.processIdentifier == pid || (f?.processIdentifier == -1 && !bundleId.isEmpty && f?.bundleIdentifier == bundleId)
-    }
-    guard isFrontTarget() else { return (false, false) }
-    postKey(virtualKey: 0x09, flags: .maskCommand)
-    if keyStyle != .pasteOnly {
-      try? await Task.sleep(nanoseconds: 75_000_000)
-      guard isFrontTarget() else { return (false, false) }
-      postKey(virtualKey: 0x24, flags: keyStyle == .cmdEnter ? .maskCommand : [])
-    }
-    try? await Task.sleep(nanoseconds: 90_000_000)
-    if returnFocusToMacStage { NSApp.activate(ignoringOtherApps: true) }
-    return (true, false)
   }
-
-  /// BUG-067-AX: Perform AXFrontmost IPC off `@MainActor` with a bounded 0.5s timeout.
-  private static func activateTargetAppReliably(_ targetApp: NSRunningApplication, pid: pid_t) async {
-    await Task.detached(priority: .userInitiated) {
-      let appEl = AXUIElementCreateApplication(pid)
-      AXWindowGateway.applyTimeout(appEl, seconds: 0.5)
-      AXWindowGateway.setBool(appEl, attribute: kAXFrontmostAttribute as CFString, value: true)
-    }.value
-    if targetApp.isActive { return }
-    if let url = targetApp.bundleURL {
-      let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true; cfg.addsToRecentItems = false
-      _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
-    } else { targetApp.activate() }
-    await Task.detached(priority: .userInitiated) {
-      let appEl = AXUIElementCreateApplication(pid)
-      AXWindowGateway.applyTimeout(appEl, seconds: 0.5)
-      AXWindowGateway.setBool(appEl, attribute: kAXFrontmostAttribute as CFString, value: true)
-    }.value
-    for _ in 0..<7 where !targetApp.isActive { try? await Task.sleep(nanoseconds: 45_000_000) }
+  private nonisolated static func snapshotPasteboard(expected: Int) -> [[(String, Data)]] {
+    let pb = NSPasteboard.general; guard pb.changeCount == expected, let items = pb.pasteboardItems else { return [] }
+    var total = 0, out: [[(String, Data)]] = []
+    for it in items {
+      let pairs: [(String, Data)] = it.types.compactMap { t in guard let d = it.data(forType: t) else { return nil }; total += d.count; return (t.rawValue, d) }
+      if total > 33_554_432 { return [] }; if !pairs.isEmpty { out.append(pairs) }
+    }
+    return out
   }
-
+  private nonisolated static func axApp(_ pid: pid_t, _ sec: Float = 0.6) -> AXUIElement { let el = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(el, seconds: sec); return el }
+  private static func activateApp(_ app: NSRunningApplication, pid: pid_t) async {
+    let setFront: @Sendable () -> Void = { AXWindowGateway.setBool(Self.axApp(pid, 0.5), attribute: kAXFrontmostAttribute as CFString, value: true) }
+    await Task.detached(priority: .userInitiated, operation: setFront).value; if app.isActive { return }
+    if let u = app.bundleURL { let c = NSWorkspace.OpenConfiguration(); c.activates = true; c.addsToRecentItems = false; _ = try? await NSWorkspace.shared.openApplication(at: u, configuration: c) } else { app.activate() }
+    await Task.detached(priority: .userInitiated, operation: setFront).value
+    for _ in 0..<7 where !app.isActive { try? await Task.sleep(nanoseconds: 45_000_000) }
+  }
+  private nonisolated static func hasEditableFocus(pid: pid_t) -> Bool {
+    var ref: CFTypeRef?; guard AXUIElementCopyAttributeValue(axApp(pid), kAXFocusedUIElementAttribute as CFString, &ref) == .success, let el = AXWindowGateway.asAXElement(ref) else { return false }
+    let r = AXWindowGateway.string(of: el, attribute: kAXRoleAttribute as CFString) ?? ""; return r == (kAXTextAreaRole as String) || r == (kAXTextFieldRole as String) || AXWindowGateway.bool(of: el, attribute: "AXEditable" as CFString) == true
+  }
   @discardableResult
-  private nonisolated static func focusWindowComposer(pid: pid_t, windowTitle: String?, boundsHint: CGRect?, windowId: Int?, raise: Bool) -> Bool {
-    let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: 0.6)
-    let allowChromium = AXWindowGateway.supportsChromiumAXFlags(pid: pid)
-    if raise && allowChromium { AXWindowGateway.setBool(appEl, attribute: "AXManualAccessibility" as CFString, value: true) }
-    guard let win = AXWindowGateway.findWindow(pid: pid, windowTitle: windowTitle, boundsHint: boundsHint, windowId: windowId) else { return false }
+  private nonisolated static func focusComposer(pid: pid_t, title: String?, bounds: CGRect?, wid: Int?, raise: Bool) -> Bool {
+    let appEl = axApp(pid), chrom = AXWindowGateway.supportsChromiumAXFlags(pid: pid)
+    if raise && chrom { AXWindowGateway.setBool(appEl, attribute: "AXManualAccessibility" as CFString, value: true) }
+    guard let win = AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: bounds, windowId: wid) else { return false }
     AXWindowGateway.applyTimeout(win, seconds: 0.6)
-    if raise {
-      AXWindowGateway.setBool(win, attribute: kAXMainAttribute as CFString, value: true)
-      AXWindowGateway.setBool(win, attribute: kAXFocusedAttribute as CFString, value: true)
-      _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-    }
+    if raise { AXWindowGateway.setBool(win, attribute: kAXMainAttribute as CFString, value: true); AXWindowGateway.setBool(win, attribute: kAXFocusedAttribute as CFString, value: true); _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
     let frame = AXWindowGateway.readFrame(of: win)
-    if focusBestInputField(in: win, windowBounds: frame) { return true }
-    return allowChromium && AXWindowGateway.withEnhancedUIEnabled(pid: pid) { focusBestInputField(in: win, windowBounds: frame) }
+    return focusBestInput(in: win, bounds: frame) || (chrom && AXWindowGateway.withEnhancedUIEnabled(pid: pid) { focusBestInput(in: win, bounds: frame) })
   }
-
-  private nonisolated static func verifyOrRefocusComposer(pid: pid_t, windowTitle: String?, boundsHint: CGRect?, windowId: Int?, preFocused: Bool) {
-    let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: 0.6)
-    var ref: CFTypeRef?
-    if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &ref) == .success, let el = AXWindowGateway.asAXElement(ref) {
-      let role = AXWindowGateway.string(of: el, attribute: kAXRoleAttribute as CFString) ?? ""
-      if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) || AXWindowGateway.bool(of: el, attribute: "AXEditable" as CFString) == true { return }
-    }
-    if !preFocused { _ = focusWindowComposer(pid: pid, windowTitle: windowTitle, boundsHint: boundsHint, windowId: windowId, raise: false) }
-  }
-
-  /// PERF-009: Early-exit DFS on bottom-half AXTextArea (score > 110).
   @discardableResult
-  private nonisolated static func focusBestInputField(in root: AXUIElement, windowBounds: CGRect?) -> Bool {
-    let winRect = windowBounds ?? CGRect(x: 0, y: 0, width: 1000, height: 700)
-    var best: (el: AXUIElement, score: Double)?, visited = 0, candidates = 0, done = false
-    func walk(_ el: AXUIElement, depth: Int) {
-      if done || depth > 42 || visited > 3500 || candidates >= 24 { return }
-      visited += 1
-      let role = AXWindowGateway.string(of: el, attribute: kAXRoleAttribute as CFString) ?? "", isArea = role == (kAXTextAreaRole as String)
-      if (isArea || role == (kAXTextFieldRole as String) || AXWindowGateway.bool(of: el, attribute: "AXEditable" as CFString) == true),
-         let f = AXWindowGateway.readFrame(of: el), f.width >= 110, f.height >= 16 {
-        let score = ((f.midY - winRect.minY) / max(1.0, winRect.height)) * 100.0 + Double(min(f.width, 600)) * 0.08 + (isArea ? 15.0 : 0.0)
-        candidates += 1
-        if best == nil || score > best!.score { best = (el, score) }
-        if isArea && score > 110.0 { done = true; return }
+  private nonisolated static func focusBestInput(in root: AXUIElement, bounds: CGRect?) -> Bool {
+    let rect = bounds ?? CGRect(x: 0, y: 0, width: 1000, height: 700); var best: (el: AXUIElement, score: Double)?, cands = 0
+    AXWindowGateway.walkTree(of: root, maxNodes: 3500, maxDepth: 42) { el, role, _ in
+      guard cands < 24 else { return false }; let isArea = role == (kAXTextAreaRole as String)
+      if (isArea || role == (kAXTextFieldRole as String) || AXWindowGateway.bool(of: el, attribute: "AXEditable" as CFString) == true), let f = AXWindowGateway.readFrame(of: el), f.width >= 110, f.height >= 16 {
+        let s = ((f.midY - rect.minY) / max(1, rect.height)) * 100 + Double(min(f.width, 600)) * 0.08 + (isArea ? 15 : 0)
+        cands += 1; if best == nil || s > best!.score { best = (el, s) }; if isArea && s > 110 { return false }
       }
-      var ref: CFTypeRef?
-      guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success, let kids = ref as? [AXUIElement] else { return }
-      for k in kids { walk(k, depth: depth + 1); if done { return } }
+      return true
     }
-    walk(root, depth: 0)
-    guard let best else { return false }
-    AXWindowGateway.setBool(best.el, attribute: kAXFocusedAttribute as CFString, value: true)
-    return true
+    guard let best else { return false }; AXWindowGateway.setBool(best.el, attribute: kAXFocusedAttribute as CFString, value: true); return true
   }
-
-  private static func postKey(virtualKey: CGKeyCode, flags: CGEventFlags) {
-    guard let src = CGEventSource(stateID: .hidSystemState),
-          let down = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: true),
-          let up = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: false) else { return }
-    down.flags = flags; up.flags = flags; down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+  private static func postKey(_ key: CGKeyCode, flags: CGEventFlags) {
+    guard let src = CGEventSource(stateID: .hidSystemState), let dn = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true), let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) else { return }
+    dn.flags = flags; up.flags = flags; dn.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
   }
 }

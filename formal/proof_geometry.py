@@ -228,20 +228,22 @@ def prove_inv_001_stage_layout() -> list[ProofResult]:
         source_ref="macos-app/Sources/StageLayout.swift:21-49 & core/src/layout.rs:117-155",
     ))
 
-    # INV-001d: Round 2 Zero-Edge-Gap Flush Containment (outerPad=0, gap=0) & Exact Area Conservation
-    # with unified single-row 44pt topBarHeight across ALL 4 (showQuota, showMarquee) states in AppKit Y-up & Top-Down!
+    # INV-001d: Round 2/4 Zero-Edge-Gap Flush Containment (outerPad=0, gap=0) & Exact Area Conservation
+    # with symmetric unified 44pt top bar + 44pt bottom rail (88pt total chrome) across ALL 4 (showQuota, showMarquee)
+    # states in BOTH AppKit Y-up & Windows Top-Down (top-first priority for H < 88)!
     s4 = z3.SolverFor("QF_LRA")
     vx4, vy4, vw4, vh4 = z3.Reals("vx4 vy4 vw4 vh4")
     hr4, show_q, show_m = z3.Bools("hr4 show_q show_m")
     s4.add(vw4 >= 0, vh4 >= 0)
     # Unified single 44pt top bar across ALL 4 (showQuota, showMarquee) toggle states (#116)
     eff_top_h = z3.If(z3.Or(show_q, show_m), z3.RealVal(44), z3.RealVal(44))
+    bot_const = z3.RealVal(44)
 
-    # AppKit Y-up (outerPad=0, gap=0, ribbonScrollBarGap=0)
-    b4_y = vy4
-    b4_h = z3_min(z3.RealVal(40), vh4)
-    t4_h = z3_min(eff_top_h, z3_max(z3.RealVal(0), vh4 - b4_h))
+    # AppKit Y-up (outerPad=0, gap=0, ribbonScrollBarGap=0; top-first priority matching StageLayout.swift & core/layout.rs)
+    t4_h = z3_min(eff_top_h, vh4)
     t4_y = vy4 + vh4 - t4_h
+    b4_y = vy4
+    b4_h = z3_min(bot_const, z3_max(z3.RealVal(0), vh4 - t4_h))
     s4_y = b4_y + b4_h
     s4_h = z3_max(z3.RealVal(0), t4_y - s4_y)
     d4_w = z3.If(hr4, z3_min(z3.RealVal(266), vw4), z3.RealVal(0))
@@ -249,16 +251,16 @@ def prove_inv_001_stage_layout() -> list[ProofResult]:
     s4_x = vx4
     s4_w = z3_max(z3.RealVal(0), d4_x - s4_x)
 
-    # Top-Down (Windows / core compute_top_down_with_top_bar: outerPad=0, gap=0)
+    # Top-Down (Windows / core compute_top_down_with_top_bar: outerPad=0, gap=0; symmetric top-first priority)
     td_t_y = vy4
     td_t_h = z3_min(eff_top_h, vh4)
-    td_b_h = z3_min(z3.RealVal(40), z3_max(z3.RealVal(0), vh4 - td_t_h))
+    td_b_h = z3_min(bot_const, z3_max(z3.RealVal(0), vh4 - td_t_h))
     td_b_y = vy4 + vh4 - td_b_h
     td_s_y = td_t_y + td_t_h
     td_s_h = z3_max(z3.RealVal(0), td_b_y - td_s_y)
 
-    # Constant +40pt gain over 2-row 84pt top bar across ALL 4 toggle states (for vh4 >= 124)
-    slot_h_two_row = z3_max(z3.RealVal(0), vh4 - z3.RealVal(40) - z3.RealVal(84))
+    # Constant +40pt gain over 2-row 84pt top bar (with 44pt bottom rail) across ALL 4 toggle states (for vh4 >= 128)
+    slot_h_two_row = z3_max(z3.RealVal(0), vh4 - z3.RealVal(44) - z3.RealVal(84))
 
     flush_good = z3.And(
         # Non-negative dims
@@ -281,9 +283,11 @@ def prove_inv_001_stage_layout() -> list[ProofResult]:
         td_s_y + td_s_h == td_b_y,
         td_b_y + td_b_h == vy4 + vh4,
         td_t_h + td_s_h + td_b_h == vh4,
-        # Exact unified 44pt height & +40pt vertical gain over 2-row 84pt bar (for vh >= 124)
-        z3.Implies(vh4 >= 84, z3.And(t4_h == 44, td_t_h == 44, s4_h == vh4 - 84, td_s_h == vh4 - 84)),
-        z3.Implies(vh4 >= 124, s4_h - slot_h_two_row == 40),
+        # Exact AppKit <-> Top-Down height symmetry for ALL vh4 >= 0 (including degenerate H < 88!)
+        t4_h == td_t_h, b4_h == td_b_h, s4_h == td_s_h,
+        # Exact unified symmetric 44pt+44pt (88pt) chrome & +40pt vertical gain over 2-row 84pt bar (for vh >= 128)
+        z3.Implies(vh4 >= 88, z3.And(t4_h == 44, b4_h == 44, td_t_h == 44, td_b_h == 44, s4_h == vh4 - 88, td_s_h == vh4 - 88)),
+        z3.Implies(vh4 >= 128, s4_h - slot_h_two_row == 40),
     )
     s4.add(z3.Not(flush_good))
     assert s4.check() == z3.unsat
@@ -299,14 +303,14 @@ def prove_inv_001_stage_layout() -> list[ProofResult]:
 
     results.append(ProofResult(
         inv_id="INV-001d",
-        title="Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & unified 44pt top bar",
+        title="Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & symmetric 44pt+44pt chrome",
         module="StageLayout.swift + core/src/layout.rs + windows-app",
         method="Z3 SMT (QF_LRA + QF_NRA, UNSAT across AppKit Y-up & Windows Top-Down)",
         status="PROVED",
         summary=(
             "Proved unconditionally for ALL W >= 0, H >= 0, hasRightDrawer in {F,T}, and all 4 (showQuota, showMarquee) states "
-            "(unified single-row topBarHeight == 44pt): 0pt outer edge gaps, 0pt inner seams, exact 2D area conservation sum(areas)==W*H, "
-            "AppKit/Top-Down parity, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome across all 4 toggle states."
+            "(symmetric 44pt top bar + 44pt bottom rail = 88pt chrome): 0pt outer edge gaps, 0pt inner seams, exact 2D area "
+            "conservation sum(areas)==W*H, exact AppKit/Top-Down parity even for H < 88, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome."
         ),
         source_ref="macos-app/Sources/StageLayout.swift & core/src/layout.rs",
     ))

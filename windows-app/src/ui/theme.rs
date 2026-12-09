@@ -1,7 +1,8 @@
-//! Dusk & Dawn dual theme palette matching macOS `StagePalette` RGB values exactly.
+//! Dusk & Dawn dual Liquid Glass WCAG 2.1 AA/AAA theme palette (Round 4 parity).
 //!
-//! Provides portable `Rgba`, Win32 GDI `COLORREF` (`0x00BBGGRR`), and GDI+ `ARGB` (`0xAARRGGBB`)
-//! conversions so all floating chrome panels and spatial cards share exact visual parity.
+//! Provides portable `Rgba`, WCAG 2.1 relative luminance & contrast-ratio helpers,
+//! Win32 GDI `COLORREF` (`0x00BBGGRR`), and GDI+ `ARGB` (`0xAARRGGBB`) conversions
+//! so all floating chrome panels and spatial cards share exact visual parity.
 
 use macstage_core::model::ThemeTone;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,17 @@ pub struct Rgba {
 impl Rgba {
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
+    }
+
+    /// Constructs an opaque `Rgba` from a 24-bit `0xRRGGBB` hex literal.
+    #[inline]
+    pub const fn from_hex(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xFF) as u8,
+            g: ((hex >> 8) & 0xFF) as u8,
+            b: (hex & 0xFF) as u8,
+            a: 255,
+        }
     }
 
     pub fn from_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -49,9 +61,30 @@ impl Rgba {
     pub const fn with_alpha(self, a: u8) -> Self {
         Self { a, ..self }
     }
+
+    /// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f64 {
+        let lin = |c: u8| {
+            let s = (c as f64) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+    pub fn contrast_ratio(self, other: Self) -> f64 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 }
 
-/// Complete Dusk / Dawn visual palette (1:1 parity with `macos-app/Sources/ThemeAndBackground.swift`).
+/// Complete Dusk / Dawn Liquid Glass WCAG 2.1 AA/AAA visual palette (Round 4 parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinPalette {
     pub tone: ThemeTone,
@@ -59,6 +92,7 @@ pub struct WinPalette {
     pub canvas_top: Rgba,
     pub canvas_bottom: Rgba,
     pub accent: Rgba,
+    pub on_accent: Rgba,
     pub accent_soft: Rgba,
     pub card_bg: Rgba,
     pub card_elevated_bg: Rgba,
@@ -71,6 +105,7 @@ pub struct WinPalette {
     pub input_bg: Rgba,
     pub live_green: Rgba,
     pub urgent_amber: Rgba,
+    pub danger_red: Rgba,
     /// Cool ice-blue tint for normal active/selected bottom-rail item.
     pub ribbon_select_tint: Rgba,
     /// Warm amber-gold tint for double-click pinned bottom-rail item.
@@ -83,44 +118,48 @@ impl WinPalette {
             ThemeTone::Dusk => Self {
                 tone,
                 is_dark: true,
-                canvas_top: Rgba::from_f32(0.035, 0.042, 0.062, 1.0),
-                canvas_bottom: Rgba::from_f32(0.055, 0.064, 0.092, 1.0),
-                accent: Rgba::from_f32(0.890, 0.714, 0.475, 1.0),
-                accent_soft: Rgba::from_f32(0.890, 0.714, 0.475, 0.18),
-                card_bg: Rgba::from_f32(0.090, 0.102, 0.138, 0.84),
-                card_elevated_bg: Rgba::from_f32(0.115, 0.128, 0.168, 0.92),
-                panel_bg: Rgba::from_f32(0.068, 0.078, 0.108, 0.90),
-                rim_border: Rgba::from_f32(1.0, 1.0, 1.0, 0.13),
+                canvas_top: Rgba::from_hex(0x0B0D13),
+                canvas_bottom: Rgba::from_hex(0x0F121A),
+                accent: Rgba::from_hex(0xECC182),
+                on_accent: Rgba::from_hex(0x110F0C),
+                accent_soft: Rgba::from_hex(0xECC182).with_alpha(46),
+                card_bg: Rgba::from_hex(0x1A1D27),
+                card_elevated_bg: Rgba::from_hex(0x20232E),
+                panel_bg: Rgba::from_hex(0x14161F),
+                rim_border: Rgba::from_hex(0x2F3445),
                 rim_highlight: Rgba::from_f32(1.0, 1.0, 1.0, 0.24),
-                text_primary: Rgba::from_f32(0.965, 0.955, 0.935, 1.0),
-                text_secondary: Rgba::from_f32(0.67, 0.68, 0.72, 1.0),
-                text_muted: Rgba::from_f32(1.0, 1.0, 1.0, 0.42),
-                input_bg: Rgba::from_f32(0.0, 0.0, 0.0, 0.32),
-                live_green: Rgba::from_f32(0.24, 0.82, 0.52, 1.0),
-                urgent_amber: Rgba::from_f32(0.95, 0.64, 0.25, 1.0),
-                ribbon_select_tint: Rgba::from_f32(0.30, 0.78, 1.00, 1.0),
-                ribbon_pin_tint: Rgba::from_f32(0.98, 0.72, 0.24, 1.0),
+                text_primary: Rgba::from_hex(0xF7F6F3),
+                text_secondary: Rgba::from_hex(0xBEC2CE),
+                text_muted: Rgba::from_hex(0x9197A6),
+                input_bg: Rgba::from_hex(0x11131C),
+                live_green: Rgba::from_hex(0x49DA91),
+                urgent_amber: Rgba::from_hex(0xF9B04D),
+                danger_red: Rgba::from_hex(0xFA716B),
+                ribbon_select_tint: Rgba::from_hex(0x60CDFF),
+                ribbon_pin_tint: Rgba::from_hex(0xFCBF4B),
             },
             ThemeTone::Gallery => Self {
                 tone,
                 is_dark: false,
-                canvas_top: Rgba::from_f32(0.968, 0.955, 0.928, 1.0),
-                canvas_bottom: Rgba::from_f32(0.935, 0.916, 0.880, 1.0),
-                accent: Rgba::from_f32(0.710, 0.460, 0.165, 1.0),
-                accent_soft: Rgba::from_f32(0.710, 0.460, 0.165, 0.13),
-                card_bg: Rgba::from_f32(1.0, 1.0, 1.0, 0.84),
-                card_elevated_bg: Rgba::from_f32(1.0, 1.0, 1.0, 0.94),
-                panel_bg: Rgba::from_f32(0.985, 0.978, 0.962, 0.94),
-                rim_border: Rgba::from_f32(0.0, 0.0, 0.0, 0.09),
+                canvas_top: Rgba::from_hex(0xF8F6F2),
+                canvas_bottom: Rgba::from_hex(0xEFECE6),
+                accent: Rgba::from_hex(0x935412),
+                on_accent: Rgba::from_hex(0xFFFEFC),
+                accent_soft: Rgba::from_hex(0x935412).with_alpha(33),
+                card_bg: Rgba::from_hex(0xFFFDFB),
+                card_elevated_bg: Rgba::from_hex(0xFFFFFE),
+                panel_bg: Rgba::from_hex(0xFCFBFA),
+                rim_border: Rgba::from_hex(0xDFDCD6),
                 rim_highlight: Rgba::from_f32(1.0, 1.0, 1.0, 0.85),
-                text_primary: Rgba::from_f32(0.11, 0.11, 0.13, 1.0),
-                text_secondary: Rgba::from_f32(0.40, 0.39, 0.37, 1.0),
-                text_muted: Rgba::from_f32(0.0, 0.0, 0.0, 0.42),
-                input_bg: Rgba::from_f32(0.0, 0.0, 0.0, 0.045),
-                live_green: Rgba::from_f32(0.24, 0.82, 0.52, 1.0),
-                urgent_amber: Rgba::from_f32(0.95, 0.64, 0.25, 1.0),
-                ribbon_select_tint: Rgba::from_f32(0.08, 0.48, 0.88, 1.0),
-                ribbon_pin_tint: Rgba::from_f32(0.78, 0.46, 0.04, 1.0),
+                text_primary: Rgba::from_hex(0x191A1F),
+                text_secondary: Rgba::from_hex(0x4F5057),
+                text_muted: Rgba::from_hex(0x66676E),
+                input_bg: Rgba::from_hex(0xF3F1EC),
+                live_green: Rgba::from_hex(0x0F733D),
+                urgent_amber: Rgba::from_hex(0x975102),
+                danger_red: Rgba::from_hex(0xBC2624),
+                ribbon_select_tint: Rgba::from_hex(0x0C60BE),
+                ribbon_pin_tint: Rgba::from_hex(0x955203),
             },
         }
     }

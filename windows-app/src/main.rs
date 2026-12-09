@@ -395,12 +395,14 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                 dwm_thumbs.clear();
                 let _ = app.sync_stage_tiling(Some(backdrop_raw));
             } else {
-                let top_bar_phys_h = (app.effective_top_bar_height() * mon.dpi.factor()).round();
+                app.sync_bottom_rail_layout();
+                let sp_rect = stage_win::ui::spatial_window_rect(mon.work_area, &phys_layout);
+                let top_bar_phys_h = phys_layout.top_bar.height;
                 let content_rect = Rect::new(
                     0.0,
                     top_bar_phys_h,
-                    mon.work_area.width,
-                    (mon.work_area.height - top_bar_phys_h).max(120.0),
+                    sp_rect.width,
+                    (sp_rect.height - top_bar_phys_h).max(120.0),
                 );
                 let cards = app.compute_spatial_cards(content_rect, 0.0);
                 let _ = dwm_thumbs.sync_cards(

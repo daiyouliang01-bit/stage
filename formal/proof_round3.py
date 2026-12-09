@@ -68,13 +68,13 @@ def prove_inv_045_flush_outer_and_column_gutter() -> list[ProofResult]:
     drawer_gap = z3.RealVal(4)
     drawer_const = z3.RealVal(266)
     top_const = z3.RealVal(44)
-    bot_const = z3.RealVal(40)
+    bot_const = z3.RealVal(44)
 
-    # AppKit Y-up
-    b_y = vy
-    b_h = z3_min(bot_const, vh)
-    t_h = z3_min(top_const, z3_max(z3.RealVal(0), vh - b_h))
+    # AppKit Y-up (top-first priority matching Round 4 StageLayout.swift & core/layout.rs)
+    t_h = z3_min(top_const, vh)
     t_y = vy + vh - t_h
+    b_y = vy
+    b_h = z3_min(bot_const, z3_max(z3.RealVal(0), vh - t_h))
     s_y = b_y + b_h
     s_h = z3_max(z3.RealVal(0), t_y - s_y)
     can_rd = z3.And(has_rd, vw >= drawer_const + drawer_gap)
@@ -114,8 +114,9 @@ def prove_inv_045_flush_outer_and_column_gutter() -> list[ProofResult]:
         td_s_y + td_s_h == td_b_y,
         td_b_y + td_b_h == vy + vh,
         td_t_h + td_s_h + td_b_h == vh,
-        # Exact AppKit <-> Top-Down height parity when vh >= 84
-        z3.Implies(vh >= 84, z3.And(t_h == 44, td_t_h == 44, b_h == 40, td_b_h == 40, s_h == vh - 84, td_s_h == vh - 84)),
+        # Exact AppKit <-> Top-Down height symmetry for ALL vh >= 0 & symmetric 44pt+44pt (88pt) chrome for vh >= 88
+        t_h == td_t_h, b_h == td_b_h, s_h == td_s_h,
+        z3.Implies(vh >= 88, z3.And(t_h == 44, td_t_h == 44, b_h == 44, td_b_h == 44, s_h == vh - 88, td_s_h == vh - 88)),
     )
     s_perim.add(z3.Not(perim_good))
     assert s_perim.check() == z3.unsat
@@ -333,12 +334,13 @@ def prove_inv_046_right_grouped_topbar() -> list[ProofResult]:
     assert s_ce.check() == z3.sat
     ce_overflow = _model_val(s_ce.model(), overflow)
 
-    # 2) Fixed Spec Proof (Z3 QF_LRA + QF_LIRA, UNSAT):
-    #    Pure TopBarPartition across ALL W >= 0 (and tight reserve guarantee for W in [660, 5120]pt),
+    # 2) Fixed Spec Proof (Z3 QF_LRA, UNSAT):
+    #    Round 4 right-grouped TopBarPartition across ALL W >= 0 (and tight reserve guarantee for W in [660, 5120]pt),
     #    ALL 4 (showQuota, showMarquee) states, Stage (1-col & 2/3-col) & Spatial modes, single & multi-display!
     #
-    #    Exact horizontal layout order:
-    #      [padX] [leftStatus] [gap] [infoZone: Quota? | div? | Marquee?] [gap] [rightGroup: Actions + ModeSwitch(空间|舞台) + WorkspaceDock] [padX]
+    #    Exact horizontal layout order (Round 4 — mode switcher [⊞|1|2|3] moved to bottom rail; top bar right group
+    #    holds compact [访达|下载] / [Explorer|Downloads] folder utility pill):
+    #      [padX] [leftStatus] [gap] [infoZone: Quota? | div? | Marquee?] [gap] [rightGroup: Actions + FolderUtility(访达|下载) + WorkspaceDock] [padX]
     for is_spatial in (False, True):
         for is_one_col in (False, True):
             for has_multi_display in (False, True):
@@ -347,61 +349,75 @@ def prove_inv_046_right_grouped_topbar() -> list[ProofResult]:
                 sq, sm = z3.Bools("sq sm")
                 s.add(W >= 0)
 
-                # Responsive breakpoints guaranteeing strict non-overflow across [660, 5120]pt
-                pad_x = z3_min(W * z3.RealVal("1/20"), z3.If(W < 820, z3.RealVal(8), z3.RealVal(10)))
-                gap = z3.If(W < 820, z3.RealVal(6), z3.RealVal(8))
+                # Swift StageViewMath.topBarPartition breakpoints (4 tiers: <820, <1120, <1380, >=1380)
+                pad_x = z3_min(W * z3.RealVal("1/25"), z3.If(W < 820, z3.RealVal(8), z3.RealVal(10)))
                 inner_w = z3_max(z3.RealVal(0), W - pad_x * 2)
+                cluster_gap = z3_min(inner_w * z3.RealVal("1/20"), z3.If(W < 820, z3.RealVal(6), z3.If(W < 1120, z3.RealVal(7), z3.RealVal(8))))
+                sub_gap = z3.If(W < 820, z3.RealVal(4), z3.If(W < 1120, z3.RealVal(5), z3.RealVal(6)))
 
-                # Left status: Stage = TrafficLights(54) + Online(28..52); Spatial = nativeTLInset(68) + Online(28..52)
+                # Left status: Stage = 96 (<1120) / 124 (>=1120); Spatial = 100 (<1120) / 132 (>=1120)
                 left_des = z3.If(
                     z3.BoolVal(is_spatial),
-                    z3.If(W < 1180, z3.RealVal(96), z3.RealVal(118)),
-                    z3.If(W < 1180, z3.RealVal(84), z3.RealVal(106)),
+                    z3.If(W < 1120, z3.RealVal(100), z3.RealVal(132)),
+                    z3.If(W < 1120, z3.RealVal(96), z3.RealVal(124)),
                 )
-                left_w = z3_min(left_des, inner_w)
+                left_w = z3_min(left_des, inner_w * z3.RealVal("3/10"))
 
-                # Right workspace group: [ContextualActions + ModeSwitch(空间|舞台) + WorkspaceDock]
-                # Mode switch is ALWAYS inside rightGroup with width 74 (ultraCompact) or 84 (normal)
-                mode_des = z3.If(W < 820, z3.RealVal(74), z3.RealVal(84))
-                # Contextual actions collapse progressively: icons on <1120, labels on >=1120, composer on >=1440
+                # Folder utility pill [访达|下载] ALWAYS inside rightGroup: 88pt (tier 0) or 102pt (tier >= 1)
+                util_des = z3.If(W < 820, z3.RealVal(88), z3.RealVal(102))
+                md_extra = z3.If(W < 820, z3.RealVal(24), z3.RealVal(26)) if has_multi_display else z3.RealVal(0)
+                dock_des = z3.If(
+                    W < 820, z3.RealVal(166),
+                    z3.If(W < 1120, z3.RealVal(206),
+                          z3.If(W < 1380, z3.RealVal(252), z3.RealVal(306)))
+                ) + md_extra
+
                 if is_spatial:
-                    act_des = z3.If(W < 1120, z3.RealVal(78), z3.RealVal(154))
+                    act_des = z3.If(
+                        W < 820, z3.RealVal(82),
+                        z3.If(W < 1120, z3.RealVal(84),
+                              z3.If(W < 1380, z3.RealVal(206), z3.RealVal(212)))
+                    )
                 elif is_one_col:
                     act_des = z3.If(
-                        W < 820, z3.RealVal(54),
-                        z3.If(W < 1120, z3.RealVal(82),
-                              z3.If(W < 1440, z3.RealVal(148), z3.RealVal(296)))
+                        W < 820, z3.RealVal(84),
+                        z3.If(W < 1120, z3.RealVal(112),
+                              z3.If(W < 1380, z3.RealVal(234),
+                                    z3.If(W < 1640, z3.RealVal(258), z3.RealVal(456))))
                     )
                 else:
                     act_des = z3.If(
-                        W < 820, z3.RealVal(26),
-                        z3.If(W < 1120, z3.RealVal(28),
-                              z3.If(W < 1440, z3.RealVal(80), z3.RealVal(228)))
+                        W < 820, z3.RealVal(56),
+                        z3.If(W < 1120, z3.RealVal(56),
+                              z3.If(W < 1380, z3.RealVal(124),
+                                    z3.If(W < 1640, z3.RealVal(124), z3.RealVal(322))))
                     )
-                md_extra = z3.RealVal(24 if has_multi_display else 0)
-                # Workspace dock: [书签耳, Agent, 任务, 多屏?, 主题, ⌘K, 设置] — icons <1220, full labels >=1220
-                dock_des = z3.If(W < 820, z3.RealVal(162), z3.If(W < 1220, z3.RealVal(188), z3.RealVal(278))) + md_extra
 
-                right_des = act_des + z3.RealVal(6) + mode_des + z3.RealVal(6) + dock_des
-                # Strictly bound right_w so left_w + right_w never overflows inner_w (and preserves >= 140pt info zone on W >= 660!)
-                rem_after_left = z3_max(z3.RealVal(0), inner_w - left_w)
-                right_w = z3_min(right_des, rem_after_left)
+                rem = z3_max(z3.RealVal(0), inner_w - left_w)
+                util_w = z3_min(util_des, rem)
+                r1 = z3_max(z3.RealVal(0), rem - util_w)
+                dock_gap = z3.If(z3.And(dock_des > 0, r1 > sub_gap), sub_gap, z3.RealVal(0))
+                dock_w = z3_min(dock_des, z3_max(z3.RealVal(0), r1 - dock_gap))
+                r2 = z3_max(z3.RealVal(0), r1 - dock_gap - dock_w)
+                ctx_gap = z3.If(z3.And(act_des > 0, r2 >= sub_gap + 24), sub_gap, z3.RealVal(0))
+                act_w = z3.If(ctx_gap > 0, z3_min(act_des, z3_max(z3.RealVal(0), r2 - ctx_gap)), z3.RealVal(0))
+
+                right_w = z3_min(rem, act_w + ctx_gap + util_w + dock_gap + dock_w)
 
                 # Coordinates
                 left_x = pad_x
                 left_max = left_x + left_w
-                right_x = W - pad_x - right_w
+                right_x = z3_max(left_max, W - pad_x - right_w)
                 right_max = right_x + right_w
 
-                # Mode switch placement strictly inside rightGroup
-                mode_w = z3_min(mode_des, right_w)
-                act_w = z3_min(act_des, z3_max(z3.RealVal(0), right_w - mode_w))
-                mode_x = right_x + act_w
-                mode_max = mode_x + mode_w
+                # Folder utility pill [访达|下载] placement strictly inside rightGroup
+                util_x = z3_min(right_max - util_w, right_x + act_w + ctx_gap)
+                util_max = util_x + util_w
 
                 # Info zone (Quota + Marquee) sits strictly between leftStatus and rightGroup
-                info_x = z3_min(left_max + gap, right_x)
-                info_max = z3_max(info_x, right_x - gap)
+                eff_gap = z3_min(cluster_gap, z3_max(z3.RealVal(0), right_x - left_max) * z3.RealVal("1/4"))
+                info_x = z3_min(left_max + eff_gap, right_x)
+                info_max = z3_max(info_x, right_x - eff_gap)
                 info_w = z3_max(z3.RealVal(0), info_max - info_x)
 
                 div_w = z3.If(z3.And(sq, sm), z3_min(info_w, z3.RealVal(13)), z3.RealVal(0))
@@ -421,26 +437,25 @@ def prove_inv_046_right_grouped_topbar() -> list[ProofResult]:
 
                 # Verify ALL universal invariants across W >= 0 and tight invariants across [660, 5120]pt!
                 prop = z3.And(
-                    # Non-negativity & total screen containment
                     pad_x >= 0, left_w >= 0, info_w >= 0, right_w >= 0, quota_w >= 0, marquee_w >= 0,
                     0 <= left_x, left_x <= left_max,
                     left_max <= info_x, info_x <= info_max,
                     info_max <= right_x, right_x <= right_max, right_max <= W,
-                    # Strict ordering: [leftStatus + infoZone] <= [rightGroup]
                     quota_x + quota_w <= info_max,
                     marquee_x + marquee_w <= info_max,
                     z3.Implies(z3.And(sq, sm), quota_x + quota_w + div_w <= marquee_x),
-                    # Mode switch strictly inside rightGroup AND strictly right of leftInfo/infoZone
-                    right_x <= mode_x, mode_max <= right_max, info_max <= mode_x,
-                    # Across all admitted displays [660, 5120]pt: ZERO clipping of TrafficLights or [空间|舞台],
+                    # Folder utility [访达|下载] strictly inside rightGroup AND strictly right of leftInfo/infoZone
+                    right_x <= util_x, util_max <= right_max, info_max <= util_x,
+                    # Across all admitted displays [660, 5120]pt: ZERO clipping of TrafficLights or [访达|下载],
                     # generous >= 160pt info zone, and exact gap clearance!
                     z3.Implies(z3.And(W >= 660, W <= 5120), z3.And(
                         left_w == left_des,
-                        right_w == right_des,
-                        mode_w == mode_des,
-                        mode_w >= 74,
-                        right_x - info_max == gap,
-                        info_x - left_max == gap,
+                        util_w == util_des,
+                        dock_w == dock_des,
+                        act_w == act_des,
+                        util_w >= 88,
+                        right_x - info_max == cluster_gap,
+                        info_x - left_max == cluster_gap,
                         info_w >= 160,
                         z3.Implies(z3.And(sq, sm), z3.And(quota_w >= 60, marquee_w >= 80)),
                         z3.Implies(z3.And(sq, z3.Not(sm)), z3.And(quota_w == info_w, marquee_w == 0)),
@@ -453,16 +468,16 @@ def prove_inv_046_right_grouped_topbar() -> list[ProofResult]:
 
     return [ProofResult(
         inv_id="INV-046",
-        title="Right-grouped unified 44pt top bar non-overflow, disjoint ordering & [空间|舞台] right-group containment (BUG-082)",
+        title="Right-grouped unified 44pt top bar non-overflow, [访达|下载] utility containment & bottom-rail [⊞|1|2|3] (BUG-082)",
         module="AmbientHeaderView.swift / StageViews.swift / core/src/layout.rs / windows-app/src/ui/chrome.rs",
         method="Z3 SMT (QF_LRA, SAT witness + fixed UNSAT across 8 mode configs x 4 toggle states x W in [0, inf))",
         status="COUNTEREXAMPLE",
         summary=(
-            f"Pre-fix 9a30fc2 places [空间|舞台] & actions in the left cluster with unclamped .fixedSize() widths "
-            f"(overflowing narrow 660pt screens by {ce_overflow}pt and pushing left TrafficLights off-screen, BUG-082), "
-            "while Windows TopBarLayout omits right-grouped [Spatial|Stage] controls. "
-            "Fixed right-grouped TopBarPartition proved UNSAT for overflow/overlap across ALL W >= 0, guaranteeing "
-            "leftInfo.maxX <= rightGroup.minX, [空间|舞台] strictly inside rightGroup, and >= 160pt info zone across [660, 5120]pt."
+            f"Pre-fix 9a30fc2 places mode switcher & actions in the left cluster with unclamped .fixedSize() widths "
+            f"(overflowing narrow 660pt screens by {ce_overflow}pt and pushing left TrafficLights off-screen, BUG-082). "
+            "Round 4 right-grouped TopBarPartition moves mode switching to the unified 44pt bottom rail [⊞|1|2|3] and hosts "
+            "[访达|下载] / [Explorer|Downloads] utility strictly inside rightGroup: proved UNSAT for overflow/overlap across ALL W >= 0, "
+            "with leftInfo.maxX <= infoZone <= rightGroup and >= 160pt info zone across [660, 5120]pt."
         ),
         counterexample={
             "width_pt": 660.0,
@@ -472,7 +487,7 @@ def prove_inv_046_right_grouped_topbar() -> list[ProofResult]:
             "mode_switch_misplaced_on_left": True,
         },
         fixed_spec_proved=True,
-        source_ref="macos-app/Sources/AmbientHeaderView.swift:26-229 & windows-app/src/ui/chrome.rs:178-278",
+        source_ref="macos-app/Sources/AmbientHeaderView.swift, StageViews.swift, core/src/layout.rs & windows-app/src/ui/chrome.rs",
     )]
 
 
@@ -1254,20 +1269,40 @@ def prove_inv_050_windows_mixed_dpi_gutter() -> list[ProofResult]:
                     p_rs[i] < p_ls[i + 1],  # strict positive separation -> ZERO physical pixel overlap!
                 ])
 
+            # Vertical symmetric 44pt top + 44pt bottom (88pt total chrome) physical exactness at this DPI!
+            # Win32 MONITORINFO.rcWork has integer physical height `phys_h_i` (`work_h = phys_h_i / sc`).
+            oy_i = z3.Int(f"oy_{pct}_{k}")
+            phys_h_i = z3.Int(f"ph_{pct}_{k}")
+            oy = z3.ToReal(oy_i)
+            work_h = z3.ToReal(phys_h_i) / sc
+            s.add(oy_i >= -16384, oy_i <= 16384, work_h >= 440, work_h <= 10000)
+            pt_top, _ = _bind_round_half_away_from_zero(s, oy, f"pt_top_{pct}_{k}")
+            pt_slot_y, _ = _bind_round_half_away_from_zero(s, oy + z3.RealVal(44) * sc, f"pt_sy_{pct}_{k}")
+            pt_slot_b, _ = _bind_round_half_away_from_zero(s, oy + (work_h - z3.RealVal(44)) * sc, f"pt_sb_{pct}_{k}")
+            pt_bot_b, _ = _bind_round_half_away_from_zero(s, oy + work_h * sc, f"pt_bb_{pct}_{k}")
+            exact_bar_px = z3.RealVal((44 * pct) // 100)
+            props.extend([
+                pt_slot_y - pt_top == exact_bar_px,
+                pt_bot_b - pt_slot_b == exact_bar_px,
+                pt_slot_b > pt_slot_y,
+                (pt_slot_y - pt_top) + (pt_slot_b - pt_slot_y) + (pt_bot_b - pt_slot_b) == pt_bot_b - pt_top,
+            ])
+
             s.add(z3.Not(z3.And(*props)))
             assert s.check() == z3.unsat, f"INV-050 failed at DPI {pct}%, k={k}"
 
     return [ProofResult(
         inv_id="INV-050",
-        title="Windows columnGap=6pt mixed-DPI (100%..300%) physical gutter preservation & zero physical overlap",
+        title="Windows columnGap=6pt & symmetric 44pt+44pt (88pt) mixed-DPI (100%..300%) physical gutter & pixel exactness",
         module="windows-app/src/platform/dpi.rs / core/src/layout.rs / windows-app/src/engine/tiler.rs",
         method="Z3 SMT (QF_LIRA across all 8 Windows DPI scales 100%..300% x k=2,3 x negative origins, UNSAT)",
         status="COUNTEREXAMPLE",
         summary=(
             f"Pre-fix 9a30fc2 has GAP=0.0 (0px physical gutter), and naive width-rounding at 150% DPI drops a 6pt logical "
-            f"gutter to {ce_wr_gutter}px < floor(6*1.5)=9px. Fixed columnGap=6pt + endpoint rounding (`local_logical_to_virtual_physical`) "
-            "proved UNSAT across ALL 8 DPI scales (100%..300%), negative virtual-desktop origins [-16384..+16384], k=2,3, "
-            "and DWM shadow compensation: phys_col[i+1].minX - phys_col[i].maxX >= floor(6*scale) with 0px overlap."
+            f"gutter to {ce_wr_gutter}px < floor(6*1.5)=9px. Fixed columnGap=6pt + symmetric 44pt+44pt (88pt) chrome + endpoint "
+            "rounding (`local_logical_to_virtual_physical`) proved UNSAT across ALL 8 DPI scales (100%..300%), negative "
+            "virtual-desktop origins [-16384..+16384], k=2,3, and DWM shadow compensation: phys_col[i+1].minX - phys_col[i].maxX >= floor(6*scale) "
+            "with 0px overlap and exact integer top/bottom bar physical heights (44*scale px)."
         ),
         counterexample={
             "zero_gutter_9a30fc2_px": 0,

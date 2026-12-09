@@ -500,6 +500,65 @@ impl WindowCapabilities {
         }
     }
 
+    /// Self-heals stale login/splash window capabilities when a newly materialized replacement main
+    /// window's live size contradicts cached `fixed_w/h`, `min_w/h`, `max_w/h`, `aspect_ratio`
+    /// (`> 15%` mismatch), or `access_denied` (`BUG-101`: e.g. QQ `320×448` login -> `820×580` main).
+    ///
+    /// Strictly preserves genuine fixed-size apps (e.g. Calculator `230×408`) and genuine `min_w`
+    /// apps (e.g. System Settings `740pt`), and ignores non-finite or sub-manageable sizes.
+    pub fn reconciled_with_live_window_size(&self, live_w: f64, live_h: f64) -> Self {
+        if !live_w.is_finite()
+            || !live_h.is_finite()
+            || live_w < StageLayout::MIN_MANAGEABLE_WINDOW_WIDTH
+            || live_h < StageLayout::MIN_MANAGEABLE_WINDOW_HEIGHT
+        {
+            return self.clone();
+        }
+        let s = self.sanitized();
+        let tol_w = (s.effective_tolerance_w() * 2.0).max(24.0);
+        let tol_h = (s.effective_tolerance_h() * 2.0).max(24.0);
+
+        let contradicts_fixed_w = s
+            .fixed_w
+            .map(|fw| (live_w - fw).abs() > tol_w)
+            .unwrap_or(false);
+        let contradicts_fixed_h = s
+            .fixed_h
+            .map(|fh| (live_h - fh).abs() > tol_h)
+            .unwrap_or(false);
+        let contradicts_min_w = s.min_w.map(|mn| live_w < mn - tol_w).unwrap_or(false);
+        let contradicts_max_w = s.max_w.map(|mx| live_w > mx + tol_w).unwrap_or(false);
+        let contradicts_min_h = s.min_h.map(|mn| live_h < mn - tol_h).unwrap_or(false);
+        let contradicts_max_h = s.max_h.map(|mx| live_h > mx + tol_h).unwrap_or(false);
+        let contradicts_aspect = s
+            .aspect_ratio
+            .map(|ar| {
+                let live_ar = live_w / live_h;
+                !live_ar.is_finite() || (live_ar - ar).abs() / ar.max(0.05) > 0.15
+            })
+            .unwrap_or(false);
+        let contradicts_access_denied = s.access_denied
+            && match (s.fixed_w.or(s.last_actual_w), s.fixed_h.or(s.last_actual_h)) {
+                (Some(w), Some(h)) => (live_w - w).abs() > tol_w || (live_h - h).abs() > tol_h,
+                (Some(w), None) => (live_w - w).abs() > tol_w,
+                (None, Some(h)) => (live_h - h).abs() > tol_h,
+                (None, None) => true,
+            };
+
+        if contradicts_fixed_w
+            || contradicts_fixed_h
+            || contradicts_min_w
+            || contradicts_max_w
+            || contradicts_min_h
+            || contradicts_max_h
+            || contradicts_aspect
+            || contradicts_access_denied
+        {
+            return Self::new();
+        }
+        self.clone()
+    }
+
     /// Lyapunov-convergent feedback observer: updates capability bounds from one
     /// `(requested, actual, resizable_hint)` read-back and guarantees convergence in
     /// `<= MAX_UNSETTLED_OBSERVATIONS` (`3`) steps (`INV-037`).

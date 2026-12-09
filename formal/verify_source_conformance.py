@@ -1,20 +1,15 @@
 """
 Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
-For every Round 1, Round 2 & Round 3 counterexample (`INV-001b`, `INV-002d`, `INV-004b`, `INV-011b`,
-`INV-013b`, `INV-014`, `INV-017`, `INV-018`, `INV-019`, `INV-021a`, `INV-021b`, `INV-023b`,
-`INV-024`, `INV-025`, `INV-026b`, `INV-027b`, `INV-028b`, `INV-031`, `INV-032`, `INV-033`,
-`INV-034`, `INV-035`, `INV-036a`, `INV-037a`, `INV-038a`, `INV-039a`, `INV-039b`, `INV-040a`,
-`INV-040b`, `INV-041a`, `INV-041b`, `INV-041c`, `INV-042a`, `INV-042b`, `INV-043`, `INV-044`,
-`INV-045a`, `INV-046`, `INV-047a`, `INV-048`, `INV-049`, `INV-050`, `INV-051a`, `INV-051b`), checks that
-the live production source files actually implement the proved fixed specification (and do not
-contain the pre-fix defect pattern).
+For every Round 1, Round 2, Round 3 & Round 4 counterexample and structural guard (`INV-001b`..`INV-058b`),
+checks that the live production source files actually implement the proved fixed specification (and do not
+contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-4 source files.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import re
+import sys
 
 
 @dataclass
@@ -26,7 +21,9 @@ class ConformanceCheck:
 
 def _read(repo: Path, rel: str) -> str:
     p = repo / rel
-    return p.read_text(encoding="utf-8") if p.exists() else ""
+    if not p.exists():
+        raise FileNotFoundError(f"Expected surviving source file missing: {rel}")
+    return p.read_text(encoding="utf-8")
 
 
 def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
@@ -57,15 +54,18 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     app = _read(repo, "macos-app/Sources/MacStageApp.swift")
     ms = _read(repo, "macos-app/Sources/MissionStore.swift")
     ms_stage = _read(repo, "macos-app/Sources/MissionStore+Stage.swift")
+    ms_spatial = _read(repo, "macos-app/Sources/MissionStore+Spatial.swift")
     st_timing = _read(repo, "macos-app/Sources/StageTiming.swift")
     dd = _read(repo, "macos-app/Sources/DockAndDrawers.swift")
     tb = _read(repo, "macos-app/Sources/ThemeAndBackground.swift")
     ss = _read(repo, "macos-app/Sources/SystemService.swift")
+    wsp = _read(repo, "macos-app/Sources/WindowStreamPool.swift")
     win_dpi = _read(repo, "windows-app/src/platform/dpi.rs")
     win_tiler = _read(repo, "windows-app/src/engine/tiler.rs")
     win_journal = _read(repo, "windows-app/src/engine/journal.rs")
     win_win = _read(repo, "windows-app/src/platform/windows.rs")
     win_chrome = _read(repo, "windows-app/src/ui/chrome.rs")
+    win_theme = _read(repo, "windows-app/src/ui/theme.rs")
     win_app = _read(repo, "windows-app/src/app.rs")
 
     checks: dict[str, ConformanceCheck] = {}
@@ -429,13 +429,14 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
             return True, ok_msg
         return False, f"pending: {', '.join(missing)}"
 
-    # INV-045a: Flush outer edges (outerPad=0, barGap=0) + crisp 6pt columnGap + 4pt drawerGap (no [4,0] gutter collapse)
+    # INV-045a: Flush outer edges (outerPad=0, barGap=0) + crisp 6pt columnGap + 4pt drawerGap + symmetric 44pt bottom rail
     ok_045a, det_045a = _fmt(
         [
             ("swift.outerPad=0", "outerPad: CGFloat = 0" in sl or "margin: CGFloat = 0" in sl),
             ("swift.barGap=0", "barGap: CGFloat = 0" in sl or "gap: CGFloat = 0" in sl),
             ("swift.columnGap=6", "columnGap: CGFloat = 6" in sl),
             ("swift.drawerGap=4", "drawerGap: CGFloat = 4" in sl),
+            ("swift.ribbonScrollBarHeight=44", "ribbonScrollBarHeight: CGFloat = 44" in sl),
             ("swift.no_[4,0]_collapse", "tightGap in [CGFloat(4), CGFloat(0)]" not in sl),
             ("swift.validColumns_minGap", "minGap" in sl),
             ("swift.bug099a_fastSkipPosTol_1_5", "fastSkipPositionTolerance: CGFloat = 1.5" in ax),
@@ -443,33 +444,51 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
             ("core.BAR_GAP=0", "BAR_GAP: f64 = 0.0" in core_layout or "GAP: f64 = 0.0" in core_layout),
             ("core.COLUMN_GAP=6", "COLUMN_GAP: f64 = 6.0" in core_layout),
             ("core.DRAWER_GAP=4", "DRAWER_GAP: f64 = 4.0" in core_layout),
+            ("core.RIBBON_SCROLL_BAR_HEIGHT=44", "RIBBON_SCROLL_BAR_HEIGHT: f64 = 44.0" in core_layout),
             ("core.no_[4,0]_collapse", "for tight_gap in [4.0_f64, 0.0_f64]" not in core_layout),
         ],
-        "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse",
+        "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, symmetric 44pt bottom rail, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse",
     )
     record("INV-045a", ok_045a, det_045a)
 
-    # INV-046: Right-grouped unified 44pt top bar non-overflow, [空间|舞台] inside right group & Retina unclipped guards (BUG-082, BUG-096, BUG-097)
-    ah_mode_pos = ah.find("ViewMode.allCases")
+    # INV-046: Round 4 right-grouped 44pt top bar with [访达|下载]/[Explorer|Downloads] utility pill + bottom-rail [⊞|1|2|3] (BUG-082, BUG-096, BUG-097)
+    ah_util_pos = ah.find("folderUtilityPill(")
     ah_ticker_pos = ah.find("AgentTickerView")
     ah_quota_pos = ah.find("LiveAppQuotaStripView")
-    swift_mode_right = (ah_mode_pos != -1 and ah_ticker_pos != -1 and ah_quota_pos != -1 and ah_mode_pos > ah_ticker_pos and ah_mode_pos > ah_quota_pos)
-    bug096_mode_budget = ("tier == 0 ? 88.0 : 102.0" in sv) or ("desiredMode: Double = tier == 0 ? 88" in sv)
+    swift_utility_right = (
+        ah_util_pos != -1
+        and ah_ticker_pos != -1
+        and ah_quota_pos != -1
+        and ah_util_pos > ah_ticker_pos
+        and ah_util_pos > ah_quota_pos
+        and "openFinderFolder" in ah
+        and "downloadsPopoverOpen" in ah
+        and "DownloadsPopoverView" in ah
+        and "ViewMode.allCases" not in ah
+    )
+    swift_bottom_rail_switcher = (
+        '"square.grid.2x2"' in sv
+        and "selectUnifiedMode(" in sv
+        and "RibbonBottomScrollBarView()" in app
+    )
+    bug096_util_budget = ("tier == 0 ? 88.0 : 102.0" in sv) or ("desiredUtility = tier == 0 ? 88.0 : 102.0" in sv)
     bug096_no_trunc = ".fixedSize(horizontal: true, vertical: false)" in ah and "height: 42" in ah
     bug097_composer_guard = ("safeW >= 1640.0" in sv) and (".clipShape(Capsule())" in ah)
     ok_046, det_046 = _fmt(
         [
-            ("swift.TopBarPartition", "struct TopBarPartition" in sv or "func topBarPartition(" in sv),
+            ("swift.TopBarPartition", "struct TopBarPartition" in sv and "func topBarPartition(" in sv),
             ("swift.header_uses_partition", "topBarPartition(" in ah),
-            ("swift.mode_switch_on_right", swift_mode_right),
-            ("swift.bug096_mode_budget_88_102", bug096_mode_budget),
+            ("swift.folder_utility_right_no_viewmode", swift_utility_right),
+            ("swift.bottom_rail_unified_switcher", swift_bottom_rail_switcher),
+            ("swift.bug096_utility_budget_88_102", bug096_util_budget),
             ("swift.bug096_unclipped_pills_42pt", bug096_no_trunc),
             ("swift.bug097_composer_1640_capsule", bug097_composer_guard),
-            ("core.TopBarPartition", "struct TopBarPartition" in core_layout or "struct TopBarPartition" in core_feed),
-            ("core.mode_switch_in_right_group", "mode_switch_in_right_group" in core_layout or "mode_switch_in_right_group" in core_feed),
-            ("win.right_grouped_mode_switch", "TopBarPartition" in win_chrome or "SetViewMode" in win_chrome.split("impl TopBarLayout")[-1][:5500] or "mode_switch" in win_chrome),
+            ("core.TopBarPartition", "struct TopBarPartition" in core_layout),
+            ("core.utility_in_right_group", "utility_in_right_group" in core_layout),
+            ("win.right_grouped_folder_utility", "utility_in_right_group" in win_chrome and "OpenExplorer" in win_chrome and "OpenDownloads" in win_chrome),
+            ("win.bottom_rail_unified_mode", "enum UnifiedMode" in win_chrome and "SelectUnifiedMode" in win_chrome),
         ],
-        "Swift AmbientHeaderView/StageViews (incl. BUG-096/097 88/102pt mode budget, 42pt unclipped clusters & >=1640pt Capsule composer), Rust core TopBarPartition & Windows chrome right-group [空间|舞台] & actions with zero overflow across [660,5120]pt",
+        "Swift AmbientHeaderView/StageViews/MacStageApp, Rust core TopBarPartition & Windows chrome right-group [访达|下载]/[Explorer|Downloads] utility pill + unified bottom-rail [⊞|1|2|3] with zero overflow across [660,5120]pt",
     )
     record("INV-046", ok_046, det_046)
 
@@ -529,14 +548,16 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     )
     record("INV-049", ok_049, det_049)
 
-    # INV-050: Windows columnGap=6pt mixed-DPI (100%..300%) physical gutter preservation via endpoint rounding
+    # INV-050: Windows columnGap=6pt + symmetric 44pt+44pt (88pt) mixed-DPI (100%..300%) physical gutter & exact chrome heights
     ok_050, det_050 = _fmt(
         [
             ("core.COLUMN_GAP=6", "COLUMN_GAP: f64 = 6.0" in core_layout),
+            ("core.TOP_BAR_HEIGHT=44", "TOP_BAR_HEIGHT: f64 = 44.0" in core_layout),
+            ("core.RIBBON_SCROLL_BAR_HEIGHT=44", "RIBBON_SCROLL_BAR_HEIGHT: f64 = 44.0" in core_layout),
             ("core.no_[4,0]_collapse", "for tight_gap in [4.0_f64, 0.0_f64]" not in core_layout),
             ("win.endpoint_rounding", ("scaled.width.round()" not in dpi_fn) and ("max_x" in dpi_fn or "right" in dpi_fn)),
         ],
-        "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 preserves >= floor(6*scale) physical gutter with zero overlap across 100%..300% DPI",
+        "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 & symmetric 44pt+44pt chrome preserves >= floor(6*scale) physical gutter & exact integer bar heights across 100%..300% DPI",
     )
     record("INV-050", ok_050, det_050)
 
@@ -568,4 +589,223 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     )
     record("INV-051b", ok_051b, det_051b)
 
+    # =========================================================================
+    # Round 4 Live Conformance Checks (INV-052..INV-058b)
+    # =========================================================================
+
+    # INV-052: Symmetric 44pt+44pt (88pt) chrome, H < 88 top-first priority & 8-DPI Windows exactness
+    ok_052, det_052 = _fmt(
+        [
+            ("swift.topBarHeight=44", "topBarHeight: CGFloat = 44" in sl),
+            ("swift.ribbonScrollBarHeight=44", "ribbonScrollBarHeight: CGFloat = 44" in sl),
+            ("swift.top_first_priority", "let topH = min(reqTopH, availH)" in sl and "min(ribbonScrollBarHeight, max(0, topBar.minY - botY))" in sl),
+            ("core.TOP_BAR_HEIGHT=44", "TOP_BAR_HEIGHT: f64 = 44.0" in core_layout),
+            ("core.RIBBON_SCROLL_BAR_HEIGHT=44", "RIBBON_SCROLL_BAR_HEIGHT: f64 = 44.0" in core_layout),
+            ("core.top_first_priority", "let top_h = req_top_h.min(inner_h);" in core_layout and ".min((inner_h - top_h).max(0.0))" in core_layout),
+        ],
+        "Swift StageLayout & Rust core/layout.rs enforce symmetric 44pt+44pt (88pt) chrome with unified top-first H < 88 priority",
+    )
+    record("INV-052", ok_052, det_052)
+
+    # INV-053a..d: Widened strictly-monotonic 44pt BottomRailPartition
+    ok_053a, det_053a = _fmt(
+        [
+            ("swift.BottomRailPartition", "struct BottomRailPartition" in sv and "func bottomRailPartition(" in sv),
+            ("core.BottomRailPartition", "pub struct BottomRailPartition" in core_layout and "pub fn compute_with_height(" in core_layout),
+            ("win.uses_BottomRailPartition", "BottomRailPartition::compute" in win_chrome),
+        ],
+        "Swift StageViews, Rust core/layout.rs & Windows chrome share BottomRailPartition with zero overflow for all W >= 0",
+    )
+    record("INV-053a", ok_053a, det_053a)
+
+    ok_053b, det_053b = _fmt(
+        [
+            ("swift.no_dead_slider", "showSlider = hasScrollRange && safeW >= 660" in sv),
+            ("core.no_dead_slider", "show_slider_track = has_scroll_range && safe_w >= 660.0" in core_layout),
+        ],
+        "Both Swift & Rust BottomRailPartition eliminate dead slider when !hasScrollRange (sliderWidth == 0)",
+    )
+    record("INV-053b", ok_053b, det_053b)
+
+    ok_053c, det_053c = _fmt(
+        [
+            ("swift.smooth_dock_slope_0_25", "(safeW - 1000) * 0.25" in sv),
+            ("swift.smooth_slider_slope_0_10", "max(0, safeW - 660) * 0.10" in sv),
+            ("core.smooth_dock_slope_0_25", "(safe_w - 1000.0) * 0.25" in core_layout),
+            ("core.smooth_slider_slope_0_10", "(safe_w - 660.0).max(0.0) * 0.10" in core_layout),
+        ],
+        "Swift & Rust BottomRailPartition use smooth 0.25 inline-dock & 0.10 slider slopes guaranteeing strict monotonicity across [660, 5120]pt",
+    )
+    record("INV-053c", ok_053c, det_053c)
+
+    ok_053d, det_053d = _fmt(
+        [
+            ("swift.defaultMaxInlineDockApps=0", "defaultMaxInlineDockApps = 0" in sv and "dockLauncherInlineCount = 0" in ms),
+            ("core.DEFAULT_MAX_INLINE_DOCK_APPS=0", "DEFAULT_MAX_INLINE_DOCK_APPS: usize = 0" in core_layout),
+        ],
+        "Swift & Rust default inlineDock == 0 maximizing widened App-track width across desktop displays",
+    )
+    record("INV-053d", ok_053d, det_053d)
+
+    # INV-054a..c: Unified 4-state `[⊞ | 1 | 2 | 3]` mode bijection & orphan-peek elimination
+    ok_054a, det_054a = _fmt(
+        [
+            ("swift.selectUnifiedMode", "func selectUnifiedMode(" in ms_stage),
+            ("swift.setRibbonMaxColumns_routes_from_spatial", "if viewMode != .stage { selectUnifiedMode(.stage(c)); return }" in ms_stage),
+            ("swift.bottom_rail_switcher_ui", '"square.grid.2x2"' in sv and "selectUnifiedMode(.spatial)" in sv and "RibbonBottomScrollBarView()" in app),
+            ("win.UnifiedMode", "pub enum UnifiedMode" in win_chrome and "ChromeAction::SelectUnifiedMode" in win_chrome),
+        ],
+        "Swift MissionStore+Stage/StageViews/MacStageApp & Windows chrome wire unified 4-state [⊞|1|2|3] switcher eliminating Spatial->Stage(k) No-Op bug",
+    )
+    record("INV-054a", ok_054a, det_054a)
+
+    ok_054b, det_054b = _fmt(
+        [
+            ("swift.unifiedWorkspaceMode", "var unifiedWorkspaceMode: UnifiedWorkspaceMode" in ms_stage),
+            ("win.UnifiedMode_from_state", "pub fn from_state(view_mode: ViewMode, columns: usize)" in win_chrome),
+        ],
+        "Swift & Windows expose canonical 4-state unifiedWorkspaceMode / UnifiedMode::from_state preserving savedCols across Spatial round-trips",
+    )
+    record("INV-054b", ok_054b, det_054b)
+
+    ok_054c, det_054c = _fmt(
+        [
+            ("swift.selectUnifiedMode_closes_peek", "if spatialPeekEntityId != nil { closeSpatialPeek(restoreWindow: false) }" in ms_stage),
+            ("swift.setViewMode_closes_peek", "if mode != .spatial { closeSpatialPeek(restoreWindow: false) }" in ms_stage),
+            ("swift.openSpatialPeek_guards_spatial", "guard viewMode == .spatial, !perimeterStage.isActive" in ms_spatial),
+        ],
+        "MissionStore closes spatialPeek on every Stage transition and guards openSpatialPeek strictly on viewMode == .spatial",
+    )
+    record("INV-054c", ok_054c, det_054c)
+
+    # INV-055: WCAG 2.1 exact sRGB contrast & Swift <-> Rust Dusk/Dawn palette parity
+    ok_055, det_055 = _fmt(
+        [
+            ("swift.duskTokens", "static let duskTokens = Tokens(" in tb),
+            ("swift.dawnTokens", "static let dawnTokens = Tokens(" in tb),
+            ("swift.onAccent", "onAccent:" in tb),
+            ("rust.WinPalette_dusk_dawn", "ThemeTone::Dusk => Self" in win_theme and "ThemeTone::Gallery => Self" in win_theme),
+            ("rust.wcag_helpers", "pub fn relative_luminance(" in win_theme and "pub fn contrast_ratio(" in win_theme and "on_accent:" in win_theme),
+        ],
+        "Swift StagePalette (duskTokens/dawnTokens) & Rust WinPalette define WCAG 2.1 AA/AAA Dusk/Dawn palettes with verified <= 1/255 RGB parity",
+    )
+    record("INV-055", ok_055, det_055)
+
+    # INV-056a..c: Bounded BUG-101 replacement termination, capability reconciliation & 2/3-col out-of-slot self-heal
+    ok_056a, det_056a = _fmt(
+        [
+            ("swift.canAttemptWindowReplacement", "static func canAttemptWindowReplacement(attempts: Int, maxAttempts: Int = 2) -> Bool" in ps),
+            ("swift.replacementAttemptsByKey_capped", "Self.canAttemptWindowReplacement(attempts: count)" in ps and "replacementAttemptsByKey[repKey] = count + 1" in ps),
+            ("swift.deactivate_resets_counters", "outOfSlotHealCountForSig.removeAll()" in ps and "replacementAttemptsByKey.removeAll()" in ps),
+        ],
+        "PerimeterStageController bounds BUG-101 replacement attempts <= 2 via canAttemptWindowReplacement and resets both heal counters in deactivateIfNeeded",
+    )
+    record("INV-056a", ok_056a, det_056a)
+
+    ok_056b, det_056b = _fmt(
+        [
+            ("swift.reconciledWithLiveWindowSize", "func reconciledWithLiveWindowSize(_ liveSize: CGSize)" in wc),
+            ("swift.reconcile_accessDenied", "if accessDenied { return WindowCapabilities() }" in wc),
+            ("swift.reconcile_aspectRatio_15pct", "> 0.15" in wc and "badAR" in wc),
+            ("swift.tiler_uses_reconcile", "reconciledWithLiveWindowSize(" in wt),
+        ],
+        "WindowCapabilities.reconciledWithLiveWindowSize heals stale accessDenied & >15% aspectRatio drift without false resets and is wired in WindowTilingEngine",
+    )
+    record("INV-056b", ok_056b, det_056b)
+
+    ok_056c, det_056c = _fmt(
+        [
+            ("swift.detectOutOfSlotMainWindow_per_col", "columnSlotRects: [pid_t: CGRect]" in ps),
+            ("swift.col_shrink_thresholds_55_50", "col.width * 0.55" in ps and "col.height * 0.50" in ps),
+        ],
+        "PerimeterStageController.detectOutOfSlotMainWindow inspects per-column bounds & 0.55W / 0.50H shrink thresholds in 2/3-col Stage",
+    )
+    record("INV-056c", ok_056c, det_056c)
+
+    # INV-057a..d: Security & resource bounds (realpath containment, exclusive modals, quit safety, BoundedIconCache)
+    ok_057a, det_057a = _fmt(
+        [
+            ("swift.isPathContainedInDirectory", "static func isPathContainedInDirectory(" in ss),
+            ("swift.resolvingSymlinksInPath", "resolvingSymlinksInPath()" in ss and 'r + "/"' in ss),
+            ("swift.listDownloads_checks_containment", "Self.isPathContainedInDirectory(" in ss),
+        ],
+        "SystemService.isPathContainedInDirectory resolves symlinks & enforces strict boundary slash prefix inside listDownloads",
+    )
+    record("INV-057a", ok_057a, det_057a)
+
+    ok_057b, det_057b = _fmt(
+        [
+            ("swift.openExclusiveModal", "func openExclusiveModal(_ modal: ExclusiveModal?)" in ms),
+            ("swift.clears_downloads_and_crop", "downloadsPopoverOpen != (modal == .downloads)" in ms and "if cropEditorEntityId != nil { cropEditorEntityId = nil" in ms),
+            ("swift.openCropEditor_calls_exclusive", "openExclusiveModal(nil)" in ms_spatial),
+        ],
+        "MissionStore.openExclusiveModal & openCropEditor mutually exclude all 6 modal/popover states (sum <= 1)",
+    )
+    record("INV-057b", ok_057b, det_057b)
+
+    ok_057c, det_057c = _fmt(
+        [
+            ("swift.canSafelyQuit", "static func canSafelyQuit(pid: pid_t" in ms_stage and "pid > 0 && pid != ownPid" in ms_stage),
+            ("swift.quitEntityApp_guarded", "guard Self.canSafelyQuit(pid: pid)" in ms_stage and "releaseBorrowedWindowForQuit(" in ms_stage),
+            ("swift.bottom_rail_quit_menu", '"退出 App"' in sv),
+            ("win.QuitEntity", "QuitEntity(String)" in win_chrome),
+        ],
+        "MissionStore+Stage.canSafelyQuit rejects pid <= 0 / ownPid before releasing borrowed window & terminating, wired to bottom-rail '退出 App' & Windows QuitEntity",
+    )
+    record("INV-057c", ok_057c, det_057c)
+
+    ok_057d, det_057d = _fmt(
+        [
+            ("swift.BoundedIconCache", "final class BoundedIconCache" in tb),
+            ("swift.cap_128_ttl_30", "maxCapacity: Int = 128, negativeTTLSeconds: TimeInterval = 30.0" in tb),
+            ("swift.AppIconCache_uses_bounded", "BoundedIconCache<String, NSImage>(maxCapacity: 128, negativeTTLSeconds: 30.0)" in tb),
+        ],
+        "ThemeAndBackground.BoundedIconCache enforces cap=128 LRU & 30.0s negative TTL inside AppIconCache",
+    )
+    record("INV-057d", ok_057d, det_057d)
+
+    # INV-058a..b: Batched AX IPC conservation & zero-idle wakeup / GPU-native RadialGradient spotlight
+    ok_058a, det_058a = _fmt(
+        [
+            ("swift.AXUIElementCopyMultipleAttributeValues", "AXUIElementCopyMultipleAttributeValues(" in ax),
+            ("swift.batchAttrs_helper", "private static func batchAttrs(" in ax),
+        ],
+        "AXWindowGateway.batchAttrs uses AXUIElementCopyMultipleAttributeValues for >= 5x per-window AX IPC reduction",
+    )
+    record("INV-058a", ok_058a, det_058a)
+
+    ok_058b, det_058b = _fmt(
+        [
+            ("swift.RadialGradient_spotlight", "RadialGradient(" in ps),
+            ("swift.no_blur_14", ".blur(radius: 14)" not in ps),
+            ("swift.no_childWindowWatchTask", "childWindowWatchTask" not in ps),
+            ("swift.capture_zero_idle_loop", "guard isStarted && !targetSpecs.isEmpty else { loopTask?.cancel(); loopTask = nil; return }" in wsp),
+            ("swift.marquee_zero_idle_gate", "let shouldScroll = frame.shouldScroll && !reduceMotion && isVisible" in tb and "else if shouldScroll {" in tb),
+        ],
+        "PerimeterStageController uses GPU-native RadialGradient (zero .blur(radius: 14) & zero childWindowWatchTask), WindowStreamPool stops loop on empty specs, and HorizontalMarqueeView gates TimelineView strictly on shouldScroll",
+    )
+    record("INV-058b", ok_058b, det_058b)
+
     return checks
+
+
+def main() -> int:
+    repo = Path(__file__).resolve().parent.parent
+    checks = check_all_fixes(repo)
+    passed = sum(1 for c in checks.values() if c.passed)
+    total = len(checks)
+    print("=" * 94)
+    print(f"Stage (MacStage) Live Source-Conformance Guard Suite  |  {passed}/{total} checks")
+    print("=" * 94)
+    for inv_id, chk in checks.items():
+        tag = "[PASS]" if chk.passed else "[FAIL]"
+        print(f"{tag} {inv_id:<9} | {chk.detail}")
+    print("-" * 94)
+    pct = (100.0 * passed / total) if total else 100.0
+    print(f"CONFORMANCE SUMMARY: passed={passed}/{total} ({pct:.1f}%) | failed={total - passed}")
+    print("=" * 94)
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

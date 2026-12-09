@@ -2,10 +2,10 @@
 """
 Stage (MacStage) Formal Methods & Implicit Invariant Verification Suite.
 
-Executes Z3 SMT proofs (QF_LRA, QF_LIA, QF_LIRA, QF_NIA, QF_NRA, QF_BV, QF_FP IEEE-754),
+Executes Z3 SMT proofs (QF_LRA, QF_LIA, QF_LIRA, QF_NIA, QF_NRA, QF_BV, QF_FP IEEE-754, QF_S, QF_AUFLIA),
 exhaustive finite-state / permutation bounded model checkers, AND live source conformance
-checks against `macos-app/Sources/`, `core/src/`, and `windows-app/src/` across all 51 invariant groups
-(80 machine-checked formal verification obligations).
+checks against `macos-app/Sources/`, `core/src/`, and `windows-app/src/` across all 58 invariant groups
+(98 machine-checked formal verification obligations).
 
 Usage:
   formal/.venv/bin/python formal/verify_invariants.py
@@ -34,6 +34,7 @@ import proof_quota_feed
 import proof_state_machines
 import proof_universal
 import proof_round3
+import proof_round4
 import verify_source_conformance
 from proof_geometry import ProofResult
 
@@ -49,6 +50,7 @@ def run_suite() -> tuple[list[ProofResult], float]:
         proof_state_machines,
         proof_universal,
         proof_round3,
+        proof_round4,
     ):
         all_results.extend(mod.run_all())
     elapsed = time.perf_counter() - t0
@@ -88,13 +90,22 @@ def main() -> int:
     print("=" * 94)
     for r in results:
         row = dataclasses.asdict(r)
+        chk = conformance.get(r.inv_id)
         if r.status == "PROVED":
-            proved_baseline += 1
-            final_status = "PROVED"
-            tag = "[PROVED]       "
-            extra = ""
+            if not args.baseline_only and chk is not None and not chk.passed:
+                unresolved.append(r)
+                final_status = "UNRESOLVED_COUNTEREXAMPLE"
+                tag = "[CONFORM FAIL] "
+                extra = f" | Live FAIL: {chk.detail}"
+                row["live_conformance"] = dataclasses.asdict(chk)
+            else:
+                proved_baseline += 1
+                final_status = "PROVED"
+                tag = "[PROVED]       "
+                extra = f" | Live: {chk.detail}" if (not args.baseline_only and chk is not None) else ""
+                if not args.baseline_only and chk is not None:
+                    row["live_conformance"] = dataclasses.asdict(chk)
         else:
-            chk = conformance.get(r.inv_id)
             if not args.baseline_only and r.fixed_spec_proved and chk and chk.passed:
                 proved_fixed += 1
                 final_status = "PROVED_FIXED"

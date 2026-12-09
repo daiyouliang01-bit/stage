@@ -10,9 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use macstage_core::capability::{CapabilityCacheKey, CapabilityStore, WindowRole};
+use macstage_core::capability::{
+    CapabilityCacheKey, CapabilityStore, WindowCapabilities, WindowRole,
+};
 use macstage_core::journal::JournalEntry;
-use macstage_core::layout::{DwmBorderInsets, StageLayout};
+use macstage_core::layout::{BottomRailPartition, DwmBorderInsets, StageLayout};
 use macstage_core::model::{CropRoi, Point, Rect, Size, ThemeTone, ViewMode};
 use macstage_core::ribbon::RibbonStrip;
 
@@ -32,8 +34,9 @@ use stage_win::platform::windows::{
 };
 use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::chrome::{
-    BackdropColumnFrame, BottomRailState, ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId,
-    MarqueeState, ShelfItemKind, TopBarLayout, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
+    bottom_rail_visible_in_mode, spatial_window_rect, BackdropColumnFrame, BottomRailState,
+    ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState, ShelfItemKind,
+    TopBarLayout, UnifiedMode, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
 };
 use stage_win::ui::spatial::{
     compute_spatial_grid, compute_thumbnail_projection, hit_test_card, DwmThumbnailBackend,
@@ -585,28 +588,38 @@ fn unit_chrome_non_activating_bottom_rail_drag_pin_and_shelf() {
     assert_eq!(WinPalette::parse_theme_arg("dusk"), Some(ThemeTone::Dusk));
     assert_eq!(WinPalette::parse_theme_arg("dawn"), Some(ThemeTone::Gallery));
 
-    // 40pt bottom rail single-click, double-click warm-gold pin, and drag-to-reorder.
+    // 44pt symmetric bottom rail single-click, double-click warm-gold pin, unified [⊞|1|2|3] & drag-to-reorder.
     let all = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
     let pinned = vec!["a".to_string()];
     let vp = RibbonStrip::viewport(&all, &pinned, 3, 0);
     let mut rail = BottomRailState::default();
     let labels: HashMap<String, String> = all.iter().map(|s| (s.clone(), s.to_uppercase())).collect();
-    rail.layout_pills(Rect::new(0.0, 0.0, 900.0, 40.0), &vp, &labels, Some("a"), &HashSet::new());
+    rail.layout_pills(Rect::new(0.0, 0.0, 900.0, 44.0), &vp, &labels, Some("a"), &HashSet::new());
+    assert_eq!(rail.mode_buttons.len(), 4);
     assert_eq!(rail.column_buttons.len(), 3);
     assert_eq!(rail.items.len(), 4);
-    // Bottom-left 1|2|3 column switcher sits strictly left of entity pills and emits SetColumns!
-    for &(col, col_rect) in &rail.column_buttons {
+    // Bottom-left unified [⊞ | 1 | 2 | 3] switcher sits strictly left of entity pills and emits SelectUnifiedMode!
+    for &(mode, mode_rect) in &rail.mode_buttons {
         for it in &rail.items {
             assert!(
-                !col_rect.overlaps_strictly(it.rect) && col_rect.max_x() <= it.rect.min_x(),
-                "bottom-rail column button {} overlapped entity pill",
-                col
+                !mode_rect.overlaps_strictly(it.rect) && mode_rect.max_x() <= it.rect.min_x(),
+                "bottom-rail mode button {:?} overlapped entity pill",
+                mode
             );
         }
     }
+    let spatial_center = rail.mode_buttons[0].1.center();
+    assert_eq!(rail.on_pointer_down(spatial_center), None);
+    assert_eq!(
+        rail.on_pointer_up(spatial_center, 40),
+        Some(ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial))
+    );
     let col2_center = rail.column_buttons[1].1.center();
     assert_eq!(rail.on_pointer_down(col2_center), None);
-    assert_eq!(rail.on_pointer_up(col2_center, 50), Some(ChromeAction::SetColumns(2)));
+    assert_eq!(
+        rail.on_pointer_up(col2_center, 50),
+        Some(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(2)))
+    );
 
     // Double-click item "b" -> TogglePinEntity("b")
     let b_center = rail.items[1].rect.center();
@@ -1707,15 +1720,16 @@ fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
         assert_eq!(l44, l_def);
         let local_w = mon.local_logical_work_area();
 
-        // Exact flush zero-edge-gap & 2D area conservation on logical layout!
+        // Exact flush zero-edge-gap & 2D area conservation on symmetric 44pt top/bottom logical layout!
         assert_eq!(l44.top_bar.min_x(), 0.0);
         assert_eq!(l44.top_bar.min_y(), 0.0);
         assert_eq!(l44.top_bar.height, 44.0);
         assert_eq!(l44.top_bar.max_x(), local_w.width);
         assert_eq!(l44.stage_slot.min_x(), 0.0);
         assert_eq!(l44.stage_slot.min_y(), l44.top_bar.max_y());
-        assert_eq!(l44.stage_slot.height, local_w.height - 84.0);
+        assert_eq!(l44.stage_slot.height, local_w.height - 88.0);
         assert_eq!(l44.ribbon_scroll_bar.min_x(), 0.0);
+        assert_eq!(l44.ribbon_scroll_bar.height, 44.0);
         assert_eq!(l44.ribbon_scroll_bar.min_y(), l44.stage_slot.max_y());
         assert_eq!(l44.ribbon_scroll_bar.max_x(), local_w.width);
         assert_eq!(l44.ribbon_scroll_bar.max_y(), local_w.height);
@@ -1773,7 +1787,7 @@ fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
     assert_eq!(app.effective_top_bar_height(), 44.0);
     let r_both = app.sync_stage_tiling(None).unwrap();
     let h_both = r_both.plans[0].logical_column_rect.height;
-    assert_eq!(h_both, 1040.0 - 84.0);
+    assert_eq!(h_both, 1040.0 - 88.0);
 
     // Toggle Quota OFF -> stays 44pt (Marquee fills center)
     app.handle_action(ChromeAction::ToggleQuotaStrip, 101.0);
@@ -2004,17 +2018,17 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                     multi_display,
                     quota_empty,
                 );
-                if !tb.mode_switch_in_right_group {
-                    return Err("mode_switch_in_right_group must ALWAYS be true".to_string());
+                if !tb.utility_in_right_group {
+                    return Err("utility_in_right_group must ALWAYS be true".to_string());
                 }
                 if !tb.bounds.contains_rect(tb.left_rect)
                     || !tb.bounds.contains_rect(tb.right_group_rect)
-                    || !tb.right_group_rect.contains_rect(tb.mode_switch_rect)
-                    || !tb.mode_switch_rect.contains_rect(tb.spatial_button_rect)
-                    || !tb.mode_switch_rect.contains_rect(tb.stage_button_rect)
+                    || !tb.right_group_rect.contains_rect(tb.utility_rect)
+                    || !tb.utility_rect.contains_rect(tb.explorer_button_rect)
+                    || !tb.utility_rect.contains_rect(tb.downloads_button_rect)
                 {
                     return Err(format!(
-                        "top bar overflow or mode switch escaped right group at w={}",
+                        "top bar overflow or folder utility escaped right group at w={}",
                         bar_w
                     ));
                 }
@@ -2030,26 +2044,32 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                         bar_w, q, m
                     ));
                 }
-                // Every static action must be right-grouped, pairwise disjoint, and NEVER SetColumns!
+                // Every static action must be right-grouped, pairwise disjoint, include [Explorer | Downloads],
+                // and NEVER duplicate mode/column switching!
                 let actions = tb.static_control_actions();
-                let mut has_spatial = false;
-                let mut has_stage = false;
+                let mut has_explorer = false;
+                let mut has_downloads = false;
                 for (r, act) in &actions {
-                    if matches!(act, ChromeAction::SetColumns(_)) {
-                        return Err("TopBar duplicated SetColumns!".to_string());
+                    if matches!(
+                        act,
+                        ChromeAction::SetColumns(_)
+                            | ChromeAction::SetViewMode(_)
+                            | ChromeAction::SelectUnifiedMode(_)
+                    ) {
+                        return Err("TopBar duplicated mode/column switcher!".to_string());
                     }
-                    if matches!(act, ChromeAction::SetViewMode(ViewMode::Spatial)) {
-                        has_spatial = true;
+                    if matches!(act, ChromeAction::OpenExplorer) {
+                        has_explorer = true;
                     }
-                    if matches!(act, ChromeAction::SetViewMode(ViewMode::Stage)) {
-                        has_stage = true;
+                    if matches!(act, ChromeAction::OpenDownloads) {
+                        has_downloads = true;
                     }
                     if !tb.right_group_rect.contains_rect(*r) {
                         return Err(format!("control {:?} not inside right_group_rect", act));
                     }
                 }
-                if !has_spatial || !has_stage {
-                    return Err("Missing [Spatial | Stage] mode switcher in right group".to_string());
+                if !has_explorer || !has_downloads {
+                    return Err("Missing [Explorer | Downloads] utility pill in right group".to_string());
                 }
                 for i in 0..actions.len() {
                     for j in (i + 1)..actions.len() {
@@ -2063,7 +2083,7 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                 }
             }
 
-            // BUG-082 Bottom rail non-overflow check with 1..35 open apps on `[660..5120]pt`!
+            // BUG-082 / Round 4 symmetric 44pt Bottom rail non-overflow check with 1..35 open apps on `[660..5120]pt`!
             let app_count = 1 + (idx % 35);
             let ordered: Vec<String> = (0..app_count).map(|i| format!("app-{}", i)).collect();
             let vp = RibbonStrip::viewport(&ordered, &[], 2, idx % app_count);
@@ -2072,7 +2092,7 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                 .map(|id| (id.clone(), format!("StrangerApp {}", id)))
                 .collect();
             let mut rail = BottomRailState::default();
-            let rail_client = Rect::new(0.0, 0.0, bar_w, 40.0);
+            let rail_client = Rect::new(0.0, 0.0, bar_w, 44.0);
             rail.layout_pills(
                 rail_client,
                 &vp,
@@ -2080,8 +2100,8 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                 vp.visible_ids.first().map(String::as_str),
                 &HashSet::new(),
             );
-            if rail.column_buttons.len() != 3 {
-                return Err("Bottom rail must host exclusive [1][2][3] column buttons".to_string());
+            if rail.mode_buttons.len() != 4 || rail.column_buttons.len() != 3 {
+                return Err("Bottom rail must host unified [⊞|1|2|3] 4-state switcher".to_string());
             }
             for item in &rail.items {
                 if !rail_client.contains_rect(item.rect) {
@@ -2090,9 +2110,9 @@ fn prop_inv046_right_grouped_44pt_top_bar_and_non_overflow_bottom_rail() {
                         item.rect, rail_client, app_count
                     ));
                 }
-                for &(_, col_r) in &rail.column_buttons {
-                    if col_r.overlaps_strictly(item.rect) {
-                        return Err("Bottom rail column button overlapped entity pill".to_string());
+                for &(_, mode_r) in &rail.mode_buttons {
+                    if mode_r.overlaps_strictly(item.rect) {
+                        return Err("Bottom rail unified mode button overlapped entity pill".to_string());
                     }
                 }
             }
@@ -2600,5 +2620,306 @@ fn prop_inv051_external_launch_auto_adoption_displaced_sink_and_neighbor_prewarm
     assert!(!app.tiler.journal.is_empty());
 
     let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+// ============================================================================
+// 15. Round 4 PBTs: 44pt Symmetry Across All 8 DPIs, Widened Monotonic Bottom Rail,
+//     Liquid Glass WCAG Palette, Unified [⊞|1|2|3] Bijection, BUG-101 & Safe QuitEntity
+// ============================================================================
+
+#[test]
+fn prop_round4_44pt_symmetry_across_all_8_dpis_and_always_visible_bottom_rail() {
+    let dpis = [100u32, 125, 150, 175, 200, 225, 250, 300];
+    let origins = [-3840.0, -1920.0, 0.0, 1920.0];
+    assert!(bottom_rail_visible_in_mode(ViewMode::Spatial));
+    assert!(bottom_rail_visible_in_mode(ViewMode::Stage));
+
+    assert_shrinking_2d(
+        "Round4 44pt top/bottom symmetry across all 8 Windows DPIs",
+        0x4444_0008,
+        240,
+        |logical_w, logical_h, idx| {
+            let dpi_pct = dpis[idx % dpis.len()];
+            let ox = origins[(idx / dpis.len()) % origins.len()];
+            let scale = dpi_pct as f64 / 100.0;
+            let expected_bar_px = 44.0 * scale;
+            if (expected_bar_px - expected_bar_px.round()).abs() > 1e-12 {
+                return Err(format!("44 * {}% is not integer px: {}", dpi_pct, expected_bar_px));
+            }
+            let mon = WinMonitor::simulated(
+                r"\\.\DISPLAY1",
+                Rect::new(ox, 0.0, (logical_w * scale).round(), (logical_h * scale).round()),
+                (40.0 * scale).round(),
+                dpi_pct,
+                true,
+            );
+            for has_drawer in [false, true] {
+                let l = mon.compute_logical_stage_layout(has_drawer);
+                let p = mon.compute_physical_stage_layout(has_drawer);
+                if (l.top_bar.height - 44.0).abs() > 1e-9
+                    || (l.ribbon_scroll_bar.height - 44.0).abs() > 1e-9
+                {
+                    return Err(format!("logical bars not symmetric 44pt: {:?}", l));
+                }
+                if (p.top_bar.height - expected_bar_px).abs() > 1e-9
+                    || (p.ribbon_scroll_bar.height - expected_bar_px).abs() > 1e-9
+                {
+                    return Err(format!(
+                        "physical 44pt bar symmetry mismatch at {}% DPI: top={} bot={} exp={}",
+                        dpi_pct, p.top_bar.height, p.ribbon_scroll_bar.height, expected_bar_px
+                    ));
+                }
+                if p.top_bar.max_y() != p.stage_slot.min_y()
+                    || p.stage_slot.max_y() != p.ribbon_scroll_bar.min_y()
+                {
+                    return Err("vertical seam detected between 44pt bars and stage_slot".to_string());
+                }
+                // Spatial Card Wall window sits flush & strictly above the always-visible 44pt bottom rail!
+                let sp = spatial_window_rect(mon.work_area, &p);
+                if sp.overlaps_strictly(p.ribbon_scroll_bar) {
+                    return Err(format!(
+                        "Spatial window {:?} overlapped always-visible 44pt bottom rail {:?}",
+                        sp, p.ribbon_scroll_bar
+                    ));
+                }
+                if (sp.max_y() - p.ribbon_scroll_bar.min_y()).abs() > 1e-6 {
+                    return Err(format!(
+                        "Spatial window {:?} not flush above bottom rail {:?}",
+                        sp, p.ribbon_scroll_bar
+                    ));
+                }
+                let spanned_h = p.ribbon_scroll_bar.max_y() - mon.work_area.min_y();
+                if (sp.height + p.ribbon_scroll_bar.height - spanned_h).abs() > 1e-6
+                    || (mon.work_area.height - spanned_h).abs() > scale.ceil()
+                {
+                    return Err("Spatial window + bottom rail did not conserve monitor work_area height".to_string());
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_round4_widened_monotonic_bottom_rail_partition_and_liquid_glass_wcag() {
+    // 1. Verify exact Liquid Glass WCAG 2.1 AA/AAA Dusk & Dawn palette tokens and contrast ratios.
+    let dusk = WinPalette::for_tone(ThemeTone::Dusk);
+    assert_eq!(dusk.canvas_top, Rgba::from_hex(0x0B0D13));
+    assert_eq!(dusk.panel_bg, Rgba::from_hex(0x14161F));
+    assert_eq!(dusk.card_bg, Rgba::from_hex(0x1A1D27));
+    assert_eq!(dusk.card_elevated_bg, Rgba::from_hex(0x20232E));
+    assert_eq!(dusk.text_primary, Rgba::from_hex(0xF7F6F3));
+    assert_eq!(dusk.text_secondary, Rgba::from_hex(0xBEC2CE));
+    assert_eq!(dusk.text_muted, Rgba::from_hex(0x9197A6));
+    assert_eq!(dusk.accent, Rgba::from_hex(0xECC182));
+    assert_eq!(dusk.on_accent, Rgba::from_hex(0x110F0C));
+    assert_eq!(dusk.live_green, Rgba::from_hex(0x49DA91));
+    assert_eq!(dusk.urgent_amber, Rgba::from_hex(0xF9B04D));
+    assert_eq!(dusk.danger_red, Rgba::from_hex(0xFA716B));
+    assert_eq!(dusk.ribbon_select_tint, Rgba::from_hex(0x60CDFF));
+    assert_eq!(dusk.ribbon_pin_tint, Rgba::from_hex(0xFCBF4B));
+
+    for bg in [dusk.canvas_top, dusk.panel_bg, dusk.card_bg, dusk.card_elevated_bg] {
+        assert!(dusk.text_primary.contrast_ratio(bg) >= 7.0);
+        assert!(dusk.text_secondary.contrast_ratio(bg) >= 7.0);
+        assert!(dusk.text_muted.contrast_ratio(bg) >= 4.5);
+        assert!(dusk.live_green.contrast_ratio(bg) >= 7.0);
+        assert!(dusk.urgent_amber.contrast_ratio(bg) >= 7.0);
+        assert!(dusk.danger_red.contrast_ratio(bg) >= 4.5);
+        assert!(dusk.ribbon_select_tint.contrast_ratio(bg) >= 7.0);
+        assert!(dusk.ribbon_pin_tint.contrast_ratio(bg) >= 7.0);
+    }
+    assert!(dusk.accent.contrast_ratio(dusk.on_accent) >= 7.0);
+
+    let dawn = WinPalette::for_tone(ThemeTone::Gallery);
+    assert_eq!(dawn.canvas_top, Rgba::from_hex(0xF8F6F2));
+    assert_eq!(dawn.panel_bg, Rgba::from_hex(0xFCFBFA));
+    assert_eq!(dawn.card_bg, Rgba::from_hex(0xFFFDFB));
+    assert_eq!(dawn.card_elevated_bg, Rgba::from_hex(0xFFFFFE));
+    assert_eq!(dawn.text_primary, Rgba::from_hex(0x191A1F));
+    assert_eq!(dawn.text_secondary, Rgba::from_hex(0x4F5057));
+    assert_eq!(dawn.text_muted, Rgba::from_hex(0x66676E));
+    assert_eq!(dawn.accent, Rgba::from_hex(0x935412));
+    assert_eq!(dawn.on_accent, Rgba::from_hex(0xFFFEFC));
+    assert_eq!(dawn.live_green, Rgba::from_hex(0x0F733D));
+    assert_eq!(dawn.urgent_amber, Rgba::from_hex(0x975102));
+    assert_eq!(dawn.danger_red, Rgba::from_hex(0xBC2624));
+    assert_eq!(dawn.ribbon_select_tint, Rgba::from_hex(0x0C60BE));
+    assert_eq!(dawn.ribbon_pin_tint, Rgba::from_hex(0x955203));
+
+    for bg in [dawn.canvas_top, dawn.panel_bg, dawn.card_bg, dawn.card_elevated_bg] {
+        assert!(dawn.text_primary.contrast_ratio(bg) >= 7.0);
+        assert!(dawn.text_secondary.contrast_ratio(bg) >= 7.0);
+        assert!(dawn.text_muted.contrast_ratio(bg) >= 4.5);
+        assert!(dawn.live_green.contrast_ratio(bg) >= 4.5);
+        assert!(dawn.urgent_amber.contrast_ratio(bg) >= 4.5);
+        assert!(dawn.danger_red.contrast_ratio(bg) >= 4.5);
+        assert!(dawn.ribbon_select_tint.contrast_ratio(bg) >= 4.5);
+        assert!(dawn.ribbon_pin_tint.contrast_ratio(bg) >= 4.5);
+    }
+    assert!(dawn.accent.contrast_ratio(dawn.on_accent) >= 4.5);
+
+    // 2. Shrinking PBT for widened strictly-monotonic BottomRailPartition across [660, 5120]!
+    let mut rng = Prng::new(0x44B1_0004);
+    for _ in 0..400 {
+        let w1 = rng.range_f64(660.0, 5120.0);
+        let w2 = rng.range_f64(w1, 5120.0);
+        let dock_enabled = rng.next_u64() % 2 == 0;
+        let max_inline = rng.range_usize(0, 10);
+        let has_scroll = rng.next_u64() % 2 == 0;
+        let has_ret = rng.next_u64() % 2 == 0;
+
+        let p1 = BottomRailPartition::compute(w1, dock_enabled, max_inline, has_scroll, has_ret);
+        let p2 = BottomRailPartition::compute(w2, dock_enabled, max_inline, has_scroll, has_ret);
+        assert_eq!(p1.height, 44.0);
+        assert!(p1.app_track_width >= 240.0);
+        if w1 >= 1000.0 {
+            assert!(p1.app_track_width + 1e-9 >= (240.0_f64).max(0.55 * w1));
+        }
+        assert!(
+            p2.app_track_width + 1e-9 >= p1.app_track_width,
+            "BottomRailPartition not monotonic: w1={} ({}) > w2={} ({})",
+            w1,
+            p1.app_track_width,
+            w2,
+            p2.app_track_width
+        );
+        if !has_scroll {
+            assert!(!p1.show_slider_track && p1.slider_width == 0.0);
+        }
+        assert!((p1.fixed_chrome_width + p1.app_track_width - p1.total_width).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn prop_round4_unified_4state_mode_bijection_and_top_bar_explorer_downloads() {
+    let jpath = temp_journal("r4-unified-mode");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let vis = Rect::new(60.0, 60.0, 820.0, 620.0);
+    ops.insert(MockWindowState::new(9701, vis, DwmBorderInsets::ZERO));
+    let dw = make_discovered(9701, 701, "Cursor", "Cursor", "Chrome_WidgetWin_1", vis, DwmBorderInsets::ZERO, mon.dpi);
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Spatial,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&[dw], Some(9701), 100.0);
+    // Always-visible 44pt bottom rail is populated even in Spatial mode!
+    assert_eq!(app.unified_mode(), UnifiedMode::Spatial);
+    assert_eq!(app.bottom_rail.mode_buttons.len(), 4);
+    assert_eq!(app.bottom_rail.items.len(), 1);
+
+    let mut rng = Prng::new(0x4412_3400);
+    let mut expected_cols = 2usize;
+    for step in 0..200 {
+        let target = UnifiedMode::ALL[rng.range_usize(0, 3)];
+        app.handle_action(ChromeAction::SelectUnifiedMode(target), 200.0 + step as f64);
+        assert_eq!(app.unified_mode(), target);
+        match target {
+            UnifiedMode::Spatial => {
+                assert_eq!(app.view_mode, ViewMode::Spatial);
+                // Switching to Spatial MUST preserve `desired_columns` (`ribbon_max_columns`)!
+                assert_eq!(app.desired_columns, expected_cols);
+                assert_eq!(app.bottom_rail.mode_buttons.len(), 4);
+            }
+            UnifiedMode::Stage(cols) => {
+                expected_cols = cols;
+                assert_eq!(app.view_mode, ViewMode::Stage);
+                assert_eq!(app.desired_columns, cols);
+                assert_eq!(app.bottom_rail.mode_buttons.len(), 4);
+            }
+        }
+    }
+
+    // Top bar `[Explorer | Downloads]` utility pill actions execute cleanly!
+    let tb = TopBarLayout::compute(1440.0, 44.0, true, true);
+    let acts = tb.static_control_actions();
+    assert!(acts.iter().any(|(_, a)| matches!(a, ChromeAction::OpenExplorer)));
+    assert!(acts.iter().any(|(_, a)| matches!(a, ChromeAction::OpenDownloads)));
+    app.handle_action(ChromeAction::OpenExplorer, 500.0);
+    app.handle_action(ChromeAction::OpenDownloads, 501.0);
+    assert_eq!(app.tiler.ops.explorer_opens, 1);
+    assert_eq!(app.tiler.ops.downloads_opens, 1);
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_round4_bug101_live_window_reconciliation_and_safe_quit_entity() {
+    // 1. Live tiling BUG-101 self-heal: cached 320x448 login window replaced by 820x580 main window!
+    let jpath = temp_journal("r4-bug101-quit");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let main_vis = Rect::new(100.0, 100.0, 820.0, 580.0);
+    let own_vis = Rect::new(200.0, 120.0, 700.0, 500.0);
+    ops.insert(MockWindowState::new(9801, main_vis, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(9802, own_vis, DwmBorderInsets::ZERO));
+
+    let dw_qq = make_discovered(9801, 801, "QQ", "QQ Main", "Chrome_WidgetWin_1", main_vis, DwmBorderInsets::ZERO, mon.dpi);
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon.clone()]);
+    app.refresh_windows(&[dw_qq], Some(9801), 100.0);
+    let qq_eid = app.entities[0].id.clone();
+
+    // Inject stale 320x448 login splash capability into both CapabilityStore and registry!
+    let mut stale_login = WindowCapabilities::new();
+    stale_login.fixed_w = Some(320.0);
+    stale_login.fixed_h = Some(448.0);
+    stale_login.resizable_w = false;
+    stale_login.resizable_h = false;
+    stale_login.converged = true;
+    app.tiler.capability_store.put(&qq_eid, 1000, stale_login, 95.0, 1.0);
+
+    // Tiling MUST self-heal stale 320x448 login cap and expand 820x580 main window to full 1-col slot!
+    let batch = app.sync_stage_tiling(None).unwrap();
+    assert_eq!(batch.plans.len(), 1);
+    assert!(
+        batch.plans[0].logical_fitted_rect.width >= 1900.0,
+        "BUG-101 self-heal failed: fitted width was {} instead of full slot!",
+        batch.plans[0].logical_fitted_rect.width
+    );
+    assert!(app.tiler.journal.contains(&qq_eid));
+
+    // 2. Safe QuitEntity: own-PID guard refuses to close self_pid (9999), while external PID (801)
+    //    cleanly pops journal & posts WM_CLOSE!
+    assert!(!app.tiler.quit_entity_window("self-stage", 9999, 9999, 9802));
+    assert!(app.tiler.ops.is_window(9802));
+    assert!(!app.tiler.ops.closed_hwnds.contains(&9802));
+
+    app.handle_action(ChromeAction::QuitEntity(qq_eid.clone()), 105.0);
+    assert!(!app.tiler.journal.contains(&qq_eid), "QuitEntity must pop journal entry!");
+    assert!(app.tiler.ops.closed_hwnds.contains(&9801), "QuitEntity must send WM_CLOSE to external HWND!");
+    assert!(!app.tiler.ops.is_window(9801));
+    assert!(!app.entities_by_id.contains_key(&qq_eid));
+
+    // Re-quitting already-closed entity is an idempotent no-op.
+    app.handle_action(ChromeAction::QuitEntity(qq_eid), 106.0);
+    assert_eq!(app.tiler.ops.closed_hwnds.len(), 1);
+
     let _ = std::fs::remove_file(&jpath);
 }

@@ -18,7 +18,9 @@ use crate::feed::{
     advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
     MarqueeFrame, UniversalActivityFeed, UniversalAppSignal,
 };
-use crate::layout::{DwmBorderInsets, StageLayout, TopBarDensity, TopBarPartition};
+use crate::layout::{
+    BottomRailPartition, DwmBorderInsets, StageLayout, TopBarDensity, TopBarPartition,
+};
 use crate::merger::{EntityMerger, MergeInput};
 use crate::model::{Point, Rect};
 use crate::quota::{
@@ -979,7 +981,7 @@ pub extern "C" fn ms_layout_logical_to_physical_rounded(
     .into()
 }
 
-/// C-ABI representation of [`TopBarPartition`] (`INV-046`, `BUG-082`).
+/// C-ABI representation of [`TopBarPartition`] (`INV-046`, `BUG-082`, Round 4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MsTopBarPartition {
@@ -995,9 +997,11 @@ pub struct MsTopBarPartition {
     pub right_group_width: f64,
     pub right_group_rect: MsRect,
     pub contextual_actions_rect: MsRect,
-    pub mode_switch_rect: MsRect,
+    pub utility_x: f64,
+    pub utility_width: f64,
+    pub utility_rect: MsRect,
     pub workspace_dock_rect: MsRect,
-    pub mode_switch_in_right_group: u8,
+    pub utility_in_right_group: u8,
     pub is_compact: u8,
     /// `0` = Regular, `1` = Compact, `2` = UltraCompact.
     pub density: u8,
@@ -1018,9 +1022,11 @@ impl From<TopBarPartition> for MsTopBarPartition {
             right_group_width: p.right_group_width,
             right_group_rect: p.right_group_rect.into(),
             contextual_actions_rect: p.contextual_actions_rect.into(),
-            mode_switch_rect: p.mode_switch_rect.into(),
+            utility_x: p.utility_x,
+            utility_width: p.utility_width,
+            utility_rect: p.utility_rect.into(),
             workspace_dock_rect: p.workspace_dock_rect.into(),
-            mode_switch_in_right_group: u8::from(p.mode_switch_in_right_group),
+            utility_in_right_group: u8::from(p.utility_in_right_group),
             is_compact: u8::from(p.is_compact),
             density: match p.density {
                 TopBarDensity::Regular => 0,
@@ -1031,7 +1037,7 @@ impl From<TopBarPartition> for MsTopBarPartition {
     }
 }
 
-/// Computes the right-grouped unified `44pt` top-bar partition (`INV-046`, `BUG-082`).
+/// Computes the right-grouped unified `44pt` top-bar partition (`INV-046`, `BUG-082`, Round 4).
 #[no_mangle]
 pub extern "C" fn ms_layout_top_bar_partition(
     bar_width: f64,
@@ -1050,6 +1056,97 @@ pub extern "C" fn ms_layout_top_bar_partition(
         quota_is_empty != 0,
     )
     .into()
+}
+
+/// Returns the unified symmetric bottom ribbon bar height (`44.0pt`, Round 4).
+#[no_mangle]
+pub extern "C" fn ms_layout_ribbon_scroll_bar_height() -> f64 {
+    StageLayout::RIBBON_SCROLL_BAR_HEIGHT
+}
+
+/// C-ABI representation of [`BottomRailPartition`] (Round 4 unified `44pt` bottom rail).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MsBottomRailPartition {
+    pub bounds: MsRect,
+    pub total_width: f64,
+    pub height: f64,
+    pub pad_x: f64,
+    pub item_spacing: f64,
+    pub switcher_x: f64,
+    pub switcher_width: f64,
+    pub switcher_rect: MsRect,
+    pub app_track_x: f64,
+    pub app_track_width: f64,
+    pub app_track_rect: MsRect,
+    pub max_inline_dock_count: u32,
+    pub dock_cluster_width: f64,
+    pub show_slider_track: u8,
+    pub slider_width: f64,
+    pub show_return_front_button: u8,
+    pub fixed_chrome_width: f64,
+}
+
+impl From<BottomRailPartition> for MsBottomRailPartition {
+    fn from(p: BottomRailPartition) -> Self {
+        Self {
+            bounds: p.bounds.into(),
+            total_width: p.total_width,
+            height: p.height,
+            pad_x: p.pad_x,
+            item_spacing: p.item_spacing,
+            switcher_x: p.switcher_x,
+            switcher_width: p.switcher_width,
+            switcher_rect: p.switcher_rect.into(),
+            app_track_x: p.app_track_x,
+            app_track_width: p.app_track_width,
+            app_track_rect: p.app_track_rect.into(),
+            max_inline_dock_count: p.max_inline_dock_count as u32,
+            dock_cluster_width: p.dock_cluster_width,
+            show_slider_track: u8::from(p.show_slider_track),
+            slider_width: p.slider_width,
+            show_return_front_button: u8::from(p.show_return_front_button),
+            fixed_chrome_width: p.fixed_chrome_width,
+        }
+    }
+}
+
+/// Computes the widened monotonic `44pt` bottom-rail partition (Round 4).
+#[no_mangle]
+pub extern "C" fn ms_layout_bottom_rail_partition(
+    total_width: f64,
+    dock_enabled: u8,
+    max_inline_dock_apps: usize,
+    has_scroll_range: u8,
+    has_return_front: u8,
+) -> MsBottomRailPartition {
+    BottomRailPartition::compute(
+        total_width,
+        dock_enabled != 0,
+        max_inline_dock_apps,
+        has_scroll_range != 0,
+        has_return_front != 0,
+    )
+    .into()
+}
+
+/// Self-heals stale login/splash window capabilities against a replacement main window's live size (`BUG-101`).
+///
+/// # Safety
+/// `caps` must be either NULL or a valid readable pointer to [`MsWindowCapabilities`].
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_reconcile_live_size(
+    caps: *const MsWindowCapabilities,
+    live_w: f64,
+    live_h: f64,
+) -> MsWindowCapabilities {
+    let rust_caps = if caps.is_null() {
+        WindowCapabilities::new()
+    } else {
+        WindowCapabilities::from(*caps)
+    };
+    let reconciled = rust_caps.reconciled_with_live_window_size(live_w, live_h);
+    MsWindowCapabilities::from(&reconciled)
 }
 
 /// Pure pre-tiling window state preparation decision (`INV-048`).

@@ -24,7 +24,8 @@ use macstage_core::feed::{
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{
-    DwmBorderInsets, MinWidthLearner, StageLayout, TopBarDensity, TopBarPartition,
+    BottomRailPartition, DwmBorderInsets, MinWidthLearner, StageLayout, TopBarDensity,
+    TopBarPartition,
 };
 use macstage_core::merger::{AgentsConfig, AppProfile, CardSource, EntityMerger, MergeInput};
 use macstage_core::model::{
@@ -64,14 +65,15 @@ fn temp_file_path(tag: &str) -> PathBuf {
 #[test]
 fn parity_stage_layout_compute_with_and_without_drawer() {
     let visible = Rect::new(1440.0, 0.0, 1920.0, 1050.0);
-    // Flush outer edges (`OUTER_PAD=0, BAR_GAP=0`), unified single topBar=44, crisp `DRAWER_GAP=4` (`INV-045`)
+    // Flush outer edges (`OUTER_PAD=0, BAR_GAP=0`), symmetric 44pt top/bottom chrome, crisp `DRAWER_GAP=4` (`INV-045`, Round 4)
     let l = StageLayout::compute(visible, true);
     assert_eq!(l.top_bar, Rect::new(1440.0, 1006.0, 1920.0, 44.0));
     assert!(!l.shows_left_rail && l.left_rail == Rect::ZERO);
-    assert_eq!(l.right_drawer, Rect::new(3094.0, 40.0, 266.0, 966.0));
+    assert_eq!(l.right_drawer, Rect::new(3094.0, 44.0, 266.0, 962.0));
     assert_eq!(l.right_drawer.max_x(), visible.max_x());
     assert!(l.shows_ribbon_scroll_bar);
-    assert_eq!(l.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 40.0));
+    assert_eq!(l.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 44.0));
+    assert_eq!(l.top_bar.height, l.ribbon_scroll_bar.height);
     assert_eq!(l.stage_slot.min_x(), 1440.0);
     assert_eq!(l.stage_slot.min_y(), l.ribbon_scroll_bar.max_y());
     assert_eq!(l.right_drawer.min_x() - l.stage_slot.max_x(), StageLayout::DRAWER_GAP);
@@ -80,7 +82,7 @@ fn parity_stage_layout_compute_with_and_without_drawer() {
 
     let l2 = StageLayout::compute(visible, false);
     assert!(!l2.shows_left_rail && !l2.shows_right_drawer && l2.shows_ribbon_scroll_bar);
-    assert_eq!(l2.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 40.0));
+    assert_eq!(l2.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 44.0));
     assert_eq!(l2.stage_slot.min_y(), l2.ribbon_scroll_bar.max_y());
     assert_eq!(l2.stage_slot.min_x(), 1440.0);
     assert_eq!(l2.stage_slot.width, 1920.0);
@@ -97,7 +99,8 @@ fn parity_stage_layout_compute_with_and_without_drawer() {
         StageLayout::effective_top_bar_height(true, true),
     );
     assert_eq!(l_single.top_bar.height, 44.0);
-    assert_eq!(l_single.stage_slot.height, 966.0);
+    assert_eq!(l_single.ribbon_scroll_bar.height, 44.0);
+    assert_eq!(l_single.stage_slot.height, 962.0);
     assert_eq!(l_single, l2);
 
     // Top-down Win32/Quartz layout symmetry check around primary height = 1050
@@ -1096,10 +1099,12 @@ fn cross_platform_dwm_journal_learner_and_ffi() {
         assert_eq!(ffi::ms_layout_effective_top_bar_height(0, 1), 44.0);
         assert_eq!(ffi::ms_layout_effective_top_bar_height(1, 1), 44.0);
         assert_eq!(layout.top_bar.height, 44.0);
-        assert_eq!(layout.stage_slot.height, 966.0);
+        assert_eq!(layout.ribbon_scroll_bar.height, 44.0);
+        assert_eq!(layout.stage_slot.height, 962.0);
         let l_single = ffi::ms_layout_compute_with_top_bar(vis, 0, 44.0);
         assert_eq!(l_single.top_bar.height, 44.0);
-        assert_eq!(l_single.stage_slot.height, 966.0);
+        assert_eq!(l_single.ribbon_scroll_bar.height, 44.0);
+        assert_eq!(l_single.stage_slot.height, 962.0);
         let mut out_cols = [ffi::MsRect::default(); 3];
         let mins = [424.0, 380.0, 0.0];
         let cnt = ffi::ms_layout_fit_ribbon_columns(
@@ -1575,18 +1580,20 @@ fn parity_round3_top_bar_partition_all_4_states_and_widths() {
                 for (sq, sm) in [(true, true), (true, false), (false, true), (false, false)] {
                     let p = TopBarPartition::compute(w, sq, sm, is_stage, has_multi, false);
                     assert_eq!(p.bounds, Rect::new(0.0, 0.0, w, 44.0));
-                    assert!(p.mode_switch_in_right_group);
+                    assert!(p.utility_in_right_group);
                     assert!(p.left_info_rect.min_x() >= 0.0);
                     assert!(p.left_info_rect.width > 0.0);
                     assert!(p.left_info_rect.max_x() <= p.center_rect.min_x());
                     assert!(p.center_rect.max_x() <= p.right_group_rect.min_x());
                     assert!(p.right_group_rect.max_x() <= w);
-                    assert!(p.mode_switch_rect.min_x() >= p.right_group_rect.min_x());
-                    assert!(p.mode_switch_rect.max_x() <= p.right_group_rect.max_x());
-                    assert!(p.mode_switch_rect.width >= 78.0);
-                    assert!(p.workspace_dock_rect.min_x() >= p.mode_switch_rect.max_x());
+                    assert!(p.utility_rect.min_x() >= p.right_group_rect.min_x());
+                    assert!(p.utility_rect.max_x() <= p.right_group_rect.max_x());
+                    assert!((60.0..=68.0).contains(&p.utility_width));
+                    assert_eq!(p.utility_x, p.utility_rect.min_x());
+                    assert_eq!(p.utility_width, p.utility_rect.width);
+                    assert!(p.workspace_dock_rect.min_x() >= p.utility_rect.max_x());
                     assert!(p.workspace_dock_rect.max_x() <= p.right_group_rect.max_x());
-                    assert!(p.contextual_actions_rect.max_x() <= p.mode_switch_rect.min_x());
+                    assert!(p.contextual_actions_rect.max_x() <= p.utility_rect.min_x());
                     assert_eq!(p.quota_rect.is_some(), sq);
                     assert_eq!(p.marquee_rect.is_some(), sm);
                     if let (Some(q), Some(m)) = (p.quota_rect, p.marquee_rect) {
@@ -1601,11 +1608,13 @@ fn parity_round3_top_bar_partition_all_4_states_and_widths() {
     let narrow = TopBarPartition::compute(660.0, true, true, true, true, false);
     assert_eq!(narrow.density, TopBarDensity::UltraCompact);
     assert!(narrow.is_compact);
+    assert_eq!(narrow.utility_width, 60.0);
     assert!(narrow.center_rect.width >= 300.0);
 
     let wide = TopBarPartition::compute(1440.0, true, true, true, false, false);
     assert_eq!(wide.density, TopBarDensity::Regular);
     assert!(!wide.is_compact);
+    assert_eq!(wide.utility_width, 68.0);
     assert!(wide.contextual_actions_rect.width > 0.0);
 }
 
@@ -1856,7 +1865,8 @@ fn parity_round3_c_abi_ffi_roundtrip() {
         assert_eq!(ffi::ms_layout_drawer_gap(), 4.0);
 
         let tb = ffi::ms_layout_top_bar_partition(1440.0, 1, 1, 1, 1, 0);
-        assert_eq!(tb.mode_switch_in_right_group, 1);
+        assert_eq!(tb.utility_in_right_group, 1);
+        assert_eq!(tb.utility_width, 68.0);
         assert_eq!(tb.has_quota_rect, 1);
         assert_eq!(tb.has_marquee_rect, 1);
         assert!(tb.left_info_rect.x + tb.left_info_rect.width <= tb.right_group_x);
@@ -1902,5 +1912,119 @@ fn parity_round3_c_abi_ffi_roundtrip() {
         let st_str = CStr::from_ptr(st_ptr).to_str().unwrap();
         assert!(st_str.contains("\"appKey\":\"ok\"") && !st_str.contains("\"appKey\":\"bad\""));
         ffi::ms_string_free(st_ptr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 Parity Tests: 44pt Symmetry, Widened Monotonic Bottom Rail, BUG-101 Self-Heal & C-ABI
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_round4_44pt_symmetry_bottom_rail_partition_and_bug101_self_heal() {
+    // 1. 44pt top/bottom symmetry & degenerate H < 88 allocation
+    assert_eq!(StageLayout::TOP_BAR_HEIGHT, 44.0);
+    assert_eq!(StageLayout::RIBBON_SCROLL_BAR_HEIGHT, 44.0);
+    for &h in &[0.0, 20.0, 44.0, 60.0, 87.0, 88.0, 89.0, 900.0] {
+        let vis = Rect::new(0.0, 0.0, 1440.0, h);
+        let ak = StageLayout::compute(vis, true);
+        let td = StageLayout::compute_top_down(vis, true);
+        assert_eq!(ak.top_bar.height, td.top_bar.height);
+        assert_eq!(ak.ribbon_scroll_bar.height, td.ribbon_scroll_bar.height);
+        assert_eq!(ak.stage_slot.height, td.stage_slot.height);
+        assert!(ak.top_bar.height >= 0.0 && ak.ribbon_scroll_bar.height >= 0.0);
+        assert!(!ak.top_bar.overlaps_strictly(ak.ribbon_scroll_bar));
+        assert!(!td.top_bar.overlaps_strictly(td.ribbon_scroll_bar));
+        assert!((ak.top_bar.height + ak.ribbon_scroll_bar.height + ak.stage_slot.height - h).abs() < 1e-9);
+        if h >= 88.0 {
+            assert_eq!(ak.top_bar.height, 44.0);
+            assert_eq!(ak.ribbon_scroll_bar.height, 44.0);
+            assert_eq!(ak.stage_slot.height, h - 88.0);
+        } else {
+            assert_eq!(ak.stage_slot.height, 0.0);
+            assert_eq!(ak.top_bar.height, h.min(44.0));
+            assert_eq!(ak.ribbon_scroll_bar.height, (h - 44.0).max(0.0));
+        }
+    }
+
+    // 2. BottomRailPartition: hides dead slider when !has_scroll_range, default max_inline_dock_apps=0,
+    //    widened >= max(240, 0.55*W) for W >= 1000, strictly monotonic across [660, 5120]
+    assert_eq!(BottomRailPartition::HEIGHT, 44.0);
+    assert_eq!(BottomRailPartition::DEFAULT_MAX_INLINE_DOCK_APPS, 0);
+    let no_scroll = BottomRailPartition::compute(1440.0, false, 0, false, false);
+    assert!(!no_scroll.show_slider_track);
+    assert_eq!(no_scroll.slider_width, 0.0);
+    assert_eq!(no_scroll.max_inline_dock_count, 0);
+    assert!(no_scroll.app_track_width > 1200.0);
+    assert!((no_scroll.fixed_chrome_width + no_scroll.app_track_width - 1440.0).abs() < 1e-9);
+
+    let with_scroll = BottomRailPartition::compute(1000.0, true, 6, true, true);
+    assert!(with_scroll.show_slider_track && with_scroll.slider_width > 0.0);
+    assert!(with_scroll.app_track_width >= 550.0);
+    assert!(!with_scroll.switcher_rect.overlaps_strictly(with_scroll.app_track_rect));
+
+    // 3. BUG-101 WindowCapabilities::reconciled_with_live_window_size
+    // (a) QQ login 320x448 -> main 820x580 heals stale fixed bounds
+    let mut qq_login = WindowCapabilities::new();
+    qq_login.fixed_w = Some(320.0);
+    qq_login.fixed_h = Some(448.0);
+    qq_login.resizable_w = false;
+    qq_login.resizable_h = false;
+    qq_login.converged = true;
+    let qq_healed = qq_login.reconciled_with_live_window_size(820.0, 580.0);
+    assert_eq!(qq_healed, WindowCapabilities::new());
+
+    // (b) Calculator genuine fixed 230x408 MUST be preserved!
+    let mut calc = WindowCapabilities::new();
+    calc.fixed_w = Some(230.0);
+    calc.fixed_h = Some(408.0);
+    calc.resizable_w = false;
+    calc.resizable_h = false;
+    calc.converged = true;
+    assert_eq!(calc.reconciled_with_live_window_size(230.0, 408.0), calc);
+
+    // (c) System Settings genuine min_w = 740 MUST be preserved when live_w >= 740!
+    let mut settings = WindowCapabilities::new();
+    settings.min_w = Some(740.0);
+    settings.converged = true;
+    assert_eq!(settings.reconciled_with_live_window_size(900.0, 680.0), settings);
+    assert_eq!(settings.reconciled_with_live_window_size(740.0, 680.0), settings);
+    assert_eq!(settings.reconciled_with_live_window_size(500.0, 600.0), WindowCapabilities::new());
+
+    // (d) Aspect ratio >15% mismatch heals, <=15% preserves
+    let mut video = WindowCapabilities::new();
+    video.aspect_ratio = Some(16.0 / 9.0);
+    assert_eq!(video.reconciled_with_live_window_size(960.0, 540.0), video);
+    assert_eq!(video.reconciled_with_live_window_size(500.0, 800.0), WindowCapabilities::new());
+
+    // (e) Stale access_denied heals when replacement window contradicts old size
+    let mut denied = WindowCapabilities::new();
+    denied.access_denied = true;
+    denied.fixed_w = Some(320.0);
+    denied.fixed_h = Some(448.0);
+    assert_eq!(denied.reconciled_with_live_window_size(320.0, 448.0), denied);
+    assert_eq!(denied.reconciled_with_live_window_size(900.0, 640.0), WindowCapabilities::new());
+
+    // (f) Invalid / tiny / NaN live sizes NEVER wipe learned capabilities
+    assert_eq!(calc.reconciled_with_live_window_size(f64::NAN, 408.0), calc);
+    assert_eq!(calc.reconciled_with_live_window_size(80.0, 40.0), calc);
+
+    // 4. Round 4 C-ABI FFI roundtrip
+    unsafe {
+        assert_eq!(ffi::ms_layout_ribbon_scroll_bar_height(), 44.0);
+        let br = ffi::ms_layout_bottom_rail_partition(1440.0, 0, 0, 0, 0);
+        assert_eq!(br.height, 44.0);
+        assert_eq!(br.show_slider_track, 0);
+        assert_eq!(br.slider_width, 0.0);
+        assert!(br.app_track_width >= 0.55 * 1440.0);
+
+        let c_qq = ffi::MsWindowCapabilities::from(&qq_login);
+        let c_healed = ffi::ms_capability_reconcile_live_size(&c_qq, 820.0, 580.0);
+        assert_eq!(c_healed.resizable_w, 1);
+        assert_eq!(c_healed.fixed_w, 0.0);
+
+        let c_calc = ffi::MsWindowCapabilities::from(&calc);
+        let c_calc_kept = ffi::ms_capability_reconcile_live_size(&c_calc, 230.0, 408.0);
+        assert_eq!(c_calc_kept.fixed_w, 230.0);
+        assert_eq!(c_calc_kept.fixed_h, 408.0);
     }
 }

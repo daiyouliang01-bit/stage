@@ -11,8 +11,8 @@
 [![Shared Core](https://img.shields.io/badge/Core-Rust%20%2B%20C11%20ABI-DEA584?logo=rust&logoColor=black)](core)
 [![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
-[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-80%2F80%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
-[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-112%20Swift%20%2B%2042%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
+[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-98%2F98%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
+[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-121%20Swift%20%2B%2080%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-d97706)](LICENSE)
 
 <br />
@@ -29,7 +29,7 @@
 
 ---
 
-> **English Summary**: **Stage (MacStage)** is a native desktop & AI Agent workspace for **macOS 14+** (SwiftUI + AppKit) and **Windows 10/11** (Rust + Win32/DWM), powered by a shared Rust `core/`. Instead of juggling overlapping windows with `⌘Tab` / `Alt+Tab`, Stage tiles **real OS windows** into strictly equal-width `1 / 2 / 3` columns (`0pt` flush outer edges, `6pt` inter-column breathing gutters, `4pt` right-drawer gap, zero colored app-edge lines) and pairs them with a synced **Spatial Card Wall**, a right-grouped unified **`44pt` top bar** (4-state Quota + Activity Marquee toggles), instant **External-Launch Auto-Adoption** (including login/splash-to-main window replacement), cross-restart SQLite `CapabilityStore`, and lossless Borrow-and-Return window restoration. Verified by **80/80 Z3 & BMC formal proofs**, **112 Swift + 42 Rust/Windows shrinking PBTs**, and live real-machine CI on macOS & Windows.
+> **English Summary**: **Stage (MacStage)** is a native desktop & AI Agent workspace for **macOS 14+** (SwiftUI + AppKit) and **Windows 10/11** (Rust + Win32/DWM), powered by a shared Rust `core/`. Instead of juggling overlapping windows with `⌘Tab` / `Alt+Tab`, Stage tiles **real OS windows** into strictly equal-width `1 / 2 / 3` columns (`0pt` flush outer edges, `6pt` inter-column breathing gutters, `4pt` right-drawer gap, zero colored app-edge lines) framed by symmetric **`44pt ↔ 44pt` Apple Liquid Glass** top & bottom bars (Dawn/Dusk WCAG 2.1 AA/AAA palette). Spatial Wall & Stage share a unified **`[⊞ | 1 | 2 | 3]`** bottom rail (widened strictly-monotonic App track + right-click **`Quit App`**) paired with a right-grouped **`[Finder/Explorer | Downloads]`** top-bar folder utility pill, 4-state Quota + Activity Marquee toggles, batched `AXUIElementCopyMultipleAttributeValues` IPC, instant **External-Launch Auto-Adoption** (including bounded login/splash-to-main window replacement), cross-restart SQLite `CapabilityStore`, and lossless Borrow-and-Return window restoration. Verified by **98/98 Z3 & BMC formal proofs** (**62/62** live conformance guards), **121 Swift shrinking PBTs + 80 Rust/Windows tests**, **-51.0% zero-regression Swift codebase slimming (`15,228 -> 7,462 LOC`)**, and live CI on macOS & Windows.
 
 ---
 
@@ -73,7 +73,7 @@
 - **真实系统窗口，原汁原味操作**：中间不是远程渲染或伪容器，而是直接通过 macOS Accessibility / Windows Win32 `DeferWindowPos` 调度的**真实原生窗口**——所有原生快捷键、右键菜单、拖拽与输入法 100% 保留。
 - **克制、顺滑的无边缘线视觉动效**：
   - 彻底移除紧贴 App 边缘的硬彩色边线，`6pt` 列缝中仅保留上下端渐隐的 `0.5pt` 中性微缝；
-  - 切窗焦点时，顶栏磨砂玻璃内以**柔和环境光斑**（`.blur(radius: 14)` + 弹性弹簧）随活动列平滑游走，底栏采用**液态滑移玻璃胶囊**连续过渡；
+  - 全面采用 **Apple Liquid Glass 视觉语言**（Dawn/Dusk 全量 WCAG 2.1 AA/AAA 对比度色板 + 顶部 `1pt` 镜面折光高光边 + `20pt/22pt` 连续圆角）；切窗焦点时，顶栏磨砂玻璃内以 **GPU 原生 `RadialGradient` 环境光斑**（零离屏高斯模糊）随活动列平滑游走，底栏采用**液态滑移玻璃胶囊**连续过渡；
   - 切换列数或切入舞台时通过 **`12pt` 连续圆角无边框平滑过渡幕**衔接，告别生硬闪切。
 
 ---
@@ -102,7 +102,7 @@
   <sub>▲ <b>上</b>：统一单层 <code>44pt</code> 右置顶栏的 4 种额度 / 跑马灯开关组合（无时钟、无冗余分栏重复按钮、空间与舞台完全同步）；<b>下</b>：Dawn 晨光舞台与 Dusk 暗夜空间真实对比。</sub>
 </div>
 
-- **功能右置聚合，信息中置舒展**：将 `[空间 | 舞台]`、中转篮开关、访达采集与 `[书签耳 · Agent · 任务 · 多屏 · 主题 · ⌘K · 设置]` 统一聚合在右侧，左侧至中部全部留给**实时订阅额度条**与**多 App 通用动态跑马灯**；支持在设置页按需选择「双开 / 仅额度 / 仅动态 / 双关极简」。
+- **空间与舞台双模式合并、顶栏聚焦高频目录**：原顶栏 `[空间 | 舞台]` 迁移合并到底栏左侧统一四态切换器 **`[⊞ | 1 | 2 | 3]`**（空间与舞台共享同宽对称 `44pt` 底栏）；顶栏右侧原位升级为 **`[访达 | 下载]`** 目录工具胶囊（一键唤起访达/常用目录 + Liquid Glass 下载弹窗，支持 `realpath` 防符号链接逃逸校验、一键打开/在访达显示/加入中转篮），与 `[中转篮 · 采集 · 书签耳 · Agent · 任务 · 多屏 · 主题 · ⌘K · 设置]` 整齐右置；左侧至中部留给**实时订阅额度条**与**多 App 通用动态跑马灯**（4 档按需开关）。
 - **零配置通用额度 + 反刷屏跑马灯**：
   - 直读本机 Claude / Antigravity / Codex 状态，并原生支持开放目录 `~/.stage/quotas.d/*.json`（兼容比例、余额、信用点、`rate_limits`、`tok/s` 等多形态 Schema，详见 [docs/QUOTA_PROVIDERS.md](docs/QUOTA_PROVIDERS.md)）；
   - 跑马灯支持任意陌生 App 的窗口标题变化、Dock 角标与 `quotas.d` 状态钩子，内置 30 秒合并去重 + 轮询防饿死调度，悬停即停、点击直达对应 App。
@@ -129,7 +129,7 @@ Stage **不是只为作者电脑定制的玩具**，而是面向所有用户、�
 | **多窗口非劫持 & 句柄缓存** | 动态绑定 `_AXUIElementGetWindow` + PID/TTL 校验 LRU 缓存 + 改壳 Electron/CEF/Qt 自动识别 + macOS 27 `pid == -1` 孤立窗恢复 | 同 App 多个无标题/同名窗口（如两个 `TextEdit` 或两个 `Terminal`）绝不互相抢窗，独立编入不同列 |
 | **极速并发平铺波次** | `TilingWavePlanner` 按不同 PID 并发、同 PID 严格 FIFO 串行 + **0-IPC 稳态快速跳过**（`<=1.5pt` 吸收系统取整、绝不侵蚀 `6pt` 列缝）+ 邻窗后台预热 | 3 栏多窗来回切焦无需等待慢 App 拖累整批窗口，热切换低至 **`21–74ms`** |
 | **最小化 / 隐藏 / 原生全屏无损借还** | 借还日志记录原始正常坐标 + `wasMinimized` / `wasHidden`（Windows 额外记录 `GetWindowPlacement` 正常坐标与最大化态）；遇 macOS 原生全屏自动礼让不破坏 Space | 切到最小化/隐藏的陌生窗口自动唤醒入列，退出舞台或右键「归还此窗口」精确还原原位置与最小化状态，崩溃重启亦可按日志恢复 |
-| **`40pt` 统一底栏精细操控** | 单击液态滑移聚焦 · 双击暖金 GPU 流光置顶第 1 位 · 自由拖拽排序与跨线锁定 · **右键菜单**（重置自适应尺寸 / 归还单窗 / 置顶 / 备注）· 悬停详情提示 + 只读程序坞接管 | 即使某个 App 改了字体导致网格变化，右键一键「重置自适应尺寸」即可重新学习；绝不修改系统 Dock 配置 |
+| **`44pt` 全宽对称底栏（空间/舞台统一）** | 顶/底栏严格 **`44pt ↔ 44pt`** 等宽对称；左侧 **`[⊞ \| 1 \| 2 \| 3]`** 一键合并切换空间与 1/2/3 栏；加宽严格单调 App 轨道（无滚动隐藏滑块，占宽达 75%–87%）；单击液态滑移聚焦 · 双击置顶 · 自由拖拽 · **右键菜单**（置顶 / 备注 / 重置自适应尺寸 / 归还单窗 / 破坏性安全**「退出 App」**） | 空间墙与多栏舞台无缝一体，底栏不拥挤、随时可安全释放账本并优雅退出目标 App；绝不修改系统 Dock 配置 |
 
 ---
 
@@ -139,9 +139,10 @@ Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带
 
 | 验证维度 | 实测结果 | 覆盖范围与细节 |
 | :--- | :--- | :--- |
-| **macOS Swift 测试套件** | **`407` 单元 + `112` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-101`（`43` 核心 PBT + `69` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
-| **Z3 / BMC 形式化证明** | **`80 / 80 PROVED`（0 未解决反例）** | 覆盖布局零重叠、`6pt` 列缝、混合 DPI、Lyapunov 收敛、并发平铺波次、Z 序全排列（144/144）、外部接管 FSM（1875 轨迹）与 **44/44 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
-| **Rust 核心 & Windows 端** | **核心 `46/46` + Win `26/26` + 自检 `18/18` 全绿** | `RUSTFLAGS="-D warnings"` 零警告；GitHub Actions `windows-latest` 真机执行 MSVC 编译、自检、基准测试与 Win32 GUI 4 阶段冒烟测试 |
+| **macOS Swift 测试套件** | **`407` 单元 + `121` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-109`（`44` 核心 PBT + `77` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
+| **Z3 / BMC 形式化证明** | **`98 / 98 PROVED`（0 未解决反例）** | 覆盖 `44pt` 8 档 DPI 精确像素、单调加宽底栏、4 态模式双射、652 对跨端 WCAG 2.1 sRGB 对比度、有界自愈终止、`realpath` 防逃逸、并发波次与 **62/62 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
+| **Rust 核心 & Windows 端** | **核心 `50/50` + Win `30/30` + 自检 `22/22` 全绿** | `RUSTFLAGS="-D warnings"` 零警告；GitHub Actions `windows-latest` 真机执行 MSVC 编译、自检、基准测试与 Win32 GUI 4 阶段冒烟测试 |
+| **极简源码 & 运行时优化** | **Swift 核心源码净减 `51.0%`（`15,228 -> 7,462 LOC`）** | `53 -> 41` 文件零功能回归；多属性批量 AX IPC（单窗 `7-8 -> 1`）、消除双路 `1.5s` 轮询、有界 `128/30s` 异步图标缓存、空闲零唤醒捕获与跑马灯 |
 | **macOS 27 真机响应实测** | **热切 `21–74ms` · 多栏中位 `187ms`（最快 `27ms`）** | 外部冷启自动接管：系统设置 `1.58s`、计算器 `0.69s`、预览 `0.52s`；`verify_stage.py --stranger-apps` 与默认 E2E 双套 `EXIT 0` |
 | **资源占用与泄漏实测** | **后台静默 CPU `0.1%–1.7%` · 内存 `~76–107 MB` · `0` 泄漏** | 失焦自动停流/卸载动画；5 秒连续遥测 `FDs 228/228/228`、线程与端口零增长 |
 
@@ -158,7 +159,7 @@ Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 2. 运行全量单元测试 + 112 条收缩属性测试（覆盖 BUG-001..101，0 警告）
+# 2. 运行全量单元测试 + 121 条收缩属性测试（覆盖 BUG-001..109，0 警告）
 ./scripts/test.sh
 
 # 3. 首次构建安装到 /Applications/MacStage.app 并启动
@@ -179,7 +180,7 @@ cd stage
 > [!NOTE]
 > **增量构建与自动化验证**：
 > ```bash
-> # 运行 Z3 / BMC 80 条形式化证明（要求 0 未解决反例）
+> # 运行 Z3 / BMC 98 条形式化证明（要求 0 未解决反例）
 > formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 >
 > # 运行真机端到端多栏与陌生 App 验收
@@ -223,25 +224,25 @@ flowchart TD
 
   subgraph Mac["macOS 原生客户端 · macos-app/ (SwiftUI + AppKit)"]
     MApp["MacStageApp + MissionStore<br/>独立遥测/动态子状态（零重绘风暴）"]
-    MPerim["PerimeterStageController<br/>44pt 右置顶栏 / 40pt 液态滑移底栏 / 零夹层 Z 序"]
-    MTile["WindowTilingEngine + AXWindowGateway<br/>_AXUIElementGetWindow / 0-IPC 跳过 / 登录窗替换自愈"]
+    MPerim["PerimeterStageController<br/>44pt [访达|下载] 顶栏 / 44pt [⊞|1|2|3] 底栏 / 零夹层 Z 序"]
+    MTile["WindowTilingEngine + AXWindowGateway<br/>批量 AX IPC / 0-IPC 跳过 / 有界登录窗替换自愈"]
     MApp --> MPerim --> MTile
   end
 
   subgraph Win["Windows 原生客户端 · windows-app/ (Rust + Win32 / DWM)"]
     WApp["Stage.exe + WinEventGuardian<br/>外部新开接管 / UIPI 提权豁免 / UWP 识别"]
-    WChrome["Win32 Perimeter Chrome<br/>无边缘彩线 / 44pt 顶栏 / DWM 缩略图空间墙"]
+    WChrome["Win32 Perimeter Chrome<br/>Liquid Glass WCAG / 44pt [Explorer|Downloads] + 44pt [⊞|1|2|3] 底栏"]
     WTile["Atomic DeferWindowPos Tiler<br/>混合 DPI 100%-300% 物理对齐 / 阴影边框补偿"]
     WApp --> WChrome --> WTile
   end
 
-  Core -. "算法等价 + Z3/BMC 80 项证明" .-> Mac
+  Core -. "算法等价 + Z3/BMC 98 项证明" .-> Mac
   Core --> Win
 ```
 
 延伸技术文档：
 - [形式化不变量与 Z3/BMC 证明清单 (`docs/INVARIANTS_AND_PROOFS.md`)](docs/INVARIANTS_AND_PROOFS.md)
-- [101 个历史漏洞 → 收缩属性测试台账 (`docs/BUG_TO_PROPERTY_LEDGER.md`)](docs/BUG_TO_PROPERTY_LEDGER.md)
+- [109 个历史漏洞 → 收缩属性测试台账 (`docs/BUG_TO_PROPERTY_LEDGER.md`)](docs/BUG_TO_PROPERTY_LEDGER.md)
 - [通用本地额度接入指南 (`docs/QUOTA_PROVIDERS.md`)](docs/QUOTA_PROVIDERS.md)
 - [跨平台演进架构 (`docs/MULTIPLATFORM_ROADMAP.md`)](docs/MULTIPLATFORM_ROADMAP.md) · [术语表 (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) · [架构决策记录 (`docs/decisions/`)](docs/decisions/)
 

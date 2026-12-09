@@ -91,12 +91,34 @@ typedef struct MsTopBarPartition {
   double right_group_width;
   MsRect right_group_rect;
   MsRect contextual_actions_rect;
-  MsRect mode_switch_rect;
+  double utility_x;
+  double utility_width;
+  MsRect utility_rect;
   MsRect workspace_dock_rect;
-  uint8_t mode_switch_in_right_group;
+  uint8_t utility_in_right_group;
   uint8_t is_compact;
   uint8_t density; /* 0 = Regular, 1 = Compact, 2 = UltraCompact */
 } MsTopBarPartition;
+
+typedef struct MsBottomRailPartition {
+  MsRect bounds;
+  double total_width;
+  double height;
+  double pad_x;
+  double item_spacing;
+  double switcher_x;
+  double switcher_width;
+  MsRect switcher_rect;
+  double app_track_x;
+  double app_track_width;
+  MsRect app_track_rect;
+  uint32_t max_inline_dock_count;
+  double dock_cluster_width;
+  uint8_t show_slider_track;
+  double slider_width;
+  uint8_t show_return_front_button;
+  double fixed_chrome_width;
+} MsBottomRailPartition;
 
 /* Memory management */
 void ms_string_free(char *ptr);
@@ -227,6 +249,19 @@ char *ms_capability_store_sanitize_json(
     double now,
     double ttl_seconds,
     size_t max_entries);
+
+/* Round 4: 44pt Top/Bottom Symmetry, Widened Monotonic Bottom Rail & BUG-101 Live-Size Self-Heal */
+double ms_layout_ribbon_scroll_bar_height(void);
+MsBottomRailPartition ms_layout_bottom_rail_partition(
+    double total_width,
+    uint8_t dock_enabled,
+    size_t max_inline_dock_apps,
+    uint8_t has_scroll_range,
+    uint8_t has_return_front);
+MsWindowCapabilities ms_capability_reconcile_live_size(
+    const MsWindowCapabilities *caps,
+    double live_w,
+    double live_h);
 
 #ifdef __cplusplus
 }

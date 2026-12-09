@@ -300,6 +300,16 @@ impl StageJournal {
         Ok(removed)
     }
 
+    /// Cleanly pops a single borrowed entry when the user explicitly closes/quits an app window
+    /// (`ChromeAction::QuitEntity`) so Stage never tries to restore a closed HWND.
+    pub fn pop_for_quit(&mut self, entity_id: &str) -> io::Result<Option<JournalEntry>> {
+        let removed = self.inner.mark_returned(entity_id);
+        if removed.is_some() {
+            self.inner.save_atomic(&self.path)?;
+        }
+        Ok(removed)
+    }
+
     /// Unconditionally drains all entries for restoration and clears the on-disk journal file.
     pub fn take_all_and_clear(&mut self) -> io::Result<Vec<JournalEntry>> {
         let entries = self.inner.take_all_for_restore();

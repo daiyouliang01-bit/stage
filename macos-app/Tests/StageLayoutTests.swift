@@ -5,16 +5,16 @@ enum StageLayoutTests {
   static let visible = CGRect(x: 1440, y: 0, width: 1920, height: 1050)
 
   static func run() {
-    test("统一舞台（有右侧抽屉）：无左栏、底部 40pt 单层底栏、外缘 0pt 贴边、4pt 抽屉缝与统一单层 44pt 顶栏") {
+    test("统一舞台（有右侧抽屉）：无左栏、底部 44pt 单层底栏、外缘 0pt 贴边、4pt 抽屉缝与统一单层 44pt 顶栏") {
       let l = StageLayout.compute(visible: visible, hasRightDrawer: true)
-      check(StageLayout.outerPad == 0 && StageLayout.margin == 0 && StageLayout.gap == 0 && StageLayout.barGap == 0 && StageLayout.ribbonScrollBarGap == 0, "外缘与上下栏零缝隙常量")
+      check(StageLayout.outerPad == 0 && StageLayout.margin == 0 && StageLayout.gap == 0 && StageLayout.barGap == 0 && StageLayout.ribbonScrollBarGap == 0 && StageLayout.ribbonScrollBarHeight == 44, "外缘与上下栏零缝隙及 44pt 对称常量")
       check(StageLayout.columnGap == 6 && StageLayout.drawerGap == 4, "Round 3 栏缝 6pt 与抽屉缝 4pt 常量")
       check(l.topBar == CGRect(x: 1440, y: 1006, width: 1920, height: 44), "topBar \(l.topBar)")
       check(!l.showsLeftRail && l.leftRail == .zero, "无左栏 \(l.leftRail)")
-      check(l.rightDrawer == CGRect(x: 3094, y: 40, width: 266, height: 966), "rightDrawer \(l.rightDrawer)")
-      check(l.showsRibbonScrollBar && l.ribbonScrollBar == CGRect(x: 1440, y: 0, width: 1920, height: 40), "bottomBar \(l.ribbonScrollBar)")
+      check(l.rightDrawer == CGRect(x: 3094, y: 44, width: 266, height: 962), "rightDrawer \(l.rightDrawer)")
+      check(l.showsRibbonScrollBar && l.ribbonScrollBar == CGRect(x: 1440, y: 0, width: 1920, height: 44), "bottomBar \(l.ribbonScrollBar)")
       check(l.stageSlot.minX == 1440, "槽位无左栏紧贴屏幕左边缘 0pt")
-      check(l.stageSlot.minY == l.ribbonScrollBar.maxY, "槽位紧贴 40pt 底栏（0pt 缝隙）")
+      check(l.stageSlot.minY == l.ribbonScrollBar.maxY, "槽位紧贴 44pt 底栏（0pt 缝隙）")
       check(l.rightDrawer.minX - l.stageSlot.maxX == StageLayout.drawerGap, "槽位与右抽屉保持 4pt 视觉呼吸缝：\(l.rightDrawer.minX - l.stageSlot.maxX)")
       check(l.rightDrawer.maxX == visible.maxX, "右抽屉右缘紧贴屏幕右边缘 0pt")
       check(l.topBar.minY - l.stageSlot.maxY == 0, "槽位紧贴顶栏（0pt 缝隙）")
@@ -24,17 +24,18 @@ enum StageLayoutTests {
         check(StageLayout.effectiveTopBarHeight(showQuota: sq, showMarquee: sm) == 44, "unified single 44pt (\(sq),\(sm))")
         let s = StageLayout.compute(visible: visible, hasRightDrawer: true, topBarHeight: StageLayout.effectiveTopBarHeight(showQuota: sq, showMarquee: sm))
         check(s.topBar == CGRect(x: 1440, y: 1006, width: 1920, height: 44), "unified topBar \(s.topBar)")
-        check(s.stageSlot.height == 966, "统一单层 44pt 顶栏恒定释放全高 966pt 舞台空间")
+        check(s.stageSlot.height == 962, "统一单层 44pt 顶/底栏恒定释放全高 962pt 舞台空间")
       }
     }
 
-    test("统一舞台（无右侧抽屉）：槽位零缝隙铺满宽度并保留 40pt 单层底栏") {
+    test("统一舞台（无右侧抽屉）：槽位零缝隙铺满宽度并保留 44pt 单层底栏") {
       let l = StageLayout.compute(visible: visible, hasRightDrawer: false)
       check(!l.showsLeftRail && !l.showsRightDrawer && l.showsRibbonScrollBar, "flags")
-      check(l.ribbonScrollBar == CGRect(x: 1440, y: 0, width: 1920, height: 40), "scrollBar \(l.ribbonScrollBar)")
+      check(l.ribbonScrollBar == CGRect(x: 1440, y: 0, width: 1920, height: 44), "scrollBar \(l.ribbonScrollBar)")
       check(l.stageSlot.minY == l.ribbonScrollBar.maxY, "槽位紧贴底滚动条（0pt 缝隙）")
       check(l.stageSlot.minX == 1440 && l.stageSlot.width == 1920, "slot \(l.stageSlot)")
-      check(l.topBar.minY - l.stageSlot.maxY == 0, "槽位紧贴顶栏（0pt 缝隙）")
+      let deg = StageLayout.compute(visible: CGRect(x: 0, y: 0, width: 800, height: 60), hasRightDrawer: false)
+      check(l.topBar.minY - l.stageSlot.maxY == 0 && deg.topBar.height == 44 && deg.ribbonScrollBar.height == 16 && deg.stageSlot.height == 0, "槽位紧贴顶栏（0pt 缝隙）且退化高度先分顶栏")
     }
 
     test("连排切列：等宽、外缘 0pt 贴边、严守 >=6pt 栏缝、不重叠不越界") {

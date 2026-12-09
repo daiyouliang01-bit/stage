@@ -20,7 +20,9 @@ use macstage_core::feed::{
 };
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
-use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout, TopBarPartition};
+use macstage_core::layout::{
+    BottomRailPartition, DwmBorderInsets, MinWidthLearner, StageLayout, TopBarPartition,
+};
 use macstage_core::merger::{AgentsConfig, AppProfile, EntityMerger, MergeInput};
 use macstage_core::model::{
     AppWindowInfo, BundleId, CropRoi, DiscoveredAgent, DisplayDescriptor, EntityId, Point, Rect,
@@ -2278,12 +2280,18 @@ fn prop_inv_001d_044_zero_edge_gap_flush_and_4state_top_bar() {
                 if (sum_area - total_area).abs() > 1e-6 * total_area.max(1.0) {
                     return Err(format!("area not conserved: sum={} vs total={}", sum_area, total_area));
                 }
-                // Unified 44pt top + 40pt bottom = 84pt total chrome -> Stage ALWAYS gets full vis.height - 84pt!
-                if vis.height >= 84.0 && (l.stage_slot.height - (vis.height - 84.0)).abs() > 1e-6 {
+                // Symmetric 44pt top + 44pt bottom = 88pt total chrome -> Stage ALWAYS gets full vis.height - 88pt!
+                if vis.height >= 88.0 && (l.stage_slot.height - (vis.height - 88.0)).abs() > 1e-6 {
                     return Err(format!(
-                        "expected stage_slot.height={} for unified 44pt top bar, got {}",
-                        vis.height - 84.0,
+                        "expected stage_slot.height={} for symmetric 44pt top/bottom bars, got {}",
+                        vis.height - 88.0,
                         l.stage_slot.height
+                    ));
+                }
+                if vis.height >= 88.0 && (l.top_bar.height != 44.0 || l.ribbon_scroll_bar.height != 44.0) {
+                    return Err(format!(
+                        "expected 44pt top/bottom symmetry, got top={} bot={}",
+                        l.top_bar.height, l.ribbon_scroll_bar.height
                     ));
                 }
             }
@@ -2466,8 +2474,8 @@ fn prop_inv_046_bug_082_right_grouped_44pt_top_bar_non_overflow() {
         },
         |(w, sq, sm, is_stage, has_multi, quota_empty)| {
             let p = TopBarPartition::compute(*w, *sq, *sm, *is_stage, *has_multi, *quota_empty);
-            if !p.mode_switch_in_right_group {
-                return Err("mode_switch_in_right_group must always be true".to_string());
+            if !p.utility_in_right_group {
+                return Err("utility_in_right_group must always be true".to_string());
             }
             if p.bounds.height != 44.0 {
                 return Err(format!("expected 44pt height, got {}", p.bounds.height));
@@ -2478,7 +2486,7 @@ fn prop_inv_046_bug_082_right_grouped_44pt_top_bar_non_overflow() {
                 p.center_rect,
                 p.right_group_rect,
                 p.contextual_actions_rect,
-                p.mode_switch_rect,
+                p.utility_rect,
                 p.workspace_dock_rect,
             ] {
                 if !r.is_finite() || r.width < 0.0 || r.height < 0.0 {
@@ -2495,8 +2503,8 @@ fn prop_inv_046_bug_082_right_grouped_44pt_top_bar_non_overflow() {
             }
             // Sub-clusters strictly contained & disjoint inside `right_group_rect`
             if p.contextual_actions_rect.min_x() < p.right_group_rect.min_x() - 1e-9
-                || p.contextual_actions_rect.max_x() > p.mode_switch_rect.min_x() + 1e-9
-                || p.mode_switch_rect.max_x() > p.workspace_dock_rect.min_x() + 1e-9
+                || p.contextual_actions_rect.max_x() > p.utility_rect.min_x() + 1e-9
+                || p.utility_rect.max_x() > p.workspace_dock_rect.min_x() + 1e-9
                 || p.workspace_dock_rect.max_x() > p.right_group_rect.max_x() + 1e-9
             {
                 return Err(format!("right group sub-cluster overflow: {:?}", p));
@@ -2520,8 +2528,8 @@ fn prop_inv_046_bug_082_right_grouped_44pt_top_bar_non_overflow() {
                 if p.left_info_rect.width < 80.0 {
                     return Err(format!("left info clipped at w={}: {}", w, p.left_info_rect.width));
                 }
-                if p.mode_switch_rect.width < 78.0 {
-                    return Err(format!("mode switch clipped at w={}: {}", w, p.mode_switch_rect.width));
+                if !(60.0..=68.0).contains(&p.utility_width) {
+                    return Err(format!("utility_width out of 60..=68 at w={}: {}", w, p.utility_width));
                 }
                 if p.center_rect.width < 250.0 {
                     return Err(format!("center starved at w={}: {}", w, p.center_rect.width));
@@ -3085,6 +3093,263 @@ fn prop_inv_051_bug_081_083_external_adoption_fsm_anti_recursion_and_z_order_sin
             for &wid in &stack[bd_pos..] {
                 if to_sink.contains(&wid) {
                     return Err(format!("window {} already below backdrop was redundantly sunk!", wid));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+// ===========================================================================
+// Round 4 Shrinking Property-Based Tests:
+// - 44pt Top/Bottom Symmetry (including degenerate H < 88 & all 8 DPIs)
+// - Widened Strictly-Monotonic BottomRailPartition
+// - BUG-101 WindowCapabilities::reconciled_with_live_window_size Self-Heal
+// ===========================================================================
+
+#[test]
+fn prop_round4_44pt_symmetry_degenerate_heights_and_all_8_dpis() {
+    let dpis = [100u32, 125, 150, 175, 200, 225, 250, 300];
+    check_property(
+        "Round4 44pt top/bottom symmetry, degenerate H<88 & exact integer px across 8 DPIs",
+        1000,
+        0x4444,
+        |rng| {
+            let h = match rng.gen_range_usize(0, 4) {
+                0 => rng.gen_f64_range(0.0, 88.0),
+                1 => rng.gen_f64_range(88.0, 400.0).round(),
+                _ => rng.gen_f64_range(400.0, 2400.0).round(),
+            };
+            let w = rng.gen_f64_range(320.0, 5120.0).round();
+            let y = rng.gen_f64_range(-2000.0, 2000.0).round();
+            let dpi_pct = dpis[rng.gen_range_usize(0, dpis.len())];
+            (Rect::new(0.0, y, w, h), rng.next_bool(), dpi_pct)
+        },
+        |(vis, drawer, dpi)| {
+            shrink_f64(vis.height)
+                .into_iter()
+                .filter(|&h| h >= 0.0)
+                .map(|h| (Rect::new(vis.x, vis.y, vis.width, h), *drawer, *dpi))
+                .collect()
+        },
+        |(vis, has_drawer, dpi_pct)| {
+            let ak = StageLayout::compute(*vis, *has_drawer);
+            let td = StageLayout::compute_top_down(*vis, *has_drawer);
+            for l in [ak, td] {
+                if l.top_bar.height < 0.0 || l.ribbon_scroll_bar.height < 0.0 || l.stage_slot.height < 0.0 {
+                    return Err(format!("negative height in {:?}", l));
+                }
+                if l.top_bar.overlaps_strictly(l.ribbon_scroll_bar)
+                    || l.stage_slot.overlaps_strictly(l.top_bar)
+                    || l.stage_slot.overlaps_strictly(l.ribbon_scroll_bar)
+                {
+                    return Err(format!("overlap in {:?}", l));
+                }
+                if vis.height >= 88.0 {
+                    if (l.top_bar.height - 44.0).abs() > 1e-9 || (l.ribbon_scroll_bar.height - 44.0).abs() > 1e-9 {
+                        return Err(format!("non-44pt symmetry for H={}: {:?}", vis.height, l));
+                    }
+                } else if l.stage_slot.height > 1e-9 {
+                    return Err(format!("expected zero stage_slot height for H={} < 88, got {}", vis.height, l.stage_slot.height));
+                }
+            }
+            if (ak.top_bar.height - td.top_bar.height).abs() > 1e-9
+                || (ak.ribbon_scroll_bar.height - td.ribbon_scroll_bar.height).abs() > 1e-9
+            {
+                return Err(format!("AppKit vs TopDown height asymmetry for H={}", vis.height));
+            }
+            // Exact integer pixel heights across ALL 8 Windows DPIs (100%..300%) for 44pt bars!
+            let scale = *dpi_pct as f64 / 100.0;
+            let expected_px = 44.0 * scale;
+            if (expected_px - expected_px.round()).abs() > 1e-12 {
+                return Err(format!("44pt * {}% is not an exact integer px: {}", dpi_pct, expected_px));
+            }
+            if vis.height >= 88.0 {
+                let local_vis = Rect::new(0.0, 0.0, vis.width, vis.height);
+                let l_td = StageLayout::compute_top_down(local_vis, *has_drawer);
+                let p_top = StageLayout::logical_to_physical_endpoint_rounded(l_td.top_bar, 0.0, 0.0, scale, scale);
+                let p_bot = StageLayout::logical_to_physical_endpoint_rounded(l_td.ribbon_scroll_bar, 0.0, 0.0, scale, scale);
+                if (p_top.height - expected_px).abs() > 1e-9 || (p_bot.height - expected_px).abs() > 1e-9 {
+                    return Err(format!(
+                        "physical 44pt symmetry violated at {}% DPI: top={} bot={} expected={}",
+                        dpi_pct, p_top.height, p_bot.height, expected_px
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_round4_bottom_rail_partition_widened_monotonic_and_zero_overflow() {
+    check_property(
+        "Round4 BottomRailPartition widened monotonic track, no dead slider & zero overflow",
+        1000,
+        0x44B0,
+        |rng| {
+            let w1 = match rng.gen_range_usize(0, 6) {
+                0 => rng.gen_adversarial_f64(-200.0, 5120.0),
+                1 => rng.gen_f64_range(0.0, 660.0),
+                _ => rng.gen_f64_range(660.0, 5120.0),
+            };
+            let w2 = if w1.is_finite() && (660.0..=5120.0).contains(&w1) {
+                rng.gen_f64_range(w1, 5120.0)
+            } else {
+                rng.gen_f64_range(660.0, 5120.0)
+            };
+            let dock_enabled = rng.next_bool();
+            let max_inline = rng.gen_range_usize(0, 11);
+            let has_scroll = rng.next_bool();
+            let has_ret = rng.next_bool();
+            (w1, w2, dock_enabled, max_inline, has_scroll, has_ret)
+        },
+        |(w1, w2, de, mi, hs, hr)| {
+            shrink_f64(*w1)
+                .into_iter()
+                .map(|sw| (sw, *w2, *de, *mi, *hs, *hr))
+                .collect()
+        },
+        |(w1, w2, dock_enabled, max_inline, has_scroll, has_ret)| {
+            let p1 = BottomRailPartition::compute(*w1, *dock_enabled, *max_inline, *has_scroll, *has_ret);
+            if p1.height != 44.0 {
+                return Err(format!("expected 44pt height, got {}", p1.height));
+            }
+            for r in [p1.bounds, p1.switcher_rect, p1.app_track_rect] {
+                if !r.is_finite() || r.width < 0.0 || r.height < 0.0 {
+                    return Err(format!("invalid rect in BottomRailPartition: {:?}", r));
+                }
+            }
+            // Zero overflow for ALL W >= 0
+            if p1.fixed_chrome_width < 0.0
+                || p1.app_track_width < 0.0
+                || p1.fixed_chrome_width + p1.app_track_width > p1.total_width + 1e-9
+                || p1.switcher_rect.min_x() < p1.bounds.min_x() - 1e-9
+                || p1.switcher_rect.max_x() > p1.app_track_rect.min_x() + 1e-9
+                || p1.app_track_rect.max_x() > p1.bounds.max_x() + 1e-9
+                || p1.switcher_rect.min_y() < p1.bounds.min_y()
+                || p1.switcher_rect.max_y() > p1.bounds.max_y()
+                || p1.app_track_rect.min_y() < p1.bounds.min_y()
+                || p1.app_track_rect.max_y() > p1.bounds.max_y()
+                || (!p1.switcher_rect.is_empty() && !p1.bounds.contains_rect(p1.switcher_rect))
+                || (!p1.app_track_rect.is_empty() && !p1.bounds.contains_rect(p1.app_track_rect))
+                || p1.switcher_rect.overlaps_strictly(p1.app_track_rect)
+            {
+                return Err(format!("bottom rail overflow/overlap at w={}: {:?}", w1, p1));
+            }
+            // Never show dead slider when !has_scroll_range
+            if !*has_scroll && (p1.show_slider_track || p1.slider_width > 0.0) {
+                return Err(format!("dead slider shown when !has_scroll_range: {:?}", p1));
+            }
+            if w1.is_finite() && *w1 >= 660.0 && *w1 <= 5120.0 {
+                if p1.app_track_width < 240.0 {
+                    return Err(format!("app_track_width < 240 at w={}: {}", w1, p1.app_track_width));
+                }
+                if *w1 >= 1000.0 && p1.app_track_width + 1e-9 < (240.0_f64).max(0.55 * *w1) {
+                    return Err(format!(
+                        "app_track_width {} < 0.55*{}={} (dock={}, inline={}, scroll={}, ret={})",
+                        p1.app_track_width, w1, 0.55 * *w1, dock_enabled, max_inline, has_scroll, has_ret
+                    ));
+                }
+                // Monotonic growth across [660, 5120]!
+                let p2 = BottomRailPartition::compute(*w2, *dock_enabled, *max_inline, *has_scroll, *has_ret);
+                if p2.app_track_width + 1e-9 < p1.app_track_width {
+                    return Err(format!(
+                        "app_track_width NOT monotonic: w1={} -> {} > w2={} -> {}",
+                        w1, p1.app_track_width, w2, p2.app_track_width
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_round4_bug101_reconciled_with_live_window_size_self_heal() {
+    check_property(
+        "Round4 BUG-101 reconciled_with_live_window_size heals stale bounds & preserves genuine caps",
+        800,
+        0xB101,
+        |rng| {
+            let live_w = rng.gen_f64_range(160.0, 2400.0).round();
+            let live_h = rng.gen_f64_range(110.0, 1600.0).round();
+            let stale_w = rng.gen_f64_range(160.0, 1200.0).round();
+            let stale_h = rng.gen_f64_range(110.0, 900.0).round();
+            let mode = rng.gen_range_usize(0, 5);
+            (live_w, live_h, stale_w, stale_h, mode)
+        },
+        |(lw, lh, sw, sh, m)| {
+            shrink_f64(*lw)
+                .into_iter()
+                .filter(|&w| w >= 160.0)
+                .map(|w| (w, *lh, *sw, *sh, *m))
+                .collect()
+        },
+        |(live_w, live_h, stale_w, stale_h, mode)| {
+            let mut caps = WindowCapabilities::new();
+            match mode {
+                0 => {
+                    caps.fixed_w = Some(*stale_w);
+                    caps.fixed_h = Some(*stale_h);
+                    caps.resizable_w = false;
+                    caps.resizable_h = false;
+                    let rec = caps.reconciled_with_live_window_size(*live_w, *live_h);
+                    let contradicts = (*live_w - *stale_w).abs() > 24.0 || (*live_h - *stale_h).abs() > 24.0;
+                    if contradicts && rec != WindowCapabilities::new() {
+                        return Err(format!("stale fixed {:?} not healed for live ({}, {})", caps, live_w, live_h));
+                    }
+                    if !contradicts && rec != caps {
+                        return Err(format!("genuine fixed {:?} falsely reset for live ({}, {})", caps, live_w, live_h));
+                    }
+                }
+                1 => {
+                    caps.min_w = Some(*stale_w);
+                    let rec = caps.reconciled_with_live_window_size(*live_w, *live_h);
+                    let contradicts = *live_w < *stale_w - 24.0;
+                    if contradicts && rec != WindowCapabilities::new() {
+                        return Err(format!("stale min_w={} not healed for live_w={}", stale_w, live_w));
+                    }
+                    if !contradicts && rec != caps {
+                        return Err(format!("genuine min_w={} falsely reset for live_w={}", stale_w, live_w));
+                    }
+                }
+                2 => {
+                    caps.max_w = Some(*stale_w);
+                    let rec = caps.reconciled_with_live_window_size(*live_w, *live_h);
+                    let contradicts = *live_w > *stale_w + 24.0;
+                    if contradicts && rec != WindowCapabilities::new() {
+                        return Err(format!("stale max_w={} not healed for live_w={}", stale_w, live_w));
+                    }
+                    if !contradicts && rec != caps {
+                        return Err(format!("genuine max_w={} falsely reset for live_w={}", stale_w, live_w));
+                    }
+                }
+                3 => {
+                    let ar = (*stale_w / *stale_h).clamp(0.25, 4.0);
+                    caps.aspect_ratio = Some(ar);
+                    let rec = caps.reconciled_with_live_window_size(*live_w, *live_h);
+                    let live_ar = *live_w / *live_h;
+                    let contradicts = (live_ar - ar).abs() / ar > 0.15;
+                    if contradicts && rec != WindowCapabilities::new() {
+                        return Err(format!("stale aspect {} not healed for live_ar={}", ar, live_ar));
+                    }
+                    if !contradicts && rec != caps {
+                        return Err(format!("valid aspect {} falsely reset for live_ar={}", ar, live_ar));
+                    }
+                }
+                _ => {
+                    caps.access_denied = true;
+                    caps.fixed_w = Some(*stale_w);
+                    caps.fixed_h = Some(*stale_h);
+                    let rec = caps.reconciled_with_live_window_size(*live_w, *live_h);
+                    let contradicts = (*live_w - *stale_w).abs() > 24.0 || (*live_h - *stale_h).abs() > 24.0;
+                    if contradicts && (rec.access_denied || rec != WindowCapabilities::new()) {
+                        return Err("stale access_denied not healed on replacement window".to_string());
+                    }
+                    if !contradicts && !rec.access_denied {
+                        return Err("matching elevated access_denied falsely reset".to_string());
+                    }
                 }
             }
             Ok(())

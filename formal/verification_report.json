@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 8.5926,
-  "total_obligations": 80,
-  "total_proved": 80,
-  "proved_baseline": 36,
-  "proved_fixed_and_verified": 44,
+  "elapsed_seconds": 61.5973,
+  "total_obligations": 98,
+  "total_proved": 98,
+  "proved_baseline": 39,
+  "proved_fixed_and_verified": 59,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -60,11 +60,11 @@
     },
     {
       "inv_id": "INV-001d",
-      "title": "Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & unified 44pt top bar",
+      "title": "Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & symmetric 44pt+44pt chrome",
       "module": "StageLayout.swift + core/src/layout.rs + windows-app",
       "method": "Z3 SMT (QF_LRA + QF_NRA, UNSAT across AppKit Y-up & Windows Top-Down)",
       "status": "PROVED",
-      "summary": "Proved unconditionally for ALL W >= 0, H >= 0, hasRightDrawer in {F,T}, and all 4 (showQuota, showMarquee) states (unified single-row topBarHeight == 44pt): 0pt outer edge gaps, 0pt inner seams, exact 2D area conservation sum(areas)==W*H, AppKit/Top-Down parity, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome across all 4 toggle states.",
+      "summary": "Proved unconditionally for ALL W >= 0, H >= 0, hasRightDrawer in {F,T}, and all 4 (showQuota, showMarquee) states (symmetric 44pt top bar + 44pt bottom rail = 88pt chrome): 0pt outer edge gaps, 0pt inner seams, exact 2D area conservation sum(areas)==W*H, exact AppKit/Top-Down parity even for H < 88, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome.",
       "counterexample": null,
       "fixed_spec_proved": null,
       "source_ref": "macos-app/Sources/StageLayout.swift & core/src/layout.rs",
@@ -794,7 +794,7 @@
           "result": "Swift fatalError: Double cannot convert to Int"
         },
         "codex_mins_mul_60_overflow": {
-          "window_minutes": 154853457363625575,
+          "window_minutes": 308576324648453189,
           "line": 701,
           "result": "Swift fatalError: Int64 overflow in mins * 60"
         },
@@ -1144,7 +1144,7 @@
       "status": "COUNTEREXAMPLE",
       "summary": "Line 387 executes `abs(key) % fallbackDark.count` on signed 64-bit DJB2 `key`. Z3 synthesized a concrete 14-char printable ASCII string whose 64-bit DJB2 hash equals Int64.min (-2^63), causing `abs(key)` to trap with Swift fatalError. Using `UInt(bitPattern: key) % 8` is proved total in [0, 7].",
       "counterexample": {
-        "entityId_crash_witness": ":d$E4:T&8S;~M{",
+        "entityId_crash_witness": "~oM1{[,z2f3b16",
         "djb2_u64_hex": "0x8000000000000000",
         "djb2_signed_i64": -9223372036854775808,
         "swift_abs_result": "Fatal error: Negative value is not representable"
@@ -1691,7 +1691,7 @@
       "live_conformance": {
         "inv_id": "INV-045a",
         "passed": true,
-        "detail": "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse"
+        "detail": "Swift StageLayout & Rust core/layout.rs enforce flush outerPad=0/barGap=0, symmetric 44pt bottom rail, drawerGap=4, strict columnGap=6 without [4,0] gutter collapse"
       },
       "final_status": "PROVED_FIXED"
     },
@@ -1710,11 +1710,11 @@
     },
     {
       "inv_id": "INV-046",
-      "title": "Right-grouped unified 44pt top bar non-overflow, disjoint ordering & [空间|舞台] right-group containment (BUG-082)",
+      "title": "Right-grouped unified 44pt top bar non-overflow, [访达|下载] utility containment & bottom-rail [⊞|1|2|3] (BUG-082)",
       "module": "AmbientHeaderView.swift / StageViews.swift / core/src/layout.rs / windows-app/src/ui/chrome.rs",
       "method": "Z3 SMT (QF_LRA, SAT witness + fixed UNSAT across 8 mode configs x 4 toggle states x W in [0, inf))",
       "status": "COUNTEREXAMPLE",
-      "summary": "Pre-fix 9a30fc2 places [空间|舞台] & actions in the left cluster with unclamped .fixedSize() widths (overflowing narrow 660pt screens by 67.0pt and pushing left TrafficLights off-screen, BUG-082), while Windows TopBarLayout omits right-grouped [Spatial|Stage] controls. Fixed right-grouped TopBarPartition proved UNSAT for overflow/overlap across ALL W >= 0, guaranteeing leftInfo.maxX <= rightGroup.minX, [空间|舞台] strictly inside rightGroup, and >= 160pt info zone across [660, 5120]pt.",
+      "summary": "Pre-fix 9a30fc2 places mode switcher & actions in the left cluster with unclamped .fixedSize() widths (overflowing narrow 660pt screens by 67.0pt and pushing left TrafficLights off-screen, BUG-082). Round 4 right-grouped TopBarPartition moves mode switching to the unified 44pt bottom rail [⊞|1|2|3] and hosts [访达|下载] / [Explorer|Downloads] utility strictly inside rightGroup: proved UNSAT for overflow/overlap across ALL W >= 0, with leftInfo.maxX <= infoZone <= rightGroup and >= 160pt info zone across [660, 5120]pt.",
       "counterexample": {
         "width_pt": 660.0,
         "old_left_fixed_pt": 390.0,
@@ -1723,12 +1723,12 @@
         "mode_switch_misplaced_on_left": true
       },
       "fixed_spec_proved": true,
-      "source_ref": "macos-app/Sources/AmbientHeaderView.swift:26-229 & windows-app/src/ui/chrome.rs:178-278",
+      "source_ref": "macos-app/Sources/AmbientHeaderView.swift, StageViews.swift, core/src/layout.rs & windows-app/src/ui/chrome.rs",
       "details": {},
       "live_conformance": {
         "inv_id": "INV-046",
         "passed": true,
-        "detail": "Swift AmbientHeaderView/StageViews (incl. BUG-096/097 88/102pt mode budget, 42pt unclipped clusters & >=1640pt Capsule composer), Rust core TopBarPartition & Windows chrome right-group [空间|舞台] & actions with zero overflow across [660,5120]pt"
+        "detail": "Swift AmbientHeaderView/StageViews/MacStageApp, Rust core TopBarPartition & Windows chrome right-group [访达|下载]/[Explorer|Downloads] utility pill + unified bottom-rail [⊞|1|2|3] with zero overflow across [660,5120]pt"
       },
       "final_status": "PROVED_FIXED"
     },
@@ -1853,11 +1853,11 @@
     },
     {
       "inv_id": "INV-050",
-      "title": "Windows columnGap=6pt mixed-DPI (100%..300%) physical gutter preservation & zero physical overlap",
+      "title": "Windows columnGap=6pt & symmetric 44pt+44pt (88pt) mixed-DPI (100%..300%) physical gutter & pixel exactness",
       "module": "windows-app/src/platform/dpi.rs / core/src/layout.rs / windows-app/src/engine/tiler.rs",
       "method": "Z3 SMT (QF_LIRA across all 8 Windows DPI scales 100%..300% x k=2,3 x negative origins, UNSAT)",
       "status": "COUNTEREXAMPLE",
-      "summary": "Pre-fix 9a30fc2 has GAP=0.0 (0px physical gutter), and naive width-rounding at 150% DPI drops a 6pt logical gutter to 8.0px < floor(6*1.5)=9px. Fixed columnGap=6pt + endpoint rounding (`local_logical_to_virtual_physical`) proved UNSAT across ALL 8 DPI scales (100%..300%), negative virtual-desktop origins [-16384..+16384], k=2,3, and DWM shadow compensation: phys_col[i+1].minX - phys_col[i].maxX >= floor(6*scale) with 0px overlap.",
+      "summary": "Pre-fix 9a30fc2 has GAP=0.0 (0px physical gutter), and naive width-rounding at 150% DPI drops a 6pt logical gutter to 8.0px < floor(6*1.5)=9px. Fixed columnGap=6pt + symmetric 44pt+44pt (88pt) chrome + endpoint rounding (`local_logical_to_virtual_physical`) proved UNSAT across ALL 8 DPI scales (100%..300%), negative virtual-desktop origins [-16384..+16384], k=2,3, and DWM shadow compensation: phys_col[i+1].minX - phys_col[i].maxX >= floor(6*scale) with 0px overlap and exact integer top/bottom bar physical heights (44*scale px).",
       "counterexample": {
         "zero_gutter_9a30fc2_px": 0,
         "width_rounding_150pct_dpi_violation": {
@@ -1872,7 +1872,7 @@
       "live_conformance": {
         "inv_id": "INV-050",
         "passed": true,
-        "detail": "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 preserves >= floor(6*scale) physical gutter with zero overlap across 100%..300% DPI"
+        "detail": "Windows mixed-DPI endpoint rounding + core COLUMN_GAP=6.0 & symmetric 44pt+44pt chrome preserves >= floor(6*scale) physical gutter & exact integer bar heights across 100%..300% DPI"
       },
       "final_status": "PROVED_FIXED"
     },
@@ -1946,6 +1946,459 @@
         "inv_id": "INV-051b",
         "passed": true,
         "detail": "PerimeterStageController uses deterministic Z-order action detecting & sinking all displaced/foreign on-stage windows behind StageBackdropWindow"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-052",
+      "title": "Symmetric 44pt+44pt (88pt) chrome, degenerate H < 88 top-first priority & 8-DPI Windows exactness",
+      "module": "StageLayout.swift / core/src/layout.rs / windows-app",
+      "method": "Z3 SMT (QF_LRA + QF_LIA across all 8 Windows DPIs 100%..300%, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 chrome was asymmetric (44pt top vs 40pt bottom) and gave opposite priorities on degenerate H=60pt (AppKit top=20/bot=40 vs Top-Down top=44/bot=16). Round 4 symmetric 44pt+44pt (88pt) layout proved UNSAT for overlap/asymmetry across ALL H >= 0 (top-first priority for H < 88, slotH == H - 88 for H >= 88) and exact integer physical pixels `(44 * dpi) % 100 == 0` across all 8 Windows DPIs (100%..300%).",
+      "counterexample": {
+        "pre_r4_asymmetry_pt": {
+          "top_bar": 44.0,
+          "bottom_rail": 40.0
+        },
+        "degenerate_H60_divergence": {
+          "appkit_top_h": 20.0,
+          "topdown_top_h": 44.0
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:6-41 & core/src/layout.rs:116-323",
+      "details": {
+        "exact_44pt_phys_px_by_dpi": {
+          "100%": 44,
+          "125%": 55,
+          "150%": 66,
+          "175%": 77,
+          "200%": 88,
+          "225%": 99,
+          "250%": 110,
+          "300%": 132
+        }
+      },
+      "live_conformance": {
+        "inv_id": "INV-052",
+        "passed": true,
+        "detail": "Swift StageLayout & Rust core/layout.rs enforce symmetric 44pt+44pt (88pt) chrome with unified top-first H < 88 priority"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-053a",
+      "title": "BottomRailPartition universal zero-overflow & disjointness for ALL W in [0, 5120]",
+      "module": "core/src/layout.rs / StageViews.swift / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LIRA with exact floor() breakpoints across 24 configs, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved unconditionally across all W in [0, 5120] and all 24 (dockEnabled, maxInlineDockApps, hasScrollRange, hasReturnFront) combinations: left + dock + switcher + track + right + gaps <= W, strict left-to-right disjointness, non-negative dimensions, and exact fixedChrome + trackWidth == W.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "core/src/layout.rs:1186-1365 & macos-app/Sources/StageViews.swift:60-89",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-053a",
+        "passed": true,
+        "detail": "Swift StageViews, Rust core/layout.rs & Windows chrome share BottomRailPartition with zero overflow for all W >= 0"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-053b",
+      "title": "BottomRailPartition dead-slider elimination (!hasScrollRange => sliderWidth == 0)",
+      "module": "core/src/layout.rs / StageViews.swift",
+      "method": "Z3 SMT (QF_LIRA across all W in [0, 5120] x 12 non-scroll configs, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 bottom rail wasted 68.0pt on a dead slider track even when !hasScrollRange (all apps fit). Round 4 BottomRailPartition proved UNSAT for any non-zero sliderWidth or showSliderTrack when !hasScrollRange.",
+      "counterexample": {
+        "has_scroll_range": false,
+        "old_dead_slider_pt": 68.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "core/src/layout.rs:1258-1266 & macos-app/Sources/StageViews.swift:75-76",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-053b",
+        "passed": true,
+        "detail": "Both Swift & Rust BottomRailPartition eliminate dead slider when !hasScrollRange (sliderWidth == 0)"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-053c",
+      "title": "BottomRailPartition strict monotonicity across [660, 5120]pt (eliminates -167pt collapse)",
+      "module": "core/src/layout.rs / StageViews.swift",
+      "method": "Z3 SMT (QF_LRA forall W1 < W2 in [660, 5120] x 24 configs, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 discrete inline-dock threshold jumped by +168pt at W=1200, collapsing appTrack by -167.0pt when widening from 1199pt to 1200pt. Round 4 smooth slopes (0.25 inline dock + 0.10 slider) proved UNSAT for any monotonicity violation across [660, 5120]pt — guaranteeing track(W2) - track(W1) >= 0.65 * (W2 - W1) > 0!",
+      "counterexample": {
+        "W1": 1199.0,
+        "W2": 1200.0,
+        "old_track_delta_pt": -167.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "core/src/layout.rs:1238-1265 & macos-app/Sources/StageViews.swift:73-75",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-053c",
+        "passed": true,
+        "detail": "Swift & Rust BottomRailPartition use smooth 0.25 inline-dock & 0.10 slider slopes guaranteeing strict monotonicity across [660, 5120]pt"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-053d",
+      "title": "BottomRailPartition widened track ratio bounds (>= 281pt @660, >= 55% @1000, >= 84% non-scroll / >= 70% all @1440, >= 75% @1680)",
+      "module": "core/src/layout.rs / StageViews.swift",
+      "method": "Z3 SMT (QF_LRA across 24 configs over [660, 5120]pt, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved exact widened App-track ratios in Z3 QF_LRA: >= 281pt (>= 240pt) for all W >= 660; >= 0.55*W for all W >= 1000 even with 10 inline dock apps; and for inlineDock == 0 at W >= 1440: >= 0.84*W (>= 0.75*W, 87.0% default) when !hasScrollRange, >= 0.70*W (1021pt worst-case with active slider+dock+return) across all scroll states, and >= 0.75*W unconditionally for W >= 1680.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "core/src/layout.rs:1132-1138,1232-1343 & macos-app/Sources/StageViews.swift:69-89",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-053d",
+        "passed": true,
+        "detail": "Swift & Rust default inlineDock == 0 maximizing widened App-track width across desktop displays"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-054a",
+      "title": "Unified 4-state switcher Spatial -> Stage(k) totality (No-Op bug impossible when savedCols == k)",
+      "module": "MissionStore+Stage.swift / StageViews.swift / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LIA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 setRibbonMaxColumns(k) short-circuited on `ribbonMaxColumns == k` before checking `viewMode != .stage`, leaving Spatial(savedCols=2) stuck in Spatial on clicking '2'. Fixed selectUnifiedMode(.stage(k)) proved UNSAT for No-Op or residual peek across all savedCols, k in {1,2,3} and peekActive in {F,T}.",
+      "counterexample": {
+        "initial_state": {
+          "mode": "Spatial",
+          "savedCols": 2
+        },
+        "clicked": "Stage(2)",
+        "old_result_mode": "Spatial"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore+Stage.swift:22-32,105-108 & windows-app/src/ui/chrome.rs:136-185",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-054a",
+        "passed": true,
+        "detail": "Swift MissionStore+Stage/StageViews/MacStageApp & Windows chrome wire unified 4-state [⊞|1|2|3] switcher eliminating Spatial->Stage(k) No-Op bug"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-054b",
+      "title": "Unified 4-state mode bijection & Stage(k) -> Spatial savedCols preservation",
+      "module": "MissionStore+Stage.swift / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LIA, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved that Stage(k) -> Spatial strictly preserves savedCols == k, round-trip Stage(k) -> Spatial -> Stage(savedCols) restores exact Stage(k), and unifiedWorkspaceMode forms an exact bijection with {Spatial, Stage(1), Stage(2), Stage(3)}.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/MissionStore+Stage.swift:22-32,101-104 & windows-app/src/ui/chrome.rs:136-185",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-054b",
+        "passed": true,
+        "detail": "Swift & Windows expose canonical 4-state unifiedWorkspaceMode / UnifiedMode::from_state preserving savedCols across Spatial round-trips"
+      },
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-054c",
+      "title": "Inductive orphan-peek elimination (`mode == Stage => !peekActive`) across arbitrary mode/peek traces",
+      "module": "MissionStore+Stage.swift / MissionStore+Spatial.swift",
+      "method": "Z3 Bounded Model Checking (QF_LIA, 6-step symbolic traces over all 6 actions, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 mode transitions could enter Stage while leaving spatialPeekEntityId active (orphan floating peek window). Proved inductively via 6-step Z3 BMC that `mode == Stage => !peekActive` holds at EVERY step across all sequences of selectUnifiedMode(.spatial | .stage(1|2|3)), openSpatialPeek, and closeSpatialPeek.",
+      "counterexample": {
+        "state": {
+          "mode": "Spatial",
+          "peekActive": true
+        },
+        "action": "enterStage_without_closePeek",
+        "orphan_peek_in_stage": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore+Stage.swift:27,102 & MissionStore+Spatial.swift:106-119",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-054c",
+        "passed": true,
+        "detail": "MissionStore closes spatialPeek on every Stage transition and guards openSpatialPeek strictly on viewMode == .spatial"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-055",
+      "title": "WCAG 2.1 exact sRGB contrast (>= 4.5:1 AA, primary >= 14:1) & Swift <-> Rust Dusk/Dawn palette parity",
+      "module": "ThemeAndBackground.swift / windows-app/src/ui/theme.rs",
+      "method": "Z3 SMT (QF_NRA alpha-composite gradient hull, UNSAT) + Exact IEC 61966-2-1/WCAG 2.1 Audit (656 pairs)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 Dawn muted tokens fell to 2.98:1 (< 4.5:1 WCAG AA) with cross-platform palette drift. Live parsed Swift Dusk/Dawn (alpha-composited glass surfaces) & Rust WinPalette verified across 656 pairs: ALL >= 4.5:1 (min Swift Dusk 5.444:1, Dawn 4.814:1; Rust Dusk 5.354:1, Dawn 4.775:1), primary >= 14.0:1, onAccent/accent >= 5.92:1, and Swift<->Rust RGB delta <= 1/255.",
+      "counterexample": {
+        "legacy_dawn_muted_contrast_ratio": 2.983,
+        "wcag_aa_required": 4.5
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/ThemeAndBackground.swift:5-36 & windows-app/src/ui/theme.rs:65-166",
+      "details": {
+        "max_swift_rust_rgb_delta": 1,
+        "swift_dusk": {
+          "min_all_cr": 5.444,
+          "min_primary_cr": 14.743,
+          "on_accent_cr": 11.4
+        },
+        "swift_dawn": {
+          "min_all_cr": 4.814,
+          "min_primary_cr": 14.854,
+          "on_accent_cr": 5.931
+        },
+        "rust_dusk": {
+          "min_all_cr": 5.354,
+          "min_primary_cr": 14.487,
+          "on_accent_cr": 11.405
+        },
+        "rust_dawn": {
+          "min_all_cr": 4.775,
+          "min_primary_cr": 14.733,
+          "on_accent_cr": 5.923
+        }
+      },
+      "live_conformance": {
+        "inv_id": "INV-055",
+        "passed": true,
+        "detail": "Swift StagePalette (duskTokens/dawnTokens) & Rust WinPalette define WCAG 2.1 AA/AAA Dusk/Dawn palettes with verified <= 1/255 RGB parity"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-056a",
+      "title": "Bounded BUG-101 window replacement termination (<= 2 attempts) & deactivateIfNeeded reset",
+      "module": "PerimeterStageController.swift",
+      "method": "Z3 Bounded Model Checking (QF_LIA, 8-tick symbolic traces, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 replacement detection had no attempt cap, allowing an un-tileable window to trigger infinite retile loops. Fixed `canAttemptWindowReplacement(attempts, maxAttempts: 2)` + `outOfSlotHealCountForSig < 2` + reset in `deactivateIfNeeded` proved UNSAT for > 2 attempts/heals between deactivations and guarantees clean zero reset.",
+      "counterexample": {
+        "ticks": 8,
+        "old_unbounded_replacement_fires": 8,
+        "required_max": 2
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:42,279-282,321-325,393-398",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-056a",
+        "passed": true,
+        "detail": "PerimeterStageController bounds BUG-101 replacement attempts <= 2 via canAttemptWindowReplacement and resets both heal counters in deactivateIfNeeded"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-056b",
+      "title": "reconciledWithLiveWindowSize aspectRatio/accessDenied self-heal without false resets (230x408 & minW=740)",
+      "module": "WindowCapabilities.swift / WindowTilingEngine.swift",
+      "method": "Z3 SMT (QF_NRA + QF_LRA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 capability reconciliation ignored stale aspectRatio (>15% drift) and accessDenied flags across window replacements. Fixed `reconciledWithLiveWindowSize` proved UNSAT for failing to heal aspectRatio > 15% mismatch or accessDenied, AND UNSAT for falsely resetting genuine fixed 230x408 (Calculator) or minW=740 windows.",
+      "counterexample": {
+        "stale_cached": {
+          "aspectRatio": 1.778,
+          "accessDenied": true
+        },
+        "live_window": [
+          400.0,
+          500.0
+        ],
+        "old_healed": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:77-85 & WindowTilingEngine.swift:109,289",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-056b",
+        "passed": true,
+        "detail": "WindowCapabilities.reconciledWithLiveWindowSize heals stale accessDenied & >15% aspectRatio drift without false resets and is wired in WindowTilingEngine"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-056c",
+      "title": "Per-column 2/3-col detectOutOfSlotMainWindow catches shrunk/drifted windows inside union stageSlot",
+      "module": "PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LRA across 2-col & 3-col Stage, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 union-only stageSlotQuartz check missed a 300x350 shrunk login window completely inside 1440x812 union slot. Fixed per-column `detectOutOfSlotMainWindow` proved UNSAT for missing any `< 0.55*colW`, `< 0.50*colH`, or column-escaping window in 2/3-col Stage while guaranteeing zero false positives on properly tiled windows.",
+      "counterexample": {
+        "union_slot": [
+          0,
+          44,
+          1440,
+          812
+        ],
+        "col0": [
+          0,
+          44,
+          717,
+          812
+        ],
+        "shrunk_win": [
+          100,
+          100,
+          300,
+          350
+        ],
+        "old_detected": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:58-65,314-324",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-056c",
+        "passed": true,
+        "detail": "PerimeterStageController.detectOutOfSlotMainWindow inspects per-column bounds & 0.55W / 0.50H shrink thresholds in 2/3-col Stage"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-057a",
+      "title": "isPathContainedInDirectory realpath boundary containment (sibling-prefix collision UNSAT)",
+      "module": "SystemService.swift",
+      "method": "Z3 SMT (String Theory QF_S over unbounded paths, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Naive `hasPrefix(root)` admits sibling-prefix escapes like `/Users/u/Downloads2/secret.txt` against `/Users/u/Downloads`. Z3 String Theory proved `cand == root || prefix(root + \"/\", cand)` makes ALL sibling-prefix collisions UNSAT while accepting exact root and all canonical descendants.",
+      "counterexample": {
+        "root": "/Users/u/Downloads",
+        "sibling_escape": "/Users/u/Downloads2/secret.txt",
+        "naive_prefix_admits": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/SystemService.swift:137-145",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-057a",
+        "passed": true,
+        "detail": "SystemService.isPathContainedInDirectory resolves symlinks & enforces strict boundary slash prefix inside listDownloads"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-057b",
+      "title": "Exclusive modal invariant (`sum(open_modals) <= 1`) across all 6 modal/popover flags",
+      "module": "MissionStore.swift / MissionStore+Spatial.swift",
+      "method": "Z3 Bounded Model Checking (QF_LIA, 6-step inductive BMC over 6 flags x 12 transitions, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 modal setters did not clear cropEditorEntityId / downloadsPopoverOpen together, allowing 2 simultaneous overlapping modals. Fixed `openExclusiveModal` + `openCropEditor` proved inductively via 6-step Z3 BMC to preserve `sum(open_modals) <= 1` and `hasBlockingModal == (sum >= 1)` on every transition.",
+      "counterexample": {
+        "sequence": [
+          "openCropEditor",
+          "setDownloadsPopoverOpen(true)"
+        ],
+        "old_open_modals": 2
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore.swift:16,110,203-211 & MissionStore+Spatial.swift:103-104",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-057b",
+        "passed": true,
+        "detail": "MissionStore.openExclusiveModal & openCropEditor mutually exclude all 6 modal/popover states (sum <= 1)"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-057c",
+      "title": "External App quit safety guard `canSafelyQuit(pid, ownPid)` (pid <= 0 or self-kill UNSAT)",
+      "module": "MissionStore+Stage.swift / StageViews.swift",
+      "method": "Z3 SMT (QF_LIA over all Int pid x ownPid, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Unguarded terminate(pid) could target pid <= 0 (invalid / process-group kill) or ownPid (self-termination). Z3 QF_LIA proved `canSafelyQuit(pid, ownPid) := (pid > 0 && pid != ownPid)` makes `(pid <= 0 || pid == ownPid) && allowed` UNSAT.",
+      "counterexample": {
+        "unsafe_pids": [
+          -1,
+          0,
+          "ownPid"
+        ],
+        "must_reject": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/MissionStore+Stage.swift:33-40 & StageViews.swift:567",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-057c",
+        "passed": true,
+        "detail": "MissionStore+Stage.canSafelyQuit rejects pid <= 0 / ownPid before releasing borrowed window & terminating, wired to bottom-rail '退出 App' & Windows QuitEntity"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-057d",
+      "title": "BoundedIconCache LRU capacity (<= 128), negative-map cap (<= 256) & 30s negative-TTL expiry",
+      "module": "ThemeAndBackground.swift",
+      "method": "Z3 Bounded Model Checking (QF_LIRA, 6-step inductive BMC + exact TTL proof, UNSAT) + Concrete 200-Op LRU BMC",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 AppIconCache grew without bound and lacked negative-lookup TTL. Proved via 6-step Z3 BMC and 200-op LRU trace that `BoundedIconCache(maxCapacity: 128, negativeTTLSeconds: 30.0)` maintains `size <= 128`, `negativeCount <= 256`, strictly expires negative hits at `now - insertedAt >= 30`, and evicts exact LRU victims.",
+      "counterexample": {
+        "pre_r4_unbounded_cache": "size > 128 after 200 distinct apps, permanent negative misses"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/ThemeAndBackground.swift:60-105",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-057d",
+        "passed": true,
+        "detail": "ThemeAndBackground.BoundedIconCache enforces cap=128 LRU & 30.0s negative TTL inside AppIconCache"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-058a",
+      "title": "Batched AX IPC conservation (`AXUIElementCopyMultipleAttributeValues`: >= 5x IPC reduction & projection equivalence)",
+      "module": "AXWindowGateway.swift",
+      "method": "Z3 SMT (QF_NIA + QF_AUFLIA Array projection equivalence, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 AXWindowGateway issued k in [5..8] sequential AXUIElementCopyAttributeValue IPCs per window (70 Mach IPCs for 10 windows). Round 4 `batchAttrs` via `AXUIElementCopyMultipleAttributeValues` proved UNSAT for < 5x IPC reduction across all N >= 1, k in [5..8] with identical attribute projection on fast & fallback paths.",
+      "counterexample": {
+        "windows": 10,
+        "attrs_per_window": 7,
+        "old_ipc_calls": 70,
+        "batched_ipc_calls": 10,
+        "reduction_factor": 7.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AXWindowGateway.swift:32-38,60-64,84-128",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-058a",
+        "passed": true,
+        "detail": "AXWindowGateway.batchAttrs uses AXUIElementCopyMultipleAttributeValues for >= 5x per-window AX IPC reduction"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-058b",
+      "title": "Zero-idle capture/marquee wakeups & GPU-native RadialGradient spotlight (no blur(14) / childWindowWatchTask)",
+      "module": "WindowStreamPool.swift / MissionStore+Spatial.swift / ThemeAndBackground.swift / PerimeterStageController.swift",
+      "method": "Z3 SMT (QF_LIA + Boolean gating, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R4 kept idle ScreenCaptureKit poll loops & childWindowWatchTask running in Stage mode, ticked TimelineView even when hidden/reduceMotion, and applied offscreen `.blur(radius: 14)` on the top bar. Proved UNSAT for any idle capture wakeup when `(specs == 0 || (inStage && !cropEditor))` or any marquee frame when `(!shouldScroll || reduceMotion || !visible || asleep)` with GPU-native RadialGradient spotlight.",
+      "counterexample": {
+        "idle_stage_capture_loop": true,
+        "offscreen_blur_radius": 14,
+        "childWindowWatchTask_polling": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowStreamPool.swift:148-163, ThemeAndBackground.swift:194-205 & PerimeterStageController.swift:499-508",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-058b",
+        "passed": true,
+        "detail": "PerimeterStageController uses GPU-native RadialGradient (zero .blur(radius: 14) & zero childWindowWatchTask), WindowStreamPool stops loop on empty specs, and HorizontalMarqueeView gates TimelineView strictly on shouldScroll"
       },
       "final_status": "PROVED_FIXED"
     }

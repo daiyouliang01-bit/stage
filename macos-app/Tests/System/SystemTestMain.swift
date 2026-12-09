@@ -8,6 +8,8 @@ enum SystemTestMain {
     await SystemPropertyTests.run()
     print("")
     await SystemStrangerAppTests.run()
+    print("")
+    await SystemRound4PropertyTests.run()
     print("\nSystem PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
     for f in PBT.failures {
       print("  FAIL \(f)")
