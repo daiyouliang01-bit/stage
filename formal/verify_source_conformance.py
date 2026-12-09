@@ -1,14 +1,15 @@
 """
 Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
-For every Round 1, Round 2, Round 3, Round 4 & Round 5 counterexample and structural guard (`INV-001b`..`INV-065c`),
+For every Round 1..6 counterexample and structural guard (`INV-001b`..`INV-073`),
 checks that the live production source files actually implement the proved fixed specification (and do not
-contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-5 source files.
+contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-6 source files.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import sys
 
 
@@ -953,6 +954,163 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         "Swift & Rust enforce 3-point com.apple.notificationcenterui isolation (EntityMerger/adoption/Z-order) and strict 0-wakeup teardown when disabled, asleep, or unauthorized",
     )
     record("INV-065c", ok_065c, det_065c)
+
+    # =========================================================================
+    # Round 6 Live Conformance Checks (INV-066a..INV-073)
+    # =========================================================================
+
+    # INV-066a: MonotonicBackdropPolicy zero pre-raise blackout hoist across Swift, Rust & Windows
+    no_bd_order_front = re.search(r"\b(backdropWindow|bd)\??\.orderFrontRegardless\s*\(", ps) is None
+    ok_066a, det_066a = _fmt(
+        [
+            ("swift.BackdropTransitionAction_4variants", "enum BackdropTransitionAction:" in sl and "case keepCurrent" in sl and "case anchorBelowWindow(CGWindowID)" in sl and "case orderBackSafely" in sl and "case deferUntilTargetsRaised" in sl),
+            ("swift.MonotonicBackdropPolicy", "enum MonotonicBackdropPolicy" in sl and "static func preTileAction(" in sl and "static func reconcileAction(" in sl and "static func postRaiseAnchorAction(" in sl),
+            ("swift.zero_backdrop_orderFrontRegardless", no_bd_order_front),
+            ("swift.controller_uses_MonotonicBackdropPolicy", "MonotonicBackdropPolicy.preTileAction(" in ps and "MonotonicBackdropPolicy.reconcileAction(" in ps and "MonotonicBackdropPolicy.postRaiseAnchorAction(" in ps and "applyBackdropTransitionAction(" in ps),
+            ("swift.tiler_stale_recovery_onComplete", "if self.isBorrowingActive && self.inFlightTilingCount == 0 { onComplete?(self.tiledWindowIds, false) }" in wt),
+            ("core.MonotonicBackdropPolicy", "pub enum BackdropTransitionAction" in core_layout and "pub struct MonotonicBackdropPolicy;" in core_layout and "pub const fn decide(ctx: &BackdropTransitionContext)" in core_layout and "pub const fn hoists_above_targets(self) -> bool" in core_layout),
+            ("win.tiler_and_chrome_use_MonotonicBackdropPolicy", "MonotonicBackdropPolicy::decide(" in win_tiler and "MonotonicBackdropPolicy::decide(" in win_chrome),
+        ],
+        "Swift StageLayout/PerimeterStageController/WindowTilingEngine (0 backdrop orderFrontRegardless), Rust core & Windows enforce MonotonicBackdropPolicy zero pre-raise hoist",
+    )
+    record("INV-066a", ok_066a, det_066a)
+
+    # INV-066b: Raise-Before-Anchor convergence across surviving + adopted + hostedLightboxes
+    ok_066b, det_066b = _fmt(
+        [
+            ("swift.raise_before_anchor_path", "backdropRaiseGeneration &+= 1" in ps and "anchorBackdropMonotonicallyAfterRaise(" in ps and "hostedLightboxWindowIds.contains(wid)" in ps and ("protectedPendingWid > 0 && wid == protectedPendingWid" in ps or "pendingSamePidAdoptWid > 0 && wid == pendingSamePidAdoptWid" in ps)),
+            ("swift.zero_backdrop_orderFrontRegardless", no_bd_order_front),
+            ("core.decide_from_stack", "pub fn decide_from_stack(" in core_layout and "hosted_lightbox_wids.contains(&wid)" in core_layout),
+        ],
+        "Swift PerimeterStageController & Rust core enforce Raise-Before-Anchor protecting targets U hostedLightboxes U pendingSamePidAdoptWid",
+    )
+    record("INV-066b", ok_066b, det_066b)
+
+    # INV-067a: PanelFrameDiffCache zero redundant OS mutations + CATransaction batch commits
+    ok_067a, det_067a = _fmt(
+        [
+            ("swift.PanelFrameDiffCache", "struct PanelVisualState:" in sl and "struct PanelVisualDiff:" in sl and "struct PanelFrameDiffCache<" in sl and ("if prev == cleanNext { return .noChange }" in sl or "if prev == next { return .noChange }" in sl)),
+            ("swift.controller_uses_diffCache_and_fastKey", "panelFrameCache = PanelFrameDiffCache<StagePanelKind>()" in ps and "panelFrameCache.commit(" in ps and "struct FastStageSyncKey:" in ps),
+            ("swift.CATransaction_disableActions", ps.count("CATransaction.setDisableActions(true)") >= 5 and "CATransaction.setDisableActions(true)" in app),
+            ("swift.yield_bar_level_diff_guard", "topBarYieldBelowWid" in ps and "bottomBarYieldBelowWid" in ps),
+            ("core.PanelFrameDiffCache", "pub struct PanelVisualState" in core_layout and "pub struct PanelFrameDiffCache" in core_layout and "pub const fn needs_update(self) -> bool" in core_layout and "pub fn diff_and_commit(" in core_layout),
+            ("win.ChromePanelSyncPlanner_diffCache", "pub struct ChromePanelSyncPlanner" in win_chrome and "pub diff_cache: PanelFrameDiffCache" in win_chrome and "BeginDeferWindowPos" in win_chrome and "EndDeferWindowPos" in win_chrome),
+        ],
+        "Swift StageLayout/PerimeterStageController/MacStageApp (CATransaction.setDisableActions), Rust core & Windows ChromePanelSyncPlanner enforce PanelFrameDiffCache zero-redundancy commits",
+    )
+    record("INV-067a", ok_067a, det_067a)
+
+    # INV-067b: PanelFadeGuard monotonic generation anti-false-hide (zero ABA on reset) + AgentTicker 0-loop termination
+    ok_067b, det_067b = _fmt(
+        [
+            ("swift.PanelFadeGuard_monotonic_no_aba", "struct PanelFadeGuard<" in sl and "private var nextSeq: UInt64 = 1" in sl and "activeFadeGenerations" in sl and "mutating func markShown(" in sl and "mutating func beginFadeOut(" in sl and "func canHide(" in sl),
+            ("swift.controller_uses_PanelFadeGuard", "panelFadeGuard = PanelFadeGuard<StagePanelKind>()" in ps and "let fadeGen = panelFadeGuard.beginFadeOut(role)" in ps and "guard self.panelFadeGuard.canHide(role, fadeGeneration: fadeGen) else { return }" in ps),
+            ("swift.AgentTicker_zero_loop_measure_lock", "@State private var measuredSignature = \"\"" in ma and "rangesDifferMaterially(" in ma and "let needsMeasure = !items.isEmpty && measuredSignature != sig" in ma and "if measureThisCopy {" in ma),
+            ("swift.HorizontalMarquee_gpu_zero_cpu_loop", "content(false).fixedSize().hidden()" in tb and 'CABasicAnimation(keyPath: "transform.translation.x")' in tb),
+            ("core.PanelFadeGuard_monotonic_no_aba", "pub struct PanelFadeGuard" in core_layout and "next_seq: 1" in core_layout and "pub fn reset(&mut self)" in core_layout and "pub const fn can_hide(fade_gen: u64, show_gen: u64) -> bool" in core_layout and "pub const fn should_complete_fade_out(&self, fade_gen: u64) -> bool" in core_layout),
+            ("win.chrome_uses_PanelFadeGuard", "fade_guards: HashMap<ChromePanelKind, PanelFadeGuard>" in win_chrome and "pub fn commit_fade_out(" in win_chrome),
+        ],
+        "Swift StageLayout/PerimeterStageController/AgentTickerContentView/HorizontalMarqueeView, Rust core & Windows enforce PanelFadeGuard non-resetting monotonic generation & 0-loop marquee measurement",
+    )
+    record("INV-067b", ok_067b, det_067b)
+
+    # INV-068: ActivationCoalescer bounded burst amplification & non-starvation (incl. IEEE-754 ULP deadline)
+    ok_068, det_068 = _fmt(
+        [
+            ("swift.ActivationCoalescer_ulp_safe", "enum CoalesceDecision<" in wc and "struct ActivationCoalescer<" in wc and "isWindowElapsed(since" in wc and "dl.isFinite && now >= dl" in wc and "mutating func submit(" in wc and "mutating func flushIfDue(" in wc),
+            ("swift.MissionStore_coalesced_sync_and_wake", "ActivationCoalescer" in ms and "compactColdLaunchDelays(" in ms_stage),
+            ("swift.tiler_deduped_settle", "settleWorkItems" in wt and "settleTargetKeys" in wt and "cancelSettleTasks(" in wt),
+            ("core.ActivationCoalescer_ulp_safe", "pub struct ActivationCoalescer<T>" in core_cap and "fn is_window_elapsed(&self, last: f64, now: f64) -> bool" in core_cap and "pub fn submit(&mut self, event: T, now: f64)" in core_cap and "pub fn poll_ready(&mut self, now: f64)" in core_cap),
+            ("win.uses_ActivationCoalescer", "ActivationCoalescer" in win_tiler),
+        ],
+        "Swift WindowCapabilities/MissionStore/WindowTilingEngine, Rust core & Windows enforce single-flight ActivationCoalescer with latest-event retention, ULP deadline & rollback/NaN safety",
+    )
+    record("INV-068", ok_068, det_068)
+
+    # INV-069a: Same-PID Cmd+N/Ctrl+N new main window anti-alias & anti-burial shield
+    ok_069a, det_069a = _fmt(
+        [
+            ("swift.isSamePidNewMainWindowCandidate", "static func isSamePidNewMainWindowCandidate(" in ps and "if isSamePidNewMain {" in ps and "matchedId = nil" in ps and "refreshAndAdoptSamePidWindow(" in ps),
+            ("swift.pendingSamePidAdoptWid_and_watcher", "pendingSamePidAdoptWid" in ps and ("siblingDocWids.insert(protectedPendingWid)" in ps or "siblingDocWids.insert(pendingSamePidAdoptWid)" in ps) and "final class FrontmostAXWindowCreatedWatcher" in ax and "frontmostWindowCreatedWatcher" in ms),
+            ("core.is_untracked_same_pid_new_window", "pub fn is_untracked_same_pid_new_window(" in core_cap),
+            ("win.app_and_tiler_same_pid_shield", "is_untracked_same_pid_new_window(" in win_app and "is_untracked_same_pid_new_window" in win_tiler),
+        ],
+        "Swift PerimeterStageController, Rust core & Windows app/tiler detect untracked same-PID Cmd+N/Ctrl+N new windows without old-baseId aliasing or backdrop burial",
+    )
+    record("INV-069a", ok_069a, det_069a)
+
+    # INV-069b: SlotReservationStore strict cap <= 16, TTL protection, atomic wid > 0 bind & rollback reclaim
+    ok_069b, det_069b = _fmt(
+        [
+            ("swift.SlotReservationStore_cap_16", "struct SlotReservation:" in wc and "struct SlotReservationStore:" in wc and "static let maxReservations: Int = 16" in wc and "mutating func bindWindow(" in wc and "if now < reservedAt { return true }" in wc),
+            ("swift.tiler_and_stage_wired_reservations", "slotReservations = SlotReservationStore()" in wt and "isSlotReserved(" in ms_stage and "reserveSlot(" in ms_stage),
+            ("core.SlotReservationStore_cap_16_ulp_safe", "pub struct SlotReservationStore" in core_cap and "pub const DEFAULT_MAX_ENTRIES: usize = 16;" in core_cap and "let expiry = self.reserved_at + self.ttl_secs;" in core_cap and "pub fn bind_matching_window(" in core_cap and "now < self.reserved_at" in core_cap),
+            ("win.tiler_and_app_wired_reservations", "pub slot_reservations: SlotReservationStore" in win_tiler and "slot_reservations.bind_matching_window(" in win_app),
+        ],
+        "Swift WindowCapabilities/WindowTilingEngine/MissionStore+Stage, Rust core & Windows enforce SlotReservationStore cap=16, TTL survival, atomic wid>0 binding & rollback expiry",
+    )
+    record("INV-069b", ok_069b, det_069b)
+
+    # INV-070: Multi-column unfocused column zero-activate() window-level kAXRaiseAction isolation
+    p2_loop = wt.split("for i in prepared.indices {")[-1][:1400] if "for i in prepared.indices {" in wt else ""
+    ok_070, det_070 = _fmt(
+        [
+            ("swift.AXGateway_performRaise", "static func performRaise(of win: AXUIElement, makeMain: Bool = false, focus: Bool = false)" in ax and "AXUIElementPerformAction(win, kAXRaiseAction as CFString)" in ax),
+            ("swift.unfocused_pure_kAXRaiseAction", "AXWindowGateway.performRaise(of: p.winEl, makeMain: false, focus: false)" in p2_loop),
+            ("swift.no_unfocused_activate_in_phase2", "NSRunningApplication(processIdentifier: p.pid)?.activate()" not in p2_loop and "setFrontmost(pid: p.pid" not in p2_loop),
+        ],
+        "WindowTilingEngine Phase 2 raises unfocused 2/3-col windows strictly via AXWindowGateway.performRaise(makeMain:false, focus:false) with 0 activate()/setFrontmost()",
+    )
+    record("INV-070", ok_070, det_070)
+
+    # INV-071: Constrained (fixed/aspect/max) window out-of-slot zero false-positive + INV-056c coexistence
+    ok_071, det_071 = _fmt(
+        [
+            ("swift.detectOutOfSlot_settledFittedRects", "settledFittedRects: [pid_t: CGRect] = [:]" in ps and "let fit = rawFit.standardized, tol = max(m, 12)" in ps),
+            ("swift.detectOutOfSlot_preserves_55_50_free_catch", "col.width * 0.55" in ps and "col.height * 0.50" in ps and "margin.isFinite" in ps),
+            ("swift.controller_populates_settledFittedQ_only_for_constrained", "settledFittedQ[pid] = Self.toQuartz(fittedAppKit, primaryH: primaryH)" in ps and "caps.converged && (caps.fixedW != nil" in ps),
+        ],
+        "PerimeterStageController.detectOutOfSlotMainWindow exempts converged constrained windows at fitWindowInSlot(col, caps) while keeping 100% free-window 0.55W/0.50H detection & NaN margin safety",
+    )
+    record("INV-071", ok_071, det_071)
+
+    # INV-072a: Single-cycle CGWindowSnapshot sharing, post-write/rollback invalidation & ABA generation guard
+    ok_072a, det_072a = _fmt(
+        [
+            ("swift.SnapshotCachePolicy", "struct SnapshotCachePolicy:" in wc and "static let defaultTTLSeconds: Double = 0.024" in wc and "if now < at { return false }" in wc and "mutating func invalidate()" in wc),
+            ("swift.CGWindowSnapshot_shared_cache_and_gen_guard", "onScreenPolicy = SnapshotCachePolicy(" in ax and "allWindowsPolicy = SnapshotCachePolicy(" in ax and "if onScreenPolicy.generation == cachedResult.gen" in ax and "static func captureAll(" in ax),
+            ("swift.AXGateway_post_write_invalidation", "setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { let err = setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt); invalidateSnapshotCache()" in ax and "setSize(of win: AXUIElement, to size: CGSize) -> AXError { let err = setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size); invalidateSnapshotCache()" in ax and "invalidateSnapshotCache()" in ax.split("performRaise(")[-1][:400]),
+            ("swift.SystemService_shares_captureAll", "CGWindowSnapshot.captureAll(layerZeroOnly: true)" in ss),
+            ("core.SnapshotCachePolicy", "pub struct SnapshotCachePolicy" in core_cap and "pub fn is_timestamp_valid(" in core_cap and "pub fn invalidate(&mut self)" in core_cap and "pub struct SnapshotCache<T>" in core_cap),
+            ("win.app_snapshot_policy_and_write_invalidate", "pub discovery_snapshot_policy: SnapshotCachePolicy" in win_app and "self.discovery_snapshot_policy.invalidate();" in win_app),
+        ],
+        "Swift AXWindowGateway/CGWindowSnapshot/SystemService, Rust core & Windows share 24ms SnapshotCachePolicy with post-write, clock-rollback & ABA-generation invalidation",
+    )
+    record("INV-072a", ok_072a, det_072a)
+
+    # INV-072b: EntityMerger.mergeIncremental structural fingerprint equivalence
+    ok_072b, det_072b = _fmt(
+        [
+            ("swift.EntityMerger_InputFingerprint_and_MergeCache", "struct InputFingerprint:" in em and "struct MergeCache:" in em and "static func computeInputFingerprint(" in em and "static func mergeIncremental(" in em),
+            ("swift.EntityMerger_lastActive_guard_and_activeIndices", "cached.lastActiveAtById == input.lastActiveAtById" in em and "for idx in cache.activeIndices where idx < cached.entities.count" in em),
+            ("swift.MissionStore_uses_mergeIncremental", "EntityMerger.mergeIncremental(" in ms),
+        ],
+        "Swift EntityMerger.mergeIncremental & MissionStore enforce 128-bit structural InputFingerprint short-circuit with exact lastActiveAtById check & activeIndices timestamp update",
+    )
+    record("INV-072b", ok_072b, det_072b)
+
+    # INV-073: Windows single-batch BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos atomic Z-order & INV-041b UIPI degradation
+    ok_073, det_073 = _fmt(
+        [
+            ("win.DeferZOrder_and_DeferPosRole", "pub enum DeferZOrder" in win_tiler and "pub enum DeferPosRole" in win_tiler and "pub fn backdrop_z_only(" in win_tiler and "pub fn displaced_sink(" in win_tiler),
+            ("win.single_batch_DeferWindowPos_api", "BeginDeferWindowPos(" in win_tiler and "DeferWindowPos(" in win_tiler and "EndDeferWindowPos(" in win_tiler),
+            ("win.atomic_tiled_bd_displaced_chain", "DeferPosCommand::backdrop_z_only(" in win_tiler and "DeferPosCommand::displaced_sink(" in win_tiler and "pub fn sync_z_order_atomic(" in win_tiler),
+            ("win.uipi_fallback_monotonic_degradation_and_rollback", "Some(DeferZOrder::Bottom)" in win_tiler and "DeferZOrder::After(actual_low)" in win_tiler and "self.handle_uipi_move_failure(" in win_tiler),
+            ("win.chrome_atomic_defer_batch", "BeginDeferWindowPos" in win_chrome and "DeferWindowPos" in win_chrome and "EndDeferWindowPos" in win_chrome),
+        ],
+        "Windows StageTiler & Win32ChromeHost commit tiled/backdrop/displaced Z-order in one atomic BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos batch with UIPI monotonic degradation & INV-041b rollback",
+    )
+    record("INV-073", ok_073, det_073)
 
     return checks
 

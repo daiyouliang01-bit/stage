@@ -12,12 +12,13 @@ use macstage_core::capability::{
     clamp_role_rect, classify_foreground_activation, classify_foreground_activation_with_class,
     classify_window_class, classify_window_role, classify_window_role_with_state,
     compute_backdrop_z_order_action, fit_window_in_slot, is_transient_system_overlay_bundle_id,
-    neighbor_prewarm_ids, neighbor_prewarm_ids_for_viewport, observe_actual_frame,
-    plan_adaptive_columns, pre_classify_window, AdoptionDecision, AdoptionGuard,
-    BackdropZOrderAction, CapabilityCacheKey, CapabilityRegistry, CapabilityStore,
-    ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp,
-    TilingWavePlanner, WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction,
-    WindowRole, WindowStateFlags, ZOrderWindowEntry,
+    is_untracked_same_pid_new_window, neighbor_prewarm_ids, neighbor_prewarm_ids_for_viewport,
+    observe_actual_frame, plan_adaptive_columns, pre_classify_window, ActivationCoalescer,
+    AdoptionDecision, AdoptionGuard, BackdropZOrderAction, CapabilityCacheKey, CapabilityRegistry,
+    CapabilityStore, ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput,
+    ResizableHint, SlotReservationReason, SlotReservationStore, SnapshotCache, SnapshotCachePolicy,
+    TilingOp, TilingWavePlanner, WindowCapabilities, WindowClass, WindowClassInput,
+    WindowPrepAction, WindowRole, WindowStateFlags, ZOrderWindowEntry,
 };
 use macstage_core::feed::{
     advance_marquee_phase, compute_marquee_frame, extract_source_app_name, extract_title_activity,
@@ -28,8 +29,9 @@ use macstage_core::feed::{
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{
-    BottomRailPartition, DwmBorderInsets, MinWidthLearner, StageLayout, TopBarDensity,
-    TopBarPartition,
+    BackdropTransitionAction, BackdropTransitionContext, BottomRailPartition, DwmBorderInsets,
+    MinWidthLearner, MonotonicBackdropPolicy, PanelDiff, PanelFadeGuard, PanelFrameDiffCache,
+    PanelVisualState, StageLayout, TopBarDensity, TopBarPartition,
 };
 use macstage_core::merger::{AgentsConfig, AppProfile, CardSource, EntityMerger, MergeInput};
 use macstage_core::model::{
@@ -2398,5 +2400,324 @@ fn parity_round5_window_class_pre_filter_z_order_lightbox_inbox_and_c_abi() {
         ffi::ms_string_free(inbox_ptr);
         assert!(inbox_str.contains("\"unreadCount\":1"));
         assert!(!inbox_str.contains("MacStage"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round 6 Parity Tests (`BUG-119..128`, `INV-066..073`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_round6_monotonic_backdrop_panel_diff_fade_guard_coalescer_reservation_snapshot_and_ffi() {
+    // 1. MonotonicBackdropPolicy (BUG-119, BUG-120, INV-066):
+    // NEVER hoists backdrop ahead of surviving or adopting targets before targets are raised!
+    let pre_raise = BackdropTransitionContext {
+        stage_active: true,
+        has_surviving_targets: true,
+        has_pending_adopted_targets: false,
+        targets_raised: false,
+        lowest_visible_anchor_wid: Some(101),
+        current_anchor_wid: Some(101),
+        backdrop_currently_visible: true,
+        backdrop_above_any_target: false,
+        has_foreign_above_backdrop: true,
+    };
+    let a_pre = MonotonicBackdropPolicy::decide(&pre_raise);
+    assert_eq!(a_pre, BackdropTransitionAction::DeferUntilTargetsRaised);
+    assert!(!a_pre.hoists_above_targets());
+    assert!(MonotonicBackdropPolicy::forbids_pre_raise_hoist(true, false));
+
+    // Once targets are raised -> AnchorBelowWindow(lowest_visible_anchor_wid)
+    let mut post_raise = pre_raise;
+    post_raise.targets_raised = true;
+    assert_eq!(
+        MonotonicBackdropPolicy::decide(&post_raise),
+        BackdropTransitionAction::AnchorBelowWindow(101)
+    );
+
+    // Steady state cleanly anchored with no foreign above -> KeepCurrent (0 OS calls)
+    let mut steady = post_raise;
+    steady.has_foreign_above_backdrop = false;
+    assert_eq!(
+        MonotonicBackdropPolicy::decide(&steady),
+        BackdropTransitionAction::KeepCurrent
+    );
+
+    // Emergency blackout recovery: backdrop accidentally above target -> immediate AnchorBelowWindow
+    let mut buried = pre_raise;
+    buried.backdrop_above_any_target = true;
+    assert_eq!(
+        MonotonicBackdropPolicy::decide(&buried),
+        BackdropTransitionAction::AnchorBelowWindow(101)
+    );
+
+    // Empty stage with visible backdrop -> OrderBackSafely
+    let empty_stage = BackdropTransitionContext {
+        stage_active: true,
+        has_surviving_targets: false,
+        has_pending_adopted_targets: false,
+        targets_raised: true,
+        lowest_visible_anchor_wid: None,
+        current_anchor_wid: None,
+        backdrop_currently_visible: true,
+        backdrop_above_any_target: false,
+        has_foreign_above_backdrop: false,
+    };
+    assert_eq!(
+        MonotonicBackdropPolicy::decide(&empty_stage),
+        BackdropTransitionAction::OrderBackSafely
+    );
+
+    // Stack-probe helper: [target 101, lightbox 501, backdrop 900] -> KeepCurrent when anchored below 501
+    assert_eq!(
+        MonotonicBackdropPolicy::decide_from_stack(
+            true,
+            &[101, 501, 900],
+            900,
+            &[101],
+            &[501],
+            &[],
+            false,
+            true,
+            Some(501),
+            true,
+        ),
+        BackdropTransitionAction::KeepCurrent
+    );
+    // Stack-probe helper with backdrop burying target: [backdrop 900, target 101] -> immediately uncover!
+    assert_eq!(
+        MonotonicBackdropPolicy::decide_from_stack(
+            true,
+            &[900, 101],
+            900,
+            &[101],
+            &[],
+            &[],
+            false,
+            false,
+            None,
+            true,
+        ),
+        BackdropTransitionAction::AnchorBelowWindow(101)
+    );
+
+    // 2. PanelFrameDiffCache & PanelFadeGuard (BUG-123, INV-067)
+    let mut diff_cache = PanelFrameDiffCache::new();
+    let st1 = PanelVisualState {
+        frame: Rect::new(0.0, 0.0, 1920.0, 44.0),
+        level: 3,
+        alpha: 0.96,
+        ignores_mouse_events: false,
+        is_visible: true,
+        background_tag: 1,
+    };
+    assert_eq!(diff_cache.diff_and_commit("topBar", st1), PanelDiff::ALL);
+    // Identical state -> 0 OS mutations!
+    let d_same = diff_cache.diff_and_commit("topBar", st1);
+    assert_eq!(d_same, PanelDiff::NONE);
+    assert!(!d_same.needs_update());
+    assert_eq!(d_same.mutation_count(), 0);
+    // Only alpha changes -> exactly 1 field dirty!
+    let mut st2 = st1;
+    st2.alpha = 0.5;
+    let d_alpha = diff_cache.diff_and_commit("topBar", st2);
+    assert!(d_alpha.alpha_changed && !d_alpha.frame_changed && d_alpha.mutation_count() == 1);
+
+    let mut fade = PanelFadeGuard::new();
+    let g_show1 = fade.begin_show();
+    let g_fade1 = fade.begin_fade_out();
+    assert!(g_fade1 > g_show1);
+    // Rapid re-open before fade1's 0.30s closure fires!
+    let g_show2 = fade.begin_show();
+    assert!(g_fade1 < g_show2);
+    assert!(!PanelFadeGuard::can_hide(g_fade1, g_show2));
+    assert!(!fade.should_complete_fade_out(g_fade1));
+    assert!(!fade.commit_fade_out(g_fade1));
+    // Subsequent real fade-out completes exactly once (idempotent!)
+    let g_fade2 = fade.begin_fade_out();
+    assert!(fade.should_complete_fade_out(g_fade2));
+    assert!(fade.commit_fade_out(g_fade2));
+    assert!(!fade.commit_fade_out(g_fade2));
+    // Zero-ABA across reset() (#242/#243 shrunk counterexample):
+    // [begin_fade_out -> g_aba1, reset, begin_fade_out -> g_aba2] must NEVER collide!
+    let g_aba1 = fade.begin_fade_out();
+    fade.reset();
+    let g_aba2 = fade.begin_fade_out();
+    assert!(g_aba2 > g_aba1, "next_seq must never rewind on reset()");
+    assert!(!fade.should_complete_fade_out(g_aba1));
+    assert!(!fade.commit_fade_out(g_aba1));
+    assert!(fade.commit_fade_out(g_aba2));
+
+    // 3. ActivationCoalescer (BUG-124, INV-068)
+    let mut coal = ActivationCoalescer::with_window_secs(0.05);
+    assert_eq!(coal.submit("e1", 10.00), Some("e1"));
+    assert_eq!(coal.submit("e2", 10.01), None);
+    assert_eq!(coal.submit("e3", 10.02), None);
+    assert_eq!(coal.submit("e4", 10.04), None);
+    assert_eq!(coal.poll_ready(10.049), None);
+    // Latest event ("e4") fires without starvation once window elapses!
+    assert_eq!(coal.poll_ready(10.051), Some("e4"));
+    assert_eq!(coal.poll_ready(10.10), None);
+    // IEEE-754 0.5-ULP exact deadline regression (#242/#243):
+    // W=0.05, t0=1000.0 -> 1000.0 + 0.05 rounds down 0.5 ULP so (1000.05 - 1000.0) < 0.05,
+    // yet poll_ready(deadline) MUST fire with zero starvation!
+    let mut ulp_coal = ActivationCoalescer::with_window_secs(0.05);
+    assert_eq!(ulp_coal.submit(0u32, 1000.0), Some(0));
+    assert_eq!(ulp_coal.submit(1u32, 1000.0125), None);
+    let exact_dl = ulp_coal.next_deadline().expect("must have deadline");
+    assert_eq!(exact_dl, 1000.0_f64 + 0.05_f64);
+    assert_eq!(ulp_coal.time_until_ready(exact_dl), Some(0.0));
+    assert_eq!(ulp_coal.poll_ready(exact_dl), Some(1));
+    // NTP rollback unblocks cleanly & NaN never panics or poisons!
+    assert_eq!(coal.submit("e_nan", f64::NAN), None);
+    assert_eq!(coal.submit("e_rollback", 5.0), Some("e_rollback"));
+
+    // 4. SlotReservationStore & Cmd+N same-PID shield (BUG-121, INV-069)
+    assert!(is_untracked_same_pid_new_window(
+        2002,
+        500,
+        &[2001],
+        &[500],
+        WindowClass::AdaptiveMain
+    ));
+    assert!(!is_untracked_same_pid_new_window(
+        2001,
+        500,
+        &[2001],
+        &[500],
+        WindowClass::AdaptiveMain
+    ));
+    assert!(!is_untracked_same_pid_new_window(
+        2002,
+        500,
+        &[2001],
+        &[500],
+        WindowClass::MediaLightbox
+    ));
+
+    assert_eq!(SlotReservationStore::DEFAULT_MAX_ENTRIES, 16);
+    assert_eq!(SlotReservationStore::new().max_entries(), 16);
+    let mut res_store = SlotReservationStore::with_config(2.5, 4);
+    assert!(res_store.reserve(
+        "app-qq",
+        "com.tencent.qq",
+        700,
+        0,
+        SlotReservationReason::SplashToMain,
+        100.0,
+        None,
+    ));
+    assert!(res_store.is_reserved("app-qq", 101.0));
+    let bound = res_store
+        .bind_matching_window(None, "com.tencent.qq", 700, 9912, 101.5)
+        .expect("splash->main must bind by pid/bundle");
+    assert_eq!(bound.bound_window_id, Some(9912));
+    assert!(res_store.is_protected(700, 9912, 102.0));
+    // TTL expiry bounded eviction (including IEEE-754 0.5-ULP exact `reserved_at + ttl` #242/#243)
+    assert!(!res_store.is_reserved("app-qq", 103.0));
+    assert_eq!(res_store.prune_expired(103.0), 1);
+    assert!(res_store.is_empty());
+    let ulp_ttl = 3.329807099073052_f64;
+    let ulp_t0 = 1000.0_f64;
+    assert!(res_store.reserve(
+        "ulp-app",
+        "com.example.ulp",
+        701,
+        1,
+        SlotReservationReason::ColdLaunch,
+        ulp_t0,
+        Some(ulp_ttl),
+    ));
+    assert!(
+        !res_store.is_reserved("ulp-app", ulp_t0 + ulp_ttl),
+        "reservation must be expired at exact IEEE-754 reserved_at + ttl"
+    );
+    assert_eq!(res_store.prune_expired(ulp_t0 + ulp_ttl), 1);
+    assert!(res_store.is_empty());
+
+    // 5. SnapshotCachePolicy & SnapshotCache (BUG-127, INV-072)
+    let mut cache: SnapshotCache<Vec<u64>> = SnapshotCache::with_ttl_secs(0.024);
+    let mut ipc_calls = 0usize;
+    let v1 = cache
+        .get_or_refresh(100.000, || {
+            ipc_calls += 1;
+            vec![1, 2]
+        })
+        .clone();
+    let v2 = cache
+        .get_or_refresh(100.015, || {
+            ipc_calls += 1;
+            vec![3, 4]
+        })
+        .clone();
+    assert_eq!(v1, vec![1, 2]);
+    assert_eq!(v2, vec![1, 2]);
+    assert_eq!(ipc_calls, 1);
+    // Write invalidation -> immediately misses even within TTL!
+    cache.invalidate();
+    let v3 = cache
+        .get_or_refresh(100.016, || {
+            ipc_calls += 1;
+            vec![5, 6]
+        })
+        .clone();
+    assert_eq!(v3, vec![5, 6]);
+    assert_eq!(ipc_calls, 2);
+    // NTP clock rollback -> immediately invalidates!
+    assert!(!cache.policy().is_valid_at(99.0));
+    let _ = cache.get_or_refresh(99.0, || {
+        ipc_calls += 1;
+        vec![7]
+    });
+    assert_eq!(ipc_calls, 3);
+
+    // 6. Round 6 C11 FFI roundtrips
+    unsafe {
+        let act = ffi::ms_layout_monotonic_backdrop_action(1, 1, 0, 0, 101, 101, 1, 0, 1);
+        assert_eq!(act.kind, 3); // DeferUntilTargetsRaised
+        let act2 = ffi::ms_layout_monotonic_backdrop_action(1, 1, 0, 1, 101, 0, 1, 0, 0);
+        assert_eq!(act2.kind, 1); // AnchorBelowWindow
+        assert_eq!(act2.window_id, 101);
+        assert_eq!(ffi::ms_layout_panel_fade_can_hide(1, 2), 0);
+        assert_eq!(ffi::ms_layout_panel_fade_can_hide(2, 2), 1);
+        let wids = [2001u64];
+        let pids = [500u32];
+        assert_eq!(
+            ffi::ms_capability_is_untracked_same_pid_new_window(
+                2002,
+                500,
+                wids.as_ptr(),
+                wids.len(),
+                pids.as_ptr(),
+                pids.len(),
+                0,
+            ),
+            1
+        );
+        assert_eq!(
+            ffi::ms_capability_is_untracked_same_pid_new_window(
+                2002,
+                500,
+                wids.as_ptr(),
+                wids.len(),
+                pids.as_ptr(),
+                pids.len(),
+                2, // MediaLightbox -> 0
+            ),
+            0
+        );
+        assert_eq!(
+            ffi::ms_capability_snapshot_cache_is_valid(100.0, 100.020, 0.024),
+            1
+        );
+        assert_eq!(
+            ffi::ms_capability_snapshot_cache_is_valid(100.0, 99.999, 0.024),
+            0
+        );
+        assert_eq!(
+            ffi::ms_capability_snapshot_cache_is_valid(100.0, f64::NAN, 0.024),
+            0
+        );
+        let _ = SnapshotCachePolicy::DEFAULT_TTL_SECS;
     }
 }

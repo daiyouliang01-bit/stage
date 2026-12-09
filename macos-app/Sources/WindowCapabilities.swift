@@ -384,3 +384,280 @@ func computeBackdropZOrderAction(stack: [ZOrderWindowEntry], backdropWindowId: I
   if allPresent, let low = lowestWid, (minForeignIdx == nil || lowestIdx < minForeignIdx!) { return .anchorBelow(windowId: low) }
   return .hoistBackdropThenRaiseTargets(targetWindowIds: hosted + ordered)
 }
+
+// MARK: - Round 6 Single-Flight Coalescer, Shared Snapshot Cache Policy & Slot Reservation (`BUG-119/121/124/127`)
+
+enum CoalesceDecision<Event: Equatable & Sendable>: Equatable, Sendable {
+  case executeNow(Event)
+  case deferUntil(deadline: Double)
+}
+
+/// Single-flight burst coalescer with latest-event retention, NaN/Inf safety & NTP clock-rollback recovery (`BUG-124`).
+struct ActivationCoalescer<Event: Equatable & Sendable>: Equatable, Sendable {
+  static var defaultWindowSeconds: Double { 0.024 }
+  static var maxWindowSeconds: Double { 60.0 }
+
+  let windowSeconds: Double
+  private(set) var lastExecutedAt: Double? = nil
+  private(set) var pendingEvent: Event? = nil
+  private(set) var pendingSince: Double? = nil
+  private(set) var executedCount: Int = 0
+  private(set) var coalescedCount: Int = 0
+
+  init(windowSeconds: Double = ActivationCoalescer.defaultWindowSeconds) {
+    if windowSeconds.isFinite && windowSeconds > 0 {
+      self.windowSeconds = min(windowSeconds, Self.maxWindowSeconds)
+    } else if windowSeconds == 0 {
+      self.windowSeconds = 0
+    } else {
+      self.windowSeconds = Self.defaultWindowSeconds
+    }
+  }
+
+  var hasPending: Bool { pendingEvent != nil }
+
+  private func isWindowElapsed(since last: Double, now: Double) -> Bool {
+    if (now - last) >= windowSeconds { return true }
+    let dl = last + windowSeconds
+    return dl.isFinite && now >= dl
+  }
+
+  mutating func submit(_ event: Event, now: Double) -> CoalesceDecision<Event> {
+    guard now.isFinite else {
+      if pendingEvent != nil { coalescedCount &+= 1 }
+      pendingEvent = nil
+      pendingSince = nil
+      executedCount &+= 1
+      return .executeNow(event)
+    }
+    if let last = lastExecutedAt, now < last {
+      lastExecutedAt = nil
+      pendingSince = nil
+    }
+    if let ps = pendingSince, now < ps { pendingSince = now }
+    if windowSeconds == 0 || lastExecutedAt == nil || isWindowElapsed(since: lastExecutedAt!, now: now) {
+      if pendingEvent != nil { coalescedCount &+= 1 }
+      lastExecutedAt = now
+      pendingEvent = nil
+      pendingSince = nil
+      executedCount &+= 1
+      return .executeNow(event)
+    }
+    if pendingEvent != nil { coalescedCount &+= 1 }
+    pendingEvent = event
+    if pendingSince == nil { pendingSince = now }
+    let rawDeadline = lastExecutedAt! + windowSeconds
+    let safeDeadline = rawDeadline.isFinite ? max(now, rawDeadline) : now
+    return .deferUntil(deadline: safeDeadline)
+  }
+
+  mutating func flushIfDue(now: Double) -> Event? {
+    guard let ev = pendingEvent else { return nil }
+    guard now.isFinite else {
+      pendingEvent = nil
+      pendingSince = nil
+      executedCount &+= 1
+      return ev
+    }
+    if let last = lastExecutedAt, now >= last, !isWindowElapsed(since: last, now: now) { return nil }
+    lastExecutedAt = now
+    pendingEvent = nil
+    pendingSince = nil
+    executedCount &+= 1
+    return ev
+  }
+
+  mutating func flushNow(now: Double) -> Event? {
+    guard let ev = pendingEvent else { return nil }
+    if now.isFinite { lastExecutedAt = now }
+    pendingEvent = nil
+    pendingSince = nil
+    executedCount &+= 1
+    return ev
+  }
+
+  mutating func reset() {
+    lastExecutedAt = nil
+    pendingEvent = nil
+    pendingSince = nil
+  }
+}
+
+/// Short-TTL window snapshot cache policy with mandatory post-write invalidation & clock-rollback protection (`BUG-127`).
+struct SnapshotCachePolicy: Equatable, Sendable {
+  static let defaultTTLSeconds: Double = 0.024
+  static let maxTTLSeconds: Double = 1.0
+
+  let ttlSeconds: Double
+  private(set) var cachedAt: Double? = nil
+  private(set) var generation: UInt64 = 0
+  private(set) var hitCount: Int = 0
+  private(set) var missCount: Int = 0
+
+  init(ttlSeconds: Double = SnapshotCachePolicy.defaultTTLSeconds) {
+    if ttlSeconds.isFinite && ttlSeconds > 0 {
+      self.ttlSeconds = min(ttlSeconds, Self.maxTTLSeconds)
+    } else {
+      self.ttlSeconds = Self.defaultTTLSeconds
+    }
+  }
+
+  func isValid(now: Double) -> Bool {
+    guard let at = cachedAt, now.isFinite, at.isFinite else { return false }
+    if now < at { return false }
+    let expiry = at + ttlSeconds
+    if expiry.isFinite && now >= expiry { return false }
+    return (now - at) < ttlSeconds
+  }
+
+  mutating func shouldReuse(now: Double) -> Bool {
+    if isValid(now: now) {
+      hitCount &+= 1
+      return true
+    }
+    if let at = cachedAt, !now.isFinite || now < at { cachedAt = nil }
+    missCount &+= 1
+    return false
+  }
+
+  mutating func recordCapture(now: Double) {
+    guard now.isFinite else {
+      cachedAt = nil
+      generation &+= 1
+      return
+    }
+    cachedAt = now
+    generation &+= 1
+  }
+
+  mutating func invalidate() {
+    cachedAt = nil
+    generation &+= 1
+  }
+}
+
+/// Reserved stage slot protecting cold-launching / splash->main / Cmd+N windows from premature eviction (`BUG-119`, `BUG-121`).
+struct SlotReservation: Equatable, Sendable {
+  let key: String
+  var entityId: String?
+  let bundleId: String
+  var pid: pid_t
+  let slotIndex: Int
+  let reservedAt: Double
+  let ttlSeconds: Double
+  var boundWindowId: Int? = nil
+
+  func isExpired(now: Double) -> Bool {
+    guard now.isFinite, reservedAt.isFinite, ttlSeconds.isFinite, ttlSeconds > 0 else { return true }
+    if now < reservedAt { return true }
+    let expiry = reservedAt + ttlSeconds
+    return (now - reservedAt) >= ttlSeconds || (expiry.isFinite && now >= expiry)
+  }
+}
+
+struct SlotReservationStore: Equatable, Sendable {
+  static let defaultTTLSeconds: Double = 3.0
+  static let maxTTLSeconds: Double = 30.0
+  static let maxReservations: Int = 16
+
+  let defaultTTLSeconds: Double
+  let maxReservations: Int
+  private(set) var reservations: [String: SlotReservation] = [:]
+
+  init(defaultTTLSeconds: Double = SlotReservationStore.defaultTTLSeconds, maxReservations: Int = SlotReservationStore.maxReservations) {
+    self.defaultTTLSeconds = (defaultTTLSeconds.isFinite && defaultTTLSeconds > 0) ? min(defaultTTLSeconds, Self.maxTTLSeconds) : Self.defaultTTLSeconds
+    self.maxReservations = max(1, maxReservations)
+  }
+
+  var count: Int { reservations.count }
+  var isEmpty: Bool { reservations.isEmpty }
+
+  private static func canonicalKey(entityId: String?, bundleId: String, pid: pid_t) -> String? {
+    if let eid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty { return "eid:\(eid)" }
+    let bid = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !bid.isEmpty && !bid.hasPrefix("unknown.") { return "bid:\(bid)" }
+    return pid > 0 ? "pid:\(pid)" : nil
+  }
+
+  private static func matches(_ r: SlotReservation, entityId: String?, bundleId: String, pid: pid_t) -> Bool {
+    if let eid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty, r.entityId == eid { return true }
+    if pid > 0 && r.pid > 0 && r.pid == pid { return true }
+    let bid = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !bid.isEmpty && !bid.hasPrefix("unknown.") && !r.bundleId.isEmpty && r.bundleId.lowercased() == bid { return true }
+    return false
+  }
+
+  @discardableResult
+  mutating func pruneExpired(now: Double) -> Int {
+    let before = reservations.count
+    reservations = reservations.filter { !$0.value.isExpired(now: now) }
+    return before - reservations.count
+  }
+
+  @discardableResult
+  mutating func reserve(entityId: String?, bundleId: String, pid: pid_t = 0, slotIndex: Int, now: Double, ttlSeconds: Double? = nil) -> SlotReservation? {
+    _ = pruneExpired(now: now)
+    guard now.isFinite else { return nil }
+    let trimmedEid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanEid = (trimmedEid?.isEmpty == false) ? trimmedEid : nil
+    let cleanBid = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let safePid: pid_t = pid > 0 ? pid : 0
+    guard let key = Self.canonicalKey(entityId: cleanEid, bundleId: cleanBid, pid: safePid) else { return nil }
+    let effTTL: Double
+    if let t = ttlSeconds, t.isFinite, t > 0 { effTTL = min(t, Self.maxTTLSeconds) } else { effTTL = defaultTTLSeconds }
+    let res = SlotReservation(key: key, entityId: cleanEid, bundleId: cleanBid, pid: safePid, slotIndex: max(0, slotIndex), reservedAt: now, ttlSeconds: effTTL, boundWindowId: reservations[key]?.boundWindowId)
+    reservations[key] = res
+    while reservations.count > maxReservations {
+      guard let victim = reservations.min(by: { a, b in
+        if a.value.reservedAt != b.value.reservedAt { return a.value.reservedAt < b.value.reservedAt }
+        return a.key < b.key
+      })?.key else { break }
+      reservations.removeValue(forKey: victim)
+    }
+    return res
+  }
+
+  @discardableResult
+  mutating func bindWindow(entityId: String?, bundleId: String = "", pid: pid_t = 0, windowId: Int, now: Double) -> SlotReservation? {
+    _ = pruneExpired(now: now)
+    guard windowId > 0, now.isFinite else { return nil }
+    let directKey = Self.canonicalKey(entityId: entityId, bundleId: bundleId, pid: pid)
+    let matchedKey: String?
+    if let dk = directKey, reservations[dk] != nil {
+      matchedKey = dk
+    } else {
+      matchedKey = reservations.first(where: { Self.matches($0.value, entityId: entityId, bundleId: bundleId, pid: pid) })?.key
+    }
+    guard let k = matchedKey, var rec = reservations[k] else { return nil }
+    rec.boundWindowId = windowId
+    if rec.entityId == nil, let eid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty { rec.entityId = eid }
+    if rec.pid <= 0, pid > 0 { rec.pid = pid }
+    reservations[k] = rec
+    return rec
+  }
+
+  @discardableResult
+  mutating func release(entityId: String?, bundleId: String = "", pid: pid_t = 0) -> Int {
+    let before = reservations.count
+    reservations = reservations.filter { !Self.matches($0.value, entityId: entityId, bundleId: bundleId, pid: pid) }
+    return before - reservations.count
+  }
+
+  func isReserved(entityId: String, bundleId: String = "", pid: pid_t = 0, now: Double) -> Bool {
+    reservations.values.contains { !$0.isExpired(now: now) && Self.matches($0, entityId: entityId, bundleId: bundleId, pid: pid) }
+  }
+
+  func reservedSlotIndex(entityId: String, bundleId: String = "", pid: pid_t = 0, now: Double) -> Int? {
+    reservations.values.first { !$0.isExpired(now: now) && Self.matches($0, entityId: entityId, bundleId: bundleId, pid: pid) }?.slotIndex
+  }
+
+  func reservedEntityIds(now: Double) -> Set<String> {
+    var out: Set<String> = []
+    for r in reservations.values where !r.isExpired(now: now) {
+      if let eid = r.entityId, !eid.isEmpty { out.insert(eid) }
+    }
+    return out
+  }
+
+  mutating func removeAll() { reservations.removeAll() }
+}

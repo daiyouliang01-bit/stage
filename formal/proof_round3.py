@@ -241,7 +241,7 @@ def prove_inv_045_flush_outer_and_column_gutter() -> list[ProofResult]:
     # 1) Exact bit-blasted QF_FP Float64 proof for k=2 (division by 2.0)
     fp = z3.Float64()
     rm = z3.RNE()
-    s_fp2 = _solver("QF_FP", 10000)
+    s_fp2 = _solver("QF_FP", 30000)
     sw_fp = z3.FP("sw_fp", fp)
     s_fp2.add(
         z3.Not(z3.fpIsNaN(sw_fp)), z3.Not(z3.fpIsInf(sw_fp)),

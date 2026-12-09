@@ -3,10 +3,14 @@
 //! utility pill, 1-column clipboard shelf (`WM_CLIPBOARDUPDATE`), system tray (`Shell_NotifyIconW`),
 //! global hotkeys (`RegisterHotKey`), and GDI+ double-buffered rendering.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use macstage_core::feed::{compute_marquee_frame, MarqueeFrame, SystemNotificationItem};
-use macstage_core::layout::{BottomRailPartition, StageLayout, TopBarDensity, TopBarPartition};
+use macstage_core::layout::{
+    BackdropTransitionAction, BackdropTransitionContext, BottomRailPartition,
+    MonotonicBackdropPolicy, PanelDiff, PanelFadeGuard, PanelFrameDiffCache, PanelVisualState,
+    StageLayout, TopBarDensity, TopBarPartition,
+};
 use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
 use serde::{Deserialize, Serialize};
@@ -1343,6 +1347,245 @@ pub struct ChromeRenderSnapshot {
     pub active_notification_banner: Option<SystemNotificationItem>,
 }
 
+/// One diff-filtered Win32 chrome panel update emitted by [`ChromePanelSyncPlanner`] (`BUG-123`, `INV-067`).
+///
+/// Only panels whose visual/geometry/visibility/theme state actually changed appear in the plan
+/// (`prev == next => 0 SetWindowPos / 0 ShowWindow / 0 DwmSetWindowAttribute`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChromePanelCommand {
+    pub kind: ChromePanelKind,
+    pub diff: PanelDiff,
+    pub state: PanelVisualState,
+    /// When `true`, emit `SWP_NOZORDER` so chrome sync never clobbers `StageTiler`'s atomic
+    /// backdrop Z-order anchor (`INV-066`, `INV-073`).
+    pub preserve_z_order: bool,
+    pub rounded_corners: bool,
+    pub is_dark: bool,
+}
+
+/// Pure, cross-platform zero-flicker Win32 chrome panel sync planner combining
+/// `PanelFrameDiffCache`, generation-guarded `PanelFadeGuard`, and `MonotonicBackdropPolicy`
+/// (`BUG-119`, `BUG-123`, `INV-066`, `INV-067`).
+#[derive(Debug, Clone, Default)]
+pub struct ChromePanelSyncPlanner {
+    pub diff_cache: PanelFrameDiffCache,
+    fade_guards: HashMap<ChromePanelKind, PanelFadeGuard>,
+    pub last_backdrop_policy_action: Option<BackdropTransitionAction>,
+    pub total_skipped_panels: u64,
+    pub total_emitted_commands: u64,
+}
+
+impl ChromePanelSyncPlanner {
+    pub fn new() -> Self {
+        Self {
+            diff_cache: PanelFrameDiffCache::new(),
+            fade_guards: HashMap::new(),
+            last_backdrop_policy_action: None,
+            total_skipped_panels: 0,
+            total_emitted_commands: 0,
+        }
+    }
+
+    pub const fn panel_key(kind: ChromePanelKind) -> &'static str {
+        match kind {
+            ChromePanelKind::Backdrop => "backdrop",
+            ChromePanelKind::TopBar => "top_bar",
+            ChromePanelKind::BottomRail => "bottom_rail",
+            ChromePanelKind::RightShelf => "right_shelf",
+            ChromePanelKind::SpatialWall => "spatial_wall",
+            ChromePanelKind::NotificationPopover => "notification_popover",
+        }
+    }
+
+    /// Starts a generation-guarded fade-out for `kind` (`BUG-123`, `INV-067`).
+    pub fn begin_fade_out(&mut self, kind: ChromePanelKind) -> u64 {
+        self.fade_guards.entry(kind).or_default().begin_fade_out()
+    }
+
+    /// Marks `kind` as shown, advancing `show_gen` and invalidating every older fade-out token.
+    pub fn begin_show(&mut self, kind: ChromePanelKind) -> u64 {
+        self.fade_guards.entry(kind).or_default().begin_show()
+    }
+
+    /// Authorizes hiding `kind` ONLY when `fade_gen >= show_gen` and no newer show occurred (`INV-067`).
+    pub fn commit_fade_out(&mut self, kind: ChromePanelKind, fade_gen: u64) -> bool {
+        self.fade_guards
+            .entry(kind)
+            .or_default()
+            .commit_fade_out(fade_gen)
+    }
+
+    pub fn fade_guard(&self, kind: ChromePanelKind) -> PanelFadeGuard {
+        self.fade_guards.get(&kind).copied().unwrap_or_default()
+    }
+
+    /// Plans the exact minimal set of Win32 panel mutations for a perimeter chrome sync.
+    ///
+    /// Guarantees (`INV-066`, `INV-067`, `INV-059`):
+    /// - When `prev == next` for a panel, emits **0** commands (`total_skipped_panels` increments).
+    /// - Top bar (`44pt`) and Bottom rail (`44pt`) remain `is_visible = true` in BOTH Spatial and Stage modes.
+    /// - Backdrop NEVER hoists ahead of tiled targets (`preserve_z_order = true` when anchored by `StageTiler`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_perimeter_sync(
+        &mut self,
+        work_area: Rect,
+        layout: &StageLayout,
+        stage_active: bool,
+        has_tiled_anchor: bool,
+        shelf_open: bool,
+        is_dark: bool,
+        notification_rect: Option<Rect>,
+    ) -> Vec<ChromePanelCommand> {
+        let bg_tag = if is_dark { 1u64 } else { 2u64 };
+
+        // Consult MonotonicBackdropPolicy so chrome sync never hoists backdrop ahead of targets.
+        let bd_action = MonotonicBackdropPolicy::decide(&BackdropTransitionContext {
+            stage_active,
+            has_surviving_targets: has_tiled_anchor,
+            has_pending_adopted_targets: false,
+            targets_raised: has_tiled_anchor,
+            lowest_visible_anchor_wid: has_tiled_anchor.then_some(1),
+            current_anchor_wid: has_tiled_anchor.then_some(1),
+            backdrop_currently_visible: stage_active,
+            backdrop_above_any_target: false,
+            has_foreign_above_backdrop: false,
+        });
+        self.last_backdrop_policy_action = Some(bd_action);
+
+        let sp_rect = spatial_window_rect(work_area, layout);
+        let shelf_visible = stage_active && shelf_open && layout.shows_right_drawer;
+        let notif_visible = notification_rect.is_some();
+        let notif_frame = notification_rect.unwrap_or(Rect::ZERO);
+
+        // Panel level encoding: -1 = HWND_BOTTOM / below tiled, 0 = HWND_NOTOPMOST, 1 = HWND_TOPMOST.
+        let desired: [(ChromePanelKind, PanelVisualState, bool, bool); 6] = [
+            (
+                ChromePanelKind::Backdrop,
+                PanelVisualState {
+                    frame: work_area,
+                    level: -1,
+                    alpha: 238.0 / 255.0,
+                    ignores_mouse_events: false,
+                    is_visible: stage_active,
+                    background_tag: bg_tag,
+                },
+                // When StageTiler holds a tiled anchor, preserve its atomic Z-order (`SWP_NOZORDER`)!
+                stage_active && has_tiled_anchor,
+                false,
+            ),
+            (
+                ChromePanelKind::TopBar,
+                PanelVisualState {
+                    frame: layout.top_bar,
+                    level: 1,
+                    alpha: 246.0 / 255.0,
+                    ignores_mouse_events: false,
+                    is_visible: top_bar_visible_in_mode(if stage_active {
+                        ViewMode::Stage
+                    } else {
+                        ViewMode::Spatial
+                    }),
+                    background_tag: bg_tag,
+                },
+                false,
+                false,
+            ),
+            (
+                ChromePanelKind::BottomRail,
+                PanelVisualState {
+                    frame: layout.ribbon_scroll_bar,
+                    level: 1,
+                    alpha: 246.0 / 255.0,
+                    ignores_mouse_events: false,
+                    is_visible: bottom_rail_visible_in_mode(if stage_active {
+                        ViewMode::Stage
+                    } else {
+                        ViewMode::Spatial
+                    }),
+                    background_tag: bg_tag,
+                },
+                false,
+                false,
+            ),
+            (
+                ChromePanelKind::RightShelf,
+                PanelVisualState {
+                    frame: layout.right_drawer,
+                    level: 1,
+                    alpha: 246.0 / 255.0,
+                    ignores_mouse_events: false,
+                    is_visible: shelf_visible,
+                    background_tag: bg_tag,
+                },
+                false,
+                false,
+            ),
+            (
+                ChromePanelKind::SpatialWall,
+                PanelVisualState {
+                    frame: sp_rect,
+                    level: 0,
+                    alpha: 1.0,
+                    ignores_mouse_events: false,
+                    is_visible: !stage_active,
+                    background_tag: bg_tag,
+                },
+                false,
+                true,
+            ),
+            (
+                ChromePanelKind::NotificationPopover,
+                PanelVisualState {
+                    frame: notif_frame,
+                    level: 1,
+                    alpha: 246.0 / 255.0,
+                    ignores_mouse_events: false,
+                    is_visible: notif_visible,
+                    background_tag: bg_tag,
+                },
+                false,
+                true,
+            ),
+        ];
+
+        let mut out = Vec::new();
+        for (kind, state, preserve_z_order, rounded_corners) in desired {
+            let key = Self::panel_key(kind);
+            let diff = self.diff_cache.diff_and_commit(key, state);
+            if !diff.needs_update() {
+                self.total_skipped_panels = self.total_skipped_panels.saturating_add(1);
+                continue;
+            }
+            if state.is_visible {
+                let _ = self.begin_show(kind);
+            } else {
+                let token = self.begin_fade_out(kind);
+                let _ = self.commit_fade_out(kind, token);
+            }
+            self.total_emitted_commands = self.total_emitted_commands.saturating_add(1);
+            out.push(ChromePanelCommand {
+                kind,
+                diff,
+                state: state.sanitized(),
+                preserve_z_order,
+                rounded_corners,
+                is_dark,
+            });
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.diff_cache.clear();
+        // Reset each fade guard in place WITHOUT clearing the map so `next_seq` never rewinds
+        // and stale fade callbacks cannot ABA-collide with post-reset panels (`BUG-123`, `INV-067`).
+        for guard in self.fade_guards.values_mut() {
+            guard.reset();
+        }
+        self.last_backdrop_policy_action = None;
+    }
+}
+
 // ============================================================================
 // Native Win32 Implementation (Non-Activating Panels, Tray, Hotkeys, GDI+)
 // ============================================================================
@@ -1392,24 +1635,24 @@ pub mod win32 {
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-        TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, GWL_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, MA_NOACTIVATE, MF_SEPARATOR,
-        MF_STRING, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-        SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
-        WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUERYENDSESSION,
-        WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
-        WS_POPUP,
+        AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DeferWindowPos, DestroyMenu, DestroyWindow, DispatchMessageW, EndDeferWindowPos,
+        GetClientRect, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
+        SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+        CW_USEDEFAULT, GWL_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+        IDI_APPLICATION, LWA_ALPHA, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+        WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+        WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::{
-        ChromeAction, ChromePanelKind, ChromeRenderSnapshot, HotkeyId, UnifiedMode,
-        NON_ACTIVATING_PANEL_EX_STYLE,
+        ChromeAction, ChromePanelCommand, ChromePanelKind, ChromePanelSyncPlanner,
+        ChromeRenderSnapshot, HotkeyId, UnifiedMode, NON_ACTIVATING_PANEL_EX_STYLE,
     };
     use crate::ui::theme::WinPalette;
 
@@ -1560,6 +1803,8 @@ pub mod win32 {
         tray_added: bool,
         clipboard_listening: bool,
         hotkeys_registered: Vec<HotkeyId>,
+        /// Zero-flicker diff cache + generation fade guard eliminating redundant `SetWindowPos` (`INV-067`).
+        sync_planner: Mutex<ChromePanelSyncPlanner>,
     }
 
     impl Win32ChromeHost {
@@ -1667,6 +1912,7 @@ pub mod win32 {
                 tray_added: false,
                 clipboard_listening: false,
                 hotkeys_registered: Vec::new(),
+                sync_planner: Mutex::new(ChromePanelSyncPlanner::new()),
             };
             host.install_tray_icon();
             host.register_hotkeys();
@@ -1751,114 +1997,114 @@ pub mod win32 {
             }
         }
 
-        /// Positions all perimeter chrome panels atomically around the active stage monitor work area.
+        fn hwnd_for_panel(&self, kind: ChromePanelKind) -> HWND {
+            match kind {
+                ChromePanelKind::Backdrop => self.backdrop_hwnd,
+                ChromePanelKind::TopBar => self.top_bar_hwnd,
+                ChromePanelKind::BottomRail => self.bottom_rail_hwnd,
+                ChromePanelKind::RightShelf => self.shelf_hwnd,
+                ChromePanelKind::SpatialWall => self.spatial_hwnd,
+                ChromePanelKind::NotificationPopover => self.notification_hwnd,
+            }
+        }
+
+        /// Positions all changed perimeter chrome panels in ONE atomic `BeginDeferWindowPos` batch,
+        /// gated by `PanelFrameDiffCache` + `MonotonicBackdropPolicy` so steady-state frames emit
+        /// **0** redundant `SetWindowPos` / `ShowWindow` / `DwmSetWindowAttribute` calls (`INV-066`, `INV-067`)!
         pub fn sync_perimeter_layout(
             &self,
             work_area: Rect,
             layout: &StageLayout,
             stage_active: bool,
+            has_tiled_anchor: bool,
             shelf_open: bool,
             is_dark: bool,
         ) {
+            let notif_rect = if self.notification_hwnd.is_null() {
+                None
+            } else {
+                let notif_state = RENDER_STATE.get().and_then(|c| {
+                    c.lock().ok().map(|s| {
+                        (
+                            s.notifications_open,
+                            s.notification_items.clone(),
+                            s.active_notification_banner.is_some(),
+                        )
+                    })
+                });
+                match notif_state {
+                    Some((true, items, _)) => Some(
+                        super::NotificationPopoverLayout::compute_popover(
+                            work_area,
+                            layout.top_bar,
+                            &items,
+                        )
+                        .panel_rect,
+                    ),
+                    Some((false, _, true)) => {
+                        Some(super::NotificationPopoverLayout::compute_banner(
+                            work_area,
+                            layout.top_bar,
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+
+            let commands: Vec<ChromePanelCommand> = match self.sync_planner.lock() {
+                Ok(mut planner) => planner.plan_perimeter_sync(
+                    work_area,
+                    layout,
+                    stage_active,
+                    has_tiled_anchor,
+                    shelf_open,
+                    is_dark,
+                    notif_rect,
+                ),
+                Err(_) => Vec::new(),
+            };
+
             unsafe {
-                if stage_active {
-                    position_window(self.backdrop_hwnd, work_area, HWND_BOTTOM, true);
-                    position_window(self.top_bar_hwnd, layout.top_bar, HWND_TOPMOST, true);
-                    position_window(
-                        self.bottom_rail_hwnd,
-                        layout.ribbon_scroll_bar,
-                        HWND_TOPMOST,
-                        true,
-                    );
-                    if shelf_open && layout.shows_right_drawer {
-                        position_window(self.shelf_hwnd, layout.right_drawer, HWND_TOPMOST, true);
-                    } else if !self.shelf_hwnd.is_null() {
-                        ShowWindow(self.shelf_hwnd, SW_HIDE);
-                    }
-                    if !self.spatial_hwnd.is_null() {
-                        ShowWindow(self.spatial_hwnd, SW_HIDE);
-                    }
-                } else {
-                    for hwnd in [self.backdrop_hwnd, self.shelf_hwnd] {
-                        if !hwnd.is_null() {
-                            ShowWindow(hwnd, SW_HIDE);
-                        }
-                    }
-                    // BUG-110 / INV-059: keep BOTH symmetric 44pt top bar & bottom rail ALWAYS visible
-                    // and pixel-locked across Spatial <-> Stage transitions!
-                    position_window(self.top_bar_hwnd, layout.top_bar, HWND_TOPMOST, true);
-                    position_window(
-                        self.bottom_rail_hwnd,
-                        layout.ribbon_scroll_bar,
-                        HWND_TOPMOST,
-                        true,
-                    );
-                    if !self.spatial_hwnd.is_null() {
-                        let sp_rect = super::spatial_window_rect(work_area, layout);
-                        position_window(self.spatial_hwnd, sp_rect, HWND_NOTOPMOST, true);
-                    }
+                // Batch all changed window geometry/Z-level/visibility transitions in ONE HDWP commit!
+                let pos_cmds: Vec<(HWND, &ChromePanelCommand)> = commands
+                    .iter()
+                    .filter(|c| c.diff.needs_window_pos())
+                    .filter_map(|c| {
+                        let hwnd = self.hwnd_for_panel(c.kind);
+                        (!hwnd.is_null()).then_some((hwnd, c))
+                    })
+                    .collect();
+
+                if !pos_cmds.is_empty() {
+                    apply_chrome_panel_batch(&pos_cmds);
                 }
 
-                for hwnd in [
-                    self.top_bar_hwnd,
-                    self.bottom_rail_hwnd,
-                    self.shelf_hwnd,
-                ] {
-                    if !hwnd.is_null() {
-                        apply_dwm_chrome_style(hwnd, is_dark, false);
+                // Only update DWM theme attributes when `background_changed` (or initial reveal),
+                // and repaint changed panels cleanly.
+                for cmd in &commands {
+                    let hwnd = self.hwnd_for_panel(cmd.kind);
+                    if hwnd.is_null() {
+                        continue;
+                    }
+                    if cmd.kind != ChromePanelKind::Backdrop && cmd.diff.background_changed {
+                        apply_dwm_chrome_style(hwnd, cmd.is_dark, cmd.rounded_corners);
+                    }
+                    if cmd.state.is_visible {
                         InvalidateRect(hwnd, null(), 0);
                     }
                 }
-                if !self.spatial_hwnd.is_null() {
-                    apply_dwm_chrome_style(self.spatial_hwnd, is_dark, true);
-                    InvalidateRect(self.spatial_hwnd, null(), 0);
-                }
-                if !self.backdrop_hwnd.is_null() {
-                    InvalidateRect(self.backdrop_hwnd, null(), 0);
-                }
-                if !self.notification_hwnd.is_null() {
-                    let notif_state = RENDER_STATE.get().and_then(|c| {
-                        c.lock().ok().map(|s| {
-                            (
-                                s.notifications_open,
-                                s.notification_items.clone(),
-                                s.active_notification_banner.is_some(),
-                            )
-                        })
-                    });
-                    if let Some((open, items, has_banner)) = notif_state {
-                        if open {
-                            let pop = super::NotificationPopoverLayout::compute_popover(
-                                work_area,
-                                layout.top_bar,
-                                &items,
-                            );
-                            apply_dwm_chrome_style(self.notification_hwnd, is_dark, true);
-                            position_window(
-                                self.notification_hwnd,
-                                pop.panel_rect,
-                                HWND_TOPMOST,
-                                true,
-                            );
-                            InvalidateRect(self.notification_hwnd, null(), 0);
-                        } else if has_banner {
-                            let brect = super::NotificationPopoverLayout::compute_banner(
-                                work_area,
-                                layout.top_bar,
-                            );
-                            apply_dwm_chrome_style(self.notification_hwnd, is_dark, true);
-                            position_window(
-                                self.notification_hwnd,
-                                brect,
-                                HWND_TOPMOST,
-                                true,
-                            );
-                            InvalidateRect(self.notification_hwnd, null(), 0);
-                        } else {
-                            ShowWindow(self.notification_hwnd, SW_HIDE);
-                        }
+                // Keep active visible chrome repainted for dynamic pill/badge/active-ring updates.
+                for hwnd in [
+                    self.top_bar_hwnd,
+                    self.bottom_rail_hwnd,
+                    if stage_active {
+                        self.backdrop_hwnd
                     } else {
-                        ShowWindow(self.notification_hwnd, SW_HIDE);
+                        self.spatial_hwnd
+                    },
+                ] {
+                    if !hwnd.is_null() {
+                        InvalidateRect(hwnd, null(), 0);
                     }
                 }
             }
@@ -2042,23 +2288,67 @@ pub mod win32 {
         );
     }
 
-    unsafe fn position_window(hwnd: HWND, rect: Rect, insert_after: HWND, show: bool) {
-        if hwnd.is_null() {
-            return;
+    unsafe fn apply_chrome_panel_batch(cmds: &[(HWND, &ChromePanelCommand)]) {
+        let mut hdwp = BeginDeferWindowPos(cmds.len() as i32);
+        let mut fallback = hdwp.is_null();
+
+        if !fallback {
+            for &(hwnd, cmd) in cmds {
+                let (insert_after, x, y, w, h, flags) = chrome_cmd_win32_params(cmd);
+                let next = DeferWindowPos(hdwp, hwnd, insert_after, x, y, w, h, flags);
+                if next.is_null() {
+                    fallback = true;
+                    break;
+                }
+                hdwp = next;
+            }
+            if !fallback && EndDeferWindowPos(hdwp) == 0 {
+                fallback = true;
+            }
         }
-        let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { 0 };
-        SetWindowPos(
-            hwnd,
+
+        if fallback {
+            for &(hwnd, cmd) in cmds {
+                if !cmd.state.is_visible {
+                    ShowWindow(hwnd, SW_HIDE);
+                    continue;
+                }
+                let (insert_after, x, y, w, h, flags) = chrome_cmd_win32_params(cmd);
+                SetWindowPos(hwnd, insert_after, x, y, w, h, flags);
+            }
+        }
+    }
+
+    fn chrome_cmd_win32_params(cmd: &ChromePanelCommand) -> (HWND, i32, i32, i32, i32, u32) {
+        let mut flags = SWP_NOACTIVATE;
+        if !cmd.state.is_visible {
+            flags |= SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            return (HWND_BOTTOM, 0, 0, 0, 0, flags);
+        }
+        flags |= SWP_SHOWWINDOW;
+        let insert_after = if cmd.preserve_z_order {
+            flags |= SWP_NOZORDER;
+            HWND_BOTTOM
+        } else if cmd.state.level > 0 {
+            HWND_TOPMOST
+        } else if cmd.state.level < 0 {
+            HWND_BOTTOM
+        } else {
+            HWND_NOTOPMOST
+        };
+        if !cmd.diff.frame_changed && !cmd.diff.visibility_changed {
+            flags |= SWP_NOMOVE | SWP_NOSIZE;
+            return (insert_after, 0, 0, 0, 0, flags);
+        }
+        let r = cmd.state.frame;
+        (
             insert_after,
-            rect.min_x().round() as i32,
-            rect.min_y().round() as i32,
-            rect.width.round().max(1.0) as i32,
-            rect.height.round().max(1.0) as i32,
+            r.min_x().round() as i32,
+            r.min_y().round() as i32,
+            r.width.round().max(1.0) as i32,
+            r.height.round().max(1.0) as i32,
             flags,
-        );
-        if show {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        )
     }
 
     fn register_panel_class(hinstance: *mut core::ffi::c_void, kind: ChromePanelKind) {

@@ -27,18 +27,26 @@ extension MissionStore {
       if ribbonMaxColumns != c { ribbonMaxColumns = c; storage.saveSetting(key: "ribbon_max_columns", value: c) }
       if viewMode != .stage { viewMode = .stage; appCardService.isScanningAllowed = false; storage.saveSetting(key: "view_mode", value: ViewMode.stage.rawValue) }
       commitRibbonChange(anchorId: ribbonAnchorEntityId ?? activeEntityId, currentCap: c)
+      syncFrontmostWindowCreatedWatcher()
     }
   }
   nonisolated static func canSafelyQuit(pid: pid_t, ownPid: pid_t = ProcessInfo.processInfo.processIdentifier) -> Bool { pid > 0 && pid != ownPid }
   func quitEntityApp(_ entity: StageEntity) {
     let pid: pid_t = entity.pid > 0 ? pid_t(entity.pid) : (!entity.bundleId.isEmpty ? (NSRunningApplication.runningApplications(withBundleIdentifier: entity.bundleId).first?.processIdentifier ?? 0) : 0)
     guard Self.canSafelyQuit(pid: pid) else { showToast("无法退出 \(entity.name)"); return }
-    _ = tilingEngine.releaseBorrowedWindowForQuit(entityId: entity.id, pid: pid); if spatialPeekEntityId == entity.id { closeSpatialPeek(restoreWindow: false) }
+    _ = tilingEngine.releaseBorrowedWindowForQuit(entityId: entity.id, pid: pid); _ = tilingEngine.releaseSlotReservation(entityId: entity.id, bundleId: entity.bundleId, pid: pid); if spatialPeekEntityId == entity.id { closeSpatialPeek(restoreWindow: false) }
     NSRunningApplication(processIdentifier: pid)?.terminate(); showToast("已请求退出 \(entity.name)")
     Task { [weak self] in try? await Task.sleep(nanoseconds: 350_000_000); guard let self, !self.hasShutDown else { return }; await self.refreshEntities(); if self.viewMode == .stage && self.perimeterStage.isActive { self.perimeterStage.syncStageLayout(forceRetile: true) } }
   }
 
-  private func windowedEntityMap() -> (ordered: [StageEntity], byId: [String: StageEntity]) { let alive = entities.filter { $0.windowCount > 0 && $0.pid > 0 }, byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }); return (RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: alive.map(\.id)).compactMap { byId[$0] }, byId) }
+  private func windowedEntityMap() -> (ordered: [StageEntity], byId: [String: StageEntity]) {
+    let now = CFAbsoluteTimeGetCurrent(), hasRes = !tilingEngine.slotReservations.isEmpty
+    let alive = entities.filter { e in
+      (e.windowCount > 0 && e.pid > 0) || (hasRes && (e.isRunning || e.pid > 0) && tilingEngine.isSlotReserved(entityId: e.id, bundleId: e.bundleId, pid: pid_t(e.pid), now: now))
+    }
+    let byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    return (RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: alive.map(\.id)).compactMap { byId[$0] }, byId)
+  }
   func ribbonWindowedEntities() -> [StageEntity] { windowedEntityMap().ordered }
   func ribbonVisibleEntities() -> [StageEntity] { let byId = windowedEntityMap().byId; return ribbonViewport().visibleIds.compactMap { byId[$0] } }
   func ribbonViewport(offset overrideOffset: Int? = nil) -> RibbonStrip.Viewport {
@@ -68,7 +76,7 @@ extension MissionStore {
     else { bringToFront(id) }; syncCaptureTargets()
   }
   func enterTrueWindowStage(_ entityId: String) { recordEntityUse(entityId); activeEntityId = entityId; ribbonAnchorEntityId = entityId; bringToFront(entityId); selectUnifiedMode(.stage(1)) }
-  func syncPerimeterIfActive() { if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: false) } }
+  func syncPerimeterIfActive() { if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: false) }; syncFrontmostWindowCreatedWatcher() }
   func toggleFocusRightShelf() { focusRightShelfOpen.toggle() }
   func focusOrderedEntities(freezeOrder: Bool) -> [StageEntity] {
     let byId = Dictionary(entities.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -84,7 +92,7 @@ extension MissionStore {
     focusUsageSaveTask = Task.detached(priority: .utility) { try? await Task.sleep(nanoseconds: UInt64(StageTiming.focusUsageSaveDebounceSeconds * 1_000_000_000)); if !Task.isCancelled, let d = try? JSONEncoder().encode(snap) { UserDefaults.standard.set(d, forKey: key) } }
   }
   func setWindowAlias(_ entityId: String, alias: String) { let t = alias.trimmingCharacters(in: .whitespacesAndNewlines); windowAliases[entityId] = t.isEmpty ? nil : t; recomputeEntities(); storage.saveSetting(key: "window_aliases", value: windowAliases); showToast(t.isEmpty ? "已清除窗口备注名" : "已标注窗口名：\(t)") }
-  func setViewMode(_ mode: ViewMode) { guard viewMode != mode else { return }; pendingDeminiaturizeMode = nil; if mode != .spatial { closeSpatialPeek(restoreWindow: false) }; viewMode = mode; appCardService.isScanningAllowed = (mode == .spatial); syncCaptureTargets(); perimeterStage.syncStageLayout(forceRetile: mode == .stage); storage.saveSetting(key: "view_mode", value: mode.rawValue) }
+  func setViewMode(_ mode: ViewMode) { guard viewMode != mode else { return }; pendingDeminiaturizeMode = nil; if mode != .spatial { closeSpatialPeek(restoreWindow: false) }; viewMode = mode; appCardService.isScanningAllowed = (mode == .spatial); syncCaptureTargets(); perimeterStage.syncStageLayout(forceRetile: mode == .stage); syncFrontmostWindowCreatedWatcher(); storage.saveSetting(key: "view_mode", value: mode.rawValue) }
   func setRibbonMaxColumns(_ cols: Int) { let c = max(1, min(3, cols)); if viewMode != .stage { selectUnifiedMode(.stage(c)); return }; guard ribbonMaxColumns != c else { return }; ribbonMaxColumns = c; commitRibbonChange(anchorId: ribbonAnchorEntityId ?? activeEntityId, currentCap: ribbonEffectiveColumns); storage.saveSetting(key: "ribbon_max_columns", value: c) }
   func reorderRibbonEntity(id: String, toIndex: Int) { let r = RibbonStrip.reorder(orderedIds: ribbonViewport().orderedIds, pinnedIds: ribbonPinnedIds, fromId: id, toIndex: toIndex); guard r.baseOrderIds != ribbonBaseOrderIds || r.pinnedIds != ribbonPinnedIds else { return }; ribbonBaseOrderIds = r.baseOrderIds; if r.pinnedIds != ribbonPinnedIds { ribbonPinnedIds = r.pinnedIds; storage.saveSetting(key: "ribbon_pinned_ids", value: ribbonPinnedIds) }; storage.saveSetting(key: "ribbon_base_order_ids", value: ribbonBaseOrderIds); ribbonAnchorEntityId = id; commitRibbonChange(anchorId: id) }
   func restoreAllBorrowedWindowsNow() {
@@ -113,32 +121,72 @@ extension MissionStore {
   @discardableResult func returnSingleBorrowedWindow(_ entityId: String) -> Bool { let l = entityLabel(entityId); guard tilingEngine.returnSingleWindow(entityId: entityId) else { showToast("「\(l)」当前没有已借出的原位记录"); return false }; showToast("已将「\(l)」归还到原始位置与尺寸"); return true }
   func adoptExternalEntity(_ entityId: String) { guard viewMode == .stage, perimeterStage.isActive, entities.contains(where: { $0.id == entityId && $0.windowCount > 0 && $0.pid > 0 }) else { return }; perimeterStage.markProgrammaticSwitch(); focusRibbonEntity(entityId) }
 
+  nonisolated static func compactColdLaunchDelays(_ raw: [TimeInterval], maxSteps: Int = 5, maxTotalSeconds: TimeInterval = 2.4) -> [TimeInterval] {
+    let capSteps = max(1, maxSteps)
+    let capTotal: TimeInterval = (maxTotalSeconds.isFinite && maxTotalSeconds >= 0) ? maxTotalSeconds : 2.4
+    let sortedValid = raw.filter { $0.isFinite && $0 >= 0 }.sorted()
+    var out: [TimeInterval] = [], total: TimeInterval = 0
+    for d in sortedValid {
+      if out.count >= capSteps { break }
+      if let last = out.last, abs(d - last) < 1e-6 { continue }
+      let nextTotal = total + d
+      guard nextTotal.isFinite && nextTotal <= capTotal else { break }
+      out.append(d); total = nextTotal
+    }
+    return out.isEmpty ? [0.0] : out
+  }
+
   func handleTiledAppWindowReplacement(pid: pid_t, newWindowId: Int, newRect: CGRect) {
     guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
-    Task { [weak self] in
-      guard let self else { return }; await self.refreshEntities(); guard self.viewMode == .stage, self.perimeterStage.isActive else { return }; let win = self.ribbonWindowedEntities()
+    let curEnt = entities.first(where: { $0.pid == Int(pid) && ribbonDisplayedIds.contains($0.id) }) ?? entities.first(where: { $0.pid == Int(pid) })
+    let slotIdx = curEnt.flatMap { ribbonDisplayedIds.firstIndex(of: $0.id) } ?? 0
+    _ = tilingEngine.reserveSlot(entityId: curEnt?.id, bundleId: curEnt?.bundleId ?? "", pid: pid, slotIndex: slotIdx)
+    windowReplacementTask?.cancel()
+    windowReplacementTask = Task { [weak self] in
+      guard let self else { return }; await self.refreshEntities(); guard !Task.isCancelled, self.viewMode == .stage, self.perimeterStage.isActive else { return }; let win = self.ribbonWindowedEntities()
       if let e = win.first(where: { $0.windowId == newWindowId }) ?? win.first(where: { $0.pid == Int(pid) && self.ribbonDisplayedIds.contains($0.id) }) ?? win.first(where: { $0.pid == Int(pid) }) {
+        if newWindowId > 0 { _ = self.tilingEngine.bindSlotReservation(entityId: e.id, bundleId: e.bundleId, pid: pid, windowId: newWindowId) }
         self.tilingEngine.invalidateWindowAndReconcileCapabilities(pid: pid, entityId: e.id, bundleId: e.bundleId, liveSize: newRect.size); self.perimeterStage.markProgrammaticSwitch()
         if !self.ribbonDisplayedIds.contains(e.id) { self.focusRibbonEntity(e.id) } else { self.perimeterStage.syncStageLayout(forceRetile: true) }
       } else { AXWindowGateway.invalidateCache(forPid: pid); self.perimeterStage.syncStageLayout(forceRetile: true) }
     }
   }
   func refreshAndAdoptForegroundApp(pid: pid_t, bundleId: String) {
-    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }; if coldLaunchAdoptPid == pid, let ex = coldLaunchAdoptTask, !ex.isCancelled { return }
+    guard viewMode == .stage, perimeterStage.isActive, pid > 0 else { return }
+    if coldLaunchAdoptPid == pid, let ex = coldLaunchAdoptTask, !ex.isCancelled { return }
+    if case .deferUntil = coldLaunchCoalescer.submit(pid, now: CFAbsoluteTimeGetCurrent()), coldLaunchAdoptPid == pid { return }
     coldLaunchAdoptTask?.cancel(); coldLaunchAdoptPid = pid
+    let slotIdx = min(max(0, ribbonMaxColumns - 1), ribbonDisplayedIds.count)
+    _ = tilingEngine.reserveSlot(entityId: nil, bundleId: bundleId, pid: pid, slotIndex: slotIdx)
+    let schedule = Self.compactColdLaunchDelays(StageTiming.coldLaunchRetryDelaysSeconds)
     coldLaunchAdoptTask = Task { [weak self] in
-      defer { Task { @MainActor [weak self] in if self?.coldLaunchAdoptPid == pid { self?.coldLaunchAdoptTask = nil; self?.coldLaunchAdoptPid = 0 } } }
-      for delay in StageTiming.coldLaunchRetryDelaysSeconds {
+      var adopted = false
+      defer {
+        let didAdopt = adopted
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          if !didAdopt { _ = self.tilingEngine.releaseSlotReservation(entityId: nil, bundleId: bundleId, pid: pid) }
+          if self.coldLaunchAdoptPid == pid { self.coldLaunchAdoptTask = nil; self.coldLaunchAdoptPid = 0 }
+        }
+      }
+      for (stepIdx, delay) in schedule.enumerated() {
         if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
         guard !Task.isCancelled, let self, self.viewMode == .stage, self.perimeterStage.isActive else { return }
+        if NSRunningApplication(processIdentifier: pid)?.isTerminated == true { return }
+        let isFinalStep = (stepIdx == schedule.count - 1)
+        if stepIdx > 0 && !isFinalStep {
+          let snaps = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true)
+          let hasLiveWin = snaps.contains { $0.pid == pid && $0.alpha > 0.01 && StageLayout.isManageableWindowSize(width: $0.bounds.width, height: $0.bounds.height) }
+          if !hasLiveWin { continue }
+        }
         await self.refreshEntities(); guard !Task.isCancelled, self.viewMode == .stage, self.perimeterStage.isActive else { return }
         let win = self.ribbonWindowedEntities()
-        if let t = win.first(where: { $0.pid == Int(pid) }) ?? (!bundleId.isEmpty ? win.first(where: { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) : nil) {
+        if let t = win.first(where: { $0.pid == Int(pid) && $0.windowCount > 0 }) ?? (!bundleId.isEmpty ? win.first(where: { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame && $0.windowCount > 0 }) : nil) {
           let f = NSWorkspace.shared.frontmostApplication; guard f?.processIdentifier == pid || (!bundleId.isEmpty && f?.bundleIdentifier?.caseInsensitiveCompare(bundleId) == .orderedSame) else { return }
           if let b = t.windowBounds, let sq = self.perimeterStage.activeStageQuartzBounds, !StageLayout.isForeignWindowInStage(windowRect: CGRect(x: b.x, y: b.y, width: b.width, height: b.height), stageBounds: sq) { return }
-          self.perimeterStage.recordExternalAdoption(entityId: t.id); self.adoptExternalEntity(t.id); return
+          if let wid = t.windowId, wid > 0 { _ = self.tilingEngine.bindSlotReservation(entityId: t.id, bundleId: t.bundleId, pid: pid, windowId: wid) }
+          adopted = true; self.perimeterStage.recordExternalAdoption(entityId: t.id); self.adoptExternalEntity(t.id); return
         }
-        if NSRunningApplication(processIdentifier: pid)?.isTerminated == true { return }
       }
     }
   }
@@ -177,7 +225,7 @@ extension MissionStore {
   func resumeAfterWindowReopen() { appCardService.isScanningAllowed = (viewMode == .spatial); captureService.start(); syncCaptureTargets() }
   func zoomOrExitStage() { selectUnifiedMode(.spatial) }
   func openApplicationsFolderInFinder() { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true)) }
-  private func exitStageAndPauseCapture() { perimeterStage.deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true); appCardService.isScanningAllowed = false; captureService.stop(); viewMode = .spatial }
+  private func exitStageAndPauseCapture() { detachFrontmostWindowCreatedWatcher(); perimeterStage.deactivateIfNeeded(reactivateMainWindow: false, restoreWindows: true); appCardService.isScanningAllowed = false; captureService.stop(); viewMode = .spatial }
   func closeStageWindow() { pendingDeminiaturizeMode = nil; exitStageAndPauseCapture(); tilingEngine.mainMacStageWindow()?.orderOut(nil); storage.saveSetting(key: "view_mode", value: ViewMode.spatial.rawValue) }
   func minimizeStageWindow() { let saved = viewMode; exitStageAndPauseCapture(); guard let win = tilingEngine.mainMacStageWindow() else { return }; if saved == .stage { pendingDeminiaturizeMode = saved }; installDeminiaturizeObserverIfNeeded(for: win); win.ignoresMouseEvents = false; win.level = .normal; win.alphaValue = 1; win.orderFront(nil); win.miniaturize(nil) }
   func openMacApplicationsLauncher() {
@@ -194,8 +242,11 @@ extension MissionStore {
   func launchOrFocusDockApp(_ item: SystemDockAppItem) {
     let bid = item.bundleId.lowercased()
     if let e = entities.first(where: { (!bid.isEmpty && $0.bundleId.lowercased() == bid) || $0.appPath == item.appPath }), e.windowCount > 0 { if viewMode == .stage { focusRibbonEntity(e.id) } else { openSpatialPeek(e.id) }; return }
+    if viewMode == .stage && perimeterStage.isActive && !item.bundleId.isEmpty {
+      _ = tilingEngine.reserveSlot(entityId: nil, bundleId: item.bundleId, pid: 0, slotIndex: min(max(0, ribbonMaxColumns - 1), ribbonDisplayedIds.count))
+    }
     let c = NSWorkspace.OpenConfiguration(); c.activates = true; c.addsToRecentItems = true
-    NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: item.appPath), configuration: c) { [weak self] _, e in if let e { Task { @MainActor in self?.showToast("无法打开「\(item.name)」：\(e.localizedDescription)") } } }; showToast("正在打开「\(item.name)」")
+    NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: item.appPath), configuration: c) { [weak self] _, e in if let e { Task { @MainActor in _ = self?.tilingEngine.releaseSlotReservation(entityId: nil, bundleId: item.bundleId, pid: 0); self?.showToast("无法打开「\(item.name)」：\(e.localizedDescription)") } } }; showToast("正在打开「\(item.name)」")
   }
   func openSystemDockSettings() { if let u = URL(string: "x-apple.systempreferences:com.apple.Desktop-Settings.extension") { NSWorkspace.shared.open(u) }; showToast("请在「桌面与程序坞」中打开「自动隐藏和显示程序坞」") }
   func refreshAvailableDisplays() { let l = PerimeterStageController.currentDisplayDescriptors(); if availableDisplays != l { availableDisplays = l } }

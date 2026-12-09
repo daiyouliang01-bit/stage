@@ -1623,3 +1623,577 @@ impl MinWidthLearner {
         changed
     }
 }
+
+// ===========================================================================
+// Round 6: Zero-Flicker Monotonic Backdrop Policy, PanelFrameDiffCache &
+// Generation-Guarded PanelFadeGuard (`BUG-119`, `BUG-120`, `BUG-123`, `INV-066`, `INV-067`)
+// ===========================================================================
+
+/// Deterministic monotonic backdrop Z-order transition action (`BUG-119`, `BUG-120`, `INV-066`).
+///
+/// By construction, this enum has **NO** variant that hoists the backdrop ahead of surviving or
+/// newly adopting Stage target windows (`orderFrontRegardless` before target raise is impossible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackdropTransitionAction {
+    /// Leave backdrop at its current Z-order without redundant OS mutations or flicker.
+    KeepCurrent,
+    /// Monotonically anchor backdrop strictly below `window_id` (lowest visible target or hosted lightbox).
+    AnchorBelowWindow(u64),
+    /// Order backdrop safely to the back (used only when no surviving/pending targets can anchor it,
+    /// or when backdrop accidentally ended up above an un-anchored target).
+    OrderBackSafely,
+    /// Defer backdrop Z-order mutation until async target window raising completes (Raise-Before-Anchor).
+    DeferUntilTargetsRaised,
+}
+
+impl BackdropTransitionAction {
+    /// Always `false`: no action emitted by [`MonotonicBackdropPolicy`] may hoist the backdrop
+    /// in front of surviving or adopting Stage windows (`INV-066`).
+    #[inline]
+    pub const fn hoists_above_targets(self) -> bool {
+        false
+    }
+
+    /// Returns the anchor window ID when this action is [`Self::AnchorBelowWindow`].
+    #[inline]
+    pub const fn anchor_window_id(self) -> Option<u64> {
+        match self {
+            Self::AnchorBelowWindow(wid) => Some(wid),
+            _ => None,
+        }
+    }
+}
+
+/// Pure decision context for [`MonotonicBackdropPolicy::decide`] (`INV-066`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackdropTransitionContext {
+    pub stage_active: bool,
+    /// True when at least one already-tiled Stage window survives on screen.
+    pub has_surviving_targets: bool,
+    /// True when a newly opened / cold-launching / `Cmd+N` window is being adopted or reserved.
+    pub has_pending_adopted_targets: bool,
+    /// True only AFTER target windows have been raised/placed (or are raised in the same atomic batch).
+    pub targets_raised: bool,
+    /// Lowest Z-order visible target window or hosted media lightbox (`> 0`), if any.
+    #[serde(default)]
+    pub lowest_visible_anchor_wid: Option<u64>,
+    /// Window ID the backdrop is currently anchored below (`> 0`), if known.
+    #[serde(default)]
+    pub current_anchor_wid: Option<u64>,
+    pub backdrop_currently_visible: bool,
+    /// True if an OS probe detected the backdrop currently sitting ABOVE any surviving/adopted target.
+    pub backdrop_above_any_target: bool,
+    /// True if a displaced or unrelated foreign window on Stage is currently sitting above the backdrop.
+    pub has_foreign_above_backdrop: bool,
+}
+
+/// Pure, panic-free monotonic backdrop Z-order state machine (`BUG-119`, `BUG-120`, `INV-066`).
+///
+/// Guarantees:
+/// 1. Whenever `has_surviving_targets || has_pending_adopted_targets`, NEVER hoists the backdrop
+///    before targets are raised (`DeferUntilTargetsRaised` while `!targets_raised`).
+/// 2. If `backdrop_above_any_target` is ever observed, IMMEDIATELY recovers without waiting by
+///    anchoring below `lowest_visible_anchor_wid` (if non-zero) or `OrderBackSafely`.
+/// 3. Once `targets_raised` holds, monotonically anchors strictly below `lowest_visible_anchor_wid`
+///    (or emits `KeepCurrent` when already cleanly anchored with zero foreign windows above).
+/// 4. When Stage is inactive or genuinely empty (no surviving and no pending targets), never traps
+///    the desktop behind a hoisted backdrop (`OrderBackSafely` if visible, else `KeepCurrent`).
+pub struct MonotonicBackdropPolicy;
+
+impl MonotonicBackdropPolicy {
+    /// Evaluates the exact monotonic backdrop transition for `ctx`.
+    #[inline]
+    pub const fn decide(ctx: &BackdropTransitionContext) -> BackdropTransitionAction {
+        if !ctx.stage_active {
+            return if ctx.backdrop_currently_visible {
+                BackdropTransitionAction::OrderBackSafely
+            } else {
+                BackdropTransitionAction::KeepCurrent
+            };
+        }
+
+        let valid_anchor = match ctx.lowest_visible_anchor_wid {
+            Some(wid) if wid != 0 => Some(wid),
+            _ => None,
+        };
+        let valid_current = match ctx.current_anchor_wid {
+            Some(wid) if wid != 0 => Some(wid),
+            _ => None,
+        };
+        let has_any_target = ctx.has_surviving_targets || ctx.has_pending_adopted_targets;
+
+        // Emergency blackout recovery: if backdrop is above ANY surviving/adopted target,
+        // uncover targets immediately (never defer while targets are buried!).
+        if ctx.backdrop_above_any_target {
+            return match valid_anchor {
+                Some(wid) => BackdropTransitionAction::AnchorBelowWindow(wid),
+                None => BackdropTransitionAction::OrderBackSafely,
+            };
+        }
+
+        if !has_any_target {
+            return if ctx.backdrop_currently_visible {
+                BackdropTransitionAction::OrderBackSafely
+            } else {
+                BackdropTransitionAction::KeepCurrent
+            };
+        }
+
+        // Core INV-066 Raise-Before-Anchor rule: while targets have not yet been raised,
+        // never hoist backdrop ahead of surviving/adopting targets.
+        if !ctx.targets_raised {
+            return BackdropTransitionAction::DeferUntilTargetsRaised;
+        }
+
+        match valid_anchor {
+            Some(wid) => {
+                let already_anchored = ctx.backdrop_currently_visible
+                    && !ctx.has_foreign_above_backdrop
+                    && match valid_current {
+                        Some(cur) => cur == wid,
+                        None => false,
+                    };
+                if already_anchored {
+                    BackdropTransitionAction::KeepCurrent
+                } else {
+                    BackdropTransitionAction::AnchorBelowWindow(wid)
+                }
+            }
+            None => {
+                if ctx.has_pending_adopted_targets {
+                    BackdropTransitionAction::DeferUntilTargetsRaised
+                } else if ctx.backdrop_currently_visible {
+                    BackdropTransitionAction::OrderBackSafely
+                } else {
+                    BackdropTransitionAction::KeepCurrent
+                }
+            }
+        }
+    }
+
+    /// Convenience predicate confirming pre-raise backdrop hoisting is strictly forbidden whenever
+    /// any surviving or adopting Stage window exists (`INV-066`).
+    #[inline]
+    pub const fn forbids_pre_raise_hoist(
+        has_surviving_targets: bool,
+        has_pending_adopted_targets: bool,
+    ) -> bool {
+        has_surviving_targets || has_pending_adopted_targets
+    }
+
+    /// Computes a [`BackdropTransitionAction`] directly from a front-to-back window stack probe
+    /// (`BUG-119`, `BUG-120`, `INV-066`).
+    ///
+    /// - `front_to_back_wids`: OS Z-order list, index 0 = frontmost.
+    /// - `backdrop_wid`: Backdrop window ID (`0` -> `KeepCurrent`).
+    /// - `target_wids`: Active tiled target window IDs.
+    /// - `hosted_lightbox_wids`: Hosted secondary media lightbox window IDs protected alongside targets.
+    /// - `ignored_wids`: Own Stage chrome / transient overlay window IDs exempt from foreign checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_from_stack(
+        stage_active: bool,
+        front_to_back_wids: &[u64],
+        backdrop_wid: u64,
+        target_wids: &[u64],
+        hosted_lightbox_wids: &[u64],
+        ignored_wids: &[u64],
+        has_pending_adopted_targets: bool,
+        targets_raised: bool,
+        current_anchor_wid: Option<u64>,
+        backdrop_currently_visible: bool,
+    ) -> BackdropTransitionAction {
+        if backdrop_wid == 0 {
+            return BackdropTransitionAction::KeepCurrent;
+        }
+        let mut seen_bd = false;
+        let mut lowest_visible_anchor: Option<u64> = None;
+        let mut any_target_visible = false;
+        let mut backdrop_above_any_target = false;
+        let mut has_foreign_above_backdrop = false;
+
+        for &wid in front_to_back_wids {
+            if wid == 0 {
+                continue;
+            }
+            if wid == backdrop_wid {
+                seen_bd = true;
+                continue;
+            }
+            if ignored_wids.contains(&wid) {
+                continue;
+            }
+            let is_target = target_wids.contains(&wid);
+            let is_lightbox = hosted_lightbox_wids.contains(&wid);
+            if is_target || is_lightbox {
+                if is_target {
+                    any_target_visible = true;
+                }
+                lowest_visible_anchor = Some(wid);
+                if seen_bd {
+                    backdrop_above_any_target = true;
+                }
+            } else if !seen_bd {
+                has_foreign_above_backdrop = true;
+            }
+        }
+
+        let has_surviving_targets = any_target_visible || target_wids.iter().any(|&w| w != 0);
+        let ctx = BackdropTransitionContext {
+            stage_active,
+            has_surviving_targets,
+            has_pending_adopted_targets,
+            targets_raised,
+            lowest_visible_anchor_wid: lowest_visible_anchor,
+            current_anchor_wid,
+            backdrop_currently_visible: backdrop_currently_visible || seen_bd,
+            backdrop_above_any_target,
+            has_foreign_above_backdrop,
+        };
+        Self::decide(&ctx)
+    }
+}
+
+/// Visual & Z-level state snapshot for a single Stage chrome/backdrop panel (`BUG-123`, `INV-067`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelVisualState {
+    pub frame: Rect,
+    pub level: i32,
+    pub alpha: f64,
+    pub ignores_mouse_events: bool,
+    pub is_visible: bool,
+    pub background_tag: u64,
+}
+
+impl Default for PanelVisualState {
+    fn default() -> Self {
+        Self {
+            frame: Rect::ZERO,
+            level: 0,
+            alpha: 1.0,
+            ignores_mouse_events: false,
+            is_visible: false,
+            background_tag: 0,
+        }
+    }
+}
+
+impl PanelVisualState {
+    /// Returns a NaN/Inf-free canonical snapshot so adversarial floats never trigger dirty loops.
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        let frame = self.frame.sanitized();
+        let alpha = if self.alpha.is_finite() {
+            self.alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            frame,
+            level: self.level,
+            alpha,
+            ignores_mouse_events: self.ignores_mouse_events,
+            is_visible: self.is_visible,
+            background_tag: self.background_tag,
+        }
+    }
+}
+
+/// Minimal set of OS panel mutations required to transition from `prev` to `next` (`INV-067`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelDiff {
+    pub frame_changed: bool,
+    pub level_changed: bool,
+    pub alpha_changed: bool,
+    pub ignores_mouse_changed: bool,
+    pub visibility_changed: bool,
+    pub background_changed: bool,
+}
+
+impl PanelDiff {
+    pub const NONE: Self = Self {
+        frame_changed: false,
+        level_changed: false,
+        alpha_changed: false,
+        ignores_mouse_changed: false,
+        visibility_changed: false,
+        background_changed: false,
+    };
+
+    pub const ALL: Self = Self {
+        frame_changed: true,
+        level_changed: true,
+        alpha_changed: true,
+        ignores_mouse_changed: true,
+        visibility_changed: true,
+        background_changed: true,
+    };
+
+    /// Returns `true` iff at least one OS mutation is needed (`prev != next`).
+    #[inline]
+    pub const fn needs_update(self) -> bool {
+        self.frame_changed
+            || self.level_changed
+            || self.alpha_changed
+            || self.ignores_mouse_changed
+            || self.visibility_changed
+            || self.background_changed
+    }
+
+    /// Returns `true` iff window frame, Z-level, or visibility changed (`SetWindowPos` / `setFrame`).
+    #[inline]
+    pub const fn needs_window_pos(self) -> bool {
+        self.frame_changed || self.level_changed || self.visibility_changed
+    }
+
+    /// Number of distinct panel properties that changed (`0..=6`).
+    #[inline]
+    pub const fn mutation_count(self) -> u32 {
+        (self.frame_changed as u32)
+            + (self.level_changed as u32)
+            + (self.alpha_changed as u32)
+            + (self.ignores_mouse_changed as u32)
+            + (self.visibility_changed as u32)
+            + (self.background_changed as u32)
+    }
+}
+
+/// Pure, panic-free diff cache suppressing redundant OS chrome/panel mutations (`BUG-123`, `INV-067`).
+///
+/// Guarantees:
+/// - When `prev == next` (after finite sanitization and within tolerance), emits [`PanelDiff::NONE`]
+///   (`needs_update() == false`, **0 OS panel mutations**!).
+/// - Repeated identical or NaN-poisoned frames never cause flicker or dirty loops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelFrameDiffCache {
+    entries: HashMap<String, PanelVisualState>,
+    frame_tolerance: f64,
+    alpha_tolerance: f64,
+}
+
+impl Default for PanelFrameDiffCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelFrameDiffCache {
+    pub const DEFAULT_FRAME_TOLERANCE: f64 = 0.25;
+    pub const DEFAULT_ALPHA_TOLERANCE: f64 = 0.001;
+
+    pub fn new() -> Self {
+        Self::with_tolerances(Self::DEFAULT_FRAME_TOLERANCE, Self::DEFAULT_ALPHA_TOLERANCE)
+    }
+
+    pub fn with_tolerances(frame_tolerance: f64, alpha_tolerance: f64) -> Self {
+        let ft = if frame_tolerance.is_finite() && frame_tolerance >= 0.0 {
+            frame_tolerance.min(16.0)
+        } else {
+            Self::DEFAULT_FRAME_TOLERANCE
+        };
+        let at = if alpha_tolerance.is_finite() && alpha_tolerance >= 0.0 {
+            alpha_tolerance.min(0.5)
+        } else {
+            Self::DEFAULT_ALPHA_TOLERANCE
+        };
+        Self {
+            entries: HashMap::new(),
+            frame_tolerance: ft,
+            alpha_tolerance: at,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, panel_id: &str) -> Option<PanelVisualState> {
+        self.entries.get(panel_id).copied()
+    }
+
+    #[inline]
+    fn compute_diff(&self, prev: PanelVisualState, next: PanelVisualState) -> PanelDiff {
+        let frame_changed = (prev.frame.x - next.frame.x).abs() > self.frame_tolerance
+            || (prev.frame.y - next.frame.y).abs() > self.frame_tolerance
+            || (prev.frame.width - next.frame.width).abs() > self.frame_tolerance
+            || (prev.frame.height - next.frame.height).abs() > self.frame_tolerance;
+        let alpha_changed = (prev.alpha - next.alpha).abs() > self.alpha_tolerance;
+        PanelDiff {
+            frame_changed,
+            level_changed: prev.level != next.level,
+            alpha_changed,
+            ignores_mouse_changed: prev.ignores_mouse_events != next.ignores_mouse_events,
+            visibility_changed: prev.is_visible != next.is_visible,
+            background_changed: prev.background_tag != next.background_tag,
+        }
+    }
+
+    /// Computes minimal diff against the cached state WITHOUT mutating the cache.
+    pub fn diff_only(&self, panel_id: &str, next: PanelVisualState) -> PanelDiff {
+        let clean = next.sanitized();
+        match self.entries.get(panel_id) {
+            Some(&prev) => self.compute_diff(prev, clean),
+            None => PanelDiff::ALL,
+        }
+    }
+
+    /// Computes minimal diff against the cached state and commits `next` if any field changed.
+    /// Returns [`PanelDiff::NONE`] (`needs_update() == false`) whenever `prev == next` (`INV-067`).
+    pub fn diff_and_commit(&mut self, panel_id: &str, next: PanelVisualState) -> PanelDiff {
+        let clean = next.sanitized();
+        match self.entries.get(panel_id).copied() {
+            Some(prev) => {
+                let diff = self.compute_diff(prev, clean);
+                if diff.needs_update() {
+                    self.entries.insert(panel_id.to_string(), clean);
+                }
+                diff
+            }
+            None => {
+                self.entries.insert(panel_id.to_string(), clean);
+                PanelDiff::ALL
+            }
+        }
+    }
+
+    pub fn invalidate(&mut self, panel_id: &str) -> bool {
+        self.entries.remove(panel_id).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Monotonic generation token guard preventing stale `animateOut` / delayed hide callbacks from
+/// erroneously hiding a panel that was re-shown (`BUG-123`, `INV-067`).
+///
+/// Core invariants:
+/// - `next_seq` is globally monotonic and NEVER rewinds across `reset()` / `invalidate_pending_fades()`,
+///   eliminating `[begin_fade_out, reset, begin_fade_out/begin_show]` ABA token collisions.
+/// - Whenever `fade_gen < show_gen`, `should_complete_fade_out(fade_gen)` and
+///   `commit_fade_out(fade_gen)` strictly return `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelFadeGuard {
+    next_seq: u64,
+    show_gen: u64,
+    active_fade_gen: Option<u64>,
+    visible_intent: bool,
+}
+
+impl Default for PanelFadeGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelFadeGuard {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            next_seq: 1,
+            show_gen: 0,
+            active_fade_gen: None,
+            visible_intent: false,
+        }
+    }
+
+    #[inline]
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = if self.next_seq == 0 { 1 } else { self.next_seq };
+        self.next_seq = seq.saturating_add(1);
+        seq
+    }
+
+    /// Pure stateless generation check (`INV-067`): a fade token older than `show_gen` NEVER hides.
+    #[inline]
+    pub const fn can_hide(fade_gen: u64, show_gen: u64) -> bool {
+        fade_gen >= show_gen
+    }
+
+    #[inline]
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    #[inline]
+    pub const fn show_gen(&self) -> u64 {
+        self.show_gen
+    }
+
+    #[inline]
+    pub const fn active_fade_gen(&self) -> Option<u64> {
+        self.active_fade_gen
+    }
+
+    #[inline]
+    pub const fn is_visible_intent(&self) -> bool {
+        self.visible_intent
+    }
+
+    /// Marks the panel as shown, advancing `show_gen` and invalidating every older fade-out token.
+    pub fn begin_show(&mut self) -> u64 {
+        self.show_gen = self.alloc_seq();
+        self.active_fade_gen = None;
+        self.visible_intent = true;
+        self.show_gen
+    }
+
+    /// Starts a fade-out animation and returns its unique monotonic `fade_gen` token.
+    pub fn begin_fade_out(&mut self) -> u64 {
+        let token = self.alloc_seq();
+        self.active_fade_gen = Some(token);
+        self.visible_intent = false;
+        token
+    }
+
+    /// Returns `true` iff `fade_gen` is still authorized to hide (`orderOut` / `SW_HIDE`) the panel.
+    /// Strictly returns `false` whenever `fade_gen < show_gen`, a newer fade superseded it, or the
+    /// panel is currently meant to be visible (`INV-067`).
+    #[inline]
+    pub const fn should_complete_fade_out(&self, fade_gen: u64) -> bool {
+        if self.visible_intent || fade_gen < self.show_gen {
+            return false;
+        }
+        match self.active_fade_gen {
+            Some(active) => active == fade_gen,
+            None => false,
+        }
+    }
+
+    /// Atomically authorizes and consumes `fade_gen` if still valid (idempotent: a duplicate call
+    /// with the same `fade_gen` returns `false`).
+    pub fn commit_fade_out(&mut self, fade_gen: u64) -> bool {
+        if self.should_complete_fade_out(fade_gen) {
+            self.active_fade_gen = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels all in-flight fade-out tokens without changing `visible_intent` by advancing `show_gen`.
+    pub fn invalidate_pending_fades(&mut self) {
+        self.show_gen = self.alloc_seq();
+        self.active_fade_gen = None;
+    }
+
+    /// Resets active visibility/fade state WITHOUT rewinding `next_seq` (zero ABA collision on reuse).
+    pub fn reset(&mut self) {
+        self.show_gen = self.alloc_seq();
+        self.active_fade_gen = None;
+        self.visible_intent = false;
+    }
+}

@@ -258,10 +258,20 @@ struct AgentTickerView: View {
 }
 private struct AgentTickerContentView: View {
   @ObservedObject var liveFeed: LiveFeedState; let theme: ThemeTone; let isSpatialMode: Bool; let fixedWidth, height, fontSize: CGFloat; let onSelectEntity: (String) -> Void
-  @State private var itemRanges: [TickerItemRange] = []; @State private var isHovered = false
+  @State private var itemRanges: [TickerItemRange] = []; @State private var measuredSignature = ""; @State private var isHovered = false
+  private static func rangesDifferMaterially(_ lhs: [TickerItemRange], _ rhs: [TickerItemRange], tolerance: CGFloat = 0.5) -> Bool {
+    guard lhs.count == rhs.count else { return true }
+    for (a, b) in zip(lhs, rhs) {
+      if a.entityId != b.entityId || abs(a.minX - b.minX) > tolerance || abs(a.maxX - b.maxX) > tolerance { return true }
+    }
+    return false
+  }
   var body: some View {
-    let p = StagePalette(theme: theme), items = liveFeed.agentTickerItems, fb = liveFeed.latestTickerText, sig = items.isEmpty ? "empty|\(fb)" : items.map { "\($0.id):\($0.text):\($0.repeatCount)" }.joined(separator: "|")
+    let p = StagePalette(theme: theme), items = liveFeed.agentTickerItems, fb = liveFeed.latestTickerText
+    let sig = "\(Int(fontSize))|" + (items.isEmpty ? "empty|\(fb)" : items.map { "\($0.id):\($0.text):\($0.repeatCount)" }.joined(separator: "|"))
+    let needsMeasure = !items.isEmpty && measuredSignature != sig
     HorizontalMarqueeView(width: max(120, fixedWidth), height: height, gap: 64, speed: 28, signature: sig, isSpatialMode: isSpatialMode, alwaysMarquee: true, pauseOnHover: false, onTapTrackX: { x in if let eid = itemRanges.first(where: { x >= $0.minX - 6 && x <= $0.maxX + 6 })?.entityId ?? items.first?.entityId { onSelectEntity(eid) } }) { isPrimary in
+      let measureThisCopy = isPrimary && needsMeasure
       HStack(spacing: 26) {
         if items.isEmpty { Text(fb).font(.system(size: fontSize)).foregroundColor(p.textSecondary).lineLimit(1) } else {
           ForEach(Array(items.enumerated()), id: \.element.id) { idx, it in
@@ -272,11 +282,22 @@ private struct AgentTickerContentView: View {
               Circle().fill(tint).frame(width: 6, height: 6).overlay { if it.kind == .unread || it.kind == .message { Circle().stroke(p.urgentAmber, lineWidth: 1.2).padding(-1.5) } else if it.kind == .error { Circle().stroke(p.dangerRed.opacity(0.6), lineWidth: 1.4).padding(-1.5) } }
               Text(it.name).font(.system(size: fontSize, weight: .semibold)).foregroundColor(tint).lineLimit(1)
               Text(it.repeatCount > 1 ? "\(it.text) ×\(it.repeatCount)" : it.text).font(.system(size: fontSize)).foregroundColor(tint.opacity(p.isDark ? 0.84 : 0.88)).lineLimit(1)
-            }.background { if isPrimary { GeometryReader { g in let f = g.frame(in: .named("agentTickerTrack")); Color.clear.preference(key: TickerItemRangesKey.self, value: [TickerItemRange(entityId: it.entityId, minX: f.minX, maxX: f.maxX)]) } } }
+            }.background { if measureThisCopy { GeometryReader { g in let f = g.frame(in: .named("agentTickerTrack")); Color.clear.preference(key: TickerItemRangesKey.self, value: [TickerItemRange(entityId: it.entityId, minX: f.minX, maxX: f.maxX)]) } } }
           }
         }
       }.coordinateSpace(name: "agentTickerTrack")
-    }.opacity(isHovered ? 1 : 0.94).onHover { isHovered = $0 }.onPreferenceChange(TickerItemRangesKey.self) { if itemRanges != $0 { itemRanges = $0 } }
+    }.opacity(isHovered ? 1 : 0.94).onHover { isHovered = $0 }
+      .onPreferenceChange(TickerItemRangesKey.self) { next in
+        guard !next.isEmpty else { return }
+        if Self.rangesDifferMaterially(itemRanges, next, tolerance: 0.5) { itemRanges = next }
+        if measuredSignature != sig { measuredSignature = sig }
+      }
+      .onChange(of: sig) { _, _ in
+        if items.isEmpty {
+          if !itemRanges.isEmpty { itemRanges = [] }
+          if measuredSignature != sig { measuredSignature = sig }
+        }
+      }
       .help(items.isEmpty ? fb : items.map { "\($0.name)：\($0.text)" }.joined(separator: "\n") + "\n（点击可聚焦对应应用）")
   }
 }

@@ -171,22 +171,149 @@ struct SettingsSegmentedRow<Option: Hashable>: View {
   var body: some View { SettingRow(title: title, palette: palette) { HStack(spacing: 4) { ForEach(options, id: \.value) { o in StagePillButton(title: o.label, active: o.value == selection, palette: palette) { onSelect(o.value) } } } } }
 }
 
-private struct MarqueeWidthKey: PreferenceKey { static var defaultValue: CGFloat = 0; static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { let n = nextValue(); if n > 0 { value = n } } }
+private struct MarqueeMeasure: Equatable { let signature: String; let width: CGFloat }
+private struct MarqueeWidthKey: PreferenceKey {
+  static var defaultValue = MarqueeMeasure(signature: "", width: 0)
+  static func reduce(value: inout MarqueeMeasure, nextValue: () -> MarqueeMeasure) {
+    let n = nextValue()
+    if n.width > 0 || !n.signature.isEmpty { value = n }
+  }
+}
 private final class MarqueePhaseDriver {
-  private var phase = 0.0, lastTick: Double? = nil
-  func currentPhase(cycle: Double) -> Double { (cycle.isFinite && cycle >= 1 && phase.isFinite && phase >= 0) ? phase.truncatingRemainder(dividingBy: cycle) : 0 }
-  func pause() { lastTick = nil }
-  func advance(now: Double, cycle: Double, speed: Double, running: Bool) -> Double {
-    guard running, cycle.isFinite, cycle >= 1 else { lastTick = nil; return currentPhase(cycle: cycle) }
-    let dt = lastTick.flatMap { (now.isFinite && $0.isFinite && now >= $0) ? min(0.25, now - $0) : nil } ?? 0
-    lastTick = now.isFinite ? now : nil; phase = advanceMarqueePhase(phase: phase, dt: dt, cycle: cycle, speed: speed); return phase
+  private var phase = 0.0, animStartMediaTime: CFTimeInterval? = nil, animStartPhase = 0.0, animSpeed = 28.0
+  func currentPhase(cycle: Double) -> Double {
+    guard cycle.isFinite, cycle >= 1 else { return 0 }
+    if let t0 = animStartMediaTime {
+      let dt = max(0, CACurrentMediaTime() - t0)
+      return advanceMarqueePhase(phase: animStartPhase, dt: dt, cycle: cycle, speed: animSpeed)
+    }
+    return (phase.isFinite && phase >= 0) ? phase.truncatingRemainder(dividingBy: cycle) : 0
+  }
+  func beginCAAnimation(startMediaTime: CFTimeInterval, startPhase: Double, cycle: Double, speed: Double) {
+    let clean = (cycle.isFinite && cycle >= 1 && startPhase.isFinite && startPhase >= 0) ? startPhase.truncatingRemainder(dividingBy: cycle) : 0
+    animStartMediaTime = startMediaTime; animStartPhase = clean; animSpeed = (speed.isFinite && speed > 0) ? speed : 28.0; phase = clean
+  }
+  func pause(cycle: Double = 0) {
+    if let t0 = animStartMediaTime, cycle.isFinite, cycle >= 1 {
+      let dt = max(0, CACurrentMediaTime() - t0)
+      phase = advanceMarqueePhase(phase: animStartPhase, dt: dt, cycle: cycle, speed: animSpeed)
+    }
+    animStartMediaTime = nil
+  }
+}
+private struct MarqueeGPUTrackView: NSViewRepresentable {
+  let content: AnyView
+  let renderKey: String
+  let cycle: CGFloat
+  let speed: CGFloat
+  let running: Bool
+  let passThroughClicks: Bool
+  let phaseDriver: MarqueePhaseDriver
+  func makeNSView(context: Context) -> MarqueeGPUHostNSView {
+    let v = MarqueeGPUHostNSView()
+    v.configure(content: content, renderKey: renderKey, cycle: cycle, speed: speed, running: running, passThroughClicks: passThroughClicks, phaseDriver: phaseDriver)
+    return v
+  }
+  func updateNSView(_ v: MarqueeGPUHostNSView, context: Context) {
+    v.configure(content: content, renderKey: renderKey, cycle: cycle, speed: speed, running: running, passThroughClicks: passThroughClicks, phaseDriver: phaseDriver)
+  }
+  static func dismantleNSView(_ v: MarqueeGPUHostNSView, coordinator: ()) { v.tearDown() }
+}
+private final class MarqueeGPUHostNSView: NSView {
+  private static let animKey = "macstage.marquee.gpu.tx"
+  private let trackHost = NSHostingView<AnyView>(rootView: AnyView(EmptyView()))
+  private var occToken: NSObjectProtocol?, lastRenderKey = "", targetCycle: CGFloat = 0, targetSpeed: CGFloat = 28
+  private var requestedRunning = false, passThroughClicks = false, animActive = false, activeCycle: CGFloat = 0, activeSpeed: CGFloat = 0
+  private weak var phaseDriver: MarqueePhaseDriver?
+  private var isWinVis: Bool { window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false }
+  init() {
+    super.init(frame: .zero)
+    wantsLayer = true; layer?.masksToBounds = true
+    trackHost.sizingOptions = []; trackHost.wantsLayer = true
+    addSubview(trackHost)
+  }
+  @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+  deinit {
+    if let t = occToken { NotificationCenter.default.removeObserver(t) }
+    trackHost.layer?.removeAnimation(forKey: Self.animKey)
+  }
+  override func hitTest(_ point: NSPoint) -> NSView? { passThroughClicks ? nil : super.hitTest(point) }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let t = occToken { NotificationCenter.default.removeObserver(t); occToken = nil }
+    if let w = window {
+      occToken = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated { self?.syncAnimation() }
+      }
+    }
+    syncAnimation()
+  }
+  func configure(content: AnyView, renderKey: String, cycle: CGFloat, speed: CGFloat, running: Bool, passThroughClicks: Bool, phaseDriver: MarqueePhaseDriver) {
+    self.phaseDriver = phaseDriver; self.passThroughClicks = passThroughClicks
+    let geomChanged = abs(targetCycle - cycle) > 0.5 || abs(targetSpeed - speed) > 0.5
+    self.targetCycle = cycle; self.targetSpeed = speed; self.requestedRunning = running
+    if renderKey != lastRenderKey {
+      lastRenderKey = renderKey
+      trackHost.rootView = content
+      needsLayout = true
+    } else if geomChanged {
+      needsLayout = true
+    }
+    syncAnimation()
+  }
+  func tearDown() {
+    if let t = occToken { NotificationCenter.default.removeObserver(t); occToken = nil }
+    stopAnimation()
+  }
+  override func layout() {
+    super.layout()
+    let fitW = trackHost.fittingSize.width
+    let trackW = max(bounds.width, fitW.isFinite ? ceil(fitW) : bounds.width)
+    let trackH = max(1, bounds.height)
+    let nextFrame = NSRect(x: 0, y: 0, width: trackW, height: trackH)
+    if trackHost.frame != nextFrame {
+      CATransaction.begin(); CATransaction.setDisableActions(true)
+      trackHost.frame = nextFrame
+      CATransaction.commit()
+    }
+    syncAnimation()
+  }
+  private func stopAnimation() {
+    if animActive {
+      phaseDriver?.pause(cycle: Double(activeCycle))
+      trackHost.layer?.removeAnimation(forKey: Self.animKey)
+      animActive = false; activeCycle = 0; activeSpeed = 0
+    }
+  }
+  private func syncAnimation() {
+    guard let layer = trackHost.layer else { return }
+    let canRun = requestedRunning && isWinVis && targetCycle.isFinite && targetCycle >= 1 && targetSpeed.isFinite && targetSpeed > 0
+    guard canRun else { stopAnimation(); return }
+    if animActive, layer.animation(forKey: Self.animKey) != nil, abs(targetCycle - activeCycle) <= 0.5, abs(targetSpeed - activeSpeed) <= 0.5 { return }
+    let cycleD = Double(targetCycle), speedD = Double(targetSpeed)
+    let startPhase = phaseDriver?.currentPhase(cycle: cycleD) ?? 0
+    let dur = max(0.25, cycleD / speedD)
+    let anim = CABasicAnimation(keyPath: "transform.translation.x")
+    anim.fromValue = 0.0
+    anim.toValue = -cycleD
+    anim.duration = dur
+    anim.timingFunction = CAMediaTimingFunction(name: .linear)
+    anim.repeatCount = .greatestFiniteMagnitude
+    anim.isRemovedOnCompletion = false
+    if startPhase > 0 && startPhase < cycleD { anim.timeOffset = startPhase / speedD }
+    let nowMedia = CACurrentMediaTime()
+    layer.removeAnimation(forKey: Self.animKey)
+    layer.add(anim, forKey: Self.animKey)
+    phaseDriver?.beginCAAnimation(startMediaTime: nowMedia, startPhase: startPhase, cycle: cycleD, speed: speedD)
+    animActive = true; activeCycle = targetCycle; activeSpeed = targetSpeed
   }
 }
 struct HorizontalMarqueeView<Content: View>: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var colorScheme
   let width, height: CGFloat; var gap: CGFloat = 24, speed: CGFloat = 28; let signature: String; let isSpatialMode: Bool
   var alwaysMarquee = true, pauseOnHover = false; var onTapTrackX: ((CGFloat) -> Void)? = nil; @ViewBuilder let content: (Bool) -> Content
-  @State private var contentWidth: CGFloat = 0; @State private var phaseDriver = MarqueePhaseDriver(); @State private var isHovered = false
+  @State private var contentWidth: CGFloat = 0; @State private var measuredSignature = ""; @State private var phaseDriver = MarqueePhaseDriver(); @State private var isHovered = false
   @State private var appActive = NSApp?.isActive ?? true; @State private var screenAsleep = false; @State private var isVisible = true
   var body: some View {
     let viewW = width.isFinite ? min(100_000, max(1, width)) : 140, safeGap = gap.isFinite ? max(0, gap) : 24, safeSpeed = (speed.isFinite && speed > 0) ? min(240, max(8, speed)) : 28
@@ -197,18 +324,28 @@ struct HorizontalMarqueeView<Content: View>: View {
     let base = Group {
       if pauseOnHover && isHovered { if contentWidth > viewW + 4 { ScrollView(.horizontal, showsIndicators: false) { content(true) } } else { content(true).frame(maxWidth: viewW, alignment: .leading) } }
       else if shouldScroll {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldScroll)) { ctx in
-          let phase = phaseDriver.advance(now: ctx.date.timeIntervalSinceReferenceDate, cycle: Double(cycle), speed: Double(safeSpeed), running: shouldScroll)
-          HStack(spacing: safeGap) { ForEach(0..<reps, id: \.self) { content($0 == 0) } }.fixedSize(horizontal: true, vertical: false).offset(x: -CGFloat(phase)).frame(width: viewW, height: height, alignment: .leading).mask(mask)
+        if measuredSignature == signature {
+          let strip = AnyView(HStack(spacing: safeGap) { ForEach(0..<reps, id: \.self) { content($0 == 0) } }.fixedSize(horizontal: true, vertical: false).frame(height: height, alignment: .leading).environment(\.colorScheme, colorScheme))
+          MarqueeGPUTrackView(content: strip, renderKey: "\(signature)|\(reps)|\(Int(safeGap))|\(Int(height))|\(colorScheme == .dark ? 1 : 0)", cycle: cycle, speed: safeSpeed, running: shouldScroll, passThroughClicks: onTapTrackX != nil, phaseDriver: phaseDriver)
+            .frame(width: viewW, height: height, alignment: .leading).mask(mask)
+        } else {
+          content(true).fixedSize(horizontal: true, vertical: false).frame(width: viewW, height: height, alignment: .leading).mask(mask)
         }
       } else { content(true).fixedSize(horizontal: true, vertical: false).frame(width: viewW, height: height, alignment: .leading).mask { if alwaysMarquee { mask } else { Rectangle() } } }
     }
-    .background(alignment: .leading) { content(true).fixedSize().hidden().background { GeometryReader { Color.clear.preference(key: MarqueeWidthKey.self, value: $0.size.width) } }.id(signature) }
+    .background(alignment: .leading) { content(false).fixedSize().hidden().background { GeometryReader { Color.clear.preference(key: MarqueeWidthKey.self, value: MarqueeMeasure(signature: signature, width: $0.size.width)) } }.id(signature) }
     .frame(width: viewW, height: height, alignment: .leading).clipped().opacity(!pauseOnHover ? (isHovered ? 1 : 0.94) : 1)
-    .onHover { h in isHovered = h; if pauseOnHover && h { phaseDriver.pause() } }.onPreferenceChange(MarqueeWidthKey.self) { w in if w > 0, (contentWidth == 0 || abs(w - contentWidth) > 1) { contentWidth = w } }
-    .onAppear { isVisible = true; appActive = NSApp?.isActive ?? true }.onDisappear { isVisible = false; phaseDriver.pause() }.onChange(of: shouldScroll) { _, a in if !a { phaseDriver.pause() } }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).merge(with: NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification))) { n in appActive = (n.name == NSApplication.didBecomeActiveNotification); if !appActive && isSpatialMode { phaseDriver.pause() } }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification).merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification))) { n in screenAsleep = (n.name == NSWorkspace.screensDidSleepNotification); if screenAsleep { phaseDriver.pause() } }
+    .onHover { h in isHovered = h; if pauseOnHover && h { phaseDriver.pause(cycle: Double(cycle)) } }
+    .onPreferenceChange(MarqueeWidthKey.self) { m in
+      let w = m.width
+      if w.isFinite, w > 0 {
+        if contentWidth == 0 || abs(w - contentWidth) > 0.5 { contentWidth = w }
+        if measuredSignature != m.signature { measuredSignature = m.signature }
+      }
+    }
+    .onAppear { isVisible = true; appActive = NSApp?.isActive ?? true }.onDisappear { isVisible = false; phaseDriver.pause(cycle: Double(cycle)) }.onChange(of: shouldScroll) { _, a in if !a { phaseDriver.pause(cycle: Double(cycle)) } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).merge(with: NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification))) { n in appActive = (n.name == NSApplication.didBecomeActiveNotification); if !appActive && isSpatialMode { phaseDriver.pause(cycle: Double(cycle)) } }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification).merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification))) { n in screenAsleep = (n.name == NSWorkspace.screensDidSleepNotification); if screenAsleep { phaseDriver.pause(cycle: Double(cycle)) } }
     if let onTapTrackX { base.contentShape(Rectangle()).gesture(SpatialTapGesture().onEnded { v in onTapTrackX(CGFloat(marqueeTrackX(tapX: Double(v.location.x), phase: shouldScroll ? phaseDriver.currentPhase(cycle: Double(cycle)) : 0, cycle: Double(cycle)))) }) } else { base }
   }
 }

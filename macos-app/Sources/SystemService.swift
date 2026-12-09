@@ -12,6 +12,19 @@ final class SystemService {
   init(agentsConfigPath: String) { self.agentsConfigPath = agentsConfigPath }
   private static func isExcludedBundle(_ bid: String, extra: Set<String> = [BundleID.macStage]) -> Bool { extra.contains(bid) || isTransientSystemOverlayBundleId(bid) }
   private static func tokenize(_ bid: String, _ name: String) -> TokenizedApp { let b = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), nl = splitIdentifierTokens(name); return TokenizedApp(bLow: b, nLow: n, compact: String(n.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }), bToks: Set(splitIdentifierTokens(bid)), nToks: Set(nl), nList: nl) }
+  private static func parseWindowSnapshot(_ s: CGWindowSnapshot, pid: Int, minW: Double, minH: Double, trim: Bool = false, bundleId: String = "", isOnscreen: Bool, hasMainSibling: Bool = false) -> AppWindowInfo? {
+    let x = Double(s.bounds.origin.x), y = Double(s.bounds.origin.y), ww = Double(s.bounds.size.width), hh = Double(s.bounds.size.height)
+    guard x.isFinite, y.isFinite, ww.isFinite, hh.isFinite, ww >= minW, hh >= minH else { return nil }
+    let trimmed = s.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard preAXClassify(layer: s.layer, alpha: s.alpha, sharingState: s.sharingState, bounds: s.bounds, title: s.title, ownerName: s.ownerName, bundleId: bundleId, isOwnApp: false, isRegularApp: true, isOnscreen: isOnscreen, hasMainSibling: hasMainSibling) == .needsAXOrMain, !(hasMainSibling && trimmed.isEmpty) else { return nil }
+    return AppWindowInfo(windowId: Int(s.wid), title: trim ? trimmed : s.title, bounds: WindowBounds(x: x, y: y, width: ww, height: hh), pid: pid)
+  }
+  private static func extractWindowSnapshots(pid: Int32, on: [Int32: [CGWindowSnapshot]], off: [Int32: [CGWindowSnapshot]], minW: Double, minH: Double, bundleId: String = "") -> [AppWindowInfo] {
+    let onRaw = on[pid] ?? [], hasTitledMain = onRaw.contains { s in parseWindowSnapshot(s, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: true, hasMainSibling: false).map { !$0.title.isEmpty && !isMediaPreviewTitle($0.title, bundleId: bundleId, ownerName: s.ownerName) } ?? false }
+    var items = onRaw.compactMap { parseWindowSnapshot($0, pid: Int(pid), minW: minW, minH: minH, bundleId: bundleId, isOnscreen: true, hasMainSibling: hasTitledMain) }
+    if items.isEmpty, let best = (off[pid] ?? []).compactMap({ parseWindowSnapshot($0, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: false, hasMainSibling: false) }).max(by: { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }) { items.append(best) }
+    return items
+  }
   private static func extractWindows(pid: Int32, on: [Int32: [[String: Any]]], off: [Int32: [[String: Any]]], minW: Double, minH: Double, bundleId: String = "") -> [AppWindowInfo] {
     let onRaw = on[pid] ?? [], hasTitledMain = onRaw.contains { w in parseCGWindowInfo(w, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: true, hasMainSibling: false).map { !$0.title.isEmpty && !isMediaPreviewTitle($0.title, bundleId: bundleId, ownerName: (w[kCGWindowOwnerName as String] as? String) ?? "") } ?? false }
     var items = onRaw.compactMap { parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH, bundleId: bundleId, isOnscreen: true, hasMainSibling: hasTitledMain) }
@@ -19,21 +32,24 @@ final class SystemService {
   }
   private static func makeApp(pid: Int32, name: String, bid: String, path: String, active: Bool, items: [AppWindowInfo], proc: String?) -> RunningApp { let p = items.first; return RunningApp(pid: Int(pid), name: name, bundleId: bid, appPath: path, isActive: active, windowCount: items.count, primaryWindowId: p?.windowId, windowTitle: p?.title ?? "", bounds: p?.bounds, windows: items, processName: proc) }
   func listRunningApps() -> [RunningApp] {
-    var on: [Int32: [[String: Any]]] = [:], off: [Int32: [[String: Any]]] = [:], raw: [RunningApp] = [], seen = Set<Int32>(), ghost: [String: NSRunningApplication] = [:]
-    for w in (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [] where ((w[kCGWindowLayer as String] as? Int) ?? 0) == 0 {
-      guard let pid = w[kCGWindowOwnerPID as String] as? Int32, pid > 0 else { continue }
-      if (w[kCGWindowIsOnscreen as String] as? Bool) ?? ((w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false) { on[pid, default: []].append(w) } else { off[pid, default: []].append(w) }
+    var on: [Int32: [CGWindowSnapshot]] = [:], off: [Int32: [CGWindowSnapshot]] = [:], raw: [RunningApp] = [], seen = Set<Int32>(), ghost: [String: NSRunningApplication] = [:]
+    for s in CGWindowSnapshot.captureAll(layerZeroOnly: true) where s.pid > 0 {
+      if s.isOnscreen { on[s.pid, default: []].append(s) } else { off[s.pid, default: []].append(s) }
     }
     let minW = Double(StageLayout.minManageableWindowWidth), minH = Double(StageLayout.minManageableWindowHeight)
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
       let pid = app.processIdentifier, proc = app.executableURL?.lastPathComponent, name = app.localizedName ?? proc ?? "Unknown"
       if pid <= 0 { if let n = app.localizedName, !n.isEmpty { ghost[n] = app }; if let p = proc, !p.isEmpty { ghost[p] = app }; if let bid = app.bundleIdentifier, !bid.isEmpty, !Self.isExcludedBundle(bid, extra: excludedBundleIds) { raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: [], proc: proc)) }; continue }
       let bid = app.bundleIdentifier ?? "unknown.\(pid)"; seen.insert(pid); guard !Self.isExcludedBundle(bid, extra: excludedBundleIds) else { continue }
-      raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: Self.extractWindows(pid: pid, on: on, off: off, minW: minW, minH: minH, bundleId: bid), proc: proc))
+      raw.append(Self.makeApp(pid: pid, name: name, bid: bid, path: app.bundleURL?.path ?? "", active: app.isActive, items: Self.extractWindowSnapshots(pid: pid, on: on, off: off, minW: minW, minH: minH, bundleId: bid), proc: proc))
     }
-    raw += Self.recoverOrphanedWindowApps(seenPids: seen, onScreen: on, offScreen: off, minW: minW, minH: minH, excludedBundleIds: excludedBundleIds) { pid, owner in
+    raw += Set(on.keys).union(off.keys).subtracting(seen).filter { $0 > 0 }.sorted().compactMap { pid in
+      let owner = (on[pid]?.first ?? off[pid]?.first)?.ownerName ?? ""
       guard let a = NSRunningApplication(processIdentifier: pid) ?? (!owner.isEmpty ? ghost[owner] : nil), a.activationPolicy == .regular else { return nil }
-      let proc = a.executableURL?.lastPathComponent; return (a.bundleIdentifier ?? "unknown.\(pid)", a.localizedName ?? (!owner.isEmpty ? owner : (proc ?? "Unknown")), a.bundleURL?.path ?? "", proc, a.isActive)
+      let proc = a.executableURL?.lastPathComponent, bid = a.bundleIdentifier ?? "unknown.\(pid)"
+      guard !Self.isExcludedBundle(bid, extra: excludedBundleIds) else { return nil }
+      let items = Self.extractWindowSnapshots(pid: pid, on: on, off: off, minW: minW, minH: minH, bundleId: bid); guard !items.isEmpty else { return nil }
+      return Self.makeApp(pid: pid, name: a.localizedName ?? (!owner.isEmpty ? owner : (proc ?? "Unknown")), bid: bid, path: a.bundleURL?.path ?? "", active: a.isActive, items: items, proc: proc)
     }
     return Self.mergeRunningAppInstances(raw)
   }

@@ -132,3 +132,197 @@ struct StageDisplayDescriptor: Equatable, Identifiable {
   var persistenceKey: String { hardwareKey.isEmpty ? "id:\(id)" : "hw:\(hardwareKey)" }
   var displayLabel: String { "\(name)（\(isPrimary ? "主屏" : "副屏") · \(widthPt)×\(heightPt)）" }
 }
+
+/// Monotonic Z-order transition action for `StageBackdropWindow` (`INV-066` / `BUG-119` / `BUG-120`).
+enum BackdropTransitionAction: Equatable, Sendable {
+  case keepCurrent
+  case anchorBelowWindow(CGWindowID)
+  case orderBackSafely
+  case deferUntilTargetsRaised
+}
+
+/// Pure monotonic backdrop Z-order policy: when any surviving stage target or newly opened
+/// pending window exists, NEVER hoist backdrop (`orderFrontRegardless`) before targets are raised.
+enum MonotonicBackdropPolicy {
+  static func preTileAction(
+    entering: Bool,
+    backdropVisible: Bool,
+    hasSurvivingTargets: Bool,
+    hasPendingTargets: Bool,
+    mainWindowId: CGWindowID?,
+    lowestVisibleTargetId: CGWindowID?
+  ) -> BackdropTransitionAction {
+    if entering, let mWid = mainWindowId, mWid > 0 {
+      return .anchorBelowWindow(mWid)
+    }
+    if hasSurvivingTargets || hasPendingTargets {
+      if backdropVisible { return .keepCurrent }
+      if let low = lowestVisibleTargetId, low > 0 { return .anchorBelowWindow(low) }
+      return .orderBackSafely
+    }
+    if let mWid = mainWindowId, mWid > 0 {
+      return .anchorBelowWindow(mWid)
+    }
+    return backdropVisible ? .keepCurrent : .orderBackSafely
+  }
+
+  static func reconcileAction(
+    backdropVisible: Bool,
+    anyTargetBelowBackdrop: Bool,
+    anyForeignAboveBackdrop: Bool,
+    allTargetsPresent: Bool,
+    lowestProtectedWindowId: CGWindowID?,
+    allProtectedAboveForeign: Bool
+  ) -> BackdropTransitionAction {
+    if backdropVisible && !anyTargetBelowBackdrop && !anyForeignAboveBackdrop && allTargetsPresent {
+      return .keepCurrent
+    }
+    if allTargetsPresent, allProtectedAboveForeign, let low = lowestProtectedWindowId, low > 0 {
+      return .anchorBelowWindow(low)
+    }
+    if anyTargetBelowBackdrop || !backdropVisible {
+      if let low = lowestProtectedWindowId, low > 0 { return .anchorBelowWindow(low) }
+      return .orderBackSafely
+    }
+    return .deferUntilTargetsRaised
+  }
+
+  static func postRaiseAnchorAction(lowestProtectedWindowId: CGWindowID?) -> BackdropTransitionAction {
+    if let low = lowestProtectedWindowId, low > 0 {
+      return .anchorBelowWindow(low)
+    }
+    return .orderBackSafely
+  }
+}
+
+/// Pure per-panel visual state snapshot for zero-redundancy OS mutation diffing (`INV-067` / `BUG-123`).
+struct PanelVisualState: Equatable, Sendable {
+  var frame: CGRect
+  var level: Int
+  var alpha: Double
+  var ignoresMouseEvents: Bool
+  var isVisible: Bool
+  var backgroundColorTag: Int
+
+  static func sanitized(
+    frame: CGRect,
+    level: Int = 0,
+    alpha: Double = 1.0,
+    ignoresMouseEvents: Bool = false,
+    isVisible: Bool = false,
+    backgroundColorTag: Int = 0
+  ) -> PanelVisualState {
+    let safeFrame = StageLayout.isFiniteRect(frame) ? frame.standardized : .zero
+    let safeAlpha = alpha.isFinite ? min(1.0, max(0.0, alpha)) : 1.0
+    return PanelVisualState(
+      frame: safeFrame,
+      level: level,
+      alpha: safeAlpha,
+      ignoresMouseEvents: ignoresMouseEvents,
+      isVisible: isVisible,
+      backgroundColorTag: backgroundColorTag
+    )
+  }
+}
+
+/// Fine-grained panel diff flags; `needsUpdate == false` guarantees 0 OS calls when `prev == next`.
+struct PanelVisualDiff: Equatable, Sendable {
+  let frameChanged: Bool
+  let levelChanged: Bool
+  let alphaChanged: Bool
+  let ignoresMouseChanged: Bool
+  let visibilityChanged: Bool
+  let backgroundChanged: Bool
+  var needsUpdate: Bool {
+    frameChanged || levelChanged || alphaChanged || ignoresMouseChanged || visibilityChanged || backgroundChanged
+  }
+  static let noChange = PanelVisualDiff(
+    frameChanged: false, levelChanged: false, alphaChanged: false,
+    ignoresMouseChanged: false, visibilityChanged: false, backgroundChanged: false
+  )
+}
+
+/// Pure per-panel diff cache (`INV-067`): returns `needsUpdate == false` whenever `prev == next`.
+struct PanelFrameDiffCache<Key: Hashable & Sendable>: Equatable, Sendable {
+  private var states: [Key: PanelVisualState] = [:]
+  var count: Int { states.count }
+  func state(for key: Key) -> PanelVisualState? { states[key] }
+
+  func diff(for key: Key, next: PanelVisualState) -> PanelVisualDiff {
+    let cleanNext = PanelVisualState.sanitized(frame: next.frame, level: next.level, alpha: next.alpha, ignoresMouseEvents: next.ignoresMouseEvents, isVisible: next.isVisible, backgroundColorTag: next.backgroundColorTag)
+    guard let prev = states[key] else {
+      return PanelVisualDiff(
+        frameChanged: true, levelChanged: true, alphaChanged: true,
+        ignoresMouseChanged: true, visibilityChanged: true, backgroundChanged: true
+      )
+    }
+    if prev == cleanNext { return .noChange }
+    return PanelVisualDiff(
+      frameChanged: prev.frame != cleanNext.frame,
+      levelChanged: prev.level != cleanNext.level,
+      alphaChanged: abs(prev.alpha - cleanNext.alpha) > 0.001,
+      ignoresMouseChanged: prev.ignoresMouseEvents != cleanNext.ignoresMouseEvents,
+      visibilityChanged: prev.isVisible != cleanNext.isVisible,
+      backgroundChanged: prev.backgroundColorTag != cleanNext.backgroundColorTag
+    )
+  }
+
+  @discardableResult
+  mutating func commit(_ next: PanelVisualState, for key: Key) -> PanelVisualDiff {
+    let cleanNext = PanelVisualState.sanitized(frame: next.frame, level: next.level, alpha: next.alpha, ignoresMouseEvents: next.ignoresMouseEvents, isVisible: next.isVisible, backgroundColorTag: next.backgroundColorTag)
+    let d = diff(for: key, next: cleanNext)
+    if d.needsUpdate { states[key] = cleanNext }
+    return d
+  }
+
+  mutating func invalidate(_ key: Key) { states.removeValue(forKey: key) }
+  mutating func removeAll() { states.removeAll() }
+}
+
+/// Monotonic generation guard ensuring `animateOut(fadeGen)` 0.30s fallback closures NEVER hide a reopened panel (`showGen > fadeGen`, `INV-067`).
+/// Uses a non-resetting monotonic `nextSeq` + active-fade tracking so `reset`/`removeAll` can NEVER cause ABA generation reuse.
+struct PanelFadeGuard<Key: Hashable & Sendable>: Equatable, Sendable {
+  private var generations: [Key: UInt64] = [:]
+  private var activeFadeGenerations: [Key: UInt64] = [:]
+  private var nextSeq: UInt64 = 1
+
+  func currentGeneration(for key: Key) -> UInt64 { generations[key] ?? 0 }
+
+  private mutating func allocateSequence() -> UInt64 {
+    let seq = nextSeq
+    nextSeq = seq &+ 1
+    if nextSeq == 0 { nextSeq = 1 }
+    return seq
+  }
+
+  @discardableResult
+  mutating func markShown(_ key: Key) -> UInt64 {
+    let seq = allocateSequence()
+    generations[key] = seq
+    activeFadeGenerations.removeValue(forKey: key)
+    return seq
+  }
+
+  @discardableResult
+  mutating func beginFadeOut(_ key: Key) -> UInt64 {
+    let seq = allocateSequence()
+    generations[key] = seq
+    activeFadeGenerations[key] = seq
+    return seq
+  }
+
+  func canHide(_ key: Key, fadeGeneration: UInt64) -> Bool {
+    guard fadeGeneration > 0 else { return false }
+    return activeFadeGenerations[key] == fadeGeneration && generations[key] == fadeGeneration
+  }
+
+  mutating func reset(_ key: Key) {
+    generations.removeValue(forKey: key)
+    activeFadeGenerations.removeValue(forKey: key)
+  }
+
+  mutating func removeAll() {
+    generations.removeAll()
+    activeFadeGenerations.removeAll()
+  }
+}

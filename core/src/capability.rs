@@ -3057,3 +3057,716 @@ pub fn compute_backdrop_z_order_action(
         target_window_ids: ordered,
     }
 }
+
+// ===========================================================================
+// Round 6: High-Speed Coalescing, Slot Reservation & Single-Cycle Snapshot Cache
+// (`BUG-121`, `BUG-124`, `BUG-127`, `BUG-128`, `INV-068`, `INV-069`, `INV-072`)
+// ===========================================================================
+
+/// Pure, panic-free leading+trailing event coalescer bounding burst storms (`BUG-124`, `INV-068`).
+///
+/// Guarantees:
+/// 1. Within any half-open time window `[t0, t0 + window_secs)`, `N` bursts coalesce to `<= 1`
+///    immediate execution.
+/// 2. The latest submitted event overwrites older pending events so the latest state NEVER starves
+///    once the coalescing window elapses (`poll_ready`).
+/// 3. Immune to `NaN` / `±Inf` / negative timestamps and NTP clock rollbacks (`now < last_executed_at`),
+///    recovering cleanly without stalling or panicking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivationCoalescer<T> {
+    window_secs: f64,
+    last_executed_at: Option<f64>,
+    pending: Option<(T, f64)>,
+    coalesced_count: u64,
+    executed_count: u64,
+}
+
+impl<T> Default for ActivationCoalescer<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ActivationCoalescer<T> {
+    pub const DEFAULT_WINDOW_SECS: f64 = 0.048;
+    pub const MAX_WINDOW_SECS: f64 = 5.0;
+
+    pub fn new() -> Self {
+        Self::with_window_secs(Self::DEFAULT_WINDOW_SECS)
+    }
+
+    pub fn with_window_secs(window_secs: f64) -> Self {
+        let w = if window_secs.is_finite() && window_secs >= 0.0 {
+            window_secs.min(Self::MAX_WINDOW_SECS)
+        } else {
+            Self::DEFAULT_WINDOW_SECS
+        };
+        Self {
+            window_secs: w,
+            last_executed_at: None,
+            pending: None,
+            coalesced_count: 0,
+            executed_count: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn window_secs(&self) -> f64 {
+        self.window_secs
+    }
+
+    #[inline]
+    pub const fn last_executed_at(&self) -> Option<f64> {
+        self.last_executed_at
+    }
+
+    #[inline]
+    pub const fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[inline]
+    pub fn pending_event(&self) -> Option<&T> {
+        self.pending.as_ref().map(|(ev, _)| ev)
+    }
+
+    #[inline]
+    pub const fn coalesced_count(&self) -> u64 {
+        self.coalesced_count
+    }
+
+    #[inline]
+    pub const fn executed_count(&self) -> u64 {
+        self.executed_count
+    }
+
+    /// IEEE-754 0.5-ULP-safe deadline check (`BUG-124`, `INV-068`):
+    /// ensures `poll_ready(last + window_secs)` ALWAYS fires instead of starving when
+    /// `(last + window_secs) - last < window_secs` due to Float64 rounding (e.g. `1000.0 + 0.05`).
+    #[inline]
+    fn is_window_elapsed(&self, last: f64, now: f64) -> bool {
+        let deadline = last + self.window_secs;
+        (now - last) >= self.window_secs || (deadline.is_finite() && now >= deadline)
+    }
+
+    /// Returns the exact deadline timestamp (`last_executed_at + window_secs`) at which a pending
+    /// event is guaranteed to become ready (`None` if no pending event).
+    #[inline]
+    pub fn next_deadline(&self) -> Option<f64> {
+        self.pending.as_ref()?;
+        Some(match self.last_executed_at {
+            Some(last) => last + self.window_secs,
+            None => 0.0,
+        })
+    }
+
+    /// Submits a new activation/sync event at timestamp `now`.
+    ///
+    /// - Returns `Some(event)` immediately if outside the active coalescing window (or on NTP rollback).
+    /// - Returns `None` and stores `event` as the latest pending event if inside `window_secs` or if
+    ///   `now` is non-finite/negative (guaranteed `<= 1` execution per window `W`, latest never starves).
+    pub fn submit(&mut self, event: T, now: f64) -> Option<T> {
+        if !now.is_finite() || now < 0.0 {
+            let safe_ts = self.last_executed_at.unwrap_or(0.0);
+            self.pending = Some((event, safe_ts));
+            self.coalesced_count = self.coalesced_count.saturating_add(1);
+            return None;
+        }
+        // Recover cleanly from NTP / system wall-clock rollback (`now < last_executed_at`).
+        if self.last_executed_at.is_some_and(|last| now < last) {
+            self.last_executed_at = None;
+        }
+        let ready = self
+            .last_executed_at
+            .is_none_or(|last| self.is_window_elapsed(last, now));
+        if ready {
+            self.pending = None;
+            self.last_executed_at = Some(now);
+            self.executed_count = self.executed_count.saturating_add(1);
+            Some(event)
+        } else {
+            self.pending = Some((event, now));
+            self.coalesced_count = self.coalesced_count.saturating_add(1);
+            None
+        }
+    }
+
+    /// Emits the latest coalesced pending event once `window_secs` has elapsed since `last_executed_at`
+    /// (or immediately upon NTP clock rollback), preventing starvation (`INV-068`).
+    pub fn poll_ready(&mut self, now: f64) -> Option<T> {
+        if !now.is_finite() || now < 0.0 {
+            return None;
+        }
+        if self.last_executed_at.is_some_and(|last| now < last) {
+            self.last_executed_at = None;
+        }
+        if self.pending.is_none() {
+            return None;
+        }
+        let ready = self
+            .last_executed_at
+            .is_none_or(|last| self.is_window_elapsed(last, now));
+        if !ready {
+            return None;
+        }
+        let (ev, _) = self.pending.take()?;
+        self.last_executed_at = Some(now);
+        self.executed_count = self.executed_count.saturating_add(1);
+        Some(ev)
+    }
+
+    /// Returns remaining seconds until the pending event becomes ready to execute (`None` if idle).
+    pub fn time_until_ready(&self, now: f64) -> Option<f64> {
+        self.pending.as_ref()?;
+        if !now.is_finite() || now < 0.0 {
+            return Some(self.window_secs);
+        }
+        match self.last_executed_at {
+            None => Some(0.0),
+            Some(last) if now < last || self.is_window_elapsed(last, now) => Some(0.0),
+            Some(last) => Some((self.window_secs - (now - last)).max(0.0)),
+        }
+    }
+
+    /// Force-flushes any pending event immediately (e.g. on shutdown or explicit user barrier).
+    pub fn force_flush(&mut self, now: f64) -> Option<T> {
+        let (ev, _) = self.pending.take()?;
+        if now.is_finite() && now >= 0.0 {
+            self.last_executed_at = Some(now);
+        }
+        self.executed_count = self.executed_count.saturating_add(1);
+        Some(ev)
+    }
+
+    pub fn reset(&mut self) {
+        self.last_executed_at = None;
+        self.pending = None;
+    }
+}
+
+/// Reason a Stage column slot is temporarily reserved while a window materializes (`BUG-121`, `INV-069`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlotReservationReason {
+    ColdLaunch,
+    SplashToMain,
+    NewWindowSamePid,
+}
+
+/// One bounded Stage slot reservation protecting a launching, splash->main, or `Cmd+N` window
+/// from disappearing or being buried behind the backdrop (`BUG-121`, `INV-069`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotReservation {
+    pub key: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub pid: u32,
+    pub slot_index: usize,
+    pub reserved_at: f64,
+    pub ttl_secs: f64,
+    #[serde(default)]
+    pub bound_window_id: Option<u64>,
+    pub reason: SlotReservationReason,
+}
+
+impl SlotReservation {
+    /// Returns `true` when the reservation has expired or clock rolled back (`now < reserved_at`)
+    /// or `now` is non-finite/negative (`INV-069`: strictly bounded lifetime, IEEE-754 0.5-ULP safe).
+    #[inline]
+    pub fn is_expired(&self, now: f64) -> bool {
+        if !now.is_finite() || now < 0.0 || !self.reserved_at.is_finite() || !self.ttl_secs.is_finite()
+        {
+            return true;
+        }
+        let expiry = self.reserved_at + self.ttl_secs;
+        now < self.reserved_at
+            || (now - self.reserved_at) >= self.ttl_secs
+            || (expiry.is_finite() && now >= expiry)
+    }
+}
+
+/// Pure, panic-free bounded store of active Stage slot reservations (`BUG-121`, `INV-069`).
+///
+/// Guarantees:
+/// - Preserves reserved cold-launch / splash->main / `Cmd+N` slots throughout `ttl_secs`.
+/// - Atomically binds a newly materialized real `window_id` to its reservation (by key, PID, or bundle).
+/// - Strictly bounded capacity (`<= max_entries`) with deterministic eviction and bounded TTL expiry
+///   (including NTP clock rollback recovery so reservations never leak).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotReservationStore {
+    reservations: HashMap<String, SlotReservation>,
+    default_ttl_secs: f64,
+    max_entries: usize,
+}
+
+impl Default for SlotReservationStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotReservationStore {
+    pub const DEFAULT_TTL_SECS: f64 = 3.0;
+    pub const MIN_TTL_SECS: f64 = 0.1;
+    pub const MAX_TTL_SECS: f64 = 30.0;
+    pub const DEFAULT_MAX_ENTRIES: usize = 16;
+
+    pub fn new() -> Self {
+        Self::with_config(Self::DEFAULT_TTL_SECS, Self::DEFAULT_MAX_ENTRIES)
+    }
+
+    pub fn with_config(default_ttl_secs: f64, max_entries: usize) -> Self {
+        let ttl = if default_ttl_secs.is_finite() && default_ttl_secs > 0.0 {
+            default_ttl_secs.clamp(Self::MIN_TTL_SECS, Self::MAX_TTL_SECS)
+        } else {
+            Self::DEFAULT_TTL_SECS
+        };
+        Self {
+            reservations: HashMap::new(),
+            default_ttl_secs: ttl,
+            max_entries: max_entries.clamp(1, 256),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.reservations.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.reservations.is_empty()
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    #[inline]
+    pub fn default_ttl_secs(&self) -> f64 {
+        self.default_ttl_secs
+    }
+
+    /// Reserves a Stage slot for `key` (e.g. `entity_id`, `bundle_id`, or `win-hwnd-<id>`).
+    /// Returns `false` on empty key or non-finite/negative `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve(
+        &mut self,
+        key: &str,
+        bundle_id: &str,
+        pid: u32,
+        slot_index: usize,
+        reason: SlotReservationReason,
+        now: f64,
+        ttl_override: Option<f64>,
+    ) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || !now.is_finite() || now < 0.0 {
+            return false;
+        }
+        self.prune_expired(now);
+        let ttl = ttl_override
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(Self::MIN_TTL_SECS, Self::MAX_TTL_SECS))
+            .unwrap_or(self.default_ttl_secs);
+
+        let entry = SlotReservation {
+            key: trimmed.to_string(),
+            bundle_id: bundle_id.trim().to_string(),
+            pid,
+            slot_index,
+            reserved_at: now,
+            ttl_secs: ttl,
+            bound_window_id: None,
+            reason,
+        };
+        self.reservations.insert(trimmed.to_string(), entry);
+        self.enforce_cap();
+        true
+    }
+
+    /// Atomically binds a real OS `window_id` to an active reservation matching `key` (or fallback by
+    /// `pid` / non-empty `bundle_id` for splash->main / `Cmd+N` transitions).
+    pub fn bind_matching_window(
+        &mut self,
+        key: Option<&str>,
+        bundle_id: &str,
+        pid: u32,
+        window_id: u64,
+        now: f64,
+    ) -> Option<SlotReservation> {
+        if window_id == 0 || !now.is_finite() || now < 0.0 {
+            return None;
+        }
+        self.prune_expired(now);
+
+        let matched_key = key
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && self.reservations.contains_key(*k))
+            .map(str::to_string)
+            .or_else(|| {
+                if pid == 0 {
+                    return None;
+                }
+                let mut candidates: Vec<&String> = self
+                    .reservations
+                    .iter()
+                    .filter(|(_, r)| {
+                        r.pid == pid
+                            && (r.bound_window_id.is_none() || r.bound_window_id == Some(window_id))
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
+                candidates.sort();
+                candidates.first().map(|s| (*s).clone())
+            })
+            .or_else(|| {
+                let b = bundle_id.trim();
+                if b.is_empty() {
+                    return None;
+                }
+                let mut candidates: Vec<&String> = self
+                    .reservations
+                    .iter()
+                    .filter(|(_, r)| {
+                        r.bundle_id.eq_ignore_ascii_case(b)
+                            && (r.bound_window_id.is_none() || r.bound_window_id == Some(window_id))
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
+                candidates.sort();
+                candidates.first().map(|s| (*s).clone())
+            })?;
+
+        if let Some(res) = self.reservations.get_mut(&matched_key) {
+            res.bound_window_id = Some(window_id);
+            if pid != 0 {
+                res.pid = pid;
+            }
+            return Some(res.clone());
+        }
+        None
+    }
+
+    /// Returns the active (non-expired) reservation for `key`, if any.
+    pub fn active_reservation(&self, key: &str, now: f64) -> Option<&SlotReservation> {
+        let res = self.reservations.get(key.trim())?;
+        if res.is_expired(now) {
+            None
+        } else {
+            Some(res)
+        }
+    }
+
+    /// Returns `true` iff `key` holds an active non-expired slot reservation at `now`.
+    #[inline]
+    pub fn is_reserved(&self, key: &str, now: f64) -> bool {
+        self.active_reservation(key, now).is_some()
+    }
+
+    /// Returns `true` iff any active reservation protects `pid` or `window_id` at `now`.
+    pub fn is_protected(&self, pid: u32, window_id: u64, now: f64) -> bool {
+        if !now.is_finite() || now < 0.0 {
+            return false;
+        }
+        self.reservations.values().any(|r| {
+            !r.is_expired(now)
+                && ((window_id != 0 && r.bound_window_id == Some(window_id))
+                    || (pid != 0 && r.pid == pid))
+        })
+    }
+
+    /// Returns `true` iff at least one active non-expired reservation exists at `now`.
+    pub fn has_any_active(&self, now: f64) -> bool {
+        if !now.is_finite() || now < 0.0 {
+            return false;
+        }
+        self.reservations.values().any(|r| !r.is_expired(now))
+    }
+
+    /// Returns all active (non-expired) reservation keys in deterministic sorted order.
+    pub fn active_keys(&self, now: f64) -> Vec<String> {
+        if !now.is_finite() || now < 0.0 {
+            return Vec::new();
+        }
+        let mut keys: Vec<String> = self
+            .reservations
+            .values()
+            .filter(|r| !r.is_expired(now))
+            .map(|r| r.key.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Atomically removes a reservation once its window has been confirmed tiled.
+    pub fn complete_and_release(&mut self, key: &str) -> Option<SlotReservation> {
+        self.reservations.remove(key.trim())
+    }
+
+    /// Removes any reservations bound to `window_id` (e.g. confirmed tiled or closed).
+    pub fn release_by_window_id(&mut self, window_id: u64) -> usize {
+        if window_id == 0 {
+            return 0;
+        }
+        let before = self.reservations.len();
+        self.reservations
+            .retain(|_, r| r.bound_window_id != Some(window_id));
+        before - self.reservations.len()
+    }
+
+    /// Evicts all expired (or clock-rolled-back) reservations relative to `now`.
+    pub fn prune_expired(&mut self, now: f64) -> usize {
+        if !now.is_finite() || now < 0.0 {
+            return 0;
+        }
+        let before = self.reservations.len();
+        self.reservations.retain(|_, r| !r.is_expired(now));
+        before - self.reservations.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.reservations.clear();
+    }
+
+    fn enforce_cap(&mut self) {
+        while self.reservations.len() > self.max_entries {
+            let victim = self
+                .reservations
+                .iter()
+                .min_by(|(ka, ra), (kb, rb)| {
+                    ra.reserved_at
+                        .total_cmp(&rb.reserved_at)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.reservations.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Pure predicate detecting a newly opened same-PID main window (`Cmd+N` / `Ctrl+N`) that is NOT
+/// yet in `visible_tiled_wids` (`BUG-121`, `INV-069`).
+///
+/// Prevents Stage from falling back by PID to the already-tiled older sibling (`AlreadyTiledVisible`)
+/// and subsequently burying the newly created window behind the backdrop!
+#[inline]
+pub fn is_untracked_same_pid_new_window(
+    foreground_wid: u64,
+    foreground_pid: u32,
+    visible_tiled_wids: &[u64],
+    visible_tiled_pids: &[u32],
+    window_class: WindowClass,
+) -> bool {
+    foreground_wid != 0
+        && foreground_pid != 0
+        && window_class.is_tileable_main()
+        && visible_tiled_pids.contains(&foreground_pid)
+        && !visible_tiled_wids.contains(&foreground_wid)
+}
+
+/// Pure, panic-free single-cycle window snapshot cache policy (`BUG-127`, `BUG-128`, `INV-072`).
+///
+/// Guarantees:
+/// 1. Within `ttl_secs` (default `24ms`), repeated read queries reuse the same snapshot (`<= 1` IPC).
+/// 2. Any window write (`invalidate()`) immediately clears validity so read-after-write is never stale.
+/// 3. Any NTP / system clock rollback (`now < cached_at`) or non-finite timestamp immediately
+///    invalidates the cache, preventing stale reads or permanent lock-in.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotCachePolicy {
+    ttl_secs: f64,
+    cached_at: Option<f64>,
+    generation: u64,
+    hit_count: u64,
+    miss_count: u64,
+    invalidation_count: u64,
+}
+
+impl Default for SnapshotCachePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SnapshotCachePolicy {
+    /// Default single-cycle TTL (`24ms` = ~1.5 60Hz frames, within the `16–32ms` spec).
+    pub const DEFAULT_TTL_SECS: f64 = 0.024;
+    pub const MAX_TTL_SECS: f64 = 1.0;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            ttl_secs: Self::DEFAULT_TTL_SECS,
+            cached_at: None,
+            generation: 0,
+            hit_count: 0,
+            miss_count: 0,
+            invalidation_count: 0,
+        }
+    }
+
+    pub fn with_ttl_secs(ttl_secs: f64) -> Self {
+        let ttl = if ttl_secs.is_finite() && ttl_secs >= 0.0 {
+            ttl_secs.min(Self::MAX_TTL_SECS)
+        } else {
+            Self::DEFAULT_TTL_SECS
+        };
+        Self {
+            ttl_secs: ttl,
+            ..Self::new()
+        }
+    }
+
+    /// Pure stateless validity check (`INV-072`): handles NaN/Inf, negative timestamps, TTL expiry,
+    /// and NTP clock rollback (`now < cached_at`).
+    #[inline]
+    pub fn is_timestamp_valid(cached_at: f64, now: f64, ttl_secs: f64) -> bool {
+        if !cached_at.is_finite()
+            || !now.is_finite()
+            || !ttl_secs.is_finite()
+            || cached_at < 0.0
+            || now < 0.0
+            || ttl_secs < 0.0
+        {
+            return false;
+        }
+        now >= cached_at && (now - cached_at) <= ttl_secs
+    }
+
+    #[inline]
+    pub const fn ttl_secs(&self) -> f64 {
+        self.ttl_secs
+    }
+
+    #[inline]
+    pub const fn cached_at(&self) -> Option<f64> {
+        self.cached_at
+    }
+
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub const fn hit_count(&self) -> u64 {
+        self.hit_count
+    }
+
+    #[inline]
+    pub const fn miss_count(&self) -> u64 {
+        self.miss_count
+    }
+
+    #[inline]
+    pub const fn invalidation_count(&self) -> u64 {
+        self.invalidation_count
+    }
+
+    /// Read-only validity check at timestamp `now`.
+    #[inline]
+    pub fn is_valid_at(&self, now: f64) -> bool {
+        match self.cached_at {
+            Some(ts) => Self::is_timestamp_valid(ts, now, self.ttl_secs),
+            None => false,
+        }
+    }
+
+    /// Queries whether the cached snapshot can be reused at `now`.
+    /// Returns `true` on cache hit (0 extra OS IPC), or `false` on miss/expiry/clock-rollback
+    /// (clearing stale `cached_at` so caller performs 1 fresh capture and calls [`Self::record_capture`]).
+    pub fn check_or_miss(&mut self, now: f64) -> bool {
+        if self.is_valid_at(now) {
+            self.hit_count = self.hit_count.saturating_add(1);
+            true
+        } else {
+            if self.cached_at.is_some() {
+                self.cached_at = None;
+            }
+            self.miss_count = self.miss_count.saturating_add(1);
+            false
+        }
+    }
+
+    /// Records a newly captured OS window snapshot at timestamp `now`.
+    pub fn record_capture(&mut self, now: f64) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        if now.is_finite() && now >= 0.0 {
+            self.cached_at = Some(now);
+        } else {
+            self.cached_at = None;
+        }
+        self.generation
+    }
+
+    /// Immediately invalidates the cached snapshot after any OS window mutation (`INV-072`).
+    pub fn invalidate(&mut self) {
+        self.cached_at = None;
+        self.generation = self.generation.saturating_add(1);
+        self.invalidation_count = self.invalidation_count.saturating_add(1);
+    }
+}
+
+/// Generic single-cycle snapshot cache pairing [`SnapshotCachePolicy`] with a cached payload `T`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotCache<T> {
+    policy: SnapshotCachePolicy,
+    value: Option<T>,
+}
+
+impl<T> Default for SnapshotCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> SnapshotCache<T> {
+    pub fn new() -> Self {
+        Self {
+            policy: SnapshotCachePolicy::new(),
+            value: None,
+        }
+    }
+
+    pub fn with_ttl_secs(ttl_secs: f64) -> Self {
+        Self {
+            policy: SnapshotCachePolicy::with_ttl_secs(ttl_secs),
+            value: None,
+        }
+    }
+
+    #[inline]
+    pub const fn policy(&self) -> &SnapshotCachePolicy {
+        &self.policy
+    }
+
+    /// Returns a reference to the cached snapshot if valid at `now`; otherwise calls `fetch` once,
+    /// stores the result, and returns it (`INV-072`).
+    pub fn get_or_refresh<F: FnOnce() -> T>(&mut self, now: f64, fetch: F) -> &T {
+        if self.value.is_some() && self.policy.check_or_miss(now) {
+            return self.value.as_ref().expect("checked is_some above");
+        }
+        if self.value.is_none() {
+            let _ = self.policy.check_or_miss(now);
+        }
+        let fresh = fetch();
+        self.policy.record_capture(now);
+        self.value = Some(fresh);
+        self.value.as_ref().expect("just inserted")
+    }
+
+    /// Immediately invalidates and drops any cached snapshot after a window write (`INV-072`).
+    pub fn invalidate(&mut self) {
+        self.value = None;
+        self.policy.invalidate();
+    }
+}

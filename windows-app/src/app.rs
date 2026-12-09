@@ -9,6 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use macstage_core::capability::{
+    is_untracked_same_pid_new_window, SlotReservationReason, SnapshotCachePolicy, WindowClass,
+};
 use macstage_core::feed::{
     extract_title_activity, ActivityPriority, AgentActivityFeed, AgentSignal, NotificationInbox,
     SystemNotificationItem, UniversalActivityFeed, UniversalAppSignal, UniversalFeedKind,
@@ -28,8 +31,9 @@ use crate::platform::windows::{
     process_stem_from_path, windows_to_running_apps, DiscoveredWindow, RawHwnd,
 };
 use crate::ui::chrome::{
-    BackdropColumnFrame, BottomRailState, ChromeAction, ChromeRenderSnapshot, ClipboardShelf,
-    MarqueeSegment, MarqueeState, UnifiedMode,
+    BackdropColumnFrame, BottomRailState, ChromeAction, ChromePanelCommand, ChromePanelSyncPlanner,
+    ChromeRenderSnapshot, ClipboardShelf, MarqueeSegment, MarqueeState, NotificationPopoverLayout,
+    UnifiedMode,
 };
 use crate::ui::spatial::{compute_spatial_grid, SpatialCardLayout, SpatialGridConfig};
 use crate::ui::theme::WinPalette;
@@ -97,6 +101,10 @@ pub struct StageApp<O: Win32WindowOps> {
     pub active_notification_banner: Option<SystemNotificationItem>,
     pub tiler: StageTiler<O>,
     pub guardian: WinEventGuardian,
+    /// Round 6 zero-flicker chrome diff & generation fade planner (`BUG-123`, `INV-067`).
+    pub panel_sync_planner: ChromePanelSyncPlanner,
+    /// Round 6 single-cycle window-discovery snapshot cache policy with write invalidation (`INV-072`).
+    pub discovery_snapshot_policy: SnapshotCachePolicy,
     pub should_quit: bool,
 }
 
@@ -163,6 +171,8 @@ impl<O: Win32WindowOps> StageApp<O> {
             active_notification_banner: None,
             tiler,
             guardian: WinEventGuardian::new(self_pid),
+            panel_sync_planner: ChromePanelSyncPlanner::new(),
+            discovery_snapshot_policy: SnapshotCachePolicy::new(),
             should_quit: false,
         }
     }
@@ -246,6 +256,38 @@ impl<O: Win32WindowOps> StageApp<O> {
         let focus_ordered = FocusRailOrder::order(&candidates, &self.focus_usage, now_secs);
         self.base_order_ids =
             RibbonStrip::reconcile_base_order(&self.base_order_ids, &focus_ordered);
+
+        // Round 6 (`BUG-121`, `INV-069`): atomically bind materialized windows to active
+        // cold-launch / splash->main / Ctrl+N slot reservations and prune expired entries.
+        self.tiler.slot_reservations.prune_expired(now_secs);
+        self.guardian.slot_reservations.prune_expired(now_secs);
+        for e in &self.entities {
+            if let Some(hwnd) = e.window_id {
+                let _ = self.tiler.slot_reservations.bind_matching_window(
+                    Some(&e.id),
+                    &e.bundle_id,
+                    e.pid,
+                    hwnd,
+                    now_secs,
+                );
+                let _ = self.guardian.slot_reservations.bind_matching_window(
+                    Some(&e.id),
+                    &e.bundle_id,
+                    e.pid,
+                    hwnd,
+                    now_secs,
+                );
+            }
+        }
+        // Preserve active reserved entity keys in `base_order_ids` during brief splash->main gaps.
+        for reserved_key in self.tiler.slot_reservations.active_keys(now_secs) {
+            if self.entities_by_id.contains_key(&reserved_key)
+                && !self.base_order_ids.contains(&reserved_key)
+            {
+                self.base_order_ids.push(reserved_key);
+            }
+        }
+        let _ = self.discovery_snapshot_policy.record_capture(now_secs);
 
         if let Some(active) = self.entities.iter().find(|e| e.is_active) {
             self.active_entity_id = Some(active.id.clone());
@@ -623,6 +665,12 @@ impl<O: Win32WindowOps> StageApp<O> {
             &self.entities_by_id,
             backdrop_hwnd,
         );
+        // Any window move/sink invalidates the single-cycle discovery snapshot cache (`INV-072`).
+        if !res.displaced_sunk_hwnds.is_empty()
+            || res.plans.iter().any(|p| !p.skipped_settled && !p.skipped_elevated)
+        {
+            self.discovery_snapshot_policy.invalidate();
+        }
         self.ribbon_offset = res.fitted.viewport.offset;
 
         // Build crisp backdrop active-column focus rings & inter-column gutter dividers (`INV-045`, `BUG-092`).
@@ -718,25 +766,100 @@ impl<O: Win32WindowOps> StageApp<O> {
         if let Some(wins) = refreshed_windows {
             self.refresh_windows(wins, Some(hwnd), now_secs);
         }
-        let eid = known_entity_id
-            .filter(|id| self.entities_by_id.contains_key(*id))
+        let visible_tiled_pids: Vec<u32> = self
+            .tiler
+            .active_tiled_entity_ids
+            .iter()
+            .filter_map(|id| self.entities_by_id.get(id).map(|e| e.pid))
+            .collect();
+        let win_class = self
+            .tiler
+            .window_classes
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(WindowClass::AdaptiveMain);
+        let is_same_pid_new = is_untracked_same_pid_new_window(
+            hwnd,
+            pid,
+            &self.tiler.active_tiled_hwnds,
+            &visible_tiled_pids,
+            win_class,
+        );
+        let exact_eid = known_entity_id
+            .filter(|id| {
+                self.entities_by_id
+                    .get(*id)
+                    .is_some_and(|e| e.window_id == Some(hwnd) || !is_same_pid_new)
+            })
             .map(str::to_string)
             .or_else(|| {
                 self.entities
                     .iter()
                     .find(|e| e.window_id == Some(hwnd))
                     .map(|e| e.id.clone())
-            })
-            .or_else(|| {
+            });
+        // BUG-121 / INV-069: when a same-PID new main window (`Ctrl+N`) has not yet materialized
+        // in `entities`, NEVER silently alias the already-tiled older sibling — reserve its slot
+        // until the discovery snapshot materializes `hwnd`!
+        let eid = match exact_eid {
+            Some(found) => found,
+            None if is_same_pid_new => {
+                let res_key = format!("win-hwnd-{}", hwnd);
+                let _ = self.tiler.reserve_slot(
+                    &res_key,
+                    "",
+                    pid,
+                    0,
+                    SlotReservationReason::NewWindowSamePid,
+                    now_secs,
+                    None,
+                );
+                let _ = self.guardian.slot_reservations.reserve(
+                    &res_key,
+                    "",
+                    pid,
+                    0,
+                    SlotReservationReason::NewWindowSamePid,
+                    now_secs,
+                    None,
+                );
+                return None;
+            }
+            None => {
                 if pid == 0 {
-                    None
-                } else {
-                    self.entities
-                        .iter()
-                        .find(|e| e.pid == pid && e.window_id.is_some())
-                        .map(|e| e.id.clone())
+                    return None;
                 }
-            })?;
+                self.entities
+                    .iter()
+                    .find(|e| e.pid == pid && e.window_id.is_some())
+                    .map(|e| e.id.clone())?
+            }
+        };
+
+        // Reserve slot across splash->main / adoption transition; released once tiling confirms!
+        let bundle_for_res = self
+            .entities_by_id
+            .get(&eid)
+            .map(|e| e.bundle_id.clone())
+            .unwrap_or_default();
+        let _ = self.tiler.reserve_slot(
+            &eid,
+            &bundle_for_res,
+            pid,
+            0,
+            if is_same_pid_new {
+                SlotReservationReason::NewWindowSamePid
+            } else {
+                SlotReservationReason::ColdLaunch
+            },
+            now_secs,
+            None,
+        );
+        let _ = self
+            .tiler
+            .slot_reservations
+            .bind_matching_window(Some(&eid), &bundle_for_res, pid, hwnd, now_secs);
+        self.discovery_snapshot_policy.invalidate();
 
         self.guardian.mark_programmatic_switch(now_secs);
         self.active_entity_id = Some(eid.clone());
@@ -889,10 +1012,36 @@ impl<O: Win32WindowOps> StageApp<O> {
                     self.ribbon_offset,
                 );
                 self.ribbon_offset = RibbonStrip::step_in_viewport(&vp, delta);
+                let next_vp = RibbonStrip::viewport(
+                    &self.base_order_ids,
+                    &self.pinned_ids,
+                    self.desired_columns,
+                    self.ribbon_offset,
+                );
+                if self
+                    .active_entity_id
+                    .as_deref()
+                    .is_none_or(|aid| !next_vp.visible_ids.iter().any(|v| v == aid))
+                {
+                    self.active_entity_id = next_vp.visible_ids.first().cloned();
+                }
             }
             ChromeAction::ScrollRibbonToFront => {
                 self.guardian.mark_programmatic_switch(now_secs);
                 self.ribbon_offset = 0;
+                let next_vp = RibbonStrip::viewport(
+                    &self.base_order_ids,
+                    &self.pinned_ids,
+                    self.desired_columns,
+                    0,
+                );
+                if self
+                    .active_entity_id
+                    .as_deref()
+                    .is_none_or(|aid| !next_vp.visible_ids.iter().any(|v| v == aid))
+                {
+                    self.active_entity_id = next_vp.visible_ids.first().cloned();
+                }
             }
             ChromeAction::CycleMonitor => {
                 self.guardian.mark_programmatic_switch(now_secs);
@@ -1005,9 +1154,51 @@ impl<O: Win32WindowOps> StageApp<O> {
                 let _ = self.tiler.restore_all_borrowed();
                 self.notification_inbox.clear_all();
                 self.active_notification_banner = None;
+                self.panel_sync_planner.reset();
+                self.discovery_snapshot_policy.invalidate();
                 self.should_quit = true;
             }
         }
+    }
+
+    /// Computes minimal diff-filtered Win32 chrome panel commands via `PanelFrameDiffCache` +
+    /// `MonotonicBackdropPolicy` (`BUG-123`, `INV-067`): emits 0 commands when unchanged!
+    pub fn plan_chrome_sync(&mut self) -> Vec<ChromePanelCommand> {
+        let Some(mon) = self.active_monitor().cloned() else {
+            return Vec::new();
+        };
+        let is_stage = self.view_mode == ViewMode::Stage;
+        let has_shelf = self.shelf_open && self.desired_columns == 1;
+        let phys_layout =
+            mon.compute_physical_stage_layout_with_top_bar(has_shelf, self.effective_top_bar_height());
+        let is_dark = WinPalette::for_tone(self.theme).is_dark;
+        let has_tiled_anchor = !self.tiler.active_tiled_hwnds.is_empty();
+        let notif_rect = if self.notifications_open {
+            Some(
+                NotificationPopoverLayout::compute_popover(
+                    mon.work_area,
+                    phys_layout.top_bar,
+                    self.notification_inbox.items(),
+                )
+                .panel_rect,
+            )
+        } else if self.active_notification_banner.is_some() {
+            Some(NotificationPopoverLayout::compute_banner(
+                mon.work_area,
+                phys_layout.top_bar,
+            ))
+        } else {
+            None
+        };
+        self.panel_sync_planner.plan_perimeter_sync(
+            mon.work_area,
+            &phys_layout,
+            is_stage,
+            has_tiled_anchor,
+            has_shelf,
+            is_dark,
+            notif_rect,
+        )
     }
 
     /// Produces a thread-safe snapshot for Win32 GDI+/GDI 60fps panel painting.

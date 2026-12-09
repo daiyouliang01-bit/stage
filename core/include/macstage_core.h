@@ -270,6 +270,33 @@ int32_t ms_capability_classify_class_json(const char *input_json);
 char *ms_capability_backdrop_z_order_json(const char *input_json);
 char *ms_feed_notification_inbox_ingest_json(const char *input_json);
 
+/* Round 6: Zero-Flicker Monotonic Backdrop Policy, Panel Fade Guard, Same-PID Shield & Snapshot Cache */
+typedef struct MsBackdropTransitionAction {
+  int32_t kind; /* 0 = KeepCurrent, 1 = AnchorBelowWindow, 2 = OrderBackSafely, 3 = DeferUntilTargetsRaised */
+  uint64_t window_id;
+} MsBackdropTransitionAction;
+
+MsBackdropTransitionAction ms_layout_monotonic_backdrop_action(
+    uint8_t stage_active,
+    uint8_t has_surviving_targets,
+    uint8_t has_pending_adopted_targets,
+    uint8_t targets_raised,
+    uint64_t lowest_visible_anchor_wid,
+    uint64_t current_anchor_wid,
+    uint8_t backdrop_currently_visible,
+    uint8_t backdrop_above_any_target,
+    uint8_t has_foreign_above_backdrop);
+uint8_t ms_layout_panel_fade_can_hide(uint64_t fade_gen, uint64_t show_gen);
+uint8_t ms_capability_is_untracked_same_pid_new_window(
+    uint64_t foreground_wid,
+    uint32_t foreground_pid,
+    const uint64_t *visible_tiled_wids,
+    size_t visible_tiled_wids_len,
+    const uint32_t *visible_tiled_pids,
+    size_t visible_tiled_pids_len,
+    int32_t window_class_code);
+uint8_t ms_capability_snapshot_cache_is_valid(double cached_at, double now, double ttl_secs);
+
 #ifdef __cplusplus
 }
 #endif

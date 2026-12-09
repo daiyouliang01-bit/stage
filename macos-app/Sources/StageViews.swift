@@ -336,8 +336,18 @@ struct LiveAppQuotaStripView: View {
 struct RibbonBottomScrollBarView: View {
   @EnvironmentObject var store: MissionStore
   @State private var dockPopoverOpen = false; @State private var aliasTarget: StageEntity? = nil; @State private var aliasDraft = ""
+  /// Single-pass windowed ribbon resolution (`BUG-126`): eliminates redundant per-frame `windowedEntityMap()` calls.
+  private func resolveRibbonState() -> (vp: RibbonStrip.Viewport, ordered: [StageEntity]) {
+    let alive = store.entities.filter { $0.windowCount > 0 && $0.pid > 0 }
+    let byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let reconciled = RibbonStrip.reconcileBaseOrder(existing: store.ribbonBaseOrderIds, aliveIds: alive.map(\.id))
+    let desired = max(1, min(3, store.ribbonMaxColumns))
+    let cap = (store.viewMode == .stage && store.perimeterStage.isActive) ? max(1, min(desired, store.ribbonEffectiveColumns)) : desired
+    let vp = RibbonStrip.viewport(allIds: reconciled, pinnedIds: store.ribbonPinnedIds, cap: cap, offset: store.ribbonOffset)
+    return (vp, vp.orderedIds.compactMap { byId[$0] })
+  }
   var body: some View {
-    let p = StagePalette(theme: store.theme), vp = store.ribbonViewport(), ordered = store.ribbonOrderedEntities()
+    let p = StagePalette(theme: store.theme), ribbon = resolveRibbonState(), vp = ribbon.vp, ordered = ribbon.ordered
     let total = ordered.count, isSpatial = store.viewMode == .spatial, isReduced = !isSpatial && store.ribbonEffectiveColumns < min(store.ribbonMaxColumns, total)
     GeometryReader { geo in
       let rail = StageViewMath.bottomRailPartition(totalWidth: Double(geo.size.width), dockEnabled: store.dockLauncherEnabled, maxInlineDockApps: store.dockLauncherInlineCount, hasScrollRange: vp.maxOffset > 0, hasReturnFront: vp.offset > 0)

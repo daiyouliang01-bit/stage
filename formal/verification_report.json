@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 14.6492,
-  "total_obligations": 111,
-  "total_proved": 111,
+  "elapsed_seconds": 49.932,
+  "total_obligations": 123,
+  "total_proved": 123,
   "proved_baseline": 47,
-  "proved_fixed_and_verified": 64,
+  "proved_fixed_and_verified": 76,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -2748,6 +2748,329 @@
         "detail": "Swift & Rust enforce 3-point com.apple.notificationcenterui isolation (EntityMerger/adoption/Z-order) and strict 0-wakeup teardown when disabled, asleep, or unauthorized"
       },
       "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-066a",
+      "title": "`MonotonicBackdropPolicy` zero pre-raise blackout hoist & Raise-Before-Anchor temporal safety (`BUG-119`/`BUG-120`)",
+      "module": "StageLayout.swift / PerimeterStageController.swift / WindowTilingEngine.swift / core/src/layout.rs",
+      "method": "Z3 SMT (QF_LIA stateless Swift+Rust policy parity + 6-step temporal BMC, pre-fix SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `PerimeterStageController.swift:201` hoisted `backdropWindow?.orderFrontRegardless()` before async tiling/raising, causing SAT blackout (`z_bd=20 > z_target=10`) and permanent burial on stale preemption. Proved UNSAT under Swift & Rust `MonotonicBackdropPolicy` + 6-step temporal BMC: zero pre-raise hoists across all states, frame-0 blackout recovery, and `∀t ∈ surviving ∪ adopted ∪ hostedLightboxes: z(bd) < z(t)` holds at every step.",
+      "counterexample": {
+        "bug": "BUG-119/120 pre-R6 PerimeterStageController.swift:201 & hoistBackdropThenRaiseTargets",
+        "cols": 1,
+        "displaced": false,
+        "col_changed": false,
+        "stale_preempt": true,
+        "z_target_before": 10,
+        "z_bd_mid_frame": 20,
+        "z_target_after_preempt": 10,
+        "z_bd_after_preempt": 20,
+        "violation": "backdrop hoisted to z=20 above surviving target z=10 (complete blackout) and left buried after stale preemption"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:137-196, PerimeterStageController.swift:288-514 & core/src/layout.rs:1638-1856",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-066a",
+        "passed": true,
+        "detail": "Swift StageLayout/PerimeterStageController/WindowTilingEngine (0 backdrop orderFrontRegardless), Rust core & Windows enforce MonotonicBackdropPolicy zero pre-raise hoist"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-066b",
+      "title": "Raise-Before-Anchor zero-blackout convergence across all 864 Z-stack permutations (1/2/3-col targets ∪ hosted lightboxes)",
+      "module": "PerimeterStageController.swift / StageLayout.swift / core/src/layout.rs",
+      "method": "Exhaustive Stack-Permutation BMC (864 permutations across 1/2/3-col + lightbox + foreign + BD) + Z3 QF_LIA witness",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `hoistBackdropThenRaiseTargets` created intermediate blackout stack `[BD, F, T1, T2, Lightbox]`. Exhaustively verified across all 864 initial Z-order permutations (`4! + 5! + 6! = 24 + 120 + 720`): Raise-Before-Anchor (`reconcileAction` -> `raiseInBackground` -> `postRaiseAnchorAction`) has 0 buried protected windows at every sub-step and converges in 1 pass to `∀t ∈ protected: z(t) > z(bd) > z(foreign)`.",
+      "counterexample": {
+        "bug": "BUG-120 pre-R6 hoistBackdropThenRaiseTargets intermediate frame",
+        "intermediate_stack_front_to_back": [
+          "BD",
+          "Foreign",
+          "T1",
+          "T2",
+          "Lightbox"
+        ],
+        "bd_index": 0,
+        "buried_protected_indices": [
+          2,
+          3,
+          4
+        ]
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:446-514 & core/src/layout.rs:1795-1856",
+      "details": {
+        "checked_permutations": 864
+      },
+      "live_conformance": {
+        "inv_id": "INV-066b",
+        "passed": true,
+        "detail": "Swift PerimeterStageController & Rust core enforce Raise-Before-Anchor protecting targets U hostedLightboxes U pendingSamePidAdoptWid"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-067a",
+      "title": "`PanelFrameDiffCache` zero redundant OS panel mutations (`prev == next => 0 writes`) & IEEE-754 NaN immunity (`BUG-123`)",
+      "module": "StageLayout.swift / PerimeterStageController.swift / core/src/layout.rs / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LRA Swift+Rust diff parity + QF_FP IEEE-754 Float64 sanitization, pre-fix SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `syncPanel` performed unconditional OS panel writes when `prev == next` (SAT witness). Proved UNSAT over Z3 `QF_LRA` + `QF_FP`: both Swift & Rust `PanelFrameDiffCache` guarantee `prev == next => needsUpdate == False` (0 OS mutations), catch 100% of material geometry/level/alpha/visibility/theme changes, and sanitize IEEE-754 `NaN`/`±Inf` deterministically to prevent dirty loops.",
+      "counterexample": {
+        "bug": "BUG-123 pre-R6 PerimeterStageController.syncPanel unconditional property writes",
+        "prev_equals_next": true,
+        "redundant_os_writes_per_sync": 2
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:199-278, PerimeterStageController.swift:240-326 & core/src/layout.rs:1861-2060",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-067a",
+        "passed": true,
+        "detail": "Swift StageLayout/PerimeterStageController/MacStageApp (CATransaction.setDisableActions), Rust core & Windows ChromePanelSyncPlanner enforce PanelFrameDiffCache zero-redundancy commits"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-067b",
+      "title": "`PanelFadeGuard` 8-step interleaving anti-false-hide (`showGen > fadeGen => False`) & `AgentTicker` loop termination (`BUG-123`/`BUG-126`)",
+      "module": "StageLayout.swift / PerimeterStageController.swift / MissionStore+AgentFeed.swift / ThemeAndBackground.swift / core/src/layout.rs",
+      "method": "Z3 Bounded Model Checking (QF_LIA 8-step arbitrary markShown/beginFadeOut/callback interleaving + ticker fixed-point, pre-fix SAT + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `animateOut` 0.30s closure lacked generation tokens, hiding reopened panels (SAT witness at `t=0/100/300ms`). Proved UNSAT across all 8-step interleavings for both Swift & Rust `PanelFadeGuard`: whenever `showGen > fadeGen`, `visibleIntent == True`, or a newer fade superseded `fadeGen`, `canHide(fadeGen)` is strictly `False`; and `AgentTickerContentView` (`content(false)` hidden copy + `measuredSignature` lock) reaches a 0-write fixed point in 1 pass.",
+      "counterexample": {
+        "bug": "BUG-123 pre-R6 animateOut 0.30s closure without PanelFadeGuard generation token",
+        "fade_started_ms": 0,
+        "panel_reopened_ms": 100,
+        "stale_fallback_fired_ms": 300,
+        "violation": "stale 0.30s fallback executed orderOut(nil) on a reopened panel (showGen > fadeGen)"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift:281-305, PerimeterStageController.swift:823-842, MissionStore+AgentFeed.swift:261-300 & core/src/layout.rs:2063-2140",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-067b",
+        "passed": true,
+        "detail": "Swift StageLayout/PerimeterStageController/AgentTickerContentView/HorizontalMarqueeView, Rust core & Windows enforce PanelFadeGuard non-resetting monotonic generation & 0-loop marquee measurement"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-068",
+      "title": "`ActivationCoalescer` bounded burst amplification (`<= 1` exec / window `W`), latest-event non-starvation & clock-rollback/NaN immunity (`BUG-124`)",
+      "module": "WindowCapabilities.swift / MissionStore.swift / MissionStore+Stage.swift / core/src/capability.rs",
+      "method": "Z3 SMT (QF_LRA 6-event real-time burst + trailing flush + NTP rollback + QF_FP IEEE-754, pre-fix SAT + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 uncoalesced bursts executed 5 redundant syncs inside 24ms (SAT witness). Proved UNSAT over Z3 `QF_LRA` + `QF_FP`: across arbitrary real `W > 0` and 6 burst arrivals inside `[t0, t0 + W)`, both Swift & Rust `ActivationCoalescer` execute `<= 1` time, retain the latest event `e_N` without starvation upon `t_flush >= last + W`, recover immediately on NTP clock rollback (`now < last`), and never poison state with `NaN`/`±Inf`.",
+      "counterexample": {
+        "bug": "BUG-124 pre-R6 uncoalesced schedulePerimeterSync / didActivate / externalLaunch burst storm",
+        "window_seconds": 0.024,
+        "burst_events": 5,
+        "burst_span_seconds": 0.0,
+        "executions_in_window": 5
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:390-478, MissionStore.swift:72-120 & core/src/capability.rs:3075-3225",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-068",
+        "passed": true,
+        "detail": "Swift WindowCapabilities/MissionStore/WindowTilingEngine, Rust core & Windows enforce single-flight ActivationCoalescer with latest-event retention, ULP deadline & rollback/NaN safety"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-069a",
+      "title": "Same-PID `Cmd+N`/`Ctrl+N` new main window (`frontWid ∉ mainSet`) anti-alias & anti-burial conservation (`BUG-121`)",
+      "module": "PerimeterStageController.swift / core/src/capability.rs / windows-app/src/app.rs",
+      "method": "Z3 SMT (QF_LRA + QF_LIA Swift/Rust parity, pre-fix SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 PID fallback returned `.alreadyTiledVisible(oldBaseId)` on same-PID `Cmd+N` (`frontWid=202 ∉ {101}`), leaving the new window unadopted and buried behind backdrop (SAT witness). Proved UNSAT across Swift `isSamePidNewMainWindowCandidate` and Rust `is_untracked_same_pid_new_window`: genuine same-PID new main windows never alias to old `baseId`, are either adopted immediately or protected via `pendingSamePidAdoptWid`, and QuickLook/PiP/lightboxes/tiny popups are never falsely promoted.",
+      "counterexample": {
+        "bug": "BUG-121 pre-R6 PerimeterStageController.swift:255 PID fallback on Cmd+N new window",
+        "front_pid": 1,
+        "old_tiled_wid": 101,
+        "new_front_wid": 202,
+        "old_returned_already_tiled_visible": true,
+        "new_window_adopted_or_protected": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:81-102,516-630, core/src/capability.rs:3533-3553 & windows-app/src/app.rs:781",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-069a",
+        "passed": true,
+        "detail": "Swift PerimeterStageController, Rust core & Windows app/tiler detect untracked same-PID Cmd+N/Ctrl+N new windows without old-baseId aliasing or backdrop burial"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-069b",
+      "title": "`SlotReservationStore` 8-step inductive BMC (`len <= 16`, TTL survival, atomic `wid > 0` bind/release & rollback reclaim, `BUG-121`)",
+      "module": "WindowCapabilities.swift / WindowTilingEngine.swift / MissionStore+Stage.swift / core/src/capability.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 Inductive Bounded Model Checking (QF_LIRA 8-step x 6 ops over cap=16, TTL & NTP rollback, pre-fix SAT + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 dropped cold-launching/splash->main entities (`windowCount == 0`) from Stage and lacked a bounded, rollback-safe reservation store (SAT witness). Proved UNSAT across all 8-step operation sequences: `0 <= len(reservations) <= 16` holds inductively across Swift & Rust/Windows, active reservations protect entities inside `[reservedAt, reservedAt + ttl)`, `bindWindow` accepts strictly `wid > 0` and `release` atomically decrements cardinality, and both TTL expiry and NTP clock rollback (`now < reservedAt`) auto-reclaim.",
+      "counterexample": {
+        "bug": "BUG-121 pre-R6 missing SlotReservationStore / cap > 16 / naive clock-rollback expiry",
+        "splash_window_count": 0,
+        "survived_in_stage": false,
+        "uncapped_len": 17,
+        "reserved_at": 100.0,
+        "rollback_now": 95.0,
+        "naive_expired_on_rollback": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:532-654, MissionStore+Stage.swift:41-48, core/src/capability.rs:3275-3530 & windows-app/src/engine/tiler.rs:1316",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-069b",
+        "passed": true,
+        "detail": "Swift WindowCapabilities/WindowTilingEngine/MissionStore+Stage, Rust core & Windows enforce SlotReservationStore cap=16, TTL survival, atomic wid>0 binding & rollback expiry"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-070",
+      "title": "Multi-column (2/3-col) unfocused column zero-`activate()` window-level isolation (`kAXRaiseAction`, `BUG-122`)",
+      "module": "WindowTilingEngine.swift / AXWindowGateway.swift",
+      "method": "Z3 SMT (QF_LIA symbolic 2-col & 3-col window/sibling Z-isolation, pre-fix SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `WindowTilingEngine.swift:288` called `setFrontmost` + `activate()` on unfocused columns when `!clean`, lifting same-PID displaced sibling windows above adjacent tiled columns (`z_sib=29 > z_adj=20`, SAT witness). Proved UNSAT for both 2-col and 3-col Stage: unfocused columns invoke strictly window-level `AXWindowGateway.performRaise(of:makeMain:false,focus:false)` (0 `activate()`, 0 `setFrontmost`), keeping every displaced sibling strictly behind backdrop and adjacent columns, with `<= 1` app activation per batch.",
+      "counterexample": {
+        "bug": "BUG-122 pre-R6 WindowTilingEngine.swift:288 unfocused column activate()",
+        "columns": 2,
+        "unfocused_col_clean": false,
+        "displaced_sibling_z_before": 2,
+        "adjacent_tiled_col_z": 20,
+        "displaced_sibling_z_after_activate": 29,
+        "violation": "app-level activate() on unfocused column lifted same-PID displaced sibling above adjacent tiled column & backdrop"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowTilingEngine.swift:335-353 & AXWindowGateway.swift:79-85",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-070",
+        "passed": true,
+        "detail": "WindowTilingEngine Phase 2 raises unfocused 2/3-col windows strictly via AXWindowGateway.performRaise(makeMain:false, focus:false) with 0 activate()/setFrontmost()"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-071",
+      "title": "Constrained (`fitWindowInSlot`) out-of-slot zero false-positive coexistence with 100% free-window detection (`BUG-125` + `INV-056c`)",
+      "module": "PerimeterStageController.swift / WindowCapabilities.swift",
+      "method": "Z3 SMT (QF_LRA universal coexistence proof over constrained settled/drifted & free windows, pre-fix SAT + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 `detectOutOfSlotMainWindow` falsely flagged centered fixed/aspect windows (`230x408 < 0.55 * 720`, SAT witness), causing repeated `forceRetile` geometry jumps. Proved UNSAT over Z3 `QF_LRA`: any settled constrained window within `tol = max(m, 12)` of `fitWindowInSlot(col, caps)` inside `col` emits 0 false positives, while drifted constrained windows AND 100% of shrunk (`<0.55W`/`<0.50H`) or escaped free windows remain strictly detected (`INV-056c`).",
+      "counterexample": {
+        "bug": "BUG-125 pre-R6 PerimeterStageController.detectOutOfSlotMainWindow false-positive on fixed/aspect window",
+        "column_rect": [
+          0.0,
+          44.0,
+          720.0,
+          800.0
+        ],
+        "settled_fitted_rect": [
+          245.0,
+          240.0,
+          230.0,
+          408.0
+        ],
+        "min_width_threshold_55pct": 396.0,
+        "violation": "legitimately centered fixed-size window (230x408) falsely triggered forceRetile geometry jump loop"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:103-122,668-691",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-071",
+        "passed": true,
+        "detail": "PerimeterStageController.detectOutOfSlotMainWindow exempts converged constrained windows at fitWindowInSlot(col, caps) while keeping 100% free-window 0.55W/0.50H detection & NaN margin safety"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-072a",
+      "title": "Single-cycle `CGWindowSnapshot` sharing (`IPC <= 1`), immediate post-write/rollback invalidation & ABA-generation guard (`BUG-127`)",
+      "module": "WindowCapabilities.swift / AXWindowGateway.swift / SystemService.swift / core/src/capability.rs / windows-app/src/app.rs",
+      "method": "Z3 SMT & BMC (QF_LIRA 6-query burst + 6-step read/write/ABA/rollback BMC + QF_FP NaN, pre-fix SAT + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 executed unbounded synchronous `CGWindowListCopyWindowInfo` IPCs (10+ in 24ms), while a naive TTL cache served stale snapshots after writes/rollbacks (SAT witness). Proved UNSAT over Z3 `QF_LIRA` + `QF_FP`: read-only queries within `[t0, t0 + ttl)` incur `<= 1` OS IPC; `setPosition`/`setSize`/`performRaise`/`invalidate()` immediately invalidate; concurrent ABA storebacks are rejected by generation check; NTP rollback (`now < cachedAt`), TTL expiry, and `NaN`/`±Inf` immediately return invalid.",
+      "counterexample": {
+        "bug": "BUG-127 pre-R6 uncached CGWindowList IPC storm & naive TTL stale read-after-write",
+        "uncached_ipcs_in_24ms": 10,
+        "cached_at": 100.0,
+        "write_at": 100.005,
+        "read_after_write_at": 100.01,
+        "naive_cache_returned_stale": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowCapabilities.swift:481-529, AXWindowGateway.swift:47-85,215-293, core/src/capability.rs:3562-3749 & windows-app/src/app.rs:107,672",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-072a",
+        "passed": true,
+        "detail": "Swift AXWindowGateway/CGWindowSnapshot/SystemService, Rust core & Windows share 24ms SnapshotCachePolicy with post-write, clock-rollback & ABA-generation invalidation"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-072b",
+      "title": "`EntityMerger.mergeIncremental` structural fingerprint equivalence & `INV-018` preservation (`BUG-126`/`BUG-128`)",
+      "module": "EntityMerger.swift / MissionStore.swift",
+      "method": "Z3 SMT (QF_LRA exact equivalence between `merge` and `mergeIncremental` across multi-window & single-window entities, UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Naive merge memoization without `activeIndices` refresh diverges from `EntityMerger.merge` on `lastActiveAt` (SAT witness). Proved UNSAT over Z3 `QF_LRA`: under matching 128-bit structural `InputFingerprint` and `cached.lastActiveAtById == input.lastActiveAtById`, `EntityMerger.mergeIncremental` produces bit-exact `(entities, lastActiveAtById)` matching `merge(input)` while strictly preserving `INV-018`.",
+      "counterexample": {
+        "bug": "BUG-126/128 naive merge memoization omits activeIndices timestamp refresh",
+        "now_call_1": 1000.0,
+        "now_call_2": 1005.0,
+        "fresh_merge_lastActiveAt": 1005.0,
+        "naive_cached_lastActiveAt": 1000.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/EntityMerger.swift:12-141 & MissionStore.swift:209-219",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-072b",
+        "passed": true,
+        "detail": "Swift EntityMerger.mergeIncremental & MissionStore enforce 128-bit structural InputFingerprint short-circuit with exact lastActiveAtById check & activeIndices timestamp update"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-073",
+      "title": "Windows single-batch `BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos` atomic Z-order & `INV-041b` UIPI degradation (`BUG-128`)",
+      "module": "windows-app/src/engine/tiler.rs / windows-app/src/ui/chrome.rs / core/src/layout.rs",
+      "method": "Exhaustive UIPI-Mask x Z-Stack BMC (1864 states) + Z3 SMT (QF_LIA, pre-fix SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-R6 split `DeferWindowPos(SWP_NOZORDER)` from separate `bring_backdrop_behind`/`sink_window_behind_backdrop` calls, leaving 1-2 seam-bleed frames with `z(displaced) > z(backdrop)` (SAT witness). Exhaustively proved across 1864 UIPI-mask × Z-stack states plus Z3 `QF_LIA`: single atomic `BeginDeferWindowPos` batch commits `T_0 -> ... -> T_{k-1} -> BD -> D_0 -> ...` with 0 intermediate gap frames and `z(tiled) > z(bd) > z(displaced)`; any UIPI anchor failure monotonically degrades BD to lowest succeeding tiled window or `HWND_BOTTOM` while preserving `INV-041b` journal rollback.",
+      "counterexample": {
+        "bug": "BUG-128 pre-R6 windows-app split DeferWindowPos(SWP_NOZORDER) + separate Z calls",
+        "intermediate_frame_z": {
+          "tiled": 20,
+          "displaced": 15,
+          "backdrop": 5
+        },
+        "separate_z_calls": 2,
+        "violation": "1-2 frame seam-bleed gap with z(displaced)=15 > z(backdrop)=5 between geometry batch and separate sink call"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/engine/tiler.rs:73-160,480-640,1076-1190,1348-1437,2242-2607 & windows-app/src/ui/chrome.rs:1355-1580",
+      "details": {
+        "checked_uipi_zstack_states": 1864
+      },
+      "live_conformance": {
+        "inv_id": "INV-073",
+        "passed": true,
+        "detail": "Windows StageTiler & Win32ChromeHost commit tiled/backdrop/displaced Z-order in one atomic BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos batch with UIPI monotonic degradation & INV-041b rollback"
+      },
+      "final_status": "PROVED_FIXED"
     }
   ]
 }

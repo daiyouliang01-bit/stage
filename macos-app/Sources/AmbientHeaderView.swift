@@ -8,7 +8,7 @@ struct AmbientHeaderView: View {
 
   var body: some View {
     let p = StagePalette(theme: store.theme), activeCount = store.runningEntityCount, openTodos = store.pendingTodoCount
-    let activeEnt = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.ribbonVisibleEntities().first
+    let activeEnt = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.ribbonDisplayedIds.first.flatMap { fid in store.entities.first { $0.id == fid } } ?? store.entities.first(where: { $0.windowCount > 0 && $0.pid > 0 })
     let showQuota = store.showQuotaStrip, showMarquee = store.showActivityMarquee, quotaItems = showQuota ? store.runningDirectQuotaChips() : []
     let isStage = store.viewMode == .stage, isOneCol = store.ribbonMaxColumns == 1, hasMultiDisplay = store.availableDisplays.count > 1
     GeometryReader { geo in

@@ -11,18 +11,21 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use macstage_core::capability::{
-    CapabilityCacheKey, CapabilityStore, WindowCapabilities, WindowClass, WindowRole,
+    CapabilityCacheKey, CapabilityStore, SlotReservationReason, WindowCapabilities, WindowClass,
+    WindowRole,
 };
 use macstage_core::feed::SystemNotificationItem;
 use macstage_core::journal::JournalEntry;
-use macstage_core::layout::{BottomRailPartition, DwmBorderInsets, StageLayout};
+use macstage_core::layout::{
+    BackdropTransitionAction, BottomRailPartition, DwmBorderInsets, StageLayout,
+};
 use macstage_core::model::{CropRoi, Point, Rect, Size, ThemeTone, ViewMode};
 use macstage_core::ribbon::RibbonStrip;
 
 use stage_win::app::{discover_windows_quota_dirs, LaunchConfig, StageApp};
 use stage_win::engine::tiler::{
-    MockWin32Ops, MockWindowState, StageTiler, Win32WindowOps, WinEvent, WinEventAction,
-    WinEventGuardian, WinEventKind,
+    DeferPosRole, DeferZOrder, MockWin32Ops, MockWindowState, StageTiler, Win32WindowOps, WinEvent,
+    WinEventAction, WinEventGuardian, WinEventKind,
 };
 use stage_win::platform::dpi::DpiScale;
 use stage_win::platform::monitors::{
@@ -3360,5 +3363,424 @@ fn prop_round5_bug116_to_118_windows_notification_center_topbar_and_app_flow() {
     app.handle_action(ChromeAction::Quit, 1012.0);
     assert!(app.should_quit && app.notification_inbox.is_empty());
 
+    let _ = std::fs::remove_file(&jpath);
+}
+
+// ============================================================================
+// 20. Round 6: Single-Batch Atomic Z-Order DeferWindowPos (`INV-073`),
+//     MonotonicBackdropPolicy (`INV-066`), UIPI Rollback (`INV-041b`),
+//     PanelFrameDiffCache/PanelFadeGuard (`INV-067`), ActivationCoalescer (`INV-068`),
+//     SlotReservation + Same-PID Ctrl+N Shield (`INV-069`) & SnapshotCache (`INV-072`)
+// ============================================================================
+
+#[test]
+fn prop_round6_bug119_120_128_single_batch_atomic_z_order_commit_and_zero_separate_z_calls() {
+    let jpath = temp_journal("r6-atomic-zorder");
+    let mon = WinMonitor::simulated(
+        r"\\.\DISPLAY1",
+        Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        40.0,
+        100,
+        true,
+    );
+    let mut ops = MockWin32Ops::default();
+    let vis_a = Rect::new(20.0, 60.0, 820.0, 620.0);
+    let vis_b = Rect::new(120.0, 80.0, 840.0, 640.0);
+    let vis_c = Rect::new(220.0, 100.0, 860.0, 660.0);
+    let vis_d = Rect::new(320.0, 120.0, 880.0, 680.0);
+    ops.insert(MockWindowState::new(7001, vis_a, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(7002, vis_b, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(7003, vis_c, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(7004, vis_d, DwmBorderInsets::ZERO));
+
+    let wins = vec![
+        make_discovered(7001, 701, "Alpha", "Alpha", "WinClass", vis_a, DwmBorderInsets::ZERO, mon.dpi),
+        make_discovered(7002, 702, "Beta", "Beta", "WinClass", vis_b, DwmBorderInsets::ZERO, mon.dpi),
+        make_discovered(7003, 703, "Gamma", "Gamma", "WinClass", vis_c, DwmBorderInsets::ZERO, mon.dpi),
+        make_discovered(7004, 704, "Delta", "Delta", "WinClass", vis_d, DwmBorderInsets::ZERO, mon.dpi),
+    ];
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&wins, Some(7001), 100.0);
+
+    let backdrop_hwnd = 8888u64;
+    let first = app.sync_stage_tiling(Some(backdrop_hwnd)).unwrap();
+    assert_eq!(first.plans.len(), 2);
+    let t0 = first.plans[0].hwnd;
+    let t1 = first.plans[1].hwnd;
+    assert_eq!(
+        app.tiler.ops.separate_z_calls, 0,
+        "BUG-128: tiling must NOT call separate bring_backdrop_behind / sink_window_behind_backdrop!"
+    );
+    assert!(app.tiler.ops.is_above(t0, backdrop_hwnd));
+    assert!(app.tiler.ops.is_above(t1, backdrop_hwnd));
+    assert_eq!(
+        app.tiler.last_backdrop_action,
+        BackdropTransitionAction::AnchorBelowWindow(t1)
+    );
+
+    // Steady-state re-tile: MonotonicBackdropPolicy -> KeepCurrent => 0 extra DeferWindowPos batches!
+    let batches_before = app.tiler.ops.batch_count;
+    let _ = app.sync_stage_tiling(Some(backdrop_hwnd)).unwrap();
+    assert_eq!(
+        app.tiler.ops.batch_count, batches_before,
+        "steady-state Stage tiling must emit 0 redundant DeferWindowPos batches!"
+    );
+    assert_eq!(
+        app.tiler.last_backdrop_action,
+        BackdropTransitionAction::KeepCurrent
+    );
+
+    // Scroll right by 2 columns -> BOTH old tiled windows (t0, t1) become displaced and MUST be
+    // committed together with new tiled windows (t2, t3) + backdrop inside ONE single atomic batch!
+    app.handle_action(ChromeAction::ScrollRibbon(2), 102.0);
+    let batches_before_switch = app.tiler.ops.batch_count;
+    let second = app.sync_stage_tiling(Some(backdrop_hwnd)).unwrap();
+    assert_eq!(
+        app.tiler.ops.batch_count,
+        batches_before_switch + 1,
+        "INV-073: tiled placement + backdrop anchor + displaced sinks must execute in ONE atomic DeferWindowPos batch!"
+    );
+    assert_eq!(
+        app.tiler.ops.separate_z_calls, 0,
+        "INV-073: ZERO legacy separate Z-order calls allowed!"
+    );
+
+    let t2 = second.plans[0].hwnd;
+    let t3 = second.plans[1].hwnd;
+    // Verify atomic batch command structure: Tiled(Top) -> Tiled(After) -> Backdrop(After) -> DisplacedSink(After)
+    let batch = &app.tiler.ops.last_batch;
+    assert_eq!(batch.len(), 5, "expected 2 tiled + 1 backdrop + 2 displaced in single batch");
+    assert_eq!(batch[0].role, DeferPosRole::TiledWindow);
+    assert_eq!(batch[0].z_order, DeferZOrder::Top);
+    assert_eq!(batch[1].role, DeferPosRole::TiledWindow);
+    assert_eq!(batch[1].z_order, DeferZOrder::After(t2));
+    assert_eq!(batch[2].role, DeferPosRole::Backdrop);
+    assert_eq!(batch[2].z_order, DeferZOrder::After(t3));
+    assert_eq!(batch[3].role, DeferPosRole::DisplacedSink);
+    assert_eq!(batch[3].z_order, DeferZOrder::After(backdrop_hwnd));
+    assert_eq!(batch[4].role, DeferPosRole::DisplacedSink);
+
+    // Post-condition INV-073: strict total order `z(tiled) > z(backdrop) > z(displaced)`!
+    assert!(app.tiler.ops.is_above(t2, backdrop_hwnd));
+    assert!(app.tiler.ops.is_above(t3, backdrop_hwnd));
+    assert!(app.tiler.ops.is_above(backdrop_hwnd, t0));
+    assert!(app.tiler.ops.is_above(backdrop_hwnd, t1));
+    assert!(second.displaced_sunk_hwnds.contains(&t0));
+    assert!(second.displaced_sunk_hwnds.contains(&t1));
+
+    // Focus swap via `sync_z_order_atomic`: brings t3 above t2, keeps backdrop below t2, 0 move_count churn!
+    let moves_t2 = app.tiler.ops.windows[&t2].move_count;
+    let moves_t3 = app.tiler.ops.windows[&t3].move_count;
+    assert!(app.tiler.sync_z_order_atomic(t3, backdrop_hwnd));
+    assert_eq!(app.tiler.ops.separate_z_calls, 0);
+    assert!(app.tiler.ops.is_above(t3, t2));
+    assert!(app.tiler.ops.is_above(t2, backdrop_hwnd));
+    assert_eq!(app.tiler.ops.windows[&t2].move_count, moves_t2);
+    assert_eq!(app.tiler.ops.windows[&t3].move_count, moves_t3);
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_round6_inv041b_uipi_rollback_preserved_inside_atomic_z_order_batch() {
+    let jpath = temp_journal("r6-uipi-atomic");
+    let mon = WinMonitor::simulated(
+        r"\\.\DISPLAY1",
+        Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        40.0,
+        100,
+        true,
+    );
+    let mut ops = MockWin32Ops::default();
+    let vis_prev = Rect::new(40.0, 60.0, 800.0, 600.0);
+    let vis_ok = Rect::new(80.0, 80.0, 820.0, 620.0);
+    let vis_admin = Rect::new(160.0, 100.0, 760.0, 560.0);
+
+    ops.insert(MockWindowState::new(7100, vis_prev, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(7101, vis_ok, DwmBorderInsets::ZERO));
+    let mut admin_state = MockWindowState::new(7102, vis_admin, DwmBorderInsets::ZERO);
+    // Simulate surprise UIPI ERROR_ACCESS_DENIED discovered only when DeferWindowPos executes!
+    admin_state.is_elevated = true;
+    ops.insert(admin_state);
+
+    let dw_prev = make_discovered(7100, 710, "PrevApp", "Prev", "WinClass", vis_prev, DwmBorderInsets::ZERO, mon.dpi);
+    let dw_ok = make_discovered(7101, 711, "NormalApp", "Normal", "WinClass", vis_ok, DwmBorderInsets::ZERO, mon.dpi);
+    // Deliberately `is_elevated = false` in discovery so the UIPI denial happens INSIDE the atomic batch!
+    let dw_admin = make_discovered(7102, 712, "AdminApp", "Elevated", "WinClass", vis_admin, DwmBorderInsets::ZERO, mon.dpi);
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&[dw_prev.clone()], Some(7100), 100.0);
+    let _ = app.sync_stage_tiling(Some(8888)).unwrap();
+
+    // Now switch to [NormalApp (7101), AdminApp (7102)], displacing PrevApp (7100)
+    app.refresh_windows(&[dw_ok, dw_admin, dw_prev], Some(7101), 102.0);
+    app.base_order_ids = vec![
+        app.entities.iter().find(|e| e.window_id == Some(7101)).unwrap().id.clone(),
+        app.entities.iter().find(|e| e.window_id == Some(7102)).unwrap().id.clone(),
+        app.entities.iter().find(|e| e.window_id == Some(7100)).unwrap().id.clone(),
+    ];
+    app.ribbon_offset = 0;
+
+    let res = app.sync_stage_tiling(Some(8888)).unwrap();
+    let admin_eid = app.entities.iter().find(|e| e.window_id == Some(7102)).unwrap().id.clone();
+    let ok_eid = app.entities.iter().find(|e| e.window_id == Some(7101)).unwrap().id.clone();
+
+    // INV-041b: Elevated window failed cleanly, NEVER moved, and rolled back from journal.json!
+    assert!(res.skipped_elevated_hwnds.contains(&7102));
+    assert!(app.tiler.uipi_blocked_hwnds.contains(&7102));
+    assert_eq!(app.tiler.ops.windows[&7102].move_count, 0);
+    assert!(
+        !app.tiler.journal.contains(&admin_eid),
+        "INV-041b violation: unmoved UIPI elevated window must be rolled back from journal!"
+    );
+    assert!(app.tiler.journal.contains(&ok_eid));
+
+    // INV-066 / INV-073: Normal sibling is strictly above backdrop, backdrop re-anchored to 7101
+    // (NOT failed elevated 7102!), and displaced 7100 is strictly below backdrop!
+    assert_eq!(app.tiler.last_backdrop_anchor, Some((8888, 7101)));
+    assert!(app.tiler.ops.is_above(7101, 8888));
+    assert!(app.tiler.ops.is_above(8888, 7100));
+    assert_eq!(app.tiler.ops.separate_z_calls, 0);
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_round6_bug121_123_124_127_chrome_diff_coalescer_slot_reservation_cmd_n_and_snapshot() {
+    let jpath = temp_journal("r6-zero-flicker-e2e");
+    let mon = WinMonitor::simulated(
+        r"\\.\DISPLAY1",
+        Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        40.0,
+        100,
+        true,
+    );
+    let mut ops = MockWin32Ops::default();
+    let vis1 = Rect::new(40.0, 80.0, 900.0, 640.0);
+    let vis2 = Rect::new(140.0, 120.0, 860.0, 620.0);
+    ops.insert(MockWindowState::new(9101, vis1, DwmBorderInsets::ZERO));
+    ops.insert(MockWindowState::new(9102, vis2, DwmBorderInsets::ZERO));
+
+    let dw_chrome1 = make_discovered(
+        9101,
+        500,
+        "chrome",
+        "Tab 1 - Google Chrome",
+        "Chrome_WidgetWin_1",
+        vis1,
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+    );
+    let dw_chrome2 = make_discovered(
+        9102,
+        500,
+        "chrome",
+        "New Window - Google Chrome",
+        "Chrome_WidgetWin_1",
+        vis2,
+        DwmBorderInsets::ZERO,
+        mon.dpi,
+    );
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            capabilities_path: None,
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon.clone()]);
+    app.refresh_windows(&[dw_chrome1.clone()], Some(9101), 200.0);
+
+    // 1. SnapshotCachePolicy (BUG-127, INV-072): valid within 24ms, invalidated by tiling write & clock rollback!
+    assert!(app.discovery_snapshot_policy.is_valid_at(200.015));
+    assert!(!app.discovery_snapshot_policy.is_valid_at(199.5)); // NTP clock rollback -> invalid!
+    let _ = app.sync_stage_tiling(Some(8888)).unwrap();
+    assert!(
+        !app.discovery_snapshot_policy.is_valid_at(200.016),
+        "INV-072: tiling window write MUST invalidate snapshot cache immediately!"
+    );
+
+    // 2. ChromePanelSyncPlanner (BUG-123, INV-067):
+    // First sync initializes panels; steady-state sync emits 0 commands (0 redundant SetWindowPos)!
+    let init_cmds = app.plan_chrome_sync();
+    assert!(!init_cmds.is_empty());
+    let bd_cmd = init_cmds
+        .iter()
+        .find(|c| c.kind == ChromePanelKind::Backdrop)
+        .expect("backdrop command");
+    assert!(
+        bd_cmd.preserve_z_order,
+        "backdrop chrome sync must preserve StageTiler's atomic Z-order anchor (`SWP_NOZORDER`)!"
+    );
+    let steady_cmds = app.plan_chrome_sync();
+    assert!(
+        steady_cmds.is_empty(),
+        "INV-067: prev == next MUST emit 0 chrome panel mutations, got {:?}",
+        steady_cmds
+    );
+    // PanelFadeGuard prevents stale fade-out from hiding a re-shown panel (and zero ABA across reset())!
+    let fade_tok = app.panel_sync_planner.begin_fade_out(ChromePanelKind::RightShelf);
+    let show_tok = app.panel_sync_planner.begin_show(ChromePanelKind::RightShelf);
+    assert!(fade_tok < show_tok);
+    assert!(!app
+        .panel_sync_planner
+        .commit_fade_out(ChromePanelKind::RightShelf, fade_tok));
+    let aba_fade1 = app.panel_sync_planner.begin_fade_out(ChromePanelKind::RightShelf);
+    app.panel_sync_planner.reset();
+    let aba_fade2 = app.panel_sync_planner.begin_fade_out(ChromePanelKind::RightShelf);
+    assert!(aba_fade2 > aba_fade1, "INV-067: reset() must never rewind fade next_seq");
+    assert!(!app
+        .panel_sync_planner
+        .commit_fade_out(ChromePanelKind::RightShelf, aba_fade1));
+    assert!(app
+        .panel_sync_planner
+        .commit_fade_out(ChromePanelKind::RightShelf, aba_fade2));
+    // Re-sync after reset to keep steady state for subsequent assertions
+    let _ = app.plan_chrome_sync();
+
+    // 3. ActivationCoalescer inside WinEventGuardian (BUG-124, INV-068):
+    // Burst of 15 rapid Foreground events within 25ms executes <= 1 immediately and delivers latest without starvation!
+    let phys = mon.compute_physical_stage_layout(false);
+    let mut immediate_actions = 0usize;
+    for i in 0..15u64 {
+        let ev = WinEvent {
+            kind: WinEventKind::Foreground,
+            hwnd: 9101,
+            pid: 500,
+        };
+        let act = app.guardian.process_event_coalesced(
+            ev,
+            Some(vis1),
+            Some(mon.work_area),
+            Some(phys.stage_slot),
+            Some(WindowStyleProbe::standard_resizable()),
+            None,
+            true,
+            205.0 + (i as f64) * 0.0015,
+        );
+        if act != WinEventAction::None {
+            immediate_actions += 1;
+        }
+    }
+    assert!(
+        immediate_actions <= 1,
+        "INV-068: 15 bursts inside 40ms window must coalesce to <= 1 execution, got {}",
+        immediate_actions
+    );
+    // Once coalescing window elapses, latest foreground event flushes cleanly!
+    let polled = app.guardian.poll_coalesced_foreground(205.060);
+    assert_eq!(
+        polled,
+        Some(WinEvent {
+            kind: WinEventKind::Foreground,
+            hwnd: 9101,
+            pid: 500,
+        })
+    );
+
+    // 4. Same-PID Ctrl+N new window shield + SlotReservationStore (BUG-121, INV-069):
+    // New Chrome window 9102 (same PID=500 as tiled 9101!) fires Foreground BEFORE discovery sees 9102.
+    let cmd_n_act = app.guardian.process_event_with_adoption(
+        WinEvent {
+            kind: WinEventKind::Foreground,
+            hwnd: 9102,
+            pid: 500,
+        },
+        Some(vis2),
+        Some(mon.work_area),
+        Some(phys.stage_slot),
+        Some(WindowStyleProbe::standard_resizable()),
+        None,
+        true,
+        210.0,
+    );
+    assert_eq!(
+        cmd_n_act,
+        WinEventAction::AdoptExternalWindow {
+            hwnd: 9102,
+            pid: 500,
+            entity_id: None,
+        },
+        "BUG-121: same-PID new window 9102 must trigger adoption, NOT alias old sibling 9101!"
+    );
+
+    // Calling adopt_external_window BEFORE refresh_windows includes 9102 MUST reserve a slot
+    // instead of silently aliasing old sibling 9101!
+    assert!(app
+        .adopt_external_window(9102, 500, None, None, Some(8888), 210.1)
+        .is_none());
+    assert!(app
+        .tiler
+        .slot_reservations
+        .is_reserved("win-hwnd-9102", 210.2));
+
+    // Once discovery includes both 9101 and 9102, adopt_external_window materializes & tiles 9102,
+    // binds & releases the reservation, and places BOTH 9101 and 9102 strictly above backdrop!
+    let adopted = app
+        .adopt_external_window(
+            9102,
+            500,
+            None,
+            Some(&[dw_chrome1, dw_chrome2]),
+            Some(8888),
+            210.5,
+        )
+        .expect("new same-PID window 9102 must adopt cleanly once discovered");
+    assert_eq!(app.entities_by_id[&adopted].window_id, Some(9102));
+    assert!(app.tiler.ops.is_above(9101, 8888));
+    assert!(app.tiler.ops.is_above(9102, 8888));
+    assert!(!app.tiler.slot_reservations.is_reserved(&adopted, 210.6));
+
+    // Bounded TTL eviction on unused cold-launch reservation
+    assert!(app.tiler.reserve_slot(
+        "cold-app",
+        "win32.cold",
+        600,
+        1,
+        SlotReservationReason::ColdLaunch,
+        220.0,
+        Some(1.0),
+    ));
+    assert!(app.tiler.slot_reservations.is_reserved("cold-app", 220.5));
+    assert_eq!(app.tiler.slot_reservations.prune_expired(222.0), 1);
+    assert!(!app.tiler.slot_reservations.is_reserved("cold-app", 222.0));
+
+    let _ = app.tiler.restore_all_borrowed();
     let _ = std::fs::remove_file(&jpath);
 }

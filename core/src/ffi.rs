@@ -10,11 +10,12 @@ use std::slice;
 
 use crate::capability::{
     classify_foreground_activation, classify_window_class, classify_window_role,
-    compute_backdrop_z_order_action, fit_window_in_slot, neighbor_prewarm_ids, observe_actual_frame,
-    plan_adaptive_columns, pre_classify_window, CapabilityStore, ForegroundActivationInput,
-    FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp, TilingWavePlanner,
-    WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction, WindowRole,
-    WindowStateFlags, ZOrderWindowEntry,
+    compute_backdrop_z_order_action, fit_window_in_slot, is_untracked_same_pid_new_window,
+    neighbor_prewarm_ids, observe_actual_frame, plan_adaptive_columns, pre_classify_window,
+    CapabilityStore, ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput,
+    ResizableHint, SnapshotCachePolicy, TilingOp, TilingWavePlanner, WindowCapabilities,
+    WindowClass, WindowClassInput, WindowPrepAction, WindowRole, WindowStateFlags,
+    ZOrderWindowEntry,
 };
 use crate::feed::{
     advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
@@ -22,7 +23,8 @@ use crate::feed::{
     UniversalAppSignal,
 };
 use crate::layout::{
-    BottomRailPartition, DwmBorderInsets, StageLayout, TopBarDensity, TopBarPartition,
+    BackdropTransitionAction, BackdropTransitionContext, BottomRailPartition, DwmBorderInsets,
+    MonotonicBackdropPolicy, PanelFadeGuard, StageLayout, TopBarDensity, TopBarPartition,
 };
 use crate::merger::{EntityMerger, MergeInput};
 use crate::model::{Point, Rect};
@@ -1436,4 +1438,137 @@ pub unsafe extern "C" fn ms_feed_notification_inbox_ingest_json(
     serde_json::to_string(&resp)
         .map(into_c_string)
         .unwrap_or(ptr::null_mut())
+}
+
+// ===========================================================================
+// Round 6 C-ABI: Zero-Flicker Monotonic Backdrop Policy, Panel Fade Guard,
+// Same-PID New-Window Shield & Single-Cycle Snapshot Cache Validity
+// ===========================================================================
+
+/// C-ABI representation of [`BackdropTransitionAction`] (`BUG-119`, `BUG-120`, `INV-066`).
+/// `kind`: `0` = KeepCurrent, `1` = AnchorBelowWindow, `2` = OrderBackSafely, `3` = DeferUntilTargetsRaised.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MsBackdropTransitionAction {
+    pub kind: i32,
+    pub window_id: u64,
+}
+
+impl From<BackdropTransitionAction> for MsBackdropTransitionAction {
+    fn from(action: BackdropTransitionAction) -> Self {
+        match action {
+            BackdropTransitionAction::KeepCurrent => Self {
+                kind: 0,
+                window_id: 0,
+            },
+            BackdropTransitionAction::AnchorBelowWindow(wid) => Self {
+                kind: 1,
+                window_id: wid,
+            },
+            BackdropTransitionAction::OrderBackSafely => Self {
+                kind: 2,
+                window_id: 0,
+            },
+            BackdropTransitionAction::DeferUntilTargetsRaised => Self {
+                kind: 3,
+                window_id: 0,
+            },
+        }
+    }
+}
+
+/// Evaluates [`MonotonicBackdropPolicy::decide`] without ever emitting a pre-raise hoist (`INV-066`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ms_layout_monotonic_backdrop_action(
+    stage_active: u8,
+    has_surviving_targets: u8,
+    has_pending_adopted_targets: u8,
+    targets_raised: u8,
+    lowest_visible_anchor_wid: u64,
+    current_anchor_wid: u64,
+    backdrop_currently_visible: u8,
+    backdrop_above_any_target: u8,
+    has_foreign_above_backdrop: u8,
+) -> MsBackdropTransitionAction {
+    let ctx = BackdropTransitionContext {
+        stage_active: stage_active != 0,
+        has_surviving_targets: has_surviving_targets != 0,
+        has_pending_adopted_targets: has_pending_adopted_targets != 0,
+        targets_raised: targets_raised != 0,
+        lowest_visible_anchor_wid: (lowest_visible_anchor_wid != 0)
+            .then_some(lowest_visible_anchor_wid),
+        current_anchor_wid: (current_anchor_wid != 0).then_some(current_anchor_wid),
+        backdrop_currently_visible: backdrop_currently_visible != 0,
+        backdrop_above_any_target: backdrop_above_any_target != 0,
+        has_foreign_above_backdrop: has_foreign_above_backdrop != 0,
+    };
+    MonotonicBackdropPolicy::decide(&ctx).into()
+}
+
+/// Stateless generation guard for [`PanelFadeGuard::can_hide`] (`BUG-123`, `INV-067`).
+/// Returns `1` iff `fade_gen >= show_gen`, `0` whenever `fade_gen < show_gen`.
+#[no_mangle]
+pub extern "C" fn ms_layout_panel_fade_can_hide(fade_gen: u64, show_gen: u64) -> u8 {
+    u8::from(PanelFadeGuard::can_hide(fade_gen, show_gen))
+}
+
+#[inline]
+fn window_class_from_c_code(code: i32) -> Option<WindowClass> {
+    match code {
+        0 => Some(WindowClass::AdaptiveMain),
+        1 => Some(WindowClass::FixedConstraintMain),
+        2 => Some(WindowClass::MediaLightbox),
+        3 => Some(WindowClass::TransientMenuOrPopover),
+        4 => Some(WindowClass::SystemOverlayOrNotification),
+        _ => None,
+    }
+}
+
+/// Detects an untracked same-PID new main window (`Cmd+N` / `Ctrl+N`, `BUG-121`, `INV-069`).
+///
+/// # Safety
+/// Pointer/length pairs must be valid readable slices when lengths are non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_is_untracked_same_pid_new_window(
+    foreground_wid: u64,
+    foreground_pid: u32,
+    visible_tiled_wids: *const u64,
+    visible_tiled_wids_len: usize,
+    visible_tiled_pids: *const u32,
+    visible_tiled_pids_len: usize,
+    window_class_code: i32,
+) -> u8 {
+    let Some(wc) = window_class_from_c_code(window_class_code) else {
+        return 0;
+    };
+    let wids = if visible_tiled_wids.is_null() || visible_tiled_wids_len == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(visible_tiled_wids, visible_tiled_wids_len)
+    };
+    let pids = if visible_tiled_pids.is_null() || visible_tiled_pids_len == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(visible_tiled_pids, visible_tiled_pids_len)
+    };
+    u8::from(is_untracked_same_pid_new_window(
+        foreground_wid,
+        foreground_pid,
+        wids,
+        pids,
+        wc,
+    ))
+}
+
+/// Stateless TTL & clock-rollback validity check for [`SnapshotCachePolicy`] (`BUG-127`, `INV-072`).
+#[no_mangle]
+pub extern "C" fn ms_capability_snapshot_cache_is_valid(
+    cached_at: f64,
+    now: f64,
+    ttl_secs: f64,
+) -> u8 {
+    u8::from(SnapshotCachePolicy::is_timestamp_valid(
+        cached_at, now, ttl_secs,
+    ))
 }

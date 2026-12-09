@@ -393,7 +393,19 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
             let is_dark = WinPalette::for_tone(app.theme).is_dark;
             if is_stage {
                 dwm_thumbs.clear();
+                // Sync chrome panel geometry BEFORE tiling so backdrop is sized before the single
+                // atomic `BeginDeferWindowPos` batch locks `z(tiled) > z(backdrop) > z(displaced)`!
+                update_render_snapshot(app.render_snapshot());
+                host.sync_perimeter_layout(
+                    mon.work_area,
+                    &phys_layout,
+                    true,
+                    !app.tiler.active_tiled_hwnds.is_empty(),
+                    has_shelf,
+                    is_dark,
+                );
                 let _ = app.sync_stage_tiling(Some(backdrop_raw));
+                update_render_snapshot(app.render_snapshot());
             } else {
                 app.sync_bottom_rail_layout();
                 let sp_rect = stage_win::ui::spatial_window_rect(mon.work_area, &phys_layout);
@@ -411,9 +423,16 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                     content_rect,
                     &std::collections::HashMap::new(),
                 );
+                update_render_snapshot(app.render_snapshot());
+                host.sync_perimeter_layout(
+                    mon.work_area,
+                    &phys_layout,
+                    false,
+                    false,
+                    has_shelf,
+                    is_dark,
+                );
             }
-            update_render_snapshot(app.render_snapshot());
-            host.sync_perimeter_layout(mon.work_area, &phys_layout, is_stage, has_shelf, is_dark);
         }
     };
 
@@ -459,9 +478,16 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
             needs_sync = true;
         }
 
-        // Process WinEventHook events for Z-order, universal popup safe-zone clamping, and
-        // instant external-launch auto-adoption (`BUG-081`, `INV-051`).
-        for ev in drain_win_events() {
+        // Process WinEventHook events through `ActivationCoalescer` (bounding burst storms while
+        // preventing starvation of the latest foreground event, `BUG-124`, `INV-068`).
+        let mut events_to_handle: Vec<(_, bool)> = drain_win_events()
+            .into_iter()
+            .map(|ev| (ev, true))
+            .collect();
+        if let Some(pending_fg) = app.guardian.poll_coalesced_foreground(now) {
+            events_to_handle.push((pending_fg, false));
+        }
+        for (ev, should_coalesce) in events_to_handle {
             if let Some(mon) = app.active_monitor().cloned() {
                 let has_shelf = app.shelf_open && app.desired_columns == 1;
                 let top_bar_h = app.effective_top_bar_height();
@@ -475,16 +501,30 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                     && style_probe
                         .map(|p| !p.is_dialog_or_floating_hint() && !p.has_owner())
                         .unwrap_or(false);
-                match app.guardian.process_event_with_adoption(
-                    ev,
-                    win_rect,
-                    Some(mon.work_area),
-                    Some(phys_layout.stage_slot),
-                    style_probe,
-                    parent_rect,
-                    is_manageable,
-                    now,
-                ) {
+                let action = if should_coalesce {
+                    app.guardian.process_event_coalesced(
+                        ev,
+                        win_rect,
+                        Some(mon.work_area),
+                        Some(phys_layout.stage_slot),
+                        style_probe,
+                        parent_rect,
+                        is_manageable,
+                        now,
+                    )
+                } else {
+                    app.guardian.process_event_with_adoption(
+                        ev,
+                        win_rect,
+                        Some(mon.work_area),
+                        Some(phys_layout.stage_slot),
+                        style_probe,
+                        parent_rect,
+                        is_manageable,
+                        now,
+                    )
+                };
+                match action {
                     WinEventAction::ClampPopup { hwnd } => {
                         let _ = app.tiler.clamp_popup_into_safe_zone_with_top_bar(
                             hwnd, &mon, has_shelf, top_bar_h,
@@ -526,9 +566,7 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                                 col.is_active = col.entity_id == eid;
                             }
                         }
-                        if let Some(&last_tiled) = app.tiler.active_tiled_hwnds.last() {
-                            let _ = app.tiler.ops.bring_backdrop_behind(backdrop_raw, last_tiled);
-                        }
+                        let _ = app.tiler.sync_z_order_atomic(foreground_hwnd, backdrop_raw);
                     }
                     WinEventAction::PruneDestroyed { .. } => {
                         needs_sync = true;

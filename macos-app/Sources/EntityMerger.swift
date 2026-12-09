@@ -7,7 +7,138 @@ enum EntityMerger {
     var agents: [DiscoveredAgent]; var runningApps: [RunningApp]; var messages: [StoredMessage]
     var runningAgentIds: Set<String>; var windowAliases: [String: String]; var lastActiveAtById: [String: Double]; var projectRoot: String; var now: Double
   }
-  struct Output { var entities: [StageEntity]; var lastActiveAtById: [String: Double] }
+  struct Output: Equatable { var entities: [StageEntity]; var lastActiveAtById: [String: Double] }
+
+  /// Allocation-free 128-bit structural input fingerprint for O(1) incremental short-circuiting (`BUG-126`, `BUG-128`).
+  struct InputFingerprint: Equatable, Hashable, Sendable {
+    let agentCount: Int
+    let runningAppCount: Int
+    let activePid: Int
+    let messageCount: Int
+    let runningAgentCount: Int
+    let aliasCount: Int
+    let hash1: UInt64
+    let hash2: UInt64
+  }
+
+  /// Explicit caller-owned memo for bit-exact O(1) incremental merging without global mutable state.
+  struct MergeCache: Equatable {
+    fileprivate(set) var fingerprint: InputFingerprint? = nil
+    fileprivate(set) var output: Output? = nil
+    fileprivate(set) var activeIndices: [Int] = []
+    fileprivate(set) var cacheHits: Int = 0
+    fileprivate(set) var cacheMisses: Int = 0
+
+    mutating func reset() {
+      fingerprint = nil
+      output = nil
+      activeIndices = []
+    }
+  }
+
+  private struct DualHasher {
+    var h1: UInt64 = 14_695_981_039_346_656_037
+    var h2: UInt64 = 0x9e37_79b9_7f4a_7c15
+    mutating func mix(_ v: UInt64) {
+      h1 = (h1 ^ v) &* 1_099_511_628_211
+      var z = (h2 ^ v) &+ 0x9e37_79b9_7f4a_7c15
+      z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+      z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+      h2 = z ^ (z >> 31)
+    }
+    mutating func mix(_ v: Int) { mix(UInt64(bitPattern: Int64(v))) }
+    mutating func mix(_ v: Bool) { mix(v ? UInt64(1) : UInt64(0)) }
+    mutating func mix(_ s: String) {
+      mix(UInt64(s.utf8.count))
+      for b in s.utf8 { mix(UInt64(b)) }
+    }
+    mutating func mix(_ s: String?) {
+      if let s { mix(UInt64(1)); mix(s) } else { mix(UInt64(0)) }
+    }
+    mutating func mix(_ v: Int?) {
+      if let v { mix(UInt64(1)); mix(v) } else { mix(UInt64(0)) }
+    }
+    mutating func mix(_ b: WindowBounds?) {
+      guard let b else { mix(UInt64(0)); return }
+      mix(UInt64(1)); mix(b.x.bitPattern); mix(b.y.bitPattern); mix(b.width.bitPattern); mix(b.height.bitPattern)
+    }
+    static func pairHash(_ a: String, _ b: String?) -> (UInt64, UInt64) {
+      var d = DualHasher(); d.mix(a); d.mix(b); return (d.h1, d.h2)
+    }
+  }
+
+  static func computeInputFingerprint(_ input: Input) -> InputFingerprint {
+    var h = DualHasher()
+    h.mix(input.projectRoot)
+    h.mix(input.agents.count)
+    for a in input.agents {
+      h.mix(a.id); h.mix(a.name); h.mix(a.bundleId); h.mix(a.appPath)
+      h.mix(a.modeLabel); h.mix(a.cwd); h.mix(a.cliCommand); h.mix(a.source); h.mix(a.running)
+    }
+    var activePid = 0
+    h.mix(input.runningApps.count)
+    for app in input.runningApps {
+      if app.isActive && activePid == 0 { activePid = app.pid }
+      h.mix(app.pid); h.mix(app.name); h.mix(app.bundleId); h.mix(app.appPath)
+      h.mix(app.isActive); h.mix(app.windowCount); h.mix(app.primaryWindowId)
+      h.mix(app.windowTitle); h.mix(app.bounds); h.mix(app.processName); h.mix(app.dockBadgeLabel)
+      if let wins = app.windows {
+        h.mix(wins.count)
+        for w in wins {
+          h.mix(w.windowId); h.mix(w.title); h.mix(w.bounds); h.mix(w.pid)
+        }
+      } else {
+        h.mix(-1)
+      }
+    }
+    h.mix(input.messages.count)
+    for m in input.messages {
+      h.mix(m.entityId); h.mix(m.text); h.mix(m.status)
+    }
+    var runXor: UInt64 = 0, runSum: UInt64 = 0
+    for id in input.runningAgentIds {
+      let p = DualHasher.pairHash(id, nil)
+      runXor ^= p.0; runSum &+= p.1
+    }
+    h.mix(input.runningAgentIds.count); h.mix(runXor); h.mix(runSum)
+    var aliasXor: UInt64 = 0, aliasSum: UInt64 = 0
+    for (k, v) in input.windowAliases {
+      let p = DualHasher.pairHash(k, v)
+      aliasXor ^= p.0; aliasSum &+= p.1
+    }
+    h.mix(input.windowAliases.count); h.mix(aliasXor); h.mix(aliasSum)
+    return InputFingerprint(
+      agentCount: input.agents.count,
+      runningAppCount: input.runningApps.count,
+      activePid: activePid,
+      messageCount: input.messages.count,
+      runningAgentCount: input.runningAgentIds.count,
+      aliasCount: input.windowAliases.count,
+      hash1: h.h1,
+      hash2: h.h2
+    )
+  }
+
+  /// Bit-exact incremental merge: O(1) short-circuit when inputs & prior `lastActiveAtById` are unchanged.
+  static func mergeIncremental(_ input: Input, cache: inout MergeCache) -> (output: Output, cacheHit: Bool) {
+    let fp = computeInputFingerprint(input)
+    if cache.fingerprint == fp, var cached = cache.output, cached.lastActiveAtById == input.lastActiveAtById {
+      for idx in cache.activeIndices where idx < cached.entities.count {
+        let eid = cached.entities[idx].id
+        cached.entities[idx].lastActiveAt = input.now
+        cached.lastActiveAtById[eid] = input.now
+      }
+      cache.output = cached
+      cache.cacheHits &+= 1
+      return (cached, true)
+    }
+    let fresh = merge(input)
+    cache.fingerprint = fp
+    cache.output = fresh
+    cache.activeIndices = fresh.entities.indices.filter { fresh.entities[$0].isActive }
+    cache.cacheMisses &+= 1
+    return (fresh, false)
+  }
 
   static func dedupWindows(_ raw: [AppWindowInfo]?) -> [AppWindowInfo] {
     guard let raw, !raw.isEmpty else { return [] }; var seen = Set<Int>(minimumCapacity: raw.count); return raw.filter { seen.insert($0.windowId).inserted }

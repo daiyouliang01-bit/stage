@@ -8,10 +8,11 @@ use std::ffi::CString;
 use macstage_core::capability::{
     clamp_role_rect, classify_foreground_activation, classify_foreground_activation_with_class,
     classify_window_class, classify_window_role, classify_window_role_with_state,
-    compute_backdrop_z_order_action, fit_window_in_slot, neighbor_prewarm_ids,
-    observe_actual_frame, plan_adaptive_columns, pre_classify_window, AdoptionDecision,
-    AdoptionGuard, BackdropZOrderAction, CapabilityCacheKey, CapabilityStore,
-    ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput, ResizableHint, TilingOp,
+    compute_backdrop_z_order_action, fit_window_in_slot, is_untracked_same_pid_new_window,
+    neighbor_prewarm_ids, observe_actual_frame, plan_adaptive_columns, pre_classify_window,
+    ActivationCoalescer, AdoptionDecision, AdoptionGuard, BackdropZOrderAction, CapabilityCacheKey,
+    CapabilityStore, ForegroundActivationInput, FrameObservationOutcome, PreClassifyInput,
+    ResizableHint, SlotReservationReason, SlotReservationStore, SnapshotCachePolicy, TilingOp,
     TilingWavePlanner, WindowCapabilities, WindowClass, WindowClassInput, WindowPrepAction,
     WindowRole, WindowStateFlags, ZOrderWindowEntry, MAX_UNSETTLED_OBSERVATIONS,
 };
@@ -24,7 +25,9 @@ use macstage_core::feed::{
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{
-    BottomRailPartition, DwmBorderInsets, MinWidthLearner, StageLayout, TopBarPartition,
+    BackdropTransitionAction, BackdropTransitionContext, BottomRailPartition, DwmBorderInsets,
+    MinWidthLearner, MonotonicBackdropPolicy, PanelDiff, PanelFadeGuard, PanelFrameDiffCache,
+    PanelVisualState, StageLayout, TopBarPartition,
 };
 use macstage_core::merger::{AgentsConfig, AppProfile, EntityMerger, MergeInput};
 use macstage_core::model::{
@@ -3915,6 +3918,524 @@ fn prop_round5_bug116_118_notification_inbox_bounds_dedup_privacy_and_topbar_res
             inbox.clear_all();
             if !inbox.is_empty() || inbox.unread_count() != 0 {
                 return Err("clear_all failed to empty inbox".to_string());
+            }
+            Ok(())
+        },
+    );
+}
+
+// ===========================================================================
+// Round 6 Shrinking PBTs (`BUG-119..128`, `INV-066..072`)
+// ===========================================================================
+
+/// PROP-BUG-119/120 (`INV-066`): `MonotonicBackdropPolicy` NEVER hoists backdrop ahead of surviving
+/// or newly adopting Stage windows, recovers immediately from buried-target states, and anchors
+/// strictly below the lowest visible target/lightbox once targets are raised.
+#[test]
+fn prop_round6_bug119_120_monotonic_backdrop_policy_never_hoists_before_raise() {
+    check_property(
+        "BUG-119/120 MonotonicBackdropPolicy never hoists ahead of targets",
+        1000,
+        0xB119,
+        |rng| {
+            let stage_active = rng.next_bool();
+            let has_surviving_targets = rng.next_bool();
+            let has_pending_adopted_targets = rng.next_bool();
+            let targets_raised = rng.next_bool();
+            let lowest_visible_anchor_wid = if rng.next_bool() {
+                Some(rng.gen_range_usize(0, 500) as u64)
+            } else {
+                None
+            };
+            let current_anchor_wid = if rng.next_bool() {
+                Some(rng.gen_range_usize(0, 500) as u64)
+            } else {
+                None
+            };
+            let backdrop_currently_visible = rng.next_bool();
+            let backdrop_above_any_target = rng.next_bool();
+            let has_foreign_above_backdrop = rng.next_bool();
+            BackdropTransitionContext {
+                stage_active,
+                has_surviving_targets,
+                has_pending_adopted_targets,
+                targets_raised,
+                lowest_visible_anchor_wid,
+                current_anchor_wid,
+                backdrop_currently_visible,
+                backdrop_above_any_target,
+                has_foreign_above_backdrop,
+            }
+        },
+        |_| Vec::new(),
+        |ctx| {
+            let action = MonotonicBackdropPolicy::decide(ctx);
+            if action.hoists_above_targets() {
+                return Err(format!("policy allowed pre-raise hoist on {:?}", ctx));
+            }
+            let valid_anchor = ctx.lowest_visible_anchor_wid.filter(|&w| w != 0);
+            if ctx.stage_active && ctx.backdrop_above_any_target {
+                match valid_anchor {
+                    Some(w) if action != BackdropTransitionAction::AnchorBelowWindow(w) => {
+                        return Err(format!(
+                            "buried target must immediately anchor below {}, got {:?}",
+                            w, action
+                        ));
+                    }
+                    None if action != BackdropTransitionAction::OrderBackSafely => {
+                        return Err(format!(
+                            "buried un-anchored target must OrderBackSafely, got {:?}",
+                            action
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if ctx.stage_active
+                && !ctx.backdrop_above_any_target
+                && (ctx.has_surviving_targets || ctx.has_pending_adopted_targets)
+                && !ctx.targets_raised
+                && action != BackdropTransitionAction::DeferUntilTargetsRaised
+            {
+                return Err(format!(
+                    "must defer backdrop while targets not raised: ctx={:?} action={:?}",
+                    ctx, action
+                ));
+            }
+            if let BackdropTransitionAction::AnchorBelowWindow(w) = action {
+                if w == 0 || Some(w) != valid_anchor {
+                    return Err(format!("invalid anchor window {} for {:?}", w, ctx));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-123 (`INV-067`): `PanelFrameDiffCache` emits ZERO OS mutations whenever `prev == next`
+/// (even under NaN/Inf adversarial floats) and `PanelFadeGuard` strictly forbids hiding any panel
+/// whose `show_gen > fade_gen` across arbitrary interleaved show/fade/completion schedules.
+#[test]
+fn prop_round6_bug123_panel_frame_diff_cache_zero_churn_and_fade_guard_monotonicity() {
+    check_property(
+        "BUG-123 PanelFrameDiffCache prev==next => 0 mutations & NaN immunity",
+        600,
+        0xB123,
+        |rng| {
+            let frame = if rng.gen_range_usize(0, 4) == 0 {
+                gen_adversarial_rect(rng)
+            } else {
+                gen_finite_rect(rng)
+            };
+            PanelVisualState {
+                frame,
+                level: (rng.gen_range_usize(0, 10) as i32) - 2,
+                alpha: rng.gen_adversarial_f64(-0.5, 1.5),
+                ignores_mouse_events: rng.next_bool(),
+                is_visible: rng.next_bool(),
+                background_tag: rng.gen_range_usize(0, 8) as u64,
+            }
+        },
+        |_| Vec::new(),
+        |state| {
+            let mut cache = PanelFrameDiffCache::new();
+            let first = cache.diff_and_commit("panel", *state);
+            if first != PanelDiff::ALL {
+                return Err(format!("initial insert should return PanelDiff::ALL, got {:?}", first));
+            }
+            // Repeated identical state MUST emit 0 OS mutations!
+            let second = cache.diff_and_commit("panel", *state);
+            if second != PanelDiff::NONE || second.needs_update() || second.mutation_count() != 0 {
+                return Err(format!(
+                    "prev == next emitted non-empty diff {:?} for {:?}",
+                    second, state
+                ));
+            }
+            Ok(())
+        },
+    );
+
+    // Interleaved show / fade / out-of-order completion schedule with shrinking
+    check_property(
+        "BUG-123 PanelFadeGuard never hides panel when fade_gen < show_gen",
+        600,
+        0xB123_FADE,
+        |rng| {
+            let len = rng.gen_range_usize(1, 32);
+            (0..len)
+                .map(|_| (rng.gen_range_usize(0, 4), rng.gen_range_usize(0, 16)))
+                .collect::<Vec<_>>()
+        },
+        |ops| shrink_vec(ops, |_| Vec::new()),
+        |ops| {
+            let mut guard = PanelFadeGuard::new();
+            let mut issued_fades: Vec<u64> = Vec::new();
+            let mut last_seq = 0u64;
+            for &(kind, pick) in ops {
+                match kind {
+                    0 => {
+                        let sg = guard.begin_show();
+                        if sg <= last_seq {
+                            return Err(format!("ABA regression in begin_show: {} <= {}", sg, last_seq));
+                        }
+                        last_seq = sg;
+                        if !guard.is_visible_intent() || guard.show_gen() != sg {
+                            return Err("begin_show failed to advance show_gen".to_string());
+                        }
+                    }
+                    1 => {
+                        let fg = guard.begin_fade_out();
+                        if fg <= last_seq {
+                            return Err(format!("ABA regression in begin_fade_out: {} <= {}", fg, last_seq));
+                        }
+                        last_seq = fg;
+                        issued_fades.push(fg);
+                    }
+                    2 => {
+                        guard.reset();
+                        if guard.show_gen() <= last_seq {
+                            return Err("reset() rewound or failed to advance show_gen".to_string());
+                        }
+                        last_seq = guard.show_gen();
+                    }
+                    _ => {
+                        if !issued_fades.is_empty() {
+                            let fg = issued_fades[pick % issued_fades.len()];
+                            let sg_before = guard.show_gen();
+                            let visible_before = guard.is_visible_intent();
+                            let committed = guard.commit_fade_out(fg);
+                            if fg < sg_before && committed {
+                                return Err(format!(
+                                    "stale fade_gen={} hid panel with show_gen={}!",
+                                    fg, sg_before
+                                ));
+                            }
+                            if visible_before && committed {
+                                return Err("fade completion hid a panel with visible_intent=true".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-124 (`INV-068`): `ActivationCoalescer` bounds executions to `<= 1` inside ANY window `W`,
+/// guarantees the latest event never starves once `W` elapses, and survives NaN & NTP rollbacks.
+#[test]
+fn prop_round6_bug124_activation_coalescer_bounded_amplification_and_no_starvation() {
+    check_property(
+        "BUG-124 ActivationCoalescer <= 1 exec/window, latest never starves, NaN/rollback safe",
+        500,
+        0xB124,
+        |rng| {
+            let window = rng.gen_f64_range(0.01, 0.25);
+            let n = rng.gen_range_usize(2, 40);
+            let mut events = Vec::with_capacity(n);
+            let mut t = 100.0;
+            for i in 0..n {
+                let dt = match rng.gen_range_usize(0, 10) {
+                    0 => f64::NAN,
+                    1 => -0.05, // small clock rollback
+                    _ => rng.gen_f64_range(0.0, window * 0.45),
+                };
+                if dt.is_finite() {
+                    t = (t + dt).max(0.0);
+                    events.push((i as u64 + 1, t));
+                } else {
+                    events.push((i as u64 + 1, dt));
+                }
+            }
+            (window, events)
+        },
+        |(w, evs)| {
+            shrink_vec(evs, |_| Vec::new())
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .map(|v| (*w, v))
+                .collect()
+        },
+        |(window, events)| {
+            // Part A: Strict monotonic burst window check (`<= 1` exec in any `[t0, t0 + W)`).
+            let mut coal = ActivationCoalescer::with_window_secs(*window);
+            let mut exec_times: Vec<(u64, f64)> = Vec::new();
+            let mut last_valid_t = 100.0;
+            let mut mono_seq = Vec::new();
+            for &(id, ts) in events {
+                if ts.is_finite() && ts >= last_valid_t {
+                    last_valid_t = ts;
+                    mono_seq.push((id, ts));
+                }
+            }
+            for &(id, ts) in &mono_seq {
+                if let Some(emitted) = coal.submit(id, ts) {
+                    exec_times.push((emitted, ts));
+                }
+            }
+            for pair in exec_times.windows(2) {
+                if pair[1].1 - pair[0].1 + 1e-12 < *window {
+                    return Err(format!(
+                        "two executions within window {}: {:?} and {:?}",
+                        window, pair[0], pair[1]
+                    ));
+                }
+            }
+            // Latest event must never starve at the exact returned deadline (`last + W`, 0.5-ULP safe)!
+            if let Some(&(last_id, last_ts)) = mono_seq.last() {
+                if exec_times.last().map(|&(id, _)| id) != Some(last_id) {
+                    let dl = coal.next_deadline().unwrap_or(last_ts + *window);
+                    let flushed = coal.poll_ready(dl);
+                    if flushed != Some(last_id) {
+                        return Err(format!(
+                            "latest event {} starved at exact deadline {}: poll_ready returned {:?}",
+                            last_id, dl, flushed
+                        ));
+                    }
+                }
+            }
+
+            // Part B: Adversarial NaN + NTP rollback stream never panics and stays finite.
+            let mut adv = ActivationCoalescer::with_window_secs(*window);
+            let mut max_finite_t = 0.0_f64;
+            for &(id, ts) in events {
+                let _ = adv.submit(id, ts);
+                if ts.is_finite() && ts >= 0.0 {
+                    max_finite_t = max_finite_t.max(ts);
+                }
+                if let Some(last) = adv.last_executed_at() {
+                    if !last.is_finite() || last < 0.0 {
+                        return Err(format!("corrupted last_executed_at: {}", last));
+                    }
+                }
+            }
+            let _ = adv.poll_ready(max_finite_t + *window + 1.0);
+            if adv.has_pending() {
+                return Err("pending event remained stuck after advancing past window".to_string());
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-121 (`INV-069`): `SlotReservationStore` maintains bounded capacity, TTL expiry,
+/// atomic window binding, clock-rollback recovery, and `is_untracked_same_pid_new_window` never
+/// confuses a new same-PID main window with an older sibling or non-main popup/menu.
+#[test]
+fn prop_round6_bug121_slot_reservation_bounded_and_same_pid_cmd_n_shield() {
+    check_property(
+        "BUG-121 SlotReservationStore bounds, binding & Cmd+N shield",
+        500,
+        0xB121,
+        |rng| {
+            let cap = rng.gen_range_usize(1, 12);
+            let ttl = rng.gen_f64_range(0.2, 5.0);
+            let ops_len = rng.gen_range_usize(4, 36);
+            let mut ops = Vec::with_capacity(ops_len);
+            let mut t = 100.0;
+            for i in 0..ops_len {
+                let dt = match rng.gen_range_usize(0, 12) {
+                    0 => f64::NAN,
+                    1 => -10.0,
+                    _ => rng.gen_f64_range(0.0, ttl * 0.6),
+                };
+                let ts = if dt.is_finite() {
+                    t = (t + dt).max(0.0);
+                    t
+                } else {
+                    dt
+                };
+                let kind = rng.gen_range_usize(0, 4);
+                let key = format!("app-{}", i % (cap + 4));
+                let pid = (i % 6) as u32 + 100;
+                let wid = (i as u64) + 5000;
+                ops.push((kind, key, pid, wid, ts));
+            }
+            (cap, ttl, ops)
+        },
+        |(cap, ttl, ops)| {
+            shrink_vec(ops, |_| Vec::new())
+                .into_iter()
+                .map(|v| (*cap, *ttl, v))
+                .collect()
+        },
+        |(cap, ttl, ops)| {
+            let mut store = SlotReservationStore::with_config(*ttl, *cap);
+            let mut max_t = 100.0_f64;
+            for (kind, key, pid, wid, ts) in ops {
+                if ts.is_finite() && *ts >= 0.0 {
+                    max_t = max_t.max(*ts);
+                }
+                match kind {
+                    0 | 1 => {
+                        let _ = store.reserve(
+                            key,
+                            &format!("bundle.{}", pid),
+                            *pid,
+                            (*pid as usize) % 3,
+                            SlotReservationReason::ColdLaunch,
+                            *ts,
+                            None,
+                        );
+                    }
+                    2 => {
+                        let _ = store.bind_matching_window(
+                            Some(key.as_str()),
+                            &format!("bundle.{}", pid),
+                            *pid,
+                            *wid,
+                            *ts,
+                        );
+                    }
+                    _ => {
+                        let _ = store.complete_and_release(key);
+                    }
+                }
+                if store.len() > store.max_entries() {
+                    return Err(format!(
+                        "reservation store exceeded cap {} > {}",
+                        store.len(),
+                        store.max_entries()
+                    ));
+                }
+            }
+            // Advancing past TTL + 1s MUST drain every reservation cleanly (bounded eviction!)
+            let _ = store.prune_expired(max_t + *ttl + 1.0);
+            if !store.is_empty() {
+                return Err(format!(
+                    "reservations failed bounded TTL eviction: {} remaining",
+                    store.len()
+                ));
+            }
+            // IEEE-754 0.5-ULP exact boundary check at `now == reserved_at + ttl` (#242/#243):
+            let edge_t0 = 1000.0_f64;
+            let _ = store.reserve(
+                "edge-ulp",
+                "bundle.edge",
+                999,
+                0,
+                SlotReservationReason::ColdLaunch,
+                edge_t0,
+                Some(*ttl),
+            );
+            if store.is_reserved("edge-ulp", edge_t0 + *ttl) {
+                return Err(format!(
+                    "reservation failed exact IEEE-754 expiry at t0+ttl ({}+{})",
+                    edge_t0, ttl
+                ));
+            }
+            let _ = store.prune_expired(edge_t0 + *ttl);
+            if !store.is_empty() {
+                return Err("edge-ulp reservation not pruned at exact t0+ttl".to_string());
+            }
+
+            // Same-PID Cmd+N shield check across all 5 WindowClass variants
+            for wc in [
+                WindowClass::AdaptiveMain,
+                WindowClass::FixedConstraintMain,
+                WindowClass::MediaLightbox,
+                WindowClass::TransientMenuOrPopover,
+                WindowClass::SystemOverlayOrNotification,
+            ] {
+                let untracked = is_untracked_same_pid_new_window(9002, 500, &[9001], &[500], wc);
+                if untracked != wc.is_tileable_main() {
+                    return Err(format!("Cmd+N shield mismatch for {:?}", wc));
+                }
+                if is_untracked_same_pid_new_window(9001, 500, &[9001], &[500], wc) {
+                    return Err("already-visible wid falsely flagged as new window".to_string());
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// PROP-BUG-127/128 (`INV-072`): `SnapshotCachePolicy` reuses `<= 1` capture per TTL window,
+/// immediately invalidates after ANY window write, and invalidates immediately on NTP clock rollback
+/// or non-finite timestamps.
+#[test]
+fn prop_round6_bug127_128_snapshot_cache_policy_ttl_write_invalidation_and_rollback() {
+    check_property(
+        "BUG-127/128 SnapshotCachePolicy TTL reuse, write invalidation & clock rollback",
+        600,
+        0xB127,
+        |rng| {
+            let ttl = rng.gen_f64_range(0.008, 0.100);
+            let n = rng.gen_range_usize(4, 30);
+            let mut steps = Vec::with_capacity(n);
+            let mut t = 1000.0;
+            for _ in 0..n {
+                let is_write = rng.gen_range_usize(0, 5) == 0;
+                let dt = match rng.gen_range_usize(0, 10) {
+                    0 => f64::NAN,
+                    1 => -0.05, // NTP clock rollback!
+                    _ => rng.gen_f64_range(0.0, ttl * 0.8),
+                };
+                let ts = if dt.is_finite() {
+                    t = (t + dt).max(0.0);
+                    t
+                } else {
+                    dt
+                };
+                steps.push((is_write, ts));
+            }
+            (ttl, steps)
+        },
+        |(ttl, steps)| {
+            shrink_vec(steps, |_| Vec::new())
+                .into_iter()
+                .map(|v| (*ttl, v))
+                .collect()
+        },
+        |(ttl, steps)| {
+            let mut policy = SnapshotCachePolicy::with_ttl_secs(*ttl);
+            let mut last_write_since_capture = true;
+            let mut last_capture_ts: Option<f64> = None;
+
+            for &(is_write, ts) in steps {
+                if is_write {
+                    policy.invalidate();
+                    last_write_since_capture = true;
+                    last_capture_ts = None;
+                    continue;
+                }
+                let hit = policy.check_or_miss(ts);
+                if hit {
+                    // MUST never hit after write invalidation, on NaN, on rollback, or past TTL!
+                    if last_write_since_capture {
+                        return Err("stale cache hit after write invalidation!".to_string());
+                    }
+                    let Some(cts) = last_capture_ts else {
+                        return Err("cache hit without prior capture".to_string());
+                    };
+                    if !ts.is_finite() || ts < cts || (ts - cts) > *ttl + 1e-12 {
+                        return Err(format!(
+                            "invalid cache hit: cached_at={} now={} ttl={}",
+                            cts, ts, ttl
+                        ));
+                    }
+                } else {
+                    // If we missed when strictly within TTL without write or rollback, that's a bug!
+                    if !last_write_since_capture {
+                        if let Some(cts) = last_capture_ts {
+                            if ts.is_finite() && ts >= cts && (ts - cts) <= *ttl {
+                                return Err(format!(
+                                    "unexpected cache miss within TTL: cached_at={} now={} ttl={}",
+                                    cts, ts, ttl
+                                ));
+                            }
+                        }
+                    }
+                    policy.record_capture(ts);
+                    if ts.is_finite() && ts >= 0.0 {
+                        last_capture_ts = Some(ts);
+                        last_write_since_capture = false;
+                    } else {
+                        last_capture_ts = None;
+                        last_write_since_capture = true;
+                    }
+                }
             }
             Ok(())
         },

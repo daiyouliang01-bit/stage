@@ -44,8 +44,9 @@ enum AXWindowGateway {
   static func windowID(of win: AXUIElement) -> CGWindowID? { guard let fn = axGetWindowFn else { return nil }; var wid: CGWindowID = 0; return (fn(win, &wid) == .success && wid != 0) ? wid : nil }
   static func cachedWindowClass(wid: CGWindowID, pid: pid_t, now: Double = CFAbsoluteTimeGetCurrent()) -> WindowClass? { cacheLock.withLock { classCache.get(wid: wid, expectedPid: pid, now: now) } }
   static func cacheWindowClass(_ cls: WindowClass, wid: CGWindowID, pid: pid_t, now: Double = CFAbsoluteTimeGetCurrent()) { cacheLock.withLock { classCache.put(wid: wid, pid: pid, handle: cls, now: now) } }
-  static func invalidateCache(forPid pid: pid_t) { cacheLock.withLock { handleCache.invalidate(pid: pid); settableCache.invalidate(pid: pid); classCache.invalidate(pid: pid); pidEnhancedUICache.removeValue(forKey: pid) } }
-  static func clearWindowCache() { cacheLock.withLock { handleCache.clear(); settableCache.clear(); classCache.clear(); pidEnhancedUICache.removeAll(); bundleElectronCache.removeAll() } }
+  static func invalidateCache(forPid pid: pid_t) { cacheLock.withLock { handleCache.invalidate(pid: pid); settableCache.invalidate(pid: pid); classCache.invalidate(pid: pid); pidEnhancedUICache.removeValue(forKey: pid) }; invalidateSnapshotCache() }
+  static func clearWindowCache() { cacheLock.withLock { handleCache.clear(); settableCache.clear(); classCache.clear(); pidEnhancedUICache.removeAll(); bundleElectronCache.removeAll() }; invalidateSnapshotCache() }
+  static func invalidateSnapshotCache() { CGWindowSnapshot.invalidateCache() }
   static func applyTimeout(_ elem: AXUIElement, seconds: Float = 0.6) { _ = AXUIElementSetMessagingTimeout(elem, seconds) }
   static func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? { guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }; return unsafeBitCast(ref, to: AXUIElement.self) }
   static func frameWriteOrder(shrinking: Bool, crossDisplay: Bool) -> FrameWriteOrder { _ = crossDisplay; return shrinking ? .sizeFirst : .positionFirst }
@@ -73,8 +74,15 @@ enum AXWindowGateway {
   static func isNativeFullScreen(of win: AXUIElement) -> Bool { bool(of: win, attribute: "AXFullScreen" as CFString) == true }
   static func isSizeSettable(of win: AXUIElement) -> Bool { isSettable(win, kAXSizeAttribute as CFString) }
   static func isPositionSettable(of win: AXUIElement) -> Bool { isSettable(win, kAXPositionAttribute as CFString) }
-  @discardableResult static func setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt) }
-  @discardableResult static func setSize(of win: AXUIElement, to size: CGSize) -> AXError { setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size) }
+  @discardableResult static func setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { let err = setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt); invalidateSnapshotCache(); return err }
+  @discardableResult static func setSize(of win: AXUIElement, to size: CGSize) -> AXError { let err = setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size); invalidateSnapshotCache(); return err }
+  @discardableResult static func performRaise(of win: AXUIElement, makeMain: Bool = false, focus: Bool = false) -> AXError {
+    if makeMain { setBool(win, attribute: kAXMainAttribute as CFString, value: true) }
+    if focus { setBool(win, attribute: kAXFocusedAttribute as CFString, value: true) }
+    let err = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+    invalidateSnapshotCache()
+    return err
+  }
   static func setBool(_ elem: AXUIElement, attribute: CFString, value: Bool) { _ = AXUIElementSetAttributeValue(elem, attribute, value ? kCFBooleanTrue : kCFBooleanFalse) }
   static func readFrame(of element: AXUIElement) -> CGRect? { let b = batchAttrs(element, [kAXPositionAttribute as CFString, kAXSizeAttribute as CFString]); return b.val(kAXPositionAttribute as CFString, .cgPoint, CGPoint.zero).flatMap { p in b.val(kAXSizeAttribute as CFString, .cgSize, CGSize.zero).map { CGRect(origin: p, size: $0) } } }
 
@@ -185,10 +193,10 @@ enum AXWindowGateway {
       let isSizeOff: (CGSize?) -> Bool = { s in settable && (s.map { abs($0.width - targetSize.width) > toleranceW || abs($0.height - targetSize.height) > toleranceH } ?? false) }
       var after = readFrame(of: win)
       if (isPosOff(after?.origin) || isSizeOff(after?.size)) && retryDelayMicros > 0 {
-        let s1 = min(useconds_t(4_000), retryDelayMicros); usleep(s1); after = readFrame(of: win)
+        let s1 = min(useconds_t(2_000), retryDelayMicros); usleep(s1); after = readFrame(of: win)
         let pOff = isPosOff(after?.origin), sOff = isSizeOff(after?.size)
         if pOff || sOff {
-          write(pos: true, sz: sOff); after = readFrame(of: win); let s2 = retryDelayMicros > s1 ? min(useconds_t(10_000), retryDelayMicros - s1) : 0
+          write(pos: true, sz: sOff); after = readFrame(of: win); let s2 = retryDelayMicros > s1 ? min(useconds_t(4_000), retryDelayMicros - s1) : 0
           if s2 > 0 && (isPosOff(after?.origin) || isSizeOff(after?.size)) { usleep(s2); after = readFrame(of: win); if isPosOff(after?.origin) && !isSizeOff(after?.size) { posErr = setPosition(of: win, to: targetPos); after = readFrame(of: win) } }
         }
       }
@@ -206,11 +214,193 @@ enum AXWindowGateway {
 
 struct CGWindowSnapshot: Sendable {
   let wid: CGWindowID, pid: pid_t, layer: Int, bounds: CGRect, ownerName: String, title: String, alpha: Double, isOnscreen: Bool, sharingState: Int
-  static func captureOnScreen(layerZeroOnly: Bool = true) -> [CGWindowSnapshot] {
+
+  private static let snapshotLock = NSLock()
+  private static var onScreenPolicy = SnapshotCachePolicy(ttlSeconds: SnapshotCachePolicy.defaultTTLSeconds)
+  private static var allWindowsPolicy = SnapshotCachePolicy(ttlSeconds: SnapshotCachePolicy.defaultTTLSeconds)
+  private static var cachedOnScreen: [CGWindowSnapshot] = []
+  private static var cachedAll: [CGWindowSnapshot] = []
+
+  static func invalidateCache() {
+    snapshotLock.withLock {
+      onScreenPolicy.invalidate()
+      allWindowsPolicy.invalidate()
+      cachedOnScreen = []
+      cachedAll = []
+    }
+  }
+
+  static func snapshotCacheStats() -> (onScreenHits: Int, onScreenMisses: Int, allHits: Int, allMisses: Int) {
+    snapshotLock.withLock { (onScreenPolicy.hitCount, onScreenPolicy.missCount, allWindowsPolicy.hitCount, allWindowsPolicy.missCount) }
+  }
+
+  private static func parseWindowList(_ list: [[String: Any]], defaultOnscreen: Bool) -> [CGWindowSnapshot] {
+    list.compactMap { i in
+      let layer = (i[kCGWindowLayer as String] as? Int) ?? (i[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+      guard let wid = (i[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+            let pid = (i[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+            let b = i[kCGWindowBounds as String] as? NSDictionary,
+            let r = CGRect(dictionaryRepresentation: b) else { return nil }
+      let alpha = (i[kCGWindowAlpha as String] as? Double) ?? (i[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+      let onscreen = (i[kCGWindowIsOnscreen as String] as? Bool) ?? (i[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? defaultOnscreen
+      let sharing = (i[kCGWindowSharingState as String] as? Int) ?? (i[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 1
+      return CGWindowSnapshot(wid: wid, pid: pid, layer: layer, bounds: r, ownerName: (i[kCGWindowOwnerName as String] as? String) ?? "", title: (i[kCGWindowName as String] as? String) ?? "", alpha: alpha, isOnscreen: onscreen, sharingState: sharing)
+    }
+  }
+
+  static func captureOnScreen(layerZeroOnly: Bool = true, forceRefresh: Bool = false) -> [CGWindowSnapshot] {
+    let now = CFAbsoluteTimeGetCurrent()
+    let cachedResult: (hit: [CGWindowSnapshot]?, gen: UInt64) = snapshotLock.withLock {
+      if !forceRefresh, onScreenPolicy.shouldReuse(now: now) { return (cachedOnScreen, onScreenPolicy.generation) }
+      return (nil, onScreenPolicy.generation)
+    }
+    if let hit = cachedResult.hit { return layerZeroOnly ? hit.filter { $0.layer == 0 } : hit }
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
-    return list.compactMap { i in
-      let layer = (i[kCGWindowLayer as String] as? Int) ?? 0; guard !layerZeroOnly || layer == 0, let wid = (i[kCGWindowNumber as String] as? NSNumber)?.uint32Value, let pid = (i[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, let b = i[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b) else { return nil }
-      return CGWindowSnapshot(wid: wid, pid: pid, layer: layer, bounds: r, ownerName: (i[kCGWindowOwnerName as String] as? String) ?? "", title: (i[kCGWindowName as String] as? String) ?? "", alpha: (i[kCGWindowAlpha as String] as? Double) ?? 1.0, isOnscreen: (i[kCGWindowIsOnscreen as String] as? Bool) ?? true, sharingState: (i[kCGWindowSharingState as String] as? Int) ?? (i[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 1)
+    let parsed = parseWindowList(list, defaultOnscreen: true)
+    let capturedAt = CFAbsoluteTimeGetCurrent()
+    snapshotLock.withLock {
+      if onScreenPolicy.generation == cachedResult.gen {
+        cachedOnScreen = parsed
+        onScreenPolicy.recordCapture(now: capturedAt)
+      }
+    }
+    return layerZeroOnly ? parsed.filter { $0.layer == 0 } : parsed
+  }
+
+  static func captureAll(layerZeroOnly: Bool = false, forceRefresh: Bool = false) -> [CGWindowSnapshot] {
+    let now = CFAbsoluteTimeGetCurrent()
+    let state: (hit: [CGWindowSnapshot]?, allGen: UInt64, onGen: UInt64) = snapshotLock.withLock {
+      if !forceRefresh, allWindowsPolicy.shouldReuse(now: now) { return (cachedAll, allWindowsPolicy.generation, onScreenPolicy.generation) }
+      return (nil, allWindowsPolicy.generation, onScreenPolicy.generation)
+    }
+    if let hit = state.hit { return layerZeroOnly ? hit.filter { $0.layer == 0 } : hit }
+    guard let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    let parsed = parseWindowList(list, defaultOnscreen: false)
+    let capturedAt = CFAbsoluteTimeGetCurrent()
+    let onscreen = parsed.filter(\.isOnscreen)
+    snapshotLock.withLock {
+      if allWindowsPolicy.generation == state.allGen {
+        cachedAll = parsed
+        allWindowsPolicy.recordCapture(now: capturedAt)
+      }
+      if onScreenPolicy.generation == state.onGen {
+        cachedOnScreen = onscreen
+        onScreenPolicy.recordCapture(now: capturedAt)
+      }
+    }
+    return layerZeroOnly ? parsed.filter { $0.layer == 0 } : parsed
+  }
+}
+
+/// Lightweight event-driven `AXObserver(kAXWindowCreatedNotification)` for the single active frontmost
+/// regular PID while Stage is active (`BUG-121` / Iter 13). Zero polling, zero idle wakeups, 0.2s AX timeout,
+/// and immediate teardown on app switch, screen sleep, or Stage exit.
+@MainActor
+final class FrontmostAXWindowCreatedWatcher {
+  static let axTimeoutSeconds: Float = 0.2
+
+  nonisolated(unsafe) private var observer: AXObserver?
+  nonisolated(unsafe) private var observedElement: AXUIElement?
+  private var observedPid: pid_t = 0
+  private var isAttached = false
+  private var coalescer = ActivationCoalescer<pid_t>(windowSeconds: 0.032)
+  private var deferredFlushWork: DispatchWorkItem?
+  private var pendingWindowId: CGWindowID?
+  private var onWindowCreated: ((pid_t, CGWindowID?) -> Void)?
+
+  var currentObservedPid: pid_t { observedPid }
+  var isRunning: Bool { isAttached && observer != nil && observedPid > 0 }
+
+  deinit {
+    if let obs = observer {
+      if let elem = observedElement {
+        _ = AXObserverRemoveNotification(obs, elem, kAXWindowCreatedNotification as CFString)
+      }
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+    }
+  }
+
+  func attach(pid: pid_t, onWindowCreated: @escaping (pid_t, CGWindowID?) -> Void) {
+    self.onWindowCreated = onWindowCreated
+    guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else {
+      detach()
+      return
+    }
+    if isAttached && observedPid == pid && observer != nil { return }
+    detach()
+    var obs: AXObserver?
+    let err = AXObserverCreate(pid, Self.axCallback, &obs)
+    guard err == .success, let createdObserver = obs else { return }
+    let appElem = AXUIElementCreateApplication(pid)
+    AXWindowGateway.applyTimeout(appElem, seconds: Self.axTimeoutSeconds)
+    let refcon = Unmanaged.passUnretained(self).toOpaque()
+    let addErr = AXObserverAddNotification(createdObserver, appElem, kAXWindowCreatedNotification as CFString, refcon)
+    guard addErr == .success || addErr == .notificationAlreadyRegistered else { return }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(createdObserver), .commonModes)
+    observer = createdObserver
+    observedElement = appElem
+    observedPid = pid
+    isAttached = true
+  }
+
+  func detach() {
+    deferredFlushWork?.cancel()
+    deferredFlushWork = nil
+    pendingWindowId = nil
+    coalescer.reset()
+    if let obs = observer {
+      if let elem = observedElement {
+        _ = AXObserverRemoveNotification(obs, elem, kAXWindowCreatedNotification as CFString)
+      }
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+    }
+    observer = nil
+    observedElement = nil
+    observedPid = 0
+    isAttached = false
+    onWindowCreated = nil
+  }
+
+  private func handleNotification(elementPid: pid_t, windowId: CGWindowID?) {
+    guard isAttached else { return }
+    let pid = elementPid > 0 ? elementPid : observedPid
+    guard pid > 0, pid == observedPid else { return }
+    AXWindowGateway.invalidateSnapshotCache()
+    let now = CFAbsoluteTimeGetCurrent()
+    switch coalescer.submit(pid, now: now) {
+    case .executeNow(let firedPid):
+      deferredFlushWork?.cancel()
+      deferredFlushWork = nil
+      pendingWindowId = nil
+      onWindowCreated?(firedPid, windowId)
+    case .deferUntil(let deadline):
+      if let wid = windowId, wid > 0 { pendingWindowId = wid }
+      guard deferredFlushWork == nil else { return }
+      let delay = max(0.001, deadline - now)
+      let work = DispatchWorkItem { [weak self] in
+        guard let self, self.isAttached else { return }
+        self.deferredFlushWork = nil
+        let wid = self.pendingWindowId
+        self.pendingWindowId = nil
+        if let firedPid = self.coalescer.flushIfDue(now: CFAbsoluteTimeGetCurrent()), firedPid == self.observedPid {
+          AXWindowGateway.invalidateSnapshotCache()
+          self.onWindowCreated?(firedPid, wid)
+        }
+      }
+      deferredFlushWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+  }
+
+  private static let axCallback: AXObserverCallback = { _, element, _, refcon in
+    guard let refcon else { return }
+    let watcher = Unmanaged<FrontmostAXWindowCreatedWatcher>.fromOpaque(refcon).takeUnretainedValue()
+    AXWindowGateway.applyTimeout(element, seconds: FrontmostAXWindowCreatedWatcher.axTimeoutSeconds)
+    let wid = AXWindowGateway.windowID(of: element)
+    var elemPid: pid_t = 0
+    _ = AXUIElementGetPid(element, &elemPid)
+    MainActor.assumeIsolated {
+      watcher.handleNotification(elementPid: elemPid, windowId: wid)
     }
   }
 }

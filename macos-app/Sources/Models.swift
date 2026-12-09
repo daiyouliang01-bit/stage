@@ -60,9 +60,13 @@ struct StageEntity: Identifiable, Equatable {
   var windowId: Int?; var windowTitle: String; var windowBounds: WindowBounds?; var windowBadge: String?; var windowCount: Int; var isActive: Bool; var lastActiveAt: Double; var isRunning, isStreaming: Bool
   var unreadCount: Int; var summary, activeSubId: String; var processName: String? = nil; var dockBadgeLabel: String? = nil
   var hasCliRunner: Bool { bundleId == BundleID.ompCLI || bundleId == BundleID.codexCLI || !(cliCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+  /// Visual equivalence decoupled from `windowBounds` & `lastActiveAt` micro-jitter (`BUG-126`, `BUG-128`),
+  /// preventing 1px background window drift from rebuilding all 8 Stage NSPanels while responding 100% live to focus/title/status/mode changes.
   func isVisuallyEquivalent(to o: StageEntity) -> Bool {
-    id == o.id && baseId == o.baseId && pid == o.pid && name == o.name && kind == o.kind && bundleId == o.bundleId && appPath == o.appPath && cliCommand == o.cliCommand && cwd == o.cwd && modeLabel == o.modeLabel
-      && windowId == o.windowId && windowTitle == o.windowTitle && windowBounds == o.windowBounds && windowBadge == o.windowBadge && windowCount == o.windowCount && isActive == o.isActive && isRunning == o.isRunning && isStreaming == o.isStreaming && unreadCount == o.unreadCount && summary == o.summary && activeSubId == o.activeSubId && dockBadgeLabel == o.dockBadgeLabel
+    guard id == o.id && baseId == o.baseId && pid == o.pid && name == o.name && kind == o.kind && bundleId == o.bundleId else { return false }
+    guard appPath == o.appPath && cliCommand == o.cliCommand && cwd == o.cwd && modeLabel == o.modeLabel else { return false }
+    guard windowId == o.windowId && windowTitle == o.windowTitle && windowBadge == o.windowBadge && windowCount == o.windowCount else { return false }
+    return isActive == o.isActive && isRunning == o.isRunning && isStreaming == o.isStreaming && unreadCount == o.unreadCount && summary == o.summary && activeSubId == o.activeSubId && dockBadgeLabel == o.dockBadgeLabel
   }
 }
 struct DockShortcutItem: Codable, Identifiable, Equatable {

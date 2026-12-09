@@ -10,13 +10,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use macstage_core::capability::{
     clamp_role_rect, classify_foreground_activation_with_class, classify_window_role,
-    fit_window_in_slot, neighbor_prewarm_ids_for_viewport, AdoptionDecision, AdoptionGuard,
-    CapabilityCacheKey, CapabilityRegistry, CapabilityStore, ForegroundActivationInput,
-    ResizableHint, TilingWavePlanner, WindowCapabilities, WindowClass, WindowRole,
+    fit_window_in_slot, is_untracked_same_pid_new_window, neighbor_prewarm_ids_for_viewport,
+    ActivationCoalescer, AdoptionDecision, AdoptionGuard, CapabilityCacheKey, CapabilityRegistry,
+    CapabilityStore, ForegroundActivationInput, ResizableHint, SlotReservationReason,
+    SlotReservationStore, TilingWavePlanner, WindowCapabilities, WindowClass, WindowRole,
     WindowStateFlags,
 };
 use macstage_core::journal::JournalEntry;
-use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
+use macstage_core::layout::{
+    BackdropTransitionAction, BackdropTransitionContext, DwmBorderInsets, MinWidthLearner,
+    MonotonicBackdropPolicy, StageLayout,
+};
 use macstage_core::model::{Rect, StageEntity};
 use macstage_core::ribbon::{FittedViewport, RibbonStrip};
 use serde::{Deserialize, Serialize};
@@ -65,16 +69,104 @@ fn current_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// One atomic positioning command inside a `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` batch.
+/// Explicit Z-order directive inside a single atomic `BeginDeferWindowPos` / `DeferWindowPos` /
+/// `EndDeferWindowPos` batch (`BUG-128`, `INV-073`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeferZOrder {
+    /// Preserve existing Z-order (`SWP_NOZORDER`).
+    Unchanged,
+    /// Place at the top of the non-topmost Z-band (`HWND_TOP`, strictly beneath topmost Stage chrome).
+    Top,
+    /// Place strictly below `hwnd` (`hWndInsertAfter = hwnd`).
+    After(RawHwnd),
+    /// Safely order to the bottom of the non-topmost Z-band (`HWND_BOTTOM`, `OrderBackSafely`).
+    Bottom,
+}
+
+/// Semantic role of one entry inside an atomic `BeginDeferWindowPos` batch (`INV-073`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeferPosRole {
+    TiledWindow,
+    Backdrop,
+    DisplacedSink,
+    ChromePanel,
+}
+
+/// One atomic positioning & Z-order command inside a single `BeginDeferWindowPos` /
+/// `DeferWindowPos` / `EndDeferWindowPos` batch (`BUG-128`, `INV-073`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeferPosCommand {
     pub hwnd: RawHwnd,
+    /// Legacy alias populated with `Some(h)` whenever `z_order == DeferZOrder::After(h)`.
     pub insert_after: Option<RawHwnd>,
+    /// Explicit atomic Z-order target (`Top` / `After(hwnd)` / `Bottom` / `Unchanged`).
+    pub z_order: DeferZOrder,
     /// Target outer `GetWindowRect` (already expanded by DWM invisible border insets).
     pub target_outer_rect: Rect,
     /// Target visible frame before DWM inset compensation (used for capability & min-width feedback).
     pub target_visible_rect: Rect,
     pub no_activate: bool,
+    /// When `true`, passes `SWP_NOMOVE | SWP_NOSIZE` (pure atomic Z-order commit, 0 geometry churn).
+    pub no_move_resize: bool,
+    pub role: DeferPosRole,
+}
+
+impl DeferPosCommand {
+    pub fn tiled(
+        hwnd: RawHwnd,
+        z_order: DeferZOrder,
+        target_outer_rect: Rect,
+        target_visible_rect: Rect,
+        no_move_resize: bool,
+    ) -> Self {
+        Self {
+            hwnd,
+            insert_after: match z_order {
+                DeferZOrder::After(h) if h != 0 => Some(h),
+                _ => None,
+            },
+            z_order,
+            target_outer_rect,
+            target_visible_rect,
+            no_activate: true,
+            no_move_resize,
+            role: DeferPosRole::TiledWindow,
+        }
+    }
+
+    pub fn backdrop_z_only(backdrop_hwnd: RawHwnd, z_order: DeferZOrder) -> Self {
+        Self {
+            hwnd: backdrop_hwnd,
+            insert_after: match z_order {
+                DeferZOrder::After(h) if h != 0 => Some(h),
+                _ => None,
+            },
+            z_order,
+            target_outer_rect: Rect::ZERO,
+            target_visible_rect: Rect::ZERO,
+            no_activate: true,
+            no_move_resize: true,
+            role: DeferPosRole::Backdrop,
+        }
+    }
+
+    pub fn displaced_sink(hwnd: RawHwnd, anchor_hwnd: RawHwnd) -> Self {
+        let z_order = if anchor_hwnd != 0 {
+            DeferZOrder::After(anchor_hwnd)
+        } else {
+            DeferZOrder::Bottom
+        };
+        Self {
+            hwnd,
+            insert_after: (anchor_hwnd != 0).then_some(anchor_hwnd),
+            z_order,
+            target_outer_rect: Rect::ZERO,
+            target_visible_rect: Rect::ZERO,
+            no_activate: true,
+            no_move_resize: true,
+            role: DeferPosRole::DisplacedSink,
+        }
+    }
 }
 
 /// Result of a single window's placement inside a tiling batch.
@@ -386,34 +478,135 @@ impl Win32WindowOps for RealWin32Ops {
     }
 
     fn apply_defer_window_pos_batch(&mut self, commands: &[DeferPosCommand]) -> Vec<RawHwnd> {
-        use windows_sys::Win32::Foundation::{SetLastError, HWND};
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ACCESS_DENIED, HWND};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, HWND_TOP, SWP_NOACTIVATE,
-            SWP_NOZORDER,
+            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, SetWindowPos, HWND_BOTTOM,
+            HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         };
 
         if commands.is_empty() {
             return Vec::new();
         }
+
+        let resolve_z = |cmd: &DeferPosCommand, z_override: Option<DeferZOrder>| -> (HWND, u32) {
+            let mut flags = if cmd.no_activate { SWP_NOACTIVATE } else { 0 };
+            if cmd.no_move_resize {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            let eff_z = z_override.unwrap_or(cmd.z_order);
+            let insert_after = match eff_z {
+                DeferZOrder::Top => HWND_TOP,
+                DeferZOrder::Bottom => HWND_BOTTOM,
+                DeferZOrder::After(h) if h != 0 => h as usize as HWND,
+                _ => match cmd.insert_after {
+                    Some(h) if h != 0 && z_override.is_none() => h as usize as HWND,
+                    _ => {
+                        flags |= SWP_NOZORDER;
+                        HWND_TOP
+                    }
+                },
+            };
+            (insert_after, flags)
+        };
+
+        let apply_single_fallback = |cmds: &[DeferPosCommand]| -> Vec<RawHwnd> {
+            let mut succeeded = Vec::with_capacity(cmds.len());
+            let mut ok_set = HashSet::with_capacity(cmds.len());
+            let mut last_ok_tiled: Option<RawHwnd> = None;
+            let mut backdrop_ok: Option<RawHwnd> = None;
+            let had_tiled = cmds.iter().any(|c| c.role == DeferPosRole::TiledWindow);
+
+            for cmd in cmds {
+                if cmd.hwnd == 0 {
+                    continue;
+                }
+                let z_override = match cmd.role {
+                    DeferPosRole::TiledWindow => match cmd.z_order {
+                        DeferZOrder::After(prev) if !ok_set.contains(&prev) => {
+                            Some(last_ok_tiled.map(DeferZOrder::After).unwrap_or(DeferZOrder::Top))
+                        }
+                        _ => None,
+                    },
+                    DeferPosRole::Backdrop => {
+                        if let Some(anchor) = last_ok_tiled {
+                            Some(DeferZOrder::After(anchor))
+                        } else if had_tiled {
+                            // All tiled windows in the batch failed UIPI: NEVER hoist backdrop!
+                            Some(DeferZOrder::Bottom)
+                        } else {
+                            None
+                        }
+                    }
+                    DeferPosRole::DisplacedSink => match cmd.z_order {
+                        DeferZOrder::After(prev) if !ok_set.contains(&prev) => {
+                            Some(backdrop_ok.map(DeferZOrder::After).unwrap_or(DeferZOrder::Bottom))
+                        }
+                        _ => None,
+                    },
+                    DeferPosRole::ChromePanel => None,
+                };
+                let (insert_after, flags) = resolve_z(cmd, z_override);
+                let (x, y, w, h) = if cmd.no_move_resize {
+                    (0, 0, 0, 0)
+                } else {
+                    (
+                        cmd.target_outer_rect.min_x().round() as i32,
+                        cmd.target_outer_rect.min_y().round() as i32,
+                        cmd.target_outer_rect.width.round().max(1.0) as i32,
+                        cmd.target_outer_rect.height.round().max(1.0) as i32,
+                    )
+                };
+                let ok = unsafe {
+                    SetLastError(0);
+                    let res = SetWindowPos(
+                        cmd.hwnd as usize as HWND,
+                        insert_after,
+                        x,
+                        y,
+                        w,
+                        h,
+                        flags,
+                    ) != 0;
+                    if !res && GetLastError() == ERROR_ACCESS_DENIED {
+                        false
+                    } else {
+                        res
+                    }
+                };
+                if ok {
+                    ok_set.insert(cmd.hwnd);
+                    succeeded.push(cmd.hwnd);
+                    match cmd.role {
+                        DeferPosRole::TiledWindow => last_ok_tiled = Some(cmd.hwnd),
+                        DeferPosRole::Backdrop => backdrop_ok = Some(cmd.hwnd),
+                        DeferPosRole::DisplacedSink | DeferPosRole::ChromePanel => {}
+                    }
+                }
+            }
+            succeeded
+        };
+
         unsafe { SetLastError(0) };
         let mut hdwp = unsafe { BeginDeferWindowPos(commands.len() as i32) };
         if hdwp.is_null() {
-            return commands
-                .iter()
-                .filter(|c| self.set_window_rect_single(c.hwnd, c.target_outer_rect, c.no_activate))
-                .map(|c| c.hwnd)
-                .collect();
+            return apply_single_fallback(commands);
         }
 
         let mut queued = Vec::with_capacity(commands.len());
         for cmd in commands {
-            let mut flags = if cmd.no_activate { SWP_NOACTIVATE } else { 0 };
-            let insert_after = match cmd.insert_after {
-                Some(h) if h != 0 => h as usize as HWND,
-                _ => {
-                    flags |= SWP_NOZORDER;
-                    HWND_TOP
-                }
+            if cmd.hwnd == 0 {
+                continue;
+            }
+            let (insert_after, flags) = resolve_z(cmd, None);
+            let (x, y, w, h) = if cmd.no_move_resize {
+                (0, 0, 0, 0)
+            } else {
+                (
+                    cmd.target_outer_rect.min_x().round() as i32,
+                    cmd.target_outer_rect.min_y().round() as i32,
+                    cmd.target_outer_rect.width.round().max(1.0) as i32,
+                    cmd.target_outer_rect.height.round().max(1.0) as i32,
+                )
             };
             let next = unsafe {
                 SetLastError(0);
@@ -421,23 +614,18 @@ impl Win32WindowOps for RealWin32Ops {
                     hdwp,
                     cmd.hwnd as usize as HWND,
                     insert_after,
-                    cmd.target_outer_rect.min_x().round() as i32,
-                    cmd.target_outer_rect.min_y().round() as i32,
-                    cmd.target_outer_rect.width.round().max(1.0) as i32,
-                    cmd.target_outer_rect.height.round().max(1.0) as i32,
+                    x,
+                    y,
+                    w,
+                    h,
                     flags,
                 )
             };
             if next.is_null() {
                 // `DeferWindowPos` failed (often because one window is elevated/UIPI);
-                // gracefully fall back to per-window SetWindowPos so non-elevated siblings still tile!
-                return commands
-                    .iter()
-                    .filter(|c| {
-                        self.set_window_rect_single(c.hwnd, c.target_outer_rect, c.no_activate)
-                    })
-                    .map(|c| c.hwnd)
-                    .collect();
+                // gracefully fall back to per-window SetWindowPos preserving monotonic Z-order
+                // so non-elevated siblings still tile and UIPI entries roll back cleanly (`INV-041b`)!
+                return apply_single_fallback(commands);
             }
             hdwp = next;
             queued.push(cmd.hwnd);
@@ -447,11 +635,7 @@ impl Win32WindowOps for RealWin32Ops {
         if unsafe { EndDeferWindowPos(hdwp) } != 0 {
             queued
         } else {
-            commands
-                .iter()
-                .filter(|c| self.set_window_rect_single(c.hwnd, c.target_outer_rect, c.no_activate))
-                .map(|c| c.hwnd)
-                .collect()
+            apply_single_fallback(commands)
         }
     }
 
@@ -678,14 +862,20 @@ impl MockWindowState {
     }
 }
 
-/// Cross-platform deterministic Win32 backend recording every atomic `DeferWindowPos` batch.
+/// Cross-platform deterministic Win32 backend recording every atomic `DeferWindowPos` batch
+/// and tracking exact front-to-back Z-order (`index 0 = frontmost`, `INV-073`).
 #[derive(Debug, Default)]
 pub struct MockWin32Ops {
     pub windows: HashMap<RawHwnd, MockWindowState>,
+    /// Simulated front-to-back Win32 Z-order stack (index `0` = topmost in non-topmost band).
+    pub z_order: Vec<RawHwnd>,
     pub batch_count: usize,
     pub last_batch: Vec<DeferPosCommand>,
     pub foreground_hwnd: Option<RawHwnd>,
     pub backdrop_z_syncs: usize,
+    /// Number of legacy separate `bring_backdrop_behind` / `sink_window_behind_backdrop` calls
+    /// (MUST stay `0` during atomic Stage tiling batches, `BUG-128`, `INV-073`).
+    pub separate_z_calls: usize,
     pub sunk_behind_backdrop: Vec<(RawHwnd, RawHwnd)>,
     pub sunk_hwnds: HashSet<RawHwnd>,
     pub restore_calls: usize,
@@ -698,7 +888,49 @@ pub struct MockWin32Ops {
 
 impl MockWin32Ops {
     pub fn insert(&mut self, win: MockWindowState) {
-        self.windows.insert(win.hwnd, win);
+        let hwnd = win.hwnd;
+        self.windows.insert(hwnd, win);
+        if !self.z_order.contains(&hwnd) {
+            self.z_order.push(hwnd);
+        }
+    }
+
+    /// Returns front-to-back Z-order index (smaller = closer to viewer / higher Z).
+    pub fn z_index(&self, hwnd: RawHwnd) -> Option<usize> {
+        self.z_order.iter().position(|&h| h == hwnd)
+    }
+
+    /// Returns `true` iff `a` is strictly in front of `b` (`z(a) > z(b)`).
+    pub fn is_above(&self, a: RawHwnd, b: RawHwnd) -> bool {
+        match (self.z_index(a), self.z_index(b)) {
+            (Some(ia), Some(ib)) => ia < ib,
+            _ => false,
+        }
+    }
+
+    fn place_in_z_order(&mut self, hwnd: RawHwnd, z: DeferZOrder) {
+        if hwnd == 0 {
+            return;
+        }
+        if z == DeferZOrder::Unchanged {
+            if !self.z_order.contains(&hwnd) {
+                self.z_order.push(hwnd);
+            }
+            return;
+        }
+        self.z_order.retain(|&h| h != hwnd);
+        match z {
+            DeferZOrder::Top => self.z_order.insert(0, hwnd),
+            DeferZOrder::Bottom => self.z_order.push(hwnd),
+            DeferZOrder::After(anchor) => {
+                if let Some(pos) = self.z_order.iter().position(|&h| h == anchor) {
+                    self.z_order.insert(pos + 1, hwnd);
+                } else {
+                    self.z_order.push(hwnd);
+                }
+            }
+            DeferZOrder::Unchanged => {}
+        }
     }
 
     fn apply_rect_to_mock(win: &mut MockWindowState, outer_rect: Rect) -> bool {
@@ -845,10 +1077,89 @@ impl Win32WindowOps for MockWin32Ops {
         self.batch_count += 1;
         self.last_batch = commands.to_vec();
         let mut ok = Vec::with_capacity(commands.len());
+        let mut ok_set = HashSet::with_capacity(commands.len());
+        let mut last_ok_tiled: Option<RawHwnd> = None;
+        let mut backdrop_ok: Option<RawHwnd> = None;
+        let had_tiled = commands.iter().any(|c| c.role == DeferPosRole::TiledWindow);
+
         for cmd in commands {
-            if let Some(w) = self.windows.get_mut(&cmd.hwnd) {
-                if Self::apply_rect_to_mock(w, cmd.target_outer_rect) {
-                    self.sunk_hwnds.remove(&cmd.hwnd);
+            if cmd.hwnd == 0 {
+                continue;
+            }
+            match cmd.role {
+                DeferPosRole::TiledWindow => {
+                    let applied = if let Some(w) = self.windows.get_mut(&cmd.hwnd) {
+                        if w.is_elevated {
+                            false
+                        } else if cmd.no_move_resize {
+                            true
+                        } else {
+                            Self::apply_rect_to_mock(w, cmd.target_outer_rect)
+                        }
+                    } else {
+                        false
+                    };
+                    if applied {
+                        let eff_z = match cmd.z_order {
+                            DeferZOrder::After(prev) if !ok_set.contains(&prev) => {
+                                last_ok_tiled.map(DeferZOrder::After).unwrap_or(DeferZOrder::Top)
+                            }
+                            other => other,
+                        };
+                        self.place_in_z_order(cmd.hwnd, eff_z);
+                        self.sunk_hwnds.remove(&cmd.hwnd);
+                        ok_set.insert(cmd.hwnd);
+                        ok.push(cmd.hwnd);
+                        last_ok_tiled = Some(cmd.hwnd);
+                    }
+                }
+                DeferPosRole::Backdrop => {
+                    let eff_z = if let Some(anchor) = last_ok_tiled {
+                        match cmd.z_order {
+                            DeferZOrder::After(prev) if ok_set.contains(&prev) => {
+                                DeferZOrder::After(prev)
+                            }
+                            DeferZOrder::Bottom => DeferZOrder::Bottom,
+                            _ => DeferZOrder::After(anchor),
+                        }
+                    } else if had_tiled {
+                        DeferZOrder::Bottom
+                    } else {
+                        cmd.z_order
+                    };
+                    self.place_in_z_order(cmd.hwnd, eff_z);
+                    self.backdrop_z_syncs += 1;
+                    backdrop_ok = Some(cmd.hwnd);
+                    ok_set.insert(cmd.hwnd);
+                    ok.push(cmd.hwnd);
+                }
+                DeferPosRole::DisplacedSink => {
+                    let can_sink = self
+                        .windows
+                        .get(&cmd.hwnd)
+                        .map(|w| !w.is_elevated)
+                        .unwrap_or(false);
+                    if can_sink {
+                        let eff_z = match cmd.z_order {
+                            DeferZOrder::After(prev) if ok_set.contains(&prev) => {
+                                DeferZOrder::After(prev)
+                            }
+                            _ => backdrop_ok
+                                .map(DeferZOrder::After)
+                                .unwrap_or(DeferZOrder::Bottom),
+                        };
+                        self.place_in_z_order(cmd.hwnd, eff_z);
+                        if let Some(bg) = backdrop_ok.or(cmd.insert_after) {
+                            self.sunk_behind_backdrop.push((cmd.hwnd, bg));
+                        }
+                        self.sunk_hwnds.insert(cmd.hwnd);
+                        ok_set.insert(cmd.hwnd);
+                        ok.push(cmd.hwnd);
+                    }
+                }
+                DeferPosRole::ChromePanel => {
+                    self.place_in_z_order(cmd.hwnd, cmd.z_order);
+                    ok_set.insert(cmd.hwnd);
                     ok.push(cmd.hwnd);
                 }
             }
@@ -868,18 +1179,22 @@ impl Win32WindowOps for MockWin32Ops {
         if self.windows.contains_key(&hwnd) {
             self.foreground_hwnd = Some(hwnd);
             self.sunk_hwnds.remove(&hwnd);
+            self.place_in_z_order(hwnd, DeferZOrder::Top);
             true
         } else {
             false
         }
     }
 
-    fn bring_backdrop_behind(&mut self, _backdrop_hwnd: RawHwnd, _lowest_tiled_hwnd: RawHwnd) -> bool {
+    fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool {
+        self.separate_z_calls += 1;
         self.backdrop_z_syncs += 1;
+        self.place_in_z_order(backdrop_hwnd, DeferZOrder::After(lowest_tiled_hwnd));
         true
     }
 
     fn sink_window_behind_backdrop(&mut self, hwnd: RawHwnd, backdrop_hwnd: RawHwnd) -> bool {
+        self.separate_z_calls += 1;
         if hwnd == 0 || backdrop_hwnd == 0 || hwnd == backdrop_hwnd {
             return false;
         }
@@ -887,6 +1202,7 @@ impl Win32WindowOps for MockWin32Ops {
             if w.is_elevated {
                 return false;
             }
+            self.place_in_z_order(hwnd, DeferZOrder::After(backdrop_hwnd));
             self.sunk_behind_backdrop.push((hwnd, backdrop_hwnd));
             self.sunk_hwnds.insert(hwnd);
             true
@@ -953,6 +1269,17 @@ pub struct StageTiler<O: Win32WindowOps> {
     /// Tracks the last logical column slot in which a converged window settled to guarantee
     /// zero resize ping-pong oscillation across repeated refresh/poll passes.
     last_settled_slot: HashMap<RawHwnd, Rect>,
+    /// Bounded slot reservations protecting cold-launch / splash->main / Ctrl+N windows (`BUG-121`, `INV-069`).
+    pub slot_reservations: SlotReservationStore,
+    /// Last monotonically anchored `(backdrop_hwnd, lowest_tiled_hwnd)` pair (`BUG-119/120`, `INV-066`).
+    pub last_backdrop_anchor: Option<(RawHwnd, RawHwnd)>,
+    /// Last atomically committed front-to-back tiled HWND Z-order (`INV-073`).
+    pub last_tiled_z_order: Vec<RawHwnd>,
+    pub backdrop_visible: bool,
+    /// Last decision returned by [`MonotonicBackdropPolicy::decide`] (`INV-066`).
+    pub last_backdrop_action: BackdropTransitionAction,
+    /// Snapshot of the last atomic `BeginDeferWindowPos` command plan for diagnostics/verification (`INV-073`).
+    pub last_atomic_batch_plan: Vec<DeferPosCommand>,
     pub active_tiled_hwnds: Vec<RawHwnd>,
     pub active_tiled_entity_ids: Vec<String>,
     pub return_windows_on_leave: bool,
@@ -986,9 +1313,126 @@ impl<O: Win32WindowOps> StageTiler<O> {
             prewarmed_neighbor_ids: Vec::new(),
             uipi_blocked_hwnds: HashSet::new(),
             last_settled_slot: HashMap::new(),
+            slot_reservations: SlotReservationStore::new(),
+            last_backdrop_anchor: None,
+            last_tiled_z_order: Vec::new(),
+            backdrop_visible: false,
+            last_backdrop_action: BackdropTransitionAction::KeepCurrent,
+            last_atomic_batch_plan: Vec::new(),
             active_tiled_hwnds: Vec::new(),
             active_tiled_entity_ids: Vec::new(),
             return_windows_on_leave: false,
+        }
+    }
+
+    /// Reserves a Stage column slot while a cold-launching, splash->main, or same-PID `Ctrl+N`
+    /// window materializes (`BUG-121`, `INV-069`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_slot(
+        &mut self,
+        key: &str,
+        bundle_id: &str,
+        pid: u32,
+        slot_index: usize,
+        reason: SlotReservationReason,
+        now_secs: f64,
+        ttl_override: Option<f64>,
+    ) -> bool {
+        self.slot_reservations
+            .reserve(key, bundle_id, pid, slot_index, reason, now_secs, ttl_override)
+    }
+
+    /// Atomically syncs foreground tiled window Z-order + backdrop anchoring in ONE single
+    /// `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` batch via
+    /// [`MonotonicBackdropPolicy`] (`INV-066`, `INV-073`), emitting 0 calls when already clean!
+    pub fn sync_z_order_atomic(&mut self, foreground_hwnd: RawHwnd, backdrop_hwnd: RawHwnd) -> bool {
+        if backdrop_hwnd == 0 || self.active_tiled_hwnds.is_empty() {
+            return false;
+        }
+        let mut ordered: Vec<RawHwnd> = Vec::with_capacity(self.active_tiled_hwnds.len());
+        if foreground_hwnd != 0
+            && self.active_tiled_hwnds.contains(&foreground_hwnd)
+            && !self.uipi_blocked_hwnds.contains(&foreground_hwnd)
+            && self.ops.is_window(foreground_hwnd)
+        {
+            ordered.push(foreground_hwnd);
+        }
+        for &h in &self.active_tiled_hwnds {
+            if h != 0
+                && !ordered.contains(&h)
+                && !self.uipi_blocked_hwnds.contains(&h)
+                && self.ops.is_window(h)
+            {
+                ordered.push(h);
+            }
+        }
+        let lowest_anchor = ordered.last().copied();
+        let current_anchor = self
+            .last_backdrop_anchor
+            .filter(|&(b, _)| b == backdrop_hwnd)
+            .map(|(_, a)| a);
+        let order_changed = self.last_tiled_z_order != ordered;
+        let action = MonotonicBackdropPolicy::decide(&BackdropTransitionContext {
+            stage_active: true,
+            has_surviving_targets: !ordered.is_empty(),
+            has_pending_adopted_targets: !self.slot_reservations.is_empty(),
+            targets_raised: true,
+            lowest_visible_anchor_wid: lowest_anchor,
+            current_anchor_wid: current_anchor,
+            backdrop_currently_visible: self.backdrop_visible,
+            backdrop_above_any_target: false,
+            has_foreign_above_backdrop: order_changed,
+        });
+        self.last_backdrop_action = action;
+
+        let mut batch = Vec::with_capacity(ordered.len() + 1);
+        match action {
+            BackdropTransitionAction::KeepCurrent => {
+                if !order_changed {
+                    return false;
+                }
+            }
+            BackdropTransitionAction::AnchorBelowWindow(anchor_wid) => {
+                for (i, &h) in ordered.iter().enumerate() {
+                    let z = if i == 0 {
+                        DeferZOrder::Top
+                    } else {
+                        DeferZOrder::After(ordered[i - 1])
+                    };
+                    batch.push(DeferPosCommand::tiled(h, z, Rect::ZERO, Rect::ZERO, true));
+                }
+                batch.push(DeferPosCommand::backdrop_z_only(
+                    backdrop_hwnd,
+                    DeferZOrder::After(anchor_wid),
+                ));
+            }
+            BackdropTransitionAction::OrderBackSafely => {
+                batch.push(DeferPosCommand::backdrop_z_only(
+                    backdrop_hwnd,
+                    DeferZOrder::Bottom,
+                ));
+            }
+            BackdropTransitionAction::DeferUntilTargetsRaised => return false,
+        }
+        if batch.is_empty() {
+            return false;
+        }
+        self.last_atomic_batch_plan = batch.clone();
+        let ok: HashSet<RawHwnd> = self
+            .ops
+            .apply_defer_window_pos_batch(&batch)
+            .into_iter()
+            .collect();
+        let ok_tiled: Vec<RawHwnd> = ordered.into_iter().filter(|h| ok.contains(h)).collect();
+        if let Some(&new_low) = ok_tiled.last() {
+            self.last_backdrop_anchor = Some((backdrop_hwnd, new_low));
+            self.last_tiled_z_order = ok_tiled;
+            self.backdrop_visible = true;
+            true
+        } else {
+            self.last_backdrop_anchor = None;
+            self.last_tiled_z_order.clear();
+            false
         }
     }
 
@@ -1312,20 +1756,24 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let mut learned = Vec::new();
         let mut warm_hits = Vec::new();
         let mut degraded_from_feedback = false;
-        let (mut plans, mut skipped_elevated, mut skipped_settled) = self.execute_fitted_pass(
-            gen,
-            monitor,
-            scale_milli,
-            now,
-            &fitted,
-            entities_by_id,
-            &mut learned,
-            &mut warm_hits,
-        );
+        let (mut plans, mut skipped_elevated, mut skipped_settled, mut displaced_sunk_hwnds) =
+            self.execute_fitted_pass(
+                gen,
+                monitor,
+                scale_milli,
+                now,
+                &fitted,
+                entities_by_id,
+                backdrop_hwnd,
+                &prev_tiled_entity_ids,
+                &prev_tiled_hwnds,
+                &mut learned,
+                &mut warm_hits,
+            );
 
         // If feedback revealed a newly learned hard minimum/fixed width that overflowed its column
         // slot (breaking >= 6pt visual gutter / zero-overlap in 3-col or 2-col), re-fit
-        // automatically (degrading 3 -> 2 -> 1) and re-apply atomically!
+        // automatically (degrading 3 -> 2 -> 1) and re-apply in ONE single atomic Z-order batch!
         let feedback_overflow = plans.iter().any(|p| {
             if p.skipped_elevated {
                 return false;
@@ -1334,6 +1782,18 @@ impl<O: Win32WindowOps> StageTiler<O> {
             p.actual_visible_rect.width > phys_col_w + 6.0
         });
         if feedback_overflow && fitted.viewport.visible_ids.len() > 1 {
+            let mut combined_prev_eids = prev_tiled_entity_ids.clone();
+            for id in &fitted.viewport.visible_ids {
+                if !combined_prev_eids.contains(id) {
+                    combined_prev_eids.push(id.clone());
+                }
+            }
+            let mut combined_prev_hwnds = prev_tiled_hwnds.clone();
+            for p in &plans {
+                if !p.skipped_elevated && !combined_prev_hwnds.contains(&p.hwnd) {
+                    combined_prev_hwnds.push(p.hwnd);
+                }
+            }
             let refitted = self.fit_viewport_with_learner(
                 all_ordered_ids,
                 pinned_ids,
@@ -1349,23 +1809,32 @@ impl<O: Win32WindowOps> StageTiler<O> {
             if refitted.viewport.cap < fitted.viewport.cap || refitted.rects != fitted.rects {
                 fitted = refitted;
                 degraded_from_feedback = true;
-                let (p2, s2, st2) = self.execute_fitted_pass(
+                let (p2, s2, st2, sunk2) = self.execute_fitted_pass(
                     gen,
                     monitor,
                     scale_milli,
                     now,
                     &fitted,
                     entities_by_id,
+                    backdrop_hwnd,
+                    &combined_prev_eids,
+                    &combined_prev_hwnds,
                     &mut learned,
                     &mut warm_hits,
                 );
                 plans = p2;
                 skipped_elevated = s2;
                 skipped_settled = st2;
+                for h in sunk2 {
+                    if !displaced_sunk_hwnds.contains(&h) {
+                        displaced_sunk_hwnds.push(h);
+                    }
+                }
             }
         }
 
-        // Compute displaced windows via `TilingWavePlanner::displaced_entity_ids` (`BUG-083`).
+        // Return windows on leave if configured (`BUG-083`); displaced Z-order sinking has ALREADY
+        // been committed atomically inside `execute_fitted_pass`'s single `BeginDeferWindowPos` batch!
         let displaced_entities = TilingWavePlanner::displaced_entity_ids(
             &prev_tiled_entity_ids,
             &fitted.viewport.visible_ids,
@@ -1382,39 +1851,6 @@ impl<O: Win32WindowOps> StageTiler<O> {
             .filter(|p| !p.skipped_elevated)
             .map(|p| p.hwnd)
             .collect();
-
-        // Keep backdrop positioned strictly behind newly tiled windows AND deterministically sink
-        // every displaced tiled window behind `backdrop_hwnd` so ZERO stale window peeks through
-        // the `6pt` inter-column gutter or behind centered stranger apps (`BUG-083`, `INV-051`)!
-        let mut displaced_sunk_hwnds = Vec::new();
-        if let Some(bg) = backdrop_hwnd {
-            if let Some(&last_tiled) = self.active_tiled_hwnds.last() {
-                self.ops.bring_backdrop_behind(bg, last_tiled);
-            }
-            let active_hwnd_set: HashSet<RawHwnd> =
-                self.active_tiled_hwnds.iter().copied().collect();
-            let mut sunk_seen = HashSet::new();
-            for old_hwnd in prev_tiled_hwnds {
-                if !active_hwnd_set.contains(&old_hwnd)
-                    && !self.uipi_blocked_hwnds.contains(&old_hwnd)
-                    && sunk_seen.insert(old_hwnd)
-                    && self.ops.sink_window_behind_backdrop(old_hwnd, bg)
-                {
-                    displaced_sunk_hwnds.push(old_hwnd);
-                }
-            }
-            for disp_eid in &displaced_entities {
-                if let Some(h) = entities_by_id.get(disp_eid).and_then(|e| e.window_id) {
-                    if !active_hwnd_set.contains(&h)
-                        && !self.uipi_blocked_hwnds.contains(&h)
-                        && sunk_seen.insert(h)
-                        && self.ops.sink_window_behind_backdrop(h, bg)
-                    {
-                        displaced_sunk_hwnds.push(h);
-                    }
-                }
-            }
-        }
 
         // Predictive neighbor pre-warm for instant next-scroll switches (`BUG-091`).
         let prewarmed_neighbor_ids = self.prewarm_neighbors(&fitted, monitor, entities_by_id, now);
@@ -1523,11 +1959,16 @@ impl<O: Win32WindowOps> StageTiler<O> {
         now: f64,
         fitted: &FittedViewport,
         entities_by_id: &HashMap<String, StageEntity>,
+        backdrop_hwnd: Option<RawHwnd>,
+        prev_tiled_entity_ids: &[String],
+        prev_tiled_hwnds: &[RawHwnd],
         learned: &mut Vec<String>,
         warm_hits: &mut Vec<String>,
-    ) -> (Vec<TiledWindowPlan>, Vec<RawHwnd>, Vec<RawHwnd>) {
+    ) -> (Vec<TiledWindowPlan>, Vec<RawHwnd>, Vec<RawHwnd>, Vec<RawHwnd>) {
         // Pre-skip known UIPI-blocked/cloaked windows and rollback any newly recorded borrow entry
         // if `apply_defer_window_pos_batch` fails with `ERROR_ACCESS_DENIED` (`INV-041b`).
+        // All tiled geometry + MonotonicBackdropPolicy anchor + displaced-window sinks execute
+        // in ONE single atomic `BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos` batch (`INV-073`).
         struct PendingWindow {
             slot_idx: usize,
             entity_id: String,
@@ -1544,7 +1985,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
 
         let slot_count = fitted.viewport.visible_ids.len().min(fitted.rects.len());
-        let mut commands = Vec::with_capacity(slot_count);
+        let mut moving_by_hwnd: HashMap<RawHwnd, (Rect, Rect)> = HashMap::with_capacity(slot_count);
+        let mut live_target_hwnds: Vec<RawHwnd> = Vec::with_capacity(slot_count);
         let mut pending = Vec::with_capacity(slot_count);
         let mut plans_slots: Vec<Option<TiledWindowPlan>> = vec![None; slot_count];
         let mut skipped_elevated = Vec::new();
@@ -1709,8 +2151,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
             let physical_outer = dwm_insets.compensate_target(physical_visible);
 
             // Zero-Waste `DeferWindowPos` & anti-ping-pong check:
-            // Skip Win32 SetWindowPos / DeferWindowPos if already within `settle_tolerance` of its
-            // fitted target (0ms Win32 no-op!) and wasn't freshly un-minimized/un-maximized.
+            // Skip Win32 geometry writes if already within `settle_tolerance` of its fitted target
+            // (0ms Win32 no-op!) and wasn't freshly un-minimized/un-maximized.
             let already_settled_in_slot = !was_maximized
                 && !was_iconic
                 && (caps_snapshot.is_settled_for(current_logical, logical_fitted)
@@ -1724,6 +2166,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
                         && current_logical.min_y() >= logical_col.min_y() - 2.0
                         && current_logical.max_x() <= logical_col.max_x() + 2.0
                         && current_logical.max_y() <= logical_col.max_y() + 2.0));
+
+            if !live_target_hwnds.contains(&hwnd) {
+                live_target_hwnds.push(hwnd);
+            }
 
             if already_settled_in_slot {
                 // Keep borrow generation current in journal (zero disk I/O if already borrowed)
@@ -1740,6 +2186,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     was_iconic,
                 );
                 self.last_settled_slot.insert(hwnd, logical_col);
+                let _ = self.slot_reservations.complete_and_release(entity_id);
+                let _ = self.slot_reservations.release_by_window_id(hwnd);
                 skipped_settled.push(hwnd);
                 plans_slots[slot_idx] = Some(TiledWindowPlan {
                     entity_id: entity.id.clone(),
@@ -1774,13 +2222,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 )
                 .unwrap_or(false);
 
-            commands.push(DeferPosCommand {
-                hwnd,
-                insert_after: None,
-                target_outer_rect: physical_outer,
-                target_visible_rect: physical_visible,
-                no_activate: true,
-            });
+            moving_by_hwnd.insert(hwnd, (physical_outer, physical_visible));
             pending.push(PendingWindow {
                 slot_idx,
                 entity_id: entity.id.clone(),
@@ -1797,14 +2239,149 @@ impl<O: Win32WindowOps> StageTiler<O> {
             });
         }
 
+        // Compute displaced windows BEFORE submitting so tiled placement + MonotonicBackdropPolicy
+        // anchor + displaced-window sinking execute in ONE single atomic `BeginDeferWindowPos` batch
+        // (`BUG-128`, `INV-066`, `INV-073`: zero 1-2 frame Win32 seam-bleed gap!).
+        let displaced_entities = TilingWavePlanner::displaced_entity_ids(
+            prev_tiled_entity_ids,
+            &fitted.viewport.visible_ids,
+        );
+        let target_hwnd_set: HashSet<RawHwnd> = live_target_hwnds.iter().copied().collect();
+        let mut displaced_candidates: Vec<RawHwnd> = Vec::new();
+        let mut disp_seen: HashSet<RawHwnd> = HashSet::new();
+        if let Some(bg) = backdrop_hwnd.filter(|&b| b != 0) {
+            for &old_hwnd in prev_tiled_hwnds {
+                if old_hwnd != 0
+                    && old_hwnd != bg
+                    && !target_hwnd_set.contains(&old_hwnd)
+                    && !self.uipi_blocked_hwnds.contains(&old_hwnd)
+                    && self.ops.is_window(old_hwnd)
+                    && disp_seen.insert(old_hwnd)
+                {
+                    displaced_candidates.push(old_hwnd);
+                }
+            }
+            for disp_eid in &displaced_entities {
+                if let Some(h) = entities_by_id.get(disp_eid).and_then(|e| e.window_id) {
+                    if h != 0
+                        && h != bg
+                        && !target_hwnd_set.contains(&h)
+                        && !self.uipi_blocked_hwnds.contains(&h)
+                        && self.ops.is_window(h)
+                        && disp_seen.insert(h)
+                    {
+                        displaced_candidates.push(h);
+                    }
+                }
+            }
+        }
+
+        let mut commands: Vec<DeferPosCommand> =
+            Vec::with_capacity(live_target_hwnds.len() + displaced_candidates.len() + 1);
+        let mut planned_anchor: Option<RawHwnd> = None;
+
+        if let Some(bg) = backdrop_hwnd.filter(|&b| b != 0) {
+            let lowest_anchor = live_target_hwnds.last().copied();
+            let current_anchor = self
+                .last_backdrop_anchor
+                .filter(|&(b, _)| b == bg)
+                .map(|(_, a)| a);
+            let z_set_changed = self.last_tiled_z_order != live_target_hwnds;
+            let has_pending_res = self.slot_reservations.has_any_active(now);
+            let action = MonotonicBackdropPolicy::decide(&BackdropTransitionContext {
+                stage_active: true,
+                has_surviving_targets: !live_target_hwnds.is_empty(),
+                has_pending_adopted_targets: has_pending_res,
+                targets_raised: true,
+                lowest_visible_anchor_wid: lowest_anchor,
+                current_anchor_wid: current_anchor,
+                backdrop_currently_visible: self.backdrop_visible,
+                backdrop_above_any_target: false,
+                has_foreign_above_backdrop: !displaced_candidates.is_empty()
+                    || !moving_by_hwnd.is_empty()
+                    || z_set_changed,
+            });
+            self.last_backdrop_action = action;
+
+            match action {
+                BackdropTransitionAction::KeepCurrent => {
+                    // Steady-state settled with zero displaced windows -> 0 Win32 calls!
+                    for &h in &live_target_hwnds {
+                        if let Some(&(phys_out, phys_vis)) = moving_by_hwnd.get(&h) {
+                            commands.push(DeferPosCommand::tiled(
+                                h,
+                                DeferZOrder::Unchanged,
+                                phys_out,
+                                phys_vis,
+                                false,
+                            ));
+                        }
+                    }
+                }
+                BackdropTransitionAction::AnchorBelowWindow(anchor_wid) => {
+                    planned_anchor = Some(anchor_wid);
+                    // Single atomic front-to-back chain:
+                    //   T_0 (Top) -> T_1 (After T_0) -> ... -> T_{k-1} -> Backdrop (After anchor) -> D_0 (After Backdrop) -> ...
+                    for (idx, &h) in live_target_hwnds.iter().enumerate() {
+                        let z = if idx == 0 {
+                            DeferZOrder::Top
+                        } else {
+                            DeferZOrder::After(live_target_hwnds[idx - 1])
+                        };
+                        if let Some(&(phys_out, phys_vis)) = moving_by_hwnd.get(&h) {
+                            commands.push(DeferPosCommand::tiled(h, z, phys_out, phys_vis, false));
+                        } else {
+                            // Already-settled tiled window: pure Z-order lock (`SWP_NOMOVE | SWP_NOSIZE`),
+                            // 0 geometry churn!
+                            commands.push(DeferPosCommand::tiled(h, z, Rect::ZERO, Rect::ZERO, true));
+                        }
+                    }
+                    commands.push(DeferPosCommand::backdrop_z_only(
+                        bg,
+                        DeferZOrder::After(anchor_wid),
+                    ));
+                    let mut prev_sink = bg;
+                    for &disp_h in &displaced_candidates {
+                        commands.push(DeferPosCommand::displaced_sink(disp_h, prev_sink));
+                        prev_sink = disp_h;
+                    }
+                }
+                BackdropTransitionAction::OrderBackSafely => {
+                    commands.push(DeferPosCommand::backdrop_z_only(bg, DeferZOrder::Bottom));
+                }
+                BackdropTransitionAction::DeferUntilTargetsRaised => {
+                    // Wait until reserved target windows materialize — never hoist backdrop!
+                }
+            }
+        } else {
+            for &h in &live_target_hwnds {
+                if let Some(&(phys_out, phys_vis)) = moving_by_hwnd.get(&h) {
+                    commands.push(DeferPosCommand::tiled(
+                        h,
+                        DeferZOrder::Unchanged,
+                        phys_out,
+                        phys_vis,
+                        false,
+                    ));
+                }
+            }
+        }
+
         let succeeded: HashSet<RawHwnd> = if commands.is_empty() {
             HashSet::new()
         } else {
+            self.last_atomic_batch_plan = commands.clone();
             self.ops
                 .apply_defer_window_pos_batch(&commands)
                 .into_iter()
                 .collect()
         };
+
+        let mut displaced_sunk_hwnds: Vec<RawHwnd> = displaced_candidates
+            .iter()
+            .copied()
+            .filter(|h| succeeded.contains(h))
+            .collect();
 
         let mut recenter_cmds = Vec::new();
         let mut recenter_indices = Vec::new();
@@ -1836,6 +2413,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 });
                 continue;
             }
+
+            // Confirmed tiled -> release any matching cold-launch / splash->main / Ctrl+N slot reservation!
+            let _ = self.slot_reservations.complete_and_release(&item.entity_id);
+            let _ = self.slot_reservations.release_by_window_id(item.hwnd);
 
             // Post-tile feedback loop: read back actual GetWindowRect / DWM extended bounds
             // and feed into persistent `CapabilityStore` + `CapabilityRegistry` + `MinWidthLearner`!
@@ -1927,13 +2508,13 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 );
                 let target_logical = monitor.physical_to_logical(target_phys_vis);
                 let target_phys_out = item.insets.compensate_target(target_phys_vis);
-                recenter_cmds.push(DeferPosCommand {
-                    hwnd: item.hwnd,
-                    insert_after: None,
-                    target_outer_rect: target_phys_out,
-                    target_visible_rect: target_phys_vis,
-                    no_activate: true,
-                });
+                recenter_cmds.push(DeferPosCommand::tiled(
+                    item.hwnd,
+                    DeferZOrder::Unchanged,
+                    target_phys_out,
+                    target_phys_vis,
+                    false,
+                ));
                 recenter_indices.push((
                     item.slot_idx,
                     item.entity_id.clone(),
@@ -1962,6 +2543,67 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 skipped_settled: false,
                 converged: updated_caps.converged,
             });
+        }
+
+        // Update tracked monotonic backdrop anchor state after confirming which targets succeeded
+        // (handles UIPI failure of the planned anchor without leaving backdrop misaligned!).
+        if let Some(bg) = backdrop_hwnd.filter(|&b| b != 0) {
+            let final_ok_tiled: Vec<RawHwnd> = plans_slots
+                .iter()
+                .flatten()
+                .filter(|p| !p.skipped_elevated)
+                .map(|p| p.hwnd)
+                .collect();
+            match (planned_anchor, final_ok_tiled.last().copied()) {
+                (Some(planned), Some(actual_low)) if planned != actual_low => {
+                    // The originally planned lowest anchor failed UIPI -> re-anchor atomically below
+                    // the actual lowest surviving tiled window and re-sink displaced windows.
+                    let mut fix_cmds = Vec::with_capacity(displaced_candidates.len() + 1);
+                    fix_cmds.push(DeferPosCommand::backdrop_z_only(
+                        bg,
+                        DeferZOrder::After(actual_low),
+                    ));
+                    let mut prev_sink = bg;
+                    for &disp_h in &displaced_candidates {
+                        fix_cmds.push(DeferPosCommand::displaced_sink(disp_h, prev_sink));
+                        prev_sink = disp_h;
+                    }
+                    let fix_ok: HashSet<RawHwnd> = self
+                        .ops
+                        .apply_defer_window_pos_batch(&fix_cmds)
+                        .into_iter()
+                        .collect();
+                    displaced_sunk_hwnds = displaced_candidates
+                        .iter()
+                        .copied()
+                        .filter(|h| fix_ok.contains(h))
+                        .collect();
+                    self.last_backdrop_anchor = Some((bg, actual_low));
+                    self.last_tiled_z_order = final_ok_tiled;
+                    self.backdrop_visible = true;
+                }
+                (Some(_), Some(actual_low)) => {
+                    self.last_backdrop_anchor = Some((bg, actual_low));
+                    self.last_tiled_z_order = final_ok_tiled;
+                    self.backdrop_visible = true;
+                }
+                (Some(_), None) => {
+                    // All tiled candidates failed UIPI -> order backdrop safely to back (`INV-066`).
+                    let fix_cmds = [DeferPosCommand::backdrop_z_only(bg, DeferZOrder::Bottom)];
+                    let _ = self.ops.apply_defer_window_pos_batch(&fix_cmds);
+                    self.last_backdrop_anchor = None;
+                    self.last_tiled_z_order.clear();
+                    self.backdrop_visible = false;
+                }
+                (None, Some(_)) => {
+                    // Steady-state KeepCurrent: keep existing anchor untouched.
+                }
+                (None, None) => {
+                    self.last_backdrop_anchor = None;
+                    self.last_tiled_z_order.clear();
+                    self.backdrop_visible = false;
+                }
+            }
         }
 
         // Execute atomic centering batch if any unfamiliar window snapped smaller than its slot.
@@ -2042,7 +2684,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
 
         let plans: Vec<TiledWindowPlan> = plans_slots.into_iter().flatten().collect();
-        (plans, skipped_elevated, skipped_settled)
+        (plans, skipped_elevated, skipped_settled, displaced_sunk_hwnds)
     }
 
     /// Universally classifies & clamps ANY stranger app's child popup/dialog/sheet/utility window
@@ -2297,6 +2939,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
         self.active_tiled_hwnds.clear();
         self.active_tiled_entity_ids.clear();
         self.last_settled_slot.clear();
+        self.last_backdrop_anchor = None;
+        self.last_tiled_z_order.clear();
+        self.backdrop_visible = false;
+        self.slot_reservations.clear();
         count
     }
 
@@ -2352,6 +2998,10 @@ pub struct WinEventGuardian {
     /// Round 5 5-class smart window classification cache per HWND (`BUG-111..115`).
     pub window_classes: HashMap<RawHwnd, WindowClass>,
     pub adoption_guard: AdoptionGuard,
+    /// Round 6 burst-storm coalescer bounding rapid `EVENT_SYSTEM_FOREGROUND` spikes (`BUG-124`, `INV-068`).
+    pub activation_coalescer: ActivationCoalescer<WinEvent>,
+    /// Round 6 bounded slot reservation mirror protecting cold-launch / `Ctrl+N` windows (`BUG-121`, `INV-069`).
+    pub slot_reservations: SlotReservationStore,
     pub last_foreground: Option<RawHwnd>,
 }
 
@@ -2367,8 +3017,56 @@ impl WinEventGuardian {
             visible_tiled_pids: Vec::new(),
             window_classes: HashMap::new(),
             adoption_guard: AdoptionGuard::new(),
+            activation_coalescer: ActivationCoalescer::with_window_secs(0.040),
+            slot_reservations: SlotReservationStore::new(),
             last_foreground: None,
         }
+    }
+
+    /// Coalesced entry point for high-frequency `EVENT_SYSTEM_FOREGROUND` bursts (`BUG-124`, `INV-068`).
+    ///
+    /// - `Destroy` and `LocationChange` bypass foreground coalescing so closed windows and OOB popups
+    ///   are handled immediately.
+    /// - Rapid `Foreground` bursts within `activation_coalescer.window_secs()` coalesce to `<= 1`
+    ///   evaluation while retaining the latest event for [`Self::poll_coalesced_foreground`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_event_coalesced(
+        &mut self,
+        event: WinEvent,
+        window_rect: Option<Rect>,
+        stage_bounds: Option<Rect>,
+        safe_rect: Option<Rect>,
+        style_probe: Option<WindowStyleProbe>,
+        parent_rect: Option<Rect>,
+        is_manageable_regular_window: bool,
+        now_secs: f64,
+    ) -> WinEventAction {
+        if event.kind == WinEventKind::Foreground {
+            if event.hwnd == 0
+                || event.pid == self.self_pid
+                || self.chrome_hwnds.contains(&event.hwnd)
+            {
+                return WinEventAction::None;
+            }
+            if self.activation_coalescer.submit(event, now_secs).is_none() {
+                return WinEventAction::None;
+            }
+        }
+        self.process_event_with_adoption(
+            event,
+            window_rect,
+            stage_bounds,
+            safe_rect,
+            style_probe,
+            parent_rect,
+            is_manageable_regular_window,
+            now_secs,
+        )
+    }
+
+    /// Polls any pending coalesced `Foreground` event once the coalescing window elapses (`INV-068`).
+    pub fn poll_coalesced_foreground(&mut self, now_secs: f64) -> Option<WinEvent> {
+        self.activation_coalescer.poll_ready(now_secs)
     }
 
     /// Updates cached 5-class smart classifications for live Win32 windows (`BUG-111..115`).
@@ -2494,9 +3192,47 @@ impl WinEventGuardian {
         };
 
         let known_eid = self.entity_by_hwnd.get(&event.hwnd).cloned();
-        let guard_eid = known_eid
-            .clone()
-            .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)));
+        let visible_tiled_wids: Vec<u64> = self.tiled_hwnds.iter().copied().collect();
+        let inferred_class = self
+            .window_classes
+            .get(&event.hwnd)
+            .copied()
+            .unwrap_or_else(|| match role {
+                WindowRole::Main => WindowClass::AdaptiveMain,
+                WindowRole::Popup | WindowRole::Sheet => WindowClass::MediaLightbox,
+                WindowRole::Utility => WindowClass::TransientMenuOrPopover,
+            });
+        // BUG-121 / INV-069: Same-PID new main window (`Ctrl+N`) not in `tiled_hwnds` MUST use a
+        // fresh window-keyed identity (`win-hwnd-<id>`) and NEVER alias an already-tiled sibling!
+        let is_same_pid_new = is_untracked_same_pid_new_window(
+            event.hwnd,
+            event.pid,
+            &visible_tiled_wids,
+            &self.visible_tiled_pids,
+            inferred_class,
+        );
+        let guard_eid = if is_same_pid_new
+            && known_eid
+                .as_deref()
+                .is_some_and(|k| self.visible_tiled_entity_ids.iter().any(|v| v == k))
+        {
+            Some(format!("win-hwnd-{}", event.hwnd))
+        } else {
+            known_eid
+                .clone()
+                .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)))
+        };
+        if is_same_pid_new {
+            let _ = self.slot_reservations.reserve(
+                guard_eid.as_deref().unwrap_or(""),
+                "",
+                event.pid,
+                0,
+                SlotReservationReason::NewWindowSamePid,
+                now_secs,
+                None,
+            );
+        }
 
         let input = ForegroundActivationInput {
             stage_active: self.stage_active,
@@ -2587,9 +3323,38 @@ impl WinEventGuardian {
         self.last_foreground = Some(event.hwnd);
         let is_on_stage_display = StageLayout::is_foreign_window_in_stage(window_rect, stage_bounds);
         let known_eid = self.entity_by_hwnd.get(&event.hwnd).cloned();
-        let guard_eid = known_eid
-            .clone()
-            .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)));
+        let visible_tiled_wids: Vec<u64> = self.tiled_hwnds.iter().copied().collect();
+        // BUG-121 / INV-069: Same-PID new main window (`Ctrl+N`) not in `tiled_hwnds` MUST use a
+        // fresh window-keyed identity (`win-hwnd-<id>`) and NEVER alias an already-tiled sibling!
+        let is_same_pid_new = is_untracked_same_pid_new_window(
+            event.hwnd,
+            event.pid,
+            &visible_tiled_wids,
+            &self.visible_tiled_pids,
+            window_class,
+        );
+        let guard_eid = if is_same_pid_new
+            && known_eid
+                .as_deref()
+                .is_some_and(|k| self.visible_tiled_entity_ids.iter().any(|v| v == k))
+        {
+            Some(format!("win-hwnd-{}", event.hwnd))
+        } else {
+            known_eid
+                .clone()
+                .or_else(|| Some(format!("win-hwnd-{}", event.hwnd)))
+        };
+        if is_same_pid_new {
+            let _ = self.slot_reservations.reserve(
+                guard_eid.as_deref().unwrap_or(""),
+                "",
+                event.pid,
+                0,
+                SlotReservationReason::NewWindowSamePid,
+                now_secs,
+                None,
+            );
+        }
         let input = ForegroundActivationInput {
             stage_active: self.stage_active,
             is_own_stage_app: false,

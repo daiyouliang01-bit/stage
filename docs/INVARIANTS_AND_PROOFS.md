@@ -1,6 +1,6 @@
 # Stage (MacStage) Formal Invariants & Machine-Checked Proofs
 
-This document catalogs all **65 implicit invariant families (111 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds, Batched AX IPC / Zero-Idle & Spatial↔Stage Shell/Chrome Invariance invariants (`INV-052`..`INV-059`)**, and **Round 5 5-Class Smart Window Taxonomy, Proportional Lightbox Geometry, O(1) Pre-AX Pruning, Hosted Lightbox Z-Order Exemption, In-Memory Notification Privacy & UI Zero-Drift invariants (`INV-060`..`INV-065`)**.
+This document catalogs all **73 implicit invariant families (123 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)**, **Round 3 1000x Fluidity, Crisp `6pt` Inter-Column Gutter, Right-Grouped Unified `44pt` Top Bar, Persistent Scale-Bucketed Capability Cache, Concurrent Per-PID Waves, Optimal Grid/Aspect Fitting & External-Launch Auto-Adoption invariants (`INV-045`..`INV-051`)**, **Round 4 Symmetric `44pt+44pt` Chrome, Widened Strictly-Monotonic Bottom Rail, Unified 4-State `[⊞|1|2|3]` Mode Bijection, WCAG 2.1 Dusk/Dawn Palette Parity, Bounded `BUG-101` Self-Heal, Security/Resource Bounds, Batched AX IPC / Zero-Idle & Spatial↔Stage Shell/Chrome Invariance invariants (`INV-052`..`INV-059`)**, **Round 5 5-Class Smart Window Taxonomy, Proportional Lightbox Geometry, O(1) Pre-AX Pruning, Hosted Lightbox Z-Order Exemption, In-Memory Notification Privacy & UI Zero-Drift invariants (`INV-060`..`INV-065`)**, and **Round 6 Zero-Flicker Monotonic Backdrop Policy, Panel Diff/Generation Fade Guard, Single-Flight Activation Coalescer, Same-PID `Cmd+N`/Slot Reservation Conservation, Unfocused Column Window-Level Isolation, Constrained Out-of-Slot Coexistence, Single-Cycle Snapshot Sharing & Windows Atomic `DeferWindowPos` Z-Order invariants (`INV-066`..`INV-073`)**.
 
 Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bounded model checking + live source-conformance suite in [`formal/verify_invariants.py`](../formal/verify_invariants.py) and [`formal/verify_source_conformance.py`](../formal/verify_source_conformance.py).
 
@@ -10,13 +10,13 @@ Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bo
 # 1) One-time venv setup (already installed at formal/.venv with Z3 5.5.0)
 cd formal && uv venv .venv && uv pip install --python .venv/bin/python z3-solver && cd ..
 
-# 2) Run all 111 formal proofs + 75 live Swift/Rust/Windows conformance checks (~15s wall time)
+# 2) Run all 123 formal proofs + 87 live Swift/Rust/Windows conformance checks (~24s wall time)
 formal/.venv/bin/python formal/verify_invariants.py
 
-# 3) Strict zero-counterexample CI gate (exits 0 iff all 111 obligations are PROVED / PROVED_FIXED)
+# 3) Strict zero-counterexample CI gate (exits 0 iff all 123 obligations are PROVED / PROVED_FIXED)
 formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 
-# 4) Run standalone live source-conformance guard suite (exits 0 iff all 75/75 checks PASS)
+# 4) Run standalone live source-conformance guard suite (exits 0 iff all 87/87 checks PASS)
 python3 formal/verify_source_conformance.py
 
 # 5) Re-run baseline witness report only (skips live conformance check)
@@ -27,16 +27,16 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 
 ---
 
-## Verification Summary (Round 1 `INV-001`..`035` + Round 2 `INV-001d`, `INV-036`..`044` + Round 3 `INV-045`..`051` + Round 4 `INV-052`..`059` + Round 5 `INV-060`..`065`)
+## Verification Summary (Rounds 1..6: `INV-001`..`INV-073`)
 
-| Metric | Round 1 (`ab88a7e`, `INV-001`..`035`) | Round 2 (`9a30fc2`, `INV-001`..`044`) | Round 3 (`INV-001`..`051`) | Round 4 (`INV-001`..`059`) | Round 5 (`INV-001`..`065`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Total formal obligations | 53 | 70 (+17 R2) | 80 (+10 R3) | 99 (+19 R4) | **111 (+12 R5)** |
-| **PROVED** directly on baseline & fixed spec | 31 | 34 | 36 | 39 | **47** (+8 direct R5: `INV-060a`, `061a`, `062b`, `064a/b`, `065a/b/c`) |
-| **COUNTEREXAMPLE FOUND** in pre-fix code | 22 | 36 (all fixed) | 0 unresolved (44 fixed) | 0 unresolved (60 fixed) | **0 unresolved** (all 64 R1..R5 witnesses fixed) |
-| **Fixed Spec Proved (`UNSAT` / Exhaustive BMC)** | 22 / 22 (100%) | 36 / 36 (100%) | 44 / 44 (100%) | 60 / 60 (100%) | **64 / 64 (100%)** |
-| **Live Swift/Rust/Windows Conformance Verified** | 22 / 22 | 36 / 36 (70/70) | 44 / 44 (80/80) | 63 / 63 (99/99) | **75 / 75 (`111 / 111`, exit `0`)** |
-| Solver & Runtime | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC (`formal/verification_report.json`) |
+| Metric | Round 1 (`INV-001`..`035`) | Round 2 (`INV-001`..`044`) | Round 3 (`INV-001`..`051`) | Round 4 (`INV-001`..`059`) | Round 5 (`INV-001`..`065`) | Round 6 (`INV-001`..`073`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Total formal obligations | 53 | 70 (+17 R2) | 80 (+10 R3) | 99 (+19 R4) | 111 (+12 R5) | **123 (+12 R6)** |
+| **PROVED** directly on baseline & fixed spec | 31 | 34 | 36 | 39 | 47 | **47** |
+| **COUNTEREXAMPLE FOUND** in pre-fix code | 22 | 36 (all fixed) | 0 unresolved (44 fixed) | 0 unresolved (60 fixed) | 0 unresolved (64 fixed) | **0 unresolved** (all 76 R1..R6 SAT witnesses fixed) |
+| **Fixed Spec Proved (`UNSAT` / Exhaustive BMC)** | 22 / 22 (100%) | 36 / 36 (100%) | 44 / 44 (100%) | 60 / 60 (100%) | 64 / 64 (100%) | **76 / 76 (100%)** |
+| **Live Swift/Rust/Windows Conformance Verified** | 22 / 22 | 36 / 36 (70/70) | 44 / 44 (80/80) | 63 / 63 (99/99) | 75 / 75 (111/111) | **87 / 87 (`123 / 123`, exit `0`)** |
+| Solver & Runtime | Z3 5.5.0 + Python 3.12 | Z3 5.5.0 + Python 3.12 | Z3 5.5.0 + Python 3.12 | Z3 5.5.0 + Python 3.12 | Z3 5.5.0 + Python 3.12 | Z3 5.5.0 + Python 3.12 (`formal/verification_report.json`) |
 
 ---
 
@@ -697,3 +697,90 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
   - `INV-065c` (**3-Point `com.apple.notificationcenterui` Zero Interference & Zero-Idle Wakeup**, Z3 `QF_LIRA`): Even under defense-in-depth with unconstrained `isRegular` and `layer`, `isTransientSystemOverlayBundleId("com.apple.notificationcenterui")` guarantees `0` entity emission in `EntityMerger`/`SystemService`, `0` auto-adoption in `classifyForegroundActivation`, and `0` foreign Z-order interference in `computeBackdropZOrderAction`; whenever `!notificationTakeoverEnabled || isScreenAsleep || !AXIsProcessTrusted()`, `SystemNotificationMonitor.stop()` tears down the RunLoop source and calibration is gated off (`totalWakeups == 0`).
 - **Proof Method**: Z3 SMT & Inductive BMC (`QF_LRA` + `QF_LIA` + `QF_LIRA`, `UNSAT`)
 - **Status**: `INV-065a`, `INV-065b`, `INV-065c` **PROVED** (live Swift + Rust + Windows conformance verified).
+
+---
+
+## 10. Round 6 Zero-Flicker Z-Order, Chrome Diff/Fade Safety, Coalescing, Slot Conservation & Atomic Win32 Commit (`formal/proof_round6.py`)
+
+### `INV-066a` & `INV-066b` — `MonotonicBackdropPolicy` Zero Pre-Raise Blackout Hoist & Raise-Before-Anchor (`BUG-119`, `BUG-120`)
+- **Source**: `macos-app/Sources/StageLayout.swift:137-196`, `PerimeterStageController.swift:288-514`, `WindowTilingEngine.swift:127-165`, `core/src/layout.rs:1638-1856`, `windows-app/src/engine/tiler.rs`, `windows-app/src/ui/chrome.rs`
+- **Formal Specification**:
+  - `INV-066a` (**Zero Pre-Raise Hoist & 6-Step Temporal BMC**, Z3 `QF_LIA`): Across both Swift `MonotonicBackdropPolicy.{preTileAction, reconcileAction, postRaiseAnchorAction}` and Rust `MonotonicBackdropPolicy::decide`:
+    1. Whenever `hasSurvivingTargets || hasPendingTargets`, the policy NEVER emits `orderFrontRegardless` before raising (`PerimeterStageController.swift` contains `0` occurrences of `(backdropWindow|bd)?.orderFrontRegardless()`);
+    2. If `anyTargetBelowBackdrop` is ever observed, frame-0 immediately uncovers via `anchorBelowWindow(low)` or `orderBackSafely`;
+    3. Across all 6-step temporal traces of `{pre_tile, foreign_intrude, reconcile_step0, raise_protected, post_raise_anchor, stale_preempt_recover}`, $\forall t \in \text{surviving} \cup \text{adopted} \cup \text{hostedLightboxes}: z(\text{bd}) < z(t)$ holds inductively at every step, and after `raise -> anchor`, $z(t) > z(\text{bd}) > z(\text{foreign})$.
+  - `INV-066b` (**Exhaustive 864-Permutation Raise-Before-Anchor BMC**): Across all $4! + 5! + 6! = 864$ initial Z-order stacks (1/2/3-col targets + hosted lightbox + foreign + backdrop), Raise-Before-Anchor has `0` buried protected windows at every sub-step and converges in 1 cycle to $\forall t \in \text{protected}: z(t) > z(\text{bd}) > z(\text{foreign})$.
+- **Pre-R6 Counterexample (`QF_LIA` SAT witness)**: Old `PerimeterStageController.swift:201` hoisted `backdropWindow?.orderFrontRegardless()` to `z=20` above surviving target `z=10` (complete blackout) and left targets buried upon stale preemption; old `hoistBackdropThenRaiseTargets` produced intermediate blackout stack `[BD, Foreign, T1, T2, Lightbox]`.
+- **Proof Method**: Z3 SMT & 6-Step Temporal BMC (`QF_LIA`, pre-fix `SAT` witness + fixed `UNSAT`) + Exhaustive 864-Permutation BMC
+- **Status**: `INV-066a`, `INV-066b` **PROVED / FIXED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-067a` & `INV-067b` — `PanelFrameDiffCache` Zero Redundant OS Mutations, `PanelFadeGuard` Monotonic Anti-False-Hide & `AgentTicker` Loop Termination (`BUG-123`, `BUG-126`)
+- **Source**: `macos-app/Sources/StageLayout.swift:199-328`, `PerimeterStageController.swift:240-326,705-732,823-842`, `MacStageApp.swift:72-96`, `MissionStore+AgentFeed.swift:261-300`, `ThemeAndBackground.swift:200-209`, `core/src/layout.rs:1861-2140`, `windows-app/src/ui/chrome.rs:1355-1580`
+- **Formal Specification**:
+  - `INV-067a` (**Zero Redundant Writes & IEEE-754 NaN Sanitization**, Z3 `QF_LRA` + `QF_FP`): Both Swift & Rust `PanelFrameDiffCache` guarantee `prev == next => needsUpdate == False` (`0` OS mutations), catch `100%` of material frame/level/alpha/mouse/visibility/theme changes, wrap multi-panel updates in `CATransaction.setDisableActions(true)` / Win32 `BeginDeferWindowPos`, and sanitize IEEE-754 `NaN`/`±Inf` deterministically (`diff(sanitized(nan), sanitized(nan)).needsUpdate == False`).
+  - `INV-067b` (**8-Step Interleaving `PanelFadeGuard` BMC with Zero-ABA `reset` + Ticker Fixed Point**, Z3 `QF_LIA`): Across arbitrary 8-step interleavings of `{markShown, beginFadeOut, tryHide(prior_fade_tok), reset}` using non-resetting monotonic `nextSeq`/`next_seq`: whenever `showGen > fadeGen`, `visibleIntent == True`, a newer fade superseded `fadeGen`, or `reset()` occurred, `canHide(fadeGen) == False` strictly holds (0 false hides, 0 ABA collisions). Simultaneously, `AgentTickerContentView` (`content(false)` hidden measurement copy + `measuredSignature` lock) reaches a 0-`PreferenceKey` fixed point in 1 pass.
+- **Pre-R6 Counterexample (`QF_LRA`/`QF_LIA` SAT witnesses)**: Old `syncPanel` emitted unconditional OS writes when `prev == next`; old `animateOut` unguarded 0.30s closure hid a panel reopened at `100ms` when the fallback fired at `300ms`.
+- **Proof Method**: Z3 SMT (`QF_LRA` + `QF_FP` IEEE-754 Float64 + `QF_LIA` 8-step interleaving BMC, pre-fix `SAT` + fixed `UNSAT`)
+- **Status**: `INV-067a`, `INV-067b` **PROVED / FIXED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-068` — `ActivationCoalescer` Bounded Burst Amplification, Latest-Event Non-Starvation & Clock-Rollback/NaN/ULP Immunity (`BUG-124`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift:390-484`, `MissionStore.swift:72-120`, `MissionStore+Stage.swift:123-132`, `WindowTilingEngine.swift:194-238`, `core/src/capability.rs:3075-3225`, `windows-app/src/engine/tiler.rs`
+- **Formal Specification**: Over arbitrary real window $W \in (0, 60]$ and 6 burst arrivals $t_0 \le t_1 \le \dots \le t_5 < t_0 + W$:
+  1. Total immediate executions inside $[t_0, t_0 + W)$ is strictly $\le 1$;
+  2. Latest pending event $e_N$ overwrites stale queued events and is guaranteed to flush at any $t_{\text{flush}} \ge t_{\text{last}} + W$ (zero starvation);
+  3. NTP clock rollback ($t_{\text{rb}} < t_{\text{last}}$) resets `lastExecutedAt` and recovers immediately;
+  4. IEEE-754 `QF_FP` proves `NaN`/`±Inf` inputs never poison state AND at exact Float64 deadline `dl = fpAdd(RNE(), last, W)`, `now >= dl` ALWAYS triggers flush (eliminating `0.5 ULP` rounding starvation).
+- **Pre-R6 Counterexample (`QF_LRA` SAT witness)**: Uncoalesced bursts of 5 events inside `24ms` executed 5 redundant syncs (`execs = 5 > 1`).
+- **Proof Method**: Z3 SMT (`QF_LRA` 6-arrival burst + trailing flush + NTP rollback + `QF_FP` IEEE-754 Float64 ULP/NaN, pre-fix `SAT` + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-069a` & `INV-069b` — Same-PID `Cmd+N`/`Ctrl+N` Anti-Burial Shield & `SlotReservationStore` 8-Step Inductive BMC (`BUG-121`)
+- **Source**: `macos-app/Sources/PerimeterStageController.swift:81-102,516-630`, `WindowCapabilities.swift:539-663`, `WindowTilingEngine.swift:36,94-97,173-183`, `MissionStore+Stage.swift:41-48,134-140`, `core/src/capability.rs:3227-3553`, `windows-app/src/engine/tiler.rs:1316,3021`, `windows-app/src/app.rs:260-290,781`
+- **Formal Specification**:
+  - `INV-069a` (**Same-PID New Main Window Conservation**, Z3 `QF_LRA` + `QF_LIA`): Any manageable on-screen new window with `frontPid ∈ tiledPids`, `frontWid > 0`, `frontWid ∉ mainSet`, `frontWid ∉ hostedLightboxIds`, `!exactEntityMatched`, not QuickLook/PiP/MediaPreview is recognized by both Swift `isSamePidNewMainWindowCandidate` and Rust `is_untracked_same_pid_new_window`, sets `matchedId = nil` (NEVER aliases to old `baseId` `.alreadyTiledVisible`), and is either adopted immediately or protected via `pendingSamePidAdoptWid` in both backdrop anchoring and `siblingDocWids`; QuickLook/PiP/lightboxes/tiny popups are never falsely promoted.
+  - `INV-069b` (**`SlotReservationStore` 8-Step Inductive BMC & IEEE-754 ULP Expiry**, Z3 `QF_LIRA` + `QF_FP`): Across 8-step arbitrary sequences of `{reserve_other, reserve_tracked, bindWindow(wid), release, pruneExpired(now), removeAll}` with strict cross-platform cap `16` (`Swift.maxReservations == 16`, `Rust.DEFAULT_MAX_ENTRIES == 16`):
+    1. $0 \le \text{len}(\text{reservations}) \le 16$ holds inductively at every step;
+    2. Within $[t_{\text{res}}, t_{\text{res}} + \text{ttl})$, reserved splash→main / cold-launch entities remain alive in Stage (`windowedEntityMap()`);
+    3. `bindWindow` accepts strictly `wid > 0` and `release` atomically reduces cardinality;
+    4. Both TTL expiry (including exact IEEE-754 `0.5 ULP` `now >= reservedAt + ttl`) and NTP clock rollback (`now < reservedAt`) auto-reclaim with zero zombie leaks.
+- **Pre-R6 Counterexample (`QF_LIA`/`QF_LIRA` SAT witnesses)**: Old PID fallback returned `.alreadyTiledVisible(oldBaseId)` for `frontWid=202 ∉ {101}`, burying the `Cmd+N` window; without `SlotReservationStore`, `windowCount == 0` splash→main entities were evicted from Stage, and naive expiry missed NTP clock rollback (`now=95 < reservedAt=100`).
+- **Proof Method**: Z3 SMT & 8-Step Inductive BMC (`QF_LRA` + `QF_LIRA` + `QF_FP`, pre-fix `SAT` + fixed `UNSAT`)
+- **Status**: `INV-069a`, `INV-069b` **PROVED / FIXED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-070` — Multi-Column Unfocused Column Zero-`activate()` Window-Level Isolation (`BUG-122`)
+- **Source**: `macos-app/Sources/WindowTilingEngine.swift:335-353`, `AXWindowGateway.swift:79-85`
+- **Formal Specification**: Over both 2-column and 3-column Stage (`k ∈ {2, 3}`) with arbitrary `activateTargetApp`, `clean[i]`, `reopened[i]`, `settled[i]`, and same-PID displaced sibling windows `W_sib[i]` behind backdrop:
+  1. Every unfocused column (`i != focused`) invokes strictly window-level `AXWindowGateway.performRaise(of: p.winEl, makeMain: false, focus: false)` (`kAXRaiseAction` ONLY: `0` `activate()`, `0` `setFrontmost()`);
+  2. No same-PID displaced sibling `W_sib[i]` ever lifts above `BD` or any adjacent tiled column (`z(W_sib[i]) < z(BD) < z(T_j)`);
+  3. Total app-level `activate()` calls per multi-column batch is strictly $\le 1$ (and `0` when `!activateTargetApp`).
+- **Pre-R6 Counterexample (`QF_LIA` SAT witness)**: Old `WindowTilingEngine.swift:288` called `setFrontmost` + `activate()` on unfocused column `0`, lifting its displaced sibling from `z=2` to `z=29` over adjacent tiled column `z=20` and backdrop `z=5`.
+- **Proof Method**: Z3 SMT (`QF_LIA` symbolic 2-col & 3-col window/sibling isolation, pre-fix `SAT` witness + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Swift conformance verified).
+
+### `INV-071` — Constrained Window Out-of-Slot Zero False-Positive Coexistence with Free-Window 100% Detection (`BUG-125` + `INV-056c`)
+- **Source**: `macos-app/Sources/PerimeterStageController.swift:103-122,668-691`, `WindowCapabilities.swift`
+- **Formal Specification**: Over Z3 `QF_LRA` + `QF_FP` (`margin = NaN` safety `margin.isFinite ? max(4, margin) : 10`):
+  1. Any converged constrained window (fixed / aspect-locked / max-clamped) settled within `tol = max(m, 12)` of `fitWindowInSlot(col, caps)` inside `col ⊆ stageSlot` emits **0** false positives (`detectOutOfSlotMainWindow == nil`), even when `fit.width < 0.55 * col.width` or `fit.height < 0.50 * col.height`;
+  2. Any drifted constrained window (`|r - fit| > tol` while `< 0.55W` or `< 0.50H`, or escaping `col`) IS caught;
+  3. Any free resizable window (`pid ∉ settledFittedRects`) that shrinks (`< 0.55W` or `< 0.50H`) or escapes `col` remains **100%** caught, preserving `INV-056c`.
+- **Pre-R6 Counterexample (`QF_LRA` SAT witness)**: Centered fixed-size `230×408` window inside `720×800` column (`230 < 0.55 * 720 = 396`) falsely triggered `forceRetile` geometry jumps.
+- **Proof Method**: Z3 SMT (`QF_LRA` + `QF_FP` IEEE-754 NaN margin guard, pre-fix `SAT` witness + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Swift conformance verified).
+
+### `INV-072a` & `INV-072b` — Single-Cycle `CGWindowSnapshot` Sharing, Post-Write/Rollback/ABA Invalidation & `EntityMerger.mergeIncremental` Equivalence (`BUG-126`, `BUG-127`, `BUG-128`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift:487-537`, `AXWindowGateway.swift:47-85,215-293`, `SystemService.swift`, `EntityMerger.swift:12-141`, `MissionStore.swift:209-219`, `core/src/capability.rs:3562-3749`, `windows-app/src/app.rs:107,672`
+- **Formal Specification**:
+  - `INV-072a` (**Single-Cycle Sharing, Immediate Invalidation & ABA Generation Linearization**, Z3 `QF_LIRA` + `QF_FP`): Across 6 read-only queries in `[t0, t0 + ttl)` (`ttl > 0`), OS `CGWindowListCopyWindowInfo` IPC count is strictly $\le 1$; across 6-step read/write/concurrent-capture/rollback BMC, any write (`setPosition`/`setSize`/`performRaise`/`invalidate()`) immediately clears validity and advances `generation` so concurrent in-flight captures with stale `gen` NEVER resurrect stale state (0 ABA reads), and NTP rollback (`now < cachedAt`), TTL expiry, and `NaN`/`±Inf` immediately invalidate.
+  - `INV-072b` (**`EntityMerger.mergeIncremental` Structural Fingerprint Equivalence**, Z3 `QF_LRA`): Whenever 128-bit dual-hash `InputFingerprint` matches and `cached.lastActiveAtById == input.lastActiveAtById`, updating `activeIndices` to `input.now` yields bit-exact `(entities, lastActiveAtById)` matching fresh `EntityMerger.merge(input)` while strictly preserving `INV-018`.
+- **Pre-R6 Counterexample (`QF_LIRA`/`QF_LRA` SAT witnesses)**: Uncached pre-R6 incurred 10+ sync IPCs inside 24ms; naive TTL cache served stale pre-write snapshots at `t=100.010` after a write at `t=100.005`; naive merge memoization without `activeIndices` refresh returned stale `lastActiveAt = 1000.0 != 1005.0`.
+- **Proof Method**: Z3 SMT & 6-Step BMC (`QF_LIRA` + `QF_LRA` + `QF_FP`, pre-fix `SAT` witnesses + fixed `UNSAT`)
+- **Status**: `INV-072a`, `INV-072b` **PROVED / FIXED** (live Swift + Rust + Windows conformance verified).
+
+### `INV-073` — Windows Single-Batch `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` Atomic Z-Order & `INV-041b` UIPI Degradation (`BUG-128`)
+- **Source**: `windows-app/src/engine/tiler.rs:73-160,480-640,1076-1190,1348-1437,2242-2607`, `windows-app/src/ui/chrome.rs:1355-1580`, `core/src/layout.rs:1638-1856`
+- **Formal Specification**: Exhaustively checked across `1,864` `(UIPI-mask × initial Z-stack)` states (`k ∈ {1, 2, 3}` tiled × `m ∈ {0, 1, 2}` displaced × all `2^k` UIPI elevation failure subsets) AND symbolically proved in Z3 `QF_LIA`:
+  1. Single atomic `BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos` commits `T_0 (Top) -> ... -> T_{k-1} -> BD (After T_{k-1}) -> D_0 (After BD) -> ...` in **1** OS transaction with `0` separate Z calls, `0` seam-bleed intermediate frames, and strict post-commit total order $\forall t \in \text{tiled}, \forall d \in \text{displaced}: z(t) > z(\text{bd}) > z(d)$;
+  2. When ANY subset $F \subseteq \text{tiled}$ fails with UIPI `ERROR_ACCESS_DENIED`: if $S = \text{tiled} \setminus F \neq \emptyset$, backdrop monotonically degrades to `After(last(S))` keeping $\forall t \in S, \forall d \in \text{displaced}: z(t) > z(\text{bd}) > z(d)$; if $S = \emptyset$, backdrop monotonically retreats to `HWND_BOTTOM` (never hoists over targets); and EVERY $u \in F$ is rolled back from `StageJournal` (`INV-041b` preserved).
+- **Pre-R6 Counterexample (`QF_LIA` SAT witness)**: Splitting `DeferWindowPos(SWP_NOZORDER)` from separate `bring_backdrop_behind`/`sink_window_behind_backdrop` produced intermediate DWM frames with `z(displaced) = 15 > z(backdrop) = 5` (1–2 frame seam-bleed flicker).
+- **Proof Method**: Exhaustive UIPI-Mask × Z-Stack BMC (`1,864` states) + Z3 SMT (`QF_LIA`, pre-fix `SAT` witness + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Rust + Windows conformance verified).

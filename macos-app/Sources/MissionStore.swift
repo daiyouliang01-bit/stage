@@ -20,7 +20,8 @@ final class MissionStore: ObservableObject {
   @Published var entities: [StageEntity] = []; @Published var activeEntityId = ""; @Published var ribbonIds: [String] = EntityID.defaultRibbon
   @Published var spatialRects: [String: SpatialRect] = [:]; @Published var spatialZOrder: [String] = []; @Published var messages: [StoredMessage] = []
   @Published var todos: [TodoTask] = [] { didSet { pendingTodoCount = todos.filter { $0.status != "done" }.count } }
-  @Published var installedApps: [InstalledApp] = []; @Published var discoveredAgents: [DiscoveredAgent] = []; @Published var runningApps: [RunningApp] = []
+  @Published var installedApps: [InstalledApp] = []; @Published var discoveredAgents: [DiscoveredAgent] = []
+  var runningApps: [RunningApp] = []
   @Published var recentDownloads: [DownloadFile] = []; @Published var shortcuts: [DockShortcutItem] = []; @Published var workbenches: [CompanionWorkbench] = []
   @Published var companionHostId = ""; @Published var activeWorkbenchId: String? = nil { didSet { schedulePerimeterSync() } }
   @Published var todosOpen = false { didSet { schedulePerimeterSync() } }; @Published var cropEditorEntityId: String? = nil { didSet { schedulePerimeterSync() } }
@@ -43,6 +44,7 @@ final class MissionStore: ObservableObject {
   let telemetryState = TelemetryStoreState(), liveFeed = LiveFeedState(), storage = StorageService(), agentRunner = AgentRunner(), telemetryService = TelemetryService()
   let captureService = LiveWindowCaptureService(), digestService = WindowDigestService(), transcriptService = SessionTranscriptService(), appCardService = AppCardService(), shelfService = ClipboardShelfService(), tilingEngine = WindowTilingEngine()
   let notificationMonitor = SystemNotificationMonitor(), notificationBannerPanel = NotificationBannerPanelController()
+  let frontmostWindowCreatedWatcher = FrontmostAXWindowCreatedWatcher()
   lazy var perimeterStage = PerimeterStageController(store: self); lazy var systemService = SystemService(agentsConfigPath: storage.agentsConfigPath)
   var downloads: [DownloadFile] { get { telemetryState.downloads } set { if telemetryState.downloads != newValue { telemetryState.downloads = newValue } } }
   var gateway: GatewayStatus { get { telemetryState.gateway } set { if telemetryState.gateway != newValue { telemetryState.gateway = newValue } } }
@@ -60,10 +62,15 @@ final class MissionStore: ObservableObject {
   var lastManualFocusSelectAt: Date = .distantPast, lastFocusOrderRefreshAt: Date = .distantPast, suppressSystemThemeObserverUntil: Date = .distantPast
   var pendingDeminiaturizeMode: ViewMode? = nil, originalSystemDarkMode: Bool? = nil, coldLaunchAdoptPid: pid_t = 0
   var cachedRibbonViewportKey = "", cachedRibbonOrderedKey = "", cachedRibbonViewport: RibbonStrip.Viewport?, cachedRibbonOrdered: [StageEntity] = []
-  var ipcWatcherTask: Task<Void, Never>?, spatialPersistTask: Task<Void, Never>?, focusUsageSaveTask: Task<Void, Never>?, coldLaunchAdoptTask: Task<Void, Never>?
+  var ipcWatcherTask: Task<Void, Never>?, spatialPersistTask: Task<Void, Never>?, focusUsageSaveTask: Task<Void, Never>?, coldLaunchAdoptTask: Task<Void, Never>?, windowReplacementTask: Task<Void, Never>?
+  var coldLaunchCoalescer = ActivationCoalescer<pid_t>(windowSeconds: 0.050)
   var spatialPeekActivateObserver: NSObjectProtocol?, systemThemeObserver: NSObjectProtocol?, ribbonGlobalKeyMonitor: Any?, ribbonLocalKeyMonitor: Any?
   private var initialLoadTask: Task<Void, Never>?, pollTask: Task<Void, Never>?, monitorSleepTask: Task<Void, Never>?, toastClearTask: Task<Void, Never>?
   private var lastActiveAtById: [String: Double] = [:], lastEntitySig = "", telemetryTickCounter = 0, hasStarted = false
+  private var perimeterSyncScheduled = false, perimeterSyncCoalescer = ActivationCoalescer<Bool>(windowSeconds: 0.016), perimeterSyncDeferredWork: DispatchWorkItem?
+  private var monitorWakeCoalescer = ActivationCoalescer<UInt8>(windowSeconds: 0.060), monitorWakeDeferredWork: DispatchWorkItem?
+  private var windowCreatedFollowUpWork: DispatchWorkItem?
+  private var entityMergeCache = EntityMerger.MergeCache()
   private var monitorWakeWorkspaceObservers: [NSObjectProtocol] = [], monitorWakeDefaultObservers: [NSObjectProtocol] = []
   private var screenParamsObserver: NSObjectProtocol?; private var terminateObserver: NSObjectProtocol?, deminiaturizeObserver: NSObjectProtocol?
   private static let hhmmFmt: DateFormatter = { let df = DateFormatter(); df.dateFormat = "HH:mm"; return df }()
@@ -74,7 +81,55 @@ final class MissionStore: ObservableObject {
   var monitorWakeObserverCount: Int { monitorWakeWorkspaceObservers.count + monitorWakeDefaultObservers.count }
   var hasScreenParamsObserver: Bool { screenParamsObserver != nil }
   init() { tilingEngine.setCapabilityStorage(storage); seedInitialWorkbenches(); seedDefaultShortcuts(includeInstalledOptional: false) }
-  private func schedulePerimeterSync() { DispatchQueue.main.async { [weak self] in self?.syncPerimeterIfActive() } }
+  private func schedulePerimeterSync() {
+    guard viewMode == .stage || perimeterStage.isActive, !perimeterSyncScheduled else { return }
+    perimeterSyncScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.perimeterSyncScheduled = false
+      self.dispatchCoalescedPerimeterSync()
+    }
+  }
+  private func dispatchCoalescedPerimeterSync() {
+    let now = CFAbsoluteTimeGetCurrent()
+    switch perimeterSyncCoalescer.submit(true, now: now) {
+    case .executeNow:
+      perimeterSyncDeferredWork?.cancel(); perimeterSyncDeferredWork = nil
+      syncPerimeterIfActive()
+    case .deferUntil(let deadline):
+      guard perimeterSyncDeferredWork == nil else { return }
+      let delay = max(0.001, deadline - now)
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.perimeterSyncDeferredWork = nil
+        if self.perimeterSyncCoalescer.flushIfDue(now: CFAbsoluteTimeGetCurrent()) != nil {
+          self.syncPerimeterIfActive()
+        }
+      }
+      perimeterSyncDeferredWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+  }
+  private func requestCoalescedMonitorWake() {
+    let now = CFAbsoluteTimeGetCurrent()
+    switch monitorWakeCoalescer.submit(1, now: now) {
+    case .executeNow:
+      monitorWakeDeferredWork?.cancel(); monitorWakeDeferredWork = nil
+      monitorSleepTask?.cancel()
+    case .deferUntil(let deadline):
+      guard monitorWakeDeferredWork == nil else { return }
+      let delay = max(0.001, deadline - now)
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.monitorWakeDeferredWork = nil
+        if self.monitorWakeCoalescer.flushIfDue(now: CFAbsoluteTimeGetCurrent()) != nil {
+          self.monitorSleepTask?.cancel()
+        }
+      }
+      monitorWakeDeferredWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+  }
   func binding<V>(_ keyPath: KeyPath<MissionStore, V>, set: @escaping @MainActor @Sendable (V) -> Void) -> Binding<V> { Binding(get: { self[keyPath: keyPath] }, set: set) }
   func nowHHMM() -> String { Self.hhmmFmt.string(from: Date()) }
   func showToast(_ text: String) { toastMessage = text; toastClearTask?.cancel(); toastClearTask = Task { try? await Task.sleep(nanoseconds: StageTiming.toastNanos); if !Task.isCancelled { toastMessage = nil } } }
@@ -92,8 +147,11 @@ final class MissionStore: ObservableObject {
   }
   func shutdown() {
     guard !hasShutDown else { return }; hasShutDown = true; hasStarted = false; coldLaunchAdoptPid = 0
-    [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask].forEach { $0?.cancel() }
-    (initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask) = (nil, nil, nil, nil, nil, nil, nil, nil)
+    [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask, windowReplacementTask].forEach { $0?.cancel() }
+    (initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask, windowReplacementTask) = (nil, nil, nil, nil, nil, nil, nil, nil, nil)
+    perimeterSyncDeferredWork?.cancel(); perimeterSyncDeferredWork = nil; perimeterSyncScheduled = false; perimeterSyncCoalescer.reset()
+    monitorWakeDeferredWork?.cancel(); monitorWakeDeferredWork = nil; monitorWakeCoalescer.reset(); coldLaunchCoalescer.reset(); entityMergeCache.reset()
+    detachFrontmostWindowCreatedWatcher()
     monitorWakeWorkspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; monitorWakeWorkspaceObservers.removeAll()
     (monitorWakeDefaultObservers + [screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver].compactMap { $0 }).forEach { NotificationCenter.default.removeObserver($0) }
     monitorWakeDefaultObservers.removeAll(); (screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver) = (nil, nil, nil, nil)
@@ -124,11 +182,81 @@ final class MissionStore: ObservableObject {
     let localTel = await Task.detached(priority: .utility) { tel.collectAllLocalOnly() }.value
     guard !Task.isCancelled, !hasShutDown else { return }; applyTelemetry(localTel); await refreshTelemetry(forcePing: true, forceQuota: true)
   }
+  func detachFrontmostWindowCreatedWatcher() {
+    windowCreatedFollowUpWork?.cancel(); windowCreatedFollowUpWork = nil
+    frontmostWindowCreatedWatcher.detach()
+  }
+  func syncFrontmostWindowCreatedWatcher(frontApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
+    guard !hasShutDown, viewMode == .stage, perimeterStage.isActive, !isScreenAsleep, !hasBlockingModal, isAccessibilityAuthorized else {
+      detachFrontmostWindowCreatedWatcher()
+      return
+    }
+    guard let app = frontApp,
+          app.activationPolicy == .regular,
+          !app.isTerminated,
+          app.processIdentifier > 0,
+          app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+          !isTransientSystemOverlayBundleId(app.bundleIdentifier ?? "") else {
+      detachFrontmostWindowCreatedWatcher()
+      return
+    }
+    frontmostWindowCreatedWatcher.attach(pid: app.processIdentifier) { [weak self] pid, wid in
+      self?.handleFrontmostAXWindowCreated(pid: pid, windowId: wid)
+    }
+  }
+  private func handleFrontmostAXWindowCreated(pid: pid_t, windowId: CGWindowID?) {
+    guard !hasShutDown, viewMode == .stage, perimeterStage.isActive, !isScreenAsleep, !hasBlockingModal else {
+      detachFrontmostWindowCreatedWatcher()
+      return
+    }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+    AXWindowGateway.invalidateSnapshotCache()
+    windowCreatedFollowUpWork?.cancel(); windowCreatedFollowUpWork = nil
+    let alreadyMapped: Bool
+    if let wid = windowId, wid > 0 {
+      alreadyMapped = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true).contains { $0.wid == wid && $0.pid == pid && $0.alpha > 0.01 }
+    } else {
+      alreadyMapped = false
+    }
+    perimeterStage.keepFrontTiledAppAboveBackdrop()
+    guard !alreadyMapped else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, !self.hasShutDown, self.viewMode == .stage, self.perimeterStage.isActive, !self.isScreenAsleep, !self.hasBlockingModal else { return }
+      self.windowCreatedFollowUpWork = nil
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+      AXWindowGateway.invalidateSnapshotCache()
+      self.perimeterStage.keepFrontTiledAppAboveBackdrop()
+    }
+    windowCreatedFollowUpWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.060, execute: work)
+  }
   func installMonitorWakeObservers() {
     guard monitorWakeWorkspaceObservers.isEmpty && monitorWakeDefaultObservers.isEmpty else { return }; let ws = NSWorkspace.shared.notificationCenter
-    for n in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] { monitorWakeWorkspaceObservers.append(ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.monitorSleepTask?.cancel() } }) }
-    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { if StageActivity.isIdle { self?.monitorSleepTask?.cancel() } } })
-    monitorWakeDefaultObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { if StageActivity.isIdle { self?.monitorSleepTask?.cancel() } } } })
+    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.requestCoalescedMonitorWake() } })
+    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.processIdentifier == self.frontmostWindowCreatedWatcher.currentObservedPid {
+          self.detachFrontmostWindowCreatedWatcher()
+        }
+        self.requestCoalescedMonitorWake()
+      }
+    })
+    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let app = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication) ?? NSWorkspace.shared.frontmostApplication
+        self.syncFrontmostWindowCreatedWatcher(frontApp: app)
+        if StageActivity.isIdle { self.requestCoalescedMonitorWake() }
+      }
+    })
+    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.detachFrontmostWindowCreatedWatcher() }
+    })
+    monitorWakeWorkspaceObservers.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.syncFrontmostWindowCreatedWatcher() }
+    })
+    monitorWakeDefaultObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { if StageActivity.isIdle { self?.requestCoalescedMonitorWake() } } } })
   }
   private func startNativeMonitorLoop() {
     pollTask?.cancel(); installMonitorWakeObservers()
@@ -137,28 +265,41 @@ final class MissionStore: ObservableObject {
         guard let self else { break }; StageActivity.isIdle = !NSApp.isActive && !self.perimeterStage.isActive
         let ax = DirectInputInjector.isAccessibilityTrusted(prompt: false); if self.isAccessibilityAuthorized != ax { self.isAccessibilityAuthorized = ax; self.syncNotificationMonitorState() }
         self.tilingEngine.hasBlockingModalOrSheet = self.hasBlockingModal; let sys = self.systemService
-        let snap = await Task.detached(priority: .utility) { let a = sys.listRunningApps(); return (a, sys.discoverAllAgents(runningApps: a), sys.listDownloads()) }.value
-        if self.runningApps != snap.0 { self.runningApps = snap.0 }; if self.discoveredAgents != snap.1 { self.discoveredAgents = snap.1 }; if self.downloads != snap.2 { self.downloads = snap.2 }
+        let prevApps = self.runningApps, shouldScanSecondary = (self.telemetryTickCounter % 3 == 0) || self.discoveredAgents.isEmpty
+        let snap = await Task.detached(priority: .utility) { () -> ([RunningApp], [DiscoveredAgent]?, [DownloadFile]?) in
+          let a = sys.listRunningApps()
+          let ag: [DiscoveredAgent]? = (shouldScanSecondary || a != prevApps) ? sys.discoverAllAgents(runningApps: a) : nil
+          let dl: [DownloadFile]? = shouldScanSecondary ? sys.listDownloads() : nil
+          return (a, ag, dl)
+        }.value
+        if self.runningApps != snap.0 { self.runningApps = snap.0 }
+        if let ag = snap.1, self.discoveredAgents != ag { self.discoveredAgents = ag }
+        if let dl = snap.2, self.downloads != dl { self.downloads = dl }
         if self.runningAgentIds != self.agentRunner.runningEntityIds { self.runningAgentIds = self.agentRunner.runningEntityIds }
-        self.recomputeEntities(); self.refreshAgentTicker(); if self.perimeterStage.isActive { self.perimeterStage.keepFrontTiledAppAboveBackdrop() }
-        self.telemetryTickCounter &+= 1; if self.telemetryTickCounter % (StageActivity.isIdle ? 4 : 2) == 1 { await self.refreshTelemetry(forcePing: false) }
+        self.recomputeEntities(); self.refreshAgentTicker(); if self.perimeterStage.isActive { self.perimeterStage.keepFrontTiledAppAboveBackdrop() }; self.syncFrontmostWindowCreatedWatcher()
+        self.telemetryTickCounter &+= 1; if self.telemetryTickCounter % (StageActivity.isIdle ? 6 : 4) == 1 { await self.refreshTelemetry(forcePing: false) }
         if self.telemetryTickCounter % 4 == 0, self.notificationTakeoverEnabled, self.isAccessibilityAuthorized, !self.isScreenAsleep, !StageActivity.isIdle { self.notificationMonitor.requestSnapshotCalibration() }
         let ns = StageActivity.sleepNanos(StageTiming.monitorLoopNanos), sleeper = Task<Void, Never> { _ = try? await Task.sleep(nanoseconds: ns) }; self.monitorSleepTask = sleeper; await sleeper.value
       }
     }
   }
   func refreshEntities() async {
+    AXWindowGateway.invalidateSnapshotCache()
     let sys = systemService; let (a, g) = await Task.detached(priority: .userInitiated) { let a = sys.listRunningApps(); return (a, sys.discoverAllAgents(runningApps: a)) }.value
     if runningApps != a { runningApps = a }; if discoveredAgents != g { discoveredAgents = g }; recomputeEntities()
   }
   func recomputeEntities() {
-    let merged = EntityMerger.merge(.init(agents: discoveredAgents, runningApps: runningApps, messages: messages, runningAgentIds: runningAgentIds, windowAliases: windowAliases, lastActiveAtById: lastActiveAtById, projectRoot: projectRoot, now: Date().timeIntervalSince1970))
-    lastActiveAtById = merged.lastActiveAtById; let result = merged.entities; let changed = !entities.elementsEqual(result, by: { $0.isVisuallyEquivalent(to: $1) }); if changed { entities = result }; runningEntityCount = result.filter(\.isRunning).count
+    let (merged, cacheHit) = EntityMerger.mergeIncremental(.init(agents: discoveredAgents, runningApps: runningApps, messages: messages, runningAgentIds: runningAgentIds, windowAliases: windowAliases, lastActiveAtById: lastActiveAtById, projectRoot: projectRoot, now: Date().timeIntervalSince1970), cache: &entityMergeCache)
+    lastActiveAtById = merged.lastActiveAtById; let result = merged.entities
+    let changed = cacheHit ? (entities.count != result.count) : !entities.elementsEqual(result, by: { $0.isVisuallyEquivalent(to: $1) })
+    if changed { entities = result }
+    if !cacheHit || changed || runningEntityCount == 0 { runningEntityCount = result.filter(\.isRunning).count }
+    let ticker = entities.first(where: \.isStreaming).map { "\($0.name) 正在执行本地流式任务 · 当前在线 \(runningEntityCount) 项" } ?? downloads.first.map { "最近下载：\($0.name) · 当前 \(runningEntityCount) 个在线会话/应用" } ?? "\(runningEntityCount) 个本机应用与 Agent 已就绪（纯原生单进程）"
+    if latestTickerText != ticker { latestTickerText = ticker }
+    if cacheHit && !changed && viewMode != .spatial && !lastEntitySig.isEmpty && (activeEntityId.isEmpty || entities.contains(where: { $0.id == activeEntityId })) && !companionHostId.isEmpty { return }
     let nextBase = RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: result.filter { $0.windowCount > 0 && $0.pid > 0 }.map(\.id)); if ribbonBaseOrderIds != nextBase { ribbonBaseOrderIds = nextBase }
     if !entities.contains(where: { $0.id == activeEntityId }), let f = entities.first(where: { $0.windowCount > 0 && $0.pid > 0 }) ?? entities.first { activeEntityId = f.id }
     if companionHostId.isEmpty || !entities.contains(where: { $0.id == companionHostId }), let h = entities.first(where: { $0.kind == .agent }) ?? entities.first { companionHostId = h.id }
-    let ticker = entities.first(where: \.isStreaming).map { "\($0.name) 正在执行本地流式任务 · 当前在线 \(runningEntityCount) 项" } ?? downloads.first.map { "最近下载：\($0.name) · 当前 \(runningEntityCount) 个在线会话/应用" } ?? "\(runningEntityCount) 个本机应用与 Agent 已就绪（纯原生单进程）"
-    if latestTickerText != ticker { latestTickerText = ticker }
     let sig = result.map { "\($0.id)#\($0.windowId ?? 0)#\($0.windowCount)#\($0.isStreaming)" }.joined(separator: "|") + "#\(messages.count)"
     guard changed || viewMode == .spatial || sig != lastEntitySig else { return }; lastEntitySig = sig
     if viewMode == .spatial { ensureSpatialDefaults() }; transcriptService.updateTargets(entities: result, cliMessages: messages); appCardService.updateTargets(entities: result); syncCaptureTargets()

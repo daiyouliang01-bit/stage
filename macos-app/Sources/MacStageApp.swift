@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 struct MissionControlRootView: View {
@@ -68,6 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   static weak var sharedStore: MissionStore?
   @MainActor static func configureMainWindow(_ win: NSWindow) {
     guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop" else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
     if win.titleVisibility != .hidden { win.titleVisibility = .hidden }; if !win.titlebarAppearsTransparent { win.titlebarAppearsTransparent = true }
     if win.titlebarSeparatorStyle != .none { win.titlebarSeparatorStyle = .none }; if win.toolbar != nil { win.toolbar = nil }
     if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }; if win.isMovableByWindowBackground { win.isMovableByWindowBackground = false }
@@ -84,7 +88,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   @MainActor static func syncMainWindowToVisibleFrame(_ win: NSWindow, screen: NSScreen? = nil) {
     guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop", !win.styleMask.contains(.fullScreen) else { return }
     guard let vis = (screen ?? win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
-    let target = StageLayout.unifiedShellFrame(for: vis); if target.width > 0, win.frame != target { win.setFrame(target, display: true, animate: false) }
+    let target = StageLayout.unifiedShellFrame(for: vis)
+    if target.width > 0, win.frame != target {
+      CATransaction.begin(); CATransaction.setDisableActions(true)
+      win.setFrame(target, display: true, animate: false)
+      CATransaction.commit()
+    }
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); MainActor.assumeIsolated { Self.sharedStore?.start() }
@@ -99,8 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if NSApp.windows.contains(where: { $0.identifier?.rawValue == "MacStageMainBackdrop" && $0.isVisible }) { return false }
     if let mainWin = NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "MacStageMainBackdrop" && $0.frame.width > 400 }) {
+      CATransaction.begin(); CATransaction.setDisableActions(true)
       MainActor.assumeIsolated { Self.configureMainWindow(mainWin); Self.syncMainWindowToVisibleFrame(mainWin) }
       if mainWin.isMiniaturized { mainWin.deminiaturize(nil) } else if !mainWin.isVisible { mainWin.alphaValue = 1; mainWin.makeKeyAndOrderFront(nil) }
+      CATransaction.commit()
       MainActor.assumeIsolated { Self.sharedStore?.resumeAfterWindowReopen() }; NSApp.activate(ignoringOtherApps: true); return false
     }
     return true
