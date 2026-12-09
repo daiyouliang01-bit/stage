@@ -43,7 +43,14 @@ final class ClipboardShelfService: ObservableObject {
     if let i = items.firstIndex(where: { $0.filePath == path }) { items[i].isPinned = items[i].isPinned || pin; return items[i] }
     let u = URL(fileURLWithPath: path), isImg = Self.imageExts.contains(u.pathExtension.lowercased())
     let entry = pushEntry(prefix: "shelf", kind: isImg ? .image : .file, title: u.lastPathComponent, subtitle: path, path: path, text: path, pin: pin)
-    if isImg { Task.detached(priority: .utility) { [weak self] in guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let t = Self.makeThumb(s) else { return }; await MainActor.run { [weak self] in if let self, let i = self.items.firstIndex(where: { $0.id == entry.id }) { self.items[i].image = t } } } }
+    if isImg {
+      Task.detached(priority: .utility) { [weak self] in
+        guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let cg = Self.makeThumbCG(s) else { return }
+        await MainActor.run { [weak self] in
+          if let self, let i = self.items.firstIndex(where: { $0.id == entry.id }) { self.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)) }
+        }
+      }
+    }
     return entry
   }
   private func checkPasteboard() {
@@ -54,7 +61,17 @@ final class ClipboardShelfService: ObservableObject {
     if let data = rawPng ?? pb.data(forType: .tiff) {
       let isPng = rawPng != nil, id = MissionStore.makeUniqueId(prefix: "clip-img", nowMs: Int64(Date().timeIntervalSince1970 * 1000)), path = "\(shelfDir)/clip_\(id).png"
       pushEntry(id: id, prefix: "clip-img", kind: .image, title: "剪贴板图片", subtitle: "处理中…", path: path, text: path)
-      Task.detached(priority: .utility) { [weak self] in let (t, sz, ok) = Self.saveClipboardImage(data: data, isPng: isPng, to: path); await MainActor.run { [weak self] in guard let self, let i = self.items.firstIndex(where: { $0.id == id }) else { return }; if !ok { self.items.remove(at: i) } else { self.items[i].image = t; if let sz { self.items[i].subtitle = sz } } } }
+      Task.detached(priority: .utility) { [weak self] in
+        let (cg, sz, ok) = Self.saveClipboardImage(data: data, isPng: isPng, to: path)
+        await MainActor.run { [weak self] in
+          guard let self, let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+          if !ok { self.items.remove(at: i) }
+          else {
+            if let cg { self.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)) }
+            if let sz { self.items[i].subtitle = sz }
+          }
+        }
+      }
       return
     }
     guard let s = pb.string(forType: .string) else { return }
@@ -63,13 +80,13 @@ final class ClipboardShelfService: ObservableObject {
     if trimmed.count <= 1024, trimmed.hasPrefix("/"), FileManager.default.fileExists(atPath: trimmed) { _ = addFileToShelf(path: trimmed, pin: false); return }
     pushEntry(prefix: "clip-txt", kind: .text, title: String(trimmed.prefix(36)), subtitle: "\(trimmed.count) 字符", text: trimmed)
   }
-  private nonisolated static func saveClipboardImage(data: Data, isPng: Bool, to path: String) -> (NSImage?, String?, Bool) {
+  private nonisolated static func saveClipboardImage(data: Data, isPng: Bool, to path: String) -> (CGImage?, String?, Bool) {
     let u = URL(fileURLWithPath: path), src = CGImageSourceCreateWithData(data as CFData, nil), p = src.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
     let sz = (p?[kCGImagePropertyPixelWidth] as? Int).flatMap { w in (p?[kCGImagePropertyPixelHeight] as? Int).flatMap { h in w > 0 && h > 0 ? "\(w)x\(h)" : nil } }
     let ok = isPng ? ((try? data.write(to: u, options: .atomic)) != nil) : (src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }.flatMap { cg in CGImageDestinationCreateWithURL(u as CFURL, UTType.png.identifier as CFString, 1, nil).map { CGImageDestinationAddImage($0, cg, nil); return CGImageDestinationFinalize($0) } } ?? false)
-    return (src.flatMap(makeThumb), sz, ok)
+    return (src.flatMap(makeThumbCG), sz, ok)
   }
-  private nonisolated static func makeThumb(_ src: CGImageSource) -> NSImage? {
-    CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 256, kCGImageSourceShouldCacheImmediately: true] as CFDictionary).map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+  private nonisolated static func makeThumbCG(_ src: CGImageSource) -> CGImage? {
+    CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 256, kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
   }
 }

@@ -82,7 +82,10 @@ extension MissionStore {
     let vp = ribbonViewport(), slotQ = perimeterStage.lastStageSlotQuartzRect, windowed = ribbonWindowedEntities()
     let knownMinW = Dictionary(windowed.compactMap { let w = tilingEngine.knownMinWidth(for: $0); return w > 0 ? ($0.id, Int(w.rounded())) : nil }, uniquingKeysWith: { a, _ in a })
     let capBadges = Dictionary(windowed.compactMap { e in capabilityBadge(for: e).map { (e.id, $0) } }, uniquingKeysWith: { a, _ in a })
-    let barWidthPt = Double(stageQ.flatMap { $0.width > 0 ? $0.width : nil } ?? tilingEngine.mainMacStageWindow().flatMap { $0.frame.width > 0 ? $0.frame.width : nil } ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.width ?? 1440)
+    let stageW: CGFloat? = stageQ.flatMap { $0.width > 0 ? $0.width : nil }
+    let winW: CGFloat? = tilingEngine.mainMacStageWindow().flatMap { $0.frame.width > 0 ? $0.frame.width : nil }
+    let scrW: CGFloat? = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.width
+    let barWidthPt = Double(stageW ?? winW ?? scrW ?? 1440)
     let topPart = StageViewMath.topBarPartition(totalWidth: barWidthPt, isStage: viewMode == .stage, isOneCol: ribbonMaxColumns == 1, showQuota: showQuotaStrip, showMarquee: showActivityMarquee, quotaIsEmpty: runningDirectQuotaChips().isEmpty, hasMultiDisplay: availableDisplays.count > 1)
     let stateObj: [String: Any] = [
       "timestampMs": Date().timeIntervalSince1970 * 1000.0, "clockText": "", "viewMode": viewMode.rawValue, "activeEntityId": activeEntityId, "perimeterStageActive": perimeterStage.isActive, "spatialPeekEntityId": spatialPeekEntityId ?? "",

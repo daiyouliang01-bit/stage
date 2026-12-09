@@ -93,7 +93,8 @@ enum DirectInputInjector {
     AXWindowGateway.walkTree(of: root, maxNodes: 3500, maxDepth: 42) { el, role, _ in
       guard cands < 24 else { return false }; let isArea = role == (kAXTextAreaRole as String)
       if (isArea || role == (kAXTextFieldRole as String) || AXWindowGateway.bool(of: el, attribute: "AXEditable" as CFString) == true), let f = AXWindowGateway.readFrame(of: el), f.width >= 110, f.height >= 16 {
-        let s = ((f.midY - rect.minY) / max(1, rect.height)) * 100 + Double(min(f.width, 600)) * 0.08 + (isArea ? 15 : 0)
+        let yRatio = Double(f.midY - rect.minY) / Double(max(1.0, rect.height))
+        let s = yRatio * 100.0 + Double(min(f.width, 600.0)) * 0.08 + (isArea ? 15.0 : 0.0)
         cands += 1; if best == nil || s > best!.score { best = (el, s) }; if isArea && s > 110 { return false }
       }
       return true
