@@ -1,10 +1,16 @@
 //! Atomic 1/2/3-column strict equal-width zero-overlap Win32 window tiling engine,
-//! automatic min-width learning (`GetWindowRect` feedback -> `MinWidthLearner`),
-//! popup safe-zone clamping, and `SetWinEventHook` Z-order & clamp guardian.
+//! universal stranger-app capability learning (`macstage_core::capability::CapabilityRegistry`),
+//! adaptive slot centering with zero resize ping-pong oscillation, automatic column degradation,
+//! UIPI (`ERROR_ACCESS_DENIED`) safe fallback with zero journal corruption, universal child-popup
+//! safe-zone clamping, and `SetWinEventHook` Z-order & clamp guardian.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use macstage_core::capability::{
+    clamp_role_rect, classify_window_role, fit_window_in_slot, CapabilityRegistry, ResizableHint,
+    WindowRole,
+};
 use macstage_core::journal::JournalEntry;
 use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
 use macstage_core::model::{Rect, StageEntity};
@@ -14,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::journal::StageJournal;
 use crate::platform::dpi::DpiScale;
 use crate::platform::monitors::WinMonitor;
-use crate::platform::windows::RawHwnd;
+use crate::platform::windows::{DiscoveredWindow, RawHwnd, WindowStyleProbe};
 
 /// One atomic positioning command inside a `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` batch.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,7 +29,7 @@ pub struct DeferPosCommand {
     pub insert_after: Option<RawHwnd>,
     /// Target outer `GetWindowRect` (already expanded by DWM invisible border insets).
     pub target_outer_rect: Rect,
-    /// Target visible frame before DWM inset compensation (used for min-width verification).
+    /// Target visible frame before DWM inset compensation (used for capability & min-width feedback).
     pub target_visible_rect: Rect,
     pub no_activate: bool,
 }
@@ -34,8 +40,10 @@ pub struct TiledWindowPlan {
     pub entity_id: String,
     pub bundle_id: String,
     pub hwnd: RawHwnd,
-    /// Logical column rectangle inside the monitor's local stage slot.
+    /// Logical equal-width column slot inside the monitor's local stage slot.
     pub logical_column_rect: Rect,
+    /// Adaptively fitted (centered/clamped) logical rect strictly contained inside `logical_column_rect`.
+    pub logical_fitted_rect: Rect,
     /// Desired physical visible rectangle (after Per-Monitor V2 DPI scaling).
     pub physical_visible_rect: Rect,
     /// Compensated outer Win32 rectangle sent to `DeferWindowPos` (includes DWM shadow insets).
@@ -44,8 +52,12 @@ pub struct TiledWindowPlan {
     pub actual_visible_rect: Rect,
     /// DWM shadow-border insets applied to this window.
     pub dwm_insets: DwmBorderInsets,
-    /// True if the window was skipped because Windows denied access (e.g. elevated/admin app).
+    /// True if the window was skipped because Windows denied access (e.g. elevated/UIPI admin app).
     pub skipped_elevated: bool,
+    /// True if the window was already settled/converged in its slot (zero redundant Win32 moves).
+    pub skipped_settled: bool,
+    /// True if `WindowCapabilities` has converged for this window.
+    pub converged: bool,
 }
 
 /// Outcome of an atomic tiling batch.
@@ -57,12 +69,15 @@ pub struct TileBatchResult {
     pub learned_min_width_entities: Vec<String>,
     pub degraded_from_feedback: bool,
     pub skipped_elevated_hwnds: Vec<RawHwnd>,
+    pub skipped_settled_hwnds: Vec<RawHwnd>,
+    pub converged_entities: Vec<String>,
 }
 
 /// Outcome of clamping a foreign/child popup window into the safe zone between top & bottom chrome bars.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopupClampOutcome {
     pub hwnd: RawHwnd,
+    pub role: WindowRole,
     pub moved: bool,
     pub before_visible: Rect,
     pub after_visible: Rect,
@@ -115,6 +130,10 @@ pub trait Win32WindowOps {
     fn set_window_rect_single(&mut self, hwnd: RawHwnd, outer_rect: Rect, no_activate: bool) -> bool;
     fn set_foreground(&mut self, hwnd: RawHwnd) -> bool;
     fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool;
+    /// Probes Win32 `GWL_STYLE` / `GWL_EXSTYLE` / `GW_OWNER` for universal stranger-app capability & role checks.
+    fn probe_style(&self, _hwnd: RawHwnd) -> Option<WindowStyleProbe> {
+        None
+    }
 }
 
 /// Native Windows implementation backed directly by `user32.dll` and `dwmapi.dll`.
@@ -218,7 +237,7 @@ impl Win32WindowOps for RealWin32Ops {
     }
 
     fn apply_defer_window_pos_batch(&mut self, commands: &[DeferPosCommand]) -> Vec<RawHwnd> {
-        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Foundation::{SetLastError, HWND};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, HWND_TOP, SWP_NOACTIVATE,
             SWP_NOZORDER,
@@ -227,9 +246,9 @@ impl Win32WindowOps for RealWin32Ops {
         if commands.is_empty() {
             return Vec::new();
         }
+        unsafe { SetLastError(0) };
         let mut hdwp = unsafe { BeginDeferWindowPos(commands.len() as i32) };
         if hdwp.is_null() {
-            // Fallback to individual SetWindowPos if Win32 HDWP allocation fails.
             return commands
                 .iter()
                 .filter(|c| self.set_window_rect_single(c.hwnd, c.target_outer_rect, c.no_activate))
@@ -248,6 +267,7 @@ impl Win32WindowOps for RealWin32Ops {
                 }
             };
             let next = unsafe {
+                SetLastError(0);
                 DeferWindowPos(
                     hdwp,
                     cmd.hwnd as usize as HWND,
@@ -260,8 +280,8 @@ impl Win32WindowOps for RealWin32Ops {
                 )
             };
             if next.is_null() {
-                // `DeferWindowPos` failed (often because one window in the batch is elevated/UIPI);
-                // gracefully fall back to per-window SetWindowPos so non-elevated windows still tile!
+                // `DeferWindowPos` failed (often because one window is elevated/UIPI);
+                // gracefully fall back to per-window SetWindowPos so non-elevated siblings still tile!
                 return commands
                     .iter()
                     .filter(|c| {
@@ -274,6 +294,7 @@ impl Win32WindowOps for RealWin32Ops {
             queued.push(cmd.hwnd);
         }
 
+        unsafe { SetLastError(0) };
         if unsafe { EndDeferWindowPos(hdwp) } != 0 {
             queued
         } else {
@@ -286,7 +307,7 @@ impl Win32WindowOps for RealWin32Ops {
     }
 
     fn set_window_rect_single(&mut self, hwnd: RawHwnd, outer_rect: Rect, no_activate: bool) -> bool {
-        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ACCESS_DENIED, HWND};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
         };
@@ -295,7 +316,8 @@ impl Win32WindowOps for RealWin32Ops {
         }
         let flags = SWP_NOZORDER | if no_activate { SWP_NOACTIVATE } else { 0 };
         unsafe {
-            SetWindowPos(
+            SetLastError(0);
+            let ok = SetWindowPos(
                 hwnd as usize as HWND,
                 std::ptr::null_mut(),
                 outer_rect.min_x().round() as i32,
@@ -303,7 +325,14 @@ impl Win32WindowOps for RealWin32Ops {
                 outer_rect.width.round().max(1.0) as i32,
                 outer_rect.height.round().max(1.0) as i32,
                 flags,
-            ) != 0
+            ) != 0;
+            if !ok {
+                let err = GetLastError();
+                if err == ERROR_ACCESS_DENIED {
+                    return false;
+                }
+            }
+            ok
         }
     }
 
@@ -333,22 +362,62 @@ impl Win32WindowOps for RealWin32Ops {
             ) != 0
         }
     }
+
+    fn probe_style(&self, hwnd: RawHwnd) -> Option<WindowStyleProbe> {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GetWindowLongPtrW, IsWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+        };
+        if hwnd == 0 {
+            return None;
+        }
+        let h = hwnd as usize as HWND;
+        unsafe {
+            if IsWindow(h) == 0 {
+                return None;
+            }
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let owner = GetWindow(h, GW_OWNER);
+            let owner_hwnd = if owner.is_null() {
+                None
+            } else {
+                Some(owner as usize as u64)
+            };
+            Some(WindowStyleProbe::from_raw(style, ex_style, owner_hwnd))
+        }
+    }
 }
 
-/// Deterministic simulated Win32 window state for host unit/property tests & `--self-test`.
+/// Deterministic simulated Win32 window state supporting EVERY stranger-app constraint
+/// (fixed-size, min/max clamped, aspect-locked video player, character-grid terminal,
+/// UIPI elevated admin window, owned child dialog/popup) for host tests, `--self-test`, & `--bench`.
 #[derive(Debug, Clone)]
 pub struct MockWindowState {
     pub hwnd: RawHwnd,
     pub outer_rect: Rect,
     /// Windows 10/11 invisible drop-shadow insets (typically 7px left/right/bottom, 0px top).
     pub dwm_insets: DwmBorderInsets,
-    /// Simulated `WM_GETMINMAXINFO` physical minimum width (0 = unconstrained).
+    /// Probed Win32 style flags (`GWL_STYLE` / `GWL_EXSTYLE` / `GW_OWNER`).
+    pub style_probe: WindowStyleProbe,
+    /// Simulated `WM_GETMINMAXINFO` physical minimum width/height (0 = unconstrained).
     pub hard_min_visible_width_px: f64,
     pub hard_min_visible_height_px: f64,
+    /// Simulated `WM_GETMINMAXINFO` physical maximum width/height (0 = unconstrained).
+    pub hard_max_visible_width_px: f64,
+    pub hard_max_visible_height_px: f64,
+    /// Simulated fixed-size window (ignores resize requests, accepts reposition `(x, y)`).
+    pub fixed_visible_size_px: Option<(f64, f64)>,
+    /// Simulated `WM_SIZING` aspect-ratio lock (`width / height`, e.g. `16.0 / 9.0`).
+    pub aspect_ratio: Option<f64>,
+    /// Simulated character-grid terminal cell snap (`(cell_w_px, cell_h_px)`, e.g. `(8.0, 16.0)`).
+    pub grid_step_px: Option<(f64, f64)>,
     pub is_iconic: bool,
     pub is_zoomed: bool,
     /// Simulates UIPI / `ERROR_ACCESS_DENIED` on elevated admin windows.
     pub is_elevated: bool,
+    /// Total number of Win32 move/resize operations actually executed on this mock window.
+    pub move_count: usize,
 }
 
 impl MockWindowState {
@@ -357,11 +426,18 @@ impl MockWindowState {
             hwnd,
             outer_rect: dwm_insets.compensate_target(visible_rect),
             dwm_insets,
+            style_probe: WindowStyleProbe::standard_resizable(),
             hard_min_visible_width_px: 0.0,
             hard_min_visible_height_px: 0.0,
+            hard_max_visible_width_px: 0.0,
+            hard_max_visible_height_px: 0.0,
+            fixed_visible_size_px: None,
+            aspect_ratio: None,
+            grid_step_px: None,
             is_iconic: false,
             is_zoomed: false,
             is_elevated: false,
+            move_count: 0,
         }
     }
 
@@ -390,21 +466,52 @@ impl MockWin32Ops {
             return false;
         }
         let desired_visible = win.dwm_insets.visible_from_outer(outer_rect);
-        let actual_vis_w = desired_visible
-            .width
-            .max(win.hard_min_visible_width_px)
-            .max(1.0);
-        let actual_vis_h = desired_visible
-            .height
-            .max(win.hard_min_visible_height_px)
-            .max(1.0);
-        let actual_visible = Rect::new(
-            desired_visible.x,
-            desired_visible.y,
-            actual_vis_w,
-            actual_vis_h,
-        );
+        let current_visible = win.visible_rect();
+
+        let (mut actual_w, mut actual_h) = if let Some((fw, fh)) = win.fixed_visible_size_px {
+            (fw.max(1.0), fh.max(1.0))
+        } else if !win.style_probe.is_resizable_hint() {
+            (current_visible.width.max(1.0), current_visible.height.max(1.0))
+        } else {
+            let mut w = desired_visible.width.max(1.0);
+            let mut h = desired_visible.height.max(1.0);
+            if win.hard_min_visible_width_px > 0.0 {
+                w = w.max(win.hard_min_visible_width_px);
+            }
+            if win.hard_min_visible_height_px > 0.0 {
+                h = h.max(win.hard_min_visible_height_px);
+            }
+            if win.hard_max_visible_width_px > 0.0 {
+                w = w.min(win.hard_max_visible_width_px);
+            }
+            if win.hard_max_visible_height_px > 0.0 {
+                h = h.min(win.hard_max_visible_height_px);
+            }
+            if let Some(ar) = win.aspect_ratio.filter(|v| v.is_finite() && *v > 0.05) {
+                // Fit aspect ratio cleanly inside (w, h) without exceeding desired bounds.
+                let h_from_w = (w / ar).round().max(1.0);
+                if h_from_w <= h + 0.5 {
+                    h = h_from_w;
+                } else {
+                    w = (h * ar).round().max(1.0);
+                }
+            }
+            if let Some((gw, gh)) = win.grid_step_px {
+                if gw >= 2.0 && gw.is_finite() {
+                    w = ((w / gw).floor() * gw).max(gw);
+                }
+                if gh >= 2.0 && gh.is_finite() {
+                    h = ((h / gh).floor() * gh).max(gh);
+                }
+            }
+            (w, h)
+        };
+
+        actual_w = actual_w.max(1.0);
+        actual_h = actual_h.max(1.0);
+        let actual_visible = Rect::new(desired_visible.x, desired_visible.y, actual_w, actual_h);
         win.outer_rect = win.dwm_insets.compensate_target(actual_visible);
+        win.move_count += 1;
         true
     }
 }
@@ -491,14 +598,25 @@ impl Win32WindowOps for MockWin32Ops {
         self.backdrop_z_syncs += 1;
         true
     }
+
+    fn probe_style(&self, hwnd: RawHwnd) -> Option<WindowStyleProbe> {
+        self.windows.get(&hwnd).map(|w| w.style_probe)
+    }
 }
 
-/// Core Windows Stage tiling engine coordinating `macstage_core` layout/ribbon/min-width learning,
-/// DWM shadow compensation, atomic `DeferWindowPos` batches, and crash-safe borrow-and-return journal.
+/// Core Windows Stage tiling engine coordinating `macstage_core` layout/ribbon/capability/
+/// min-width learning, adaptive centering, DWM shadow compensation, atomic `DeferWindowPos`
+/// batches, UIPI boundary isolation, and crash-safe borrow-and-return journal.
 pub struct StageTiler<O: Win32WindowOps> {
     pub ops: O,
     pub journal: StageJournal,
     pub min_widths: MinWidthLearner,
+    pub capabilities: CapabilityRegistry,
+    pub style_hints: HashMap<RawHwnd, WindowStyleProbe>,
+    pub uipi_blocked_hwnds: HashSet<RawHwnd>,
+    /// Tracks the last logical column slot in which a converged window settled to guarantee
+    /// zero resize ping-pong oscillation across repeated refresh/poll passes.
+    last_settled_slot: HashMap<RawHwnd, Rect>,
     pub active_tiled_hwnds: Vec<RawHwnd>,
     pub active_tiled_entity_ids: Vec<String>,
     pub return_windows_on_leave: bool,
@@ -510,17 +628,56 @@ impl<O: Win32WindowOps> StageTiler<O> {
             ops,
             journal: StageJournal::new(journal_path),
             min_widths: MinWidthLearner::new(),
+            capabilities: CapabilityRegistry::new(),
+            style_hints: HashMap::new(),
+            uipi_blocked_hwnds: HashSet::new(),
+            last_settled_slot: HashMap::new(),
             active_tiled_hwnds: Vec::new(),
             active_tiled_entity_ids: Vec::new(),
             return_windows_on_leave: false,
         }
     }
 
+    /// Updates cached Win32 style probes and UIPI elevation hints from freshly discovered windows.
+    pub fn update_discovered_styles(&mut self, discovered: &[DiscoveredWindow]) {
+        for w in discovered {
+            self.style_hints.insert(w.hwnd, w.style_probe);
+            if w.is_elevated {
+                self.uipi_blocked_hwnds.insert(w.hwnd);
+            }
+        }
+    }
+
+    fn resizable_hint_for(&self, hwnd: RawHwnd) -> ResizableHint {
+        if self.uipi_blocked_hwnds.contains(&hwnd) {
+            return ResizableHint::access_denied();
+        }
+        let probe = self
+            .style_hints
+            .get(&hwnd)
+            .copied()
+            .or_else(|| self.ops.probe_style(hwnd));
+        match probe {
+            Some(p) if !p.is_resizable_hint() => ResizableHint::fixed(),
+            Some(_) => ResizableHint::resizable(true, true),
+            None => ResizableHint::unknown(),
+        }
+    }
+
+    fn rects_close(a: Rect, b: Rect, tol: f64) -> bool {
+        (a.x - b.x).abs() <= tol
+            && (a.y - b.y).abs() <= tol
+            && (a.width - b.width).abs() <= tol
+            && (a.height - b.height).abs() <= tol
+    }
+
     /// Computes and executes an atomic 1/2/3-column strict equal-width zero-overlap tiling batch.
     ///
-    /// Automatically compensates Windows DWM invisible shadow borders, records original positions
-    /// in the crash-safe journal before moving, reads back `GetWindowRect` to learn hard app
-    /// minimum widths, and degrades column count automatically if an app refuses to shrink.
+    /// Automatically compensates Windows DWM invisible shadow borders, feeds post-tile
+    /// `GetWindowRect` observations into `macstage_core::capability::CapabilityRegistry`,
+    /// adaptively centers fixed-size/max-clamped/aspect-locked/grid-stepped stranger apps inside
+    /// their column slot with zero resize oscillation, degrades column count when hard minimum
+    /// widths require wider slots, and isolates UIPI elevated windows without corrupting journal.
     #[allow(clippy::too_many_arguments)]
     pub fn tile_ribbon_stage(
         &mut self,
@@ -535,11 +692,43 @@ impl<O: Win32WindowOps> StageTiler<O> {
         entities_by_id: &HashMap<String, StageEntity>,
         backdrop_hwnd: Option<RawHwnd>,
     ) -> TileBatchResult {
+        self.tile_ribbon_stage_with_top_bar(
+            monitor,
+            has_right_drawer,
+            StageLayout::TOP_BAR_HEIGHT,
+            all_ordered_ids,
+            pinned_ids,
+            desired_cap,
+            current_cap,
+            offset,
+            anchor_id,
+            entities_by_id,
+            backdrop_hwnd,
+        )
+    }
+
+    /// Executes an atomic tiling batch using an explicit logical top-bar height (unified `44pt`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tile_ribbon_stage_with_top_bar(
+        &mut self,
+        monitor: &WinMonitor,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+        all_ordered_ids: &[String],
+        pinned_ids: &[String],
+        desired_cap: usize,
+        current_cap: Option<usize>,
+        offset: usize,
+        anchor_id: Option<&str>,
+        entities_by_id: &HashMap<String, StageEntity>,
+        backdrop_hwnd: Option<RawHwnd>,
+    ) -> TileBatchResult {
         let gen = self.journal.bump_generation();
-        let logical_layout = monitor.compute_logical_stage_layout(has_right_drawer);
+        let logical_layout =
+            monitor.compute_logical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
         let logical_slot = logical_layout.stage_slot;
 
-        // First fit using already-learned min widths.
+        // First fit using already-learned min widths + capability lower bounds.
         let mut fitted = self.fit_viewport_with_learner(
             all_ordered_ids,
             pinned_ids,
@@ -553,15 +742,18 @@ impl<O: Win32WindowOps> StageTiler<O> {
 
         let mut learned = Vec::new();
         let mut degraded_from_feedback = false;
-        let (mut plans, mut skipped_elevated) =
-            self.execute_fitted_pass(monitor, &fitted, entities_by_id, &mut learned);
+        let (mut plans, mut skipped_elevated, mut skipped_settled) =
+            self.execute_fitted_pass(gen, monitor, &fitted, entities_by_id, &mut learned);
 
-        // If feedback revealed a newly learned hard minimum width that broke column equal-width /
-        // zero-overlap (e.g., an app refused to shrink below 520 DIPs in a 460 DIP 3-col slot),
-        // re-fit automatically (degrading 3 -> 2 -> 1 columns) and re-apply atomically!
+        // If feedback revealed a newly learned hard minimum/fixed width that overflowed its column
+        // slot (breaking zero-overlap in 3-col or 2-col), re-fit automatically (degrading 3 -> 2 -> 1)
+        // and re-apply atomically!
         let feedback_overflow = plans.iter().any(|p| {
-            !p.skipped_elevated
-                && p.actual_visible_rect.width > p.physical_visible_rect.width + 6.0
+            if p.skipped_elevated {
+                return false;
+            }
+            let phys_col_w = monitor.logical_to_physical(p.logical_column_rect).width;
+            p.actual_visible_rect.width > phys_col_w + 6.0
         });
         if feedback_overflow && fitted.viewport.visible_ids.len() > 1 {
             let refitted = self.fit_viewport_with_learner(
@@ -577,10 +769,11 @@ impl<O: Win32WindowOps> StageTiler<O> {
             if refitted.viewport.cap < fitted.viewport.cap || refitted.rects != fitted.rects {
                 fitted = refitted;
                 degraded_from_feedback = true;
-                let (p2, s2) =
-                    self.execute_fitted_pass(monitor, &fitted, entities_by_id, &mut learned);
+                let (p2, s2, st2) =
+                    self.execute_fitted_pass(gen, monitor, &fitted, entities_by_id, &mut learned);
                 plans = p2;
                 skipped_elevated = s2;
+                skipped_settled = st2;
             }
         }
 
@@ -610,6 +803,12 @@ impl<O: Win32WindowOps> StageTiler<O> {
             self.ops.bring_backdrop_behind(bg, last_tiled);
         }
 
+        let converged_entities = plans
+            .iter()
+            .filter(|p| p.converged)
+            .map(|p| p.entity_id.clone())
+            .collect();
+
         TileBatchResult {
             generation: gen,
             fitted,
@@ -617,6 +816,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
             learned_min_width_entities: learned,
             degraded_from_feedback,
             skipped_elevated_hwnds: skipped_elevated,
+            skipped_settled_hwnds: skipped_settled,
+            converged_entities,
         }
     }
 
@@ -633,6 +834,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         entities_by_id: &HashMap<String, StageEntity>,
     ) -> FittedViewport {
         let learner = &self.min_widths;
+        let caps_reg = &self.capabilities;
         RibbonStrip::fit_viewport(
             all_ordered_ids,
             pinned_ids,
@@ -646,26 +848,77 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     .get(id)
                     .map(|e| e.bundle_id.as_str())
                     .unwrap_or("");
-                learner.known_min_width(id, bundle)
+                let mw = learner.known_min_width(id, bundle);
+                let cap_min = caps_reg
+                    .get(id)
+                    .map(|c| c.effective_min_width())
+                    .unwrap_or(0.0);
+                mw.max(cap_min)
             },
         )
     }
 
+    /// Rolls back a freshly recorded borrow entry when UIPI (`ERROR_ACCESS_DENIED`) or OS failure
+    /// prevented the window from moving, keeping `journal.json` free of unmoved windows (`INV-041b`).
+    fn handle_uipi_move_failure(
+        &mut self,
+        entity_id: &str,
+        hwnd: RawHwnd,
+        requested_logical: Rect,
+        current_logical: Rect,
+        newly_borrowed: bool,
+        generation: u64,
+    ) {
+        self.uipi_blocked_hwnds.insert(hwnd);
+        self.capabilities.observe(
+            entity_id,
+            requested_logical,
+            current_logical,
+            ResizableHint::access_denied(),
+        );
+        if newly_borrowed {
+            let _ = self.journal.rollback_unmoved_borrow(entity_id, generation);
+        }
+    }
+
     fn execute_fitted_pass(
         &mut self,
+        generation: u64,
         monitor: &WinMonitor,
         fitted: &FittedViewport,
         entities_by_id: &HashMap<String, StageEntity>,
         learned: &mut Vec<String>,
-    ) -> (Vec<TiledWindowPlan>, Vec<RawHwnd>) {
-        let mut commands = Vec::with_capacity(fitted.viewport.visible_ids.len());
-        let mut meta = Vec::with_capacity(fitted.viewport.visible_ids.len());
+    ) -> (Vec<TiledWindowPlan>, Vec<RawHwnd>, Vec<RawHwnd>) {
+        // Pre-skip known UIPI-blocked windows and rollback any newly recorded borrow entry
+        // if `apply_defer_window_pos_batch` fails with `ERROR_ACCESS_DENIED` (`INV-041b`).
+        struct PendingWindow {
+            slot_idx: usize,
+            entity_id: String,
+            bundle_id: String,
+            hwnd: RawHwnd,
+            logical_col: Rect,
+            logical_fitted: Rect,
+            phys_vis: Rect,
+            phys_out: Rect,
+            insets: DwmBorderInsets,
+            hint: ResizableHint,
+            current_logical: Rect,
+            newly_borrowed: bool,
+        }
 
-        for (entity_id, &logical_col) in fitted
+        let slot_count = fitted.viewport.visible_ids.len().min(fitted.rects.len());
+        let mut commands = Vec::with_capacity(slot_count);
+        let mut pending = Vec::with_capacity(slot_count);
+        let mut plans_slots: Vec<Option<TiledWindowPlan>> = vec![None; slot_count];
+        let mut skipped_elevated = Vec::new();
+        let mut skipped_settled = Vec::new();
+
+        for (slot_idx, (entity_id, &logical_col)) in fitted
             .viewport
             .visible_ids
             .iter()
             .zip(fitted.rects.iter())
+            .enumerate()
         {
             let Some(entity) = entities_by_id.get(entity_id) else {
                 continue;
@@ -683,27 +936,122 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 .get_dwm_extended_frame_bounds(hwnd)
                 .unwrap_or(outer_before);
             let dwm_insets = DwmBorderInsets::from_outer_and_visible(outer_before, visible_before);
-            let was_maximized = self.ops.is_zoomed(hwnd);
+            let current_logical = monitor.physical_to_logical(visible_before);
 
-            // Borrow-once journal record persisted atomically before moving window.
-            let _ = self.journal.record_borrow_window(
-                entity.id.clone(),
-                entity.pid,
-                Some(entity.bundle_id.clone()),
-                hwnd,
-                entity.window_title.clone(),
-                outer_before,
-                monitor.dpi.factor(),
-                was_maximized,
-            );
-
-            // Un-minimize / un-maximize before atomic DeferWindowPos so Win32 honors exact bounds.
-            if self.ops.is_iconic(hwnd) || was_maximized {
-                let _ = self.ops.restore_window(hwnd);
+            // Fast-path UIPI isolation: never touch or journal known elevated windows!
+            if self.uipi_blocked_hwnds.contains(&hwnd) {
+                self.capabilities.observe(
+                    entity_id,
+                    logical_col,
+                    current_logical,
+                    ResizableHint::access_denied(),
+                );
+                skipped_elevated.push(hwnd);
+                plans_slots[slot_idx] = Some(TiledWindowPlan {
+                    entity_id: entity.id.clone(),
+                    bundle_id: entity.bundle_id.clone(),
+                    hwnd,
+                    logical_column_rect: logical_col,
+                    logical_fitted_rect: logical_col,
+                    physical_visible_rect: monitor.logical_to_physical(logical_col),
+                    physical_outer_rect: dwm_insets
+                        .compensate_target(monitor.logical_to_physical(logical_col)),
+                    actual_visible_rect: visible_before,
+                    dwm_insets,
+                    skipped_elevated: true,
+                    skipped_settled: false,
+                    converged: true,
+                });
+                continue;
             }
 
-            let physical_visible = monitor.logical_to_physical(logical_col);
+            let hint = self.resizable_hint_for(hwnd);
+            // If Win32 styles declare a fixed-size window up front and we haven't observed it yet,
+            // seed capabilities immediately so Pass 1 centers it directly without wasted resize!
+            if self.capabilities.get(entity_id).is_none()
+                && hint.resizable_w == Some(false)
+                && hint.resizable_h == Some(false)
+                && current_logical.width > 1.0
+                && current_logical.height > 1.0
+            {
+                self.capabilities
+                    .observe(entity_id, logical_col, current_logical, hint);
+            }
+
+            let caps_snapshot = self.capabilities.get(entity_id).cloned().unwrap_or_default();
+            let logical_fitted = fit_window_in_slot(logical_col, &caps_snapshot);
+            let physical_visible = monitor.logical_to_physical(logical_fitted);
             let physical_outer = dwm_insets.compensate_target(physical_visible);
+            let was_maximized = self.ops.is_zoomed(hwnd);
+            let was_iconic = self.ops.is_iconic(hwnd);
+
+            // Zero-oscillation anti-ping-pong check:
+            // Skip Win32 SetWindowPos / DeferWindowPos if already settled in this exact slot!
+            let already_settled_in_slot = !was_maximized
+                && !was_iconic
+                && (caps_snapshot.is_settled_for(current_logical, logical_fitted)
+                    || (caps_snapshot.converged
+                        && self
+                            .last_settled_slot
+                            .get(&hwnd)
+                            .map(|&prev| Self::rects_close(prev, logical_col, 1.5))
+                            .unwrap_or(false)
+                        && current_logical.min_x() >= logical_col.min_x() - 2.0
+                        && current_logical.min_y() >= logical_col.min_y() - 2.0
+                        && current_logical.max_x() <= logical_col.max_x() + 2.0
+                        && current_logical.max_y() <= logical_col.max_y() + 2.0));
+
+            if already_settled_in_slot {
+                // Keep borrow generation current in journal (zero disk I/O if already borrowed)
+                // so a stale return from an older generation can NEVER drop a live settled window!
+                let _ = self.journal.record_borrow_window(
+                    entity.id.clone(),
+                    entity.pid,
+                    Some(entity.bundle_id.clone()),
+                    hwnd,
+                    entity.window_title.clone(),
+                    outer_before,
+                    monitor.dpi.factor(),
+                    was_maximized,
+                );
+                self.last_settled_slot.insert(hwnd, logical_col);
+                skipped_settled.push(hwnd);
+                plans_slots[slot_idx] = Some(TiledWindowPlan {
+                    entity_id: entity.id.clone(),
+                    bundle_id: entity.bundle_id.clone(),
+                    hwnd,
+                    logical_column_rect: logical_col,
+                    logical_fitted_rect: logical_fitted,
+                    physical_visible_rect: physical_visible,
+                    physical_outer_rect: physical_outer,
+                    actual_visible_rect: visible_before,
+                    dwm_insets,
+                    skipped_elevated: false,
+                    skipped_settled: true,
+                    converged: true,
+                });
+                continue;
+            }
+
+            // Borrow-once journal record persisted atomically before moving window.
+            let newly_borrowed = self
+                .journal
+                .record_borrow_window(
+                    entity.id.clone(),
+                    entity.pid,
+                    Some(entity.bundle_id.clone()),
+                    hwnd,
+                    entity.window_title.clone(),
+                    outer_before,
+                    monitor.dpi.factor(),
+                    was_maximized,
+                )
+                .unwrap_or(false);
+
+            // Un-minimize / un-maximize before atomic DeferWindowPos so Win32 honors exact bounds.
+            if was_iconic || was_maximized {
+                let _ = self.ops.restore_window(hwnd);
+            }
 
             commands.push(DeferPosCommand {
                 hwnd,
@@ -712,86 +1060,237 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 target_visible_rect: physical_visible,
                 no_activate: true,
             });
-            meta.push((
-                entity.id.clone(),
-                entity.bundle_id.clone(),
+            pending.push(PendingWindow {
+                slot_idx,
+                entity_id: entity.id.clone(),
+                bundle_id: entity.bundle_id.clone(),
                 hwnd,
                 logical_col,
-                physical_visible,
-                physical_outer,
-                dwm_insets,
-            ));
+                logical_fitted,
+                phys_vis: physical_visible,
+                phys_out: physical_outer,
+                insets: dwm_insets,
+                hint,
+                current_logical,
+                newly_borrowed,
+            });
         }
 
-        let succeeded: HashSet<RawHwnd> = self
-            .ops
-            .apply_defer_window_pos_batch(&commands)
-            .into_iter()
-            .collect();
+        let succeeded: HashSet<RawHwnd> = if commands.is_empty() {
+            HashSet::new()
+        } else {
+            self.ops
+                .apply_defer_window_pos_batch(&commands)
+                .into_iter()
+                .collect()
+        };
 
-        let mut plans = Vec::with_capacity(meta.len());
-        let mut skipped_elevated = Vec::new();
-        for (entity_id, bundle_id, hwnd, logical_col, phys_vis, phys_out, insets) in meta {
-            if !succeeded.contains(&hwnd) {
-                skipped_elevated.push(hwnd);
-                plans.push(TiledWindowPlan {
-                    entity_id,
-                    bundle_id,
-                    hwnd,
-                    logical_column_rect: logical_col,
-                    physical_visible_rect: phys_vis,
-                    physical_outer_rect: phys_out,
+        let mut recenter_cmds = Vec::new();
+        let mut recenter_indices = Vec::new();
+
+        for item in pending {
+            if !succeeded.contains(&item.hwnd) {
+                self.handle_uipi_move_failure(
+                    &item.entity_id,
+                    item.hwnd,
+                    item.logical_fitted,
+                    item.current_logical,
+                    item.newly_borrowed,
+                    generation,
+                );
+                skipped_elevated.push(item.hwnd);
+                plans_slots[item.slot_idx] = Some(TiledWindowPlan {
+                    entity_id: item.entity_id,
+                    bundle_id: item.bundle_id,
+                    hwnd: item.hwnd,
+                    logical_column_rect: item.logical_col,
+                    logical_fitted_rect: item.logical_fitted,
+                    physical_visible_rect: item.phys_vis,
+                    physical_outer_rect: item.phys_out,
                     actual_visible_rect: Rect::ZERO,
-                    dwm_insets: insets,
+                    dwm_insets: item.insets,
                     skipped_elevated: true,
+                    skipped_settled: false,
+                    converged: true,
                 });
                 continue;
             }
 
-            // Feedback loop: read back actual GetWindowRect -> visible width -> MinWidthLearner!
-            let actual_outer = self.ops.get_window_rect(hwnd).unwrap_or(phys_out);
+            // Post-tile feedback loop: read back actual GetWindowRect / DWM extended bounds
+            // and feed into `macstage_core::capability::CapabilityRegistry` + `MinWidthLearner`!
+            let actual_outer = self.ops.get_window_rect(item.hwnd).unwrap_or(item.phys_out);
             let actual_visible = self
                 .ops
-                .get_dwm_extended_frame_bounds(hwnd)
-                .unwrap_or_else(|| insets.visible_from_outer(actual_outer));
-            let actual_logical_w = monitor.dpi.physical_to_logical_px(actual_visible.width.round() as i32);
+                .get_dwm_extended_frame_bounds(item.hwnd)
+                .unwrap_or_else(|| item.insets.visible_from_outer(actual_outer));
+            let actual_logical = monitor.physical_to_logical(actual_visible);
 
-            if actual_logical_w > logical_col.width + 4.0 {
-                if self
-                    .min_widths
-                    .record_verified(&entity_id, &bundle_id, actual_logical_w.ceil(), true)
-                {
-                    learned.push(entity_id.clone());
+            self.capabilities.observe(
+                &item.entity_id,
+                item.logical_fitted,
+                actual_logical,
+                item.hint,
+            );
+            let updated_caps = self
+                .capabilities
+                .get(&item.entity_id)
+                .cloned()
+                .unwrap_or_default();
+
+            if actual_logical.width > item.logical_col.width + 4.0 {
+                if self.min_widths.record_verified(
+                    &item.entity_id,
+                    &item.bundle_id,
+                    actual_logical.width.ceil(),
+                    true,
+                ) {
+                    learned.push(item.entity_id.clone());
                 }
-            } else {
-                self.min_widths
-                    .heal_if_narrower(&entity_id, &bundle_id, actual_logical_w);
+            } else if updated_caps.resizable_w {
+                self.min_widths.heal_if_narrower(
+                    &item.entity_id,
+                    &item.bundle_id,
+                    actual_logical.width,
+                );
             }
 
-            plans.push(TiledWindowPlan {
-                entity_id,
-                bundle_id,
-                hwnd,
-                logical_column_rect: logical_col,
-                physical_visible_rect: phys_vis,
-                physical_outer_rect: phys_out,
+            // Adaptive centering follow-up: if an unfamiliar window snapped to a smaller size
+            // (fixed-size, max-clamped, aspect-locked, or terminal grid-stepped) inside its
+            // column slot and landed off-center at top-left, center it immediately in physical
+            // pixels while preserving its exact observed physical width/height (avoiding
+            // fractional-DPI endpoint-rounding shrinkage that would drop a terminal cell).
+            let recentered_logical = fit_window_in_slot(item.logical_col, &updated_caps);
+            let phys_col = monitor.logical_to_physical(item.logical_col);
+            let fits_inside_col = actual_visible.width <= phys_col.width + 2.0
+                && actual_visible.height <= phys_col.height + 2.0;
+            let ideal_phys_x = (phys_col.min_x()
+                + ((phys_col.width - actual_visible.width) * 0.5).max(0.0))
+            .round();
+            let ideal_phys_y = (phys_col.min_y()
+                + ((phys_col.height - actual_visible.height) * 0.5).max(0.0))
+            .round();
+            let needs_center = fits_inside_col
+                && ((actual_visible.x - ideal_phys_x).abs() > 2.0
+                    || (actual_visible.y - ideal_phys_y).abs() > 2.0);
+
+            if needs_center {
+                let target_phys_vis = Rect::new(
+                    ideal_phys_x,
+                    ideal_phys_y,
+                    actual_visible.width,
+                    actual_visible.height,
+                );
+                let target_logical = monitor.physical_to_logical(target_phys_vis);
+                let target_phys_out = item.insets.compensate_target(target_phys_vis);
+                recenter_cmds.push(DeferPosCommand {
+                    hwnd: item.hwnd,
+                    insert_after: None,
+                    target_outer_rect: target_phys_out,
+                    target_visible_rect: target_phys_vis,
+                    no_activate: true,
+                });
+                recenter_indices.push((
+                    item.slot_idx,
+                    item.entity_id.clone(),
+                    item.insets,
+                    item.hint,
+                    target_logical,
+                    target_phys_vis,
+                    item.logical_col,
+                ));
+            } else if fits_inside_col {
+                self.last_settled_slot.insert(item.hwnd, item.logical_col);
+            }
+
+            plans_slots[item.slot_idx] = Some(TiledWindowPlan {
+                entity_id: item.entity_id,
+                bundle_id: item.bundle_id,
+                hwnd: item.hwnd,
+                logical_column_rect: item.logical_col,
+                logical_fitted_rect: recentered_logical,
+                physical_visible_rect: item.phys_vis,
+                physical_outer_rect: item.phys_out,
                 actual_visible_rect: actual_visible,
-                dwm_insets: insets,
+                dwm_insets: item.insets,
                 skipped_elevated: false,
+                skipped_settled: false,
+                converged: updated_caps.converged,
             });
         }
-        (plans, skipped_elevated)
+
+        // Execute atomic centering batch if any unfamiliar window snapped smaller than its slot.
+        if !recenter_cmds.is_empty() {
+            let centered_ok: HashSet<RawHwnd> = self
+                .ops
+                .apply_defer_window_pos_batch(&recenter_cmds)
+                .into_iter()
+                .collect();
+            for (slot_idx, entity_id, insets, hint, target_logical, target_phys_vis, logical_col) in
+                recenter_indices
+            {
+                let Some(ref mut plan) = plans_slots[slot_idx] else {
+                    continue;
+                };
+                let hwnd = plan.hwnd;
+                if centered_ok.contains(&hwnd) {
+                    let actual_outer = self
+                        .ops
+                        .get_window_rect(hwnd)
+                        .unwrap_or(plan.physical_outer_rect);
+                    let actual_visible = self
+                        .ops
+                        .get_dwm_extended_frame_bounds(hwnd)
+                        .unwrap_or_else(|| insets.visible_from_outer(actual_outer));
+                    let actual_logical = monitor.physical_to_logical(actual_visible);
+                    self.capabilities
+                        .observe(&entity_id, target_logical, actual_logical, hint);
+                    let updated_caps = self
+                        .capabilities
+                        .get(&entity_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    plan.logical_fitted_rect = target_logical;
+                    plan.physical_visible_rect = target_phys_vis;
+                    plan.physical_outer_rect = insets.compensate_target(target_phys_vis);
+                    plan.actual_visible_rect = actual_visible;
+                    plan.converged = updated_caps.converged
+                        || updated_caps.is_settled_for(actual_logical, target_logical);
+                    self.last_settled_slot.insert(hwnd, logical_col);
+                }
+            }
+        }
+
+        let plans: Vec<TiledWindowPlan> = plans_slots.into_iter().flatten().collect();
+        (plans, skipped_elevated, skipped_settled)
     }
 
-    /// Clamps a popup/dialog window into the safe zone between top ambient bar and bottom 40pt rail
-    /// using `macstage_core::layout::StageLayout::clamp_popup_rect` + DWM inset compensation.
+    /// Universally classifies & clamps ANY stranger app's child popup/dialog/sheet/utility window
+    /// into the safe zone between top ambient bar and bottom 40pt rail using
+    /// `macstage_core::capability::{classify_window_role, clamp_role_rect}` + DWM inset compensation.
+    /// Zero hardcoded app names!
     pub fn clamp_popup_into_safe_zone(
         &mut self,
         hwnd: RawHwnd,
         monitor: &WinMonitor,
         has_right_drawer: bool,
     ) -> Option<PopupClampOutcome> {
-        if !self.ops.is_window(hwnd) {
+        self.clamp_popup_into_safe_zone_with_top_bar(
+            hwnd,
+            monitor,
+            has_right_drawer,
+            StageLayout::TOP_BAR_HEIGHT,
+        )
+    }
+
+    /// Clamps a child popup/dialog into the safe zone for an explicit `top_bar_height` (unified `44pt`).
+    pub fn clamp_popup_into_safe_zone_with_top_bar(
+        &mut self,
+        hwnd: RawHwnd,
+        monitor: &WinMonitor,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+    ) -> Option<PopupClampOutcome> {
+        if !self.ops.is_window(hwnd) || self.uipi_blocked_hwnds.contains(&hwnd) {
             return None;
         }
         let outer = self.ops.get_window_rect(hwnd)?;
@@ -801,26 +1300,69 @@ impl<O: Win32WindowOps> StageTiler<O> {
             .unwrap_or(outer);
         let insets = DwmBorderInsets::from_outer_and_visible(outer, visible);
 
-        let phys_layout = monitor.compute_physical_stage_layout(has_right_drawer);
-        let safe_rect = phys_layout.stage_slot;
-        let clamped_visible =
-            StageLayout::clamp_popup_rect(visible, safe_rect, monitor.work_area);
+        let probe = self
+            .style_hints
+            .get(&hwnd)
+            .copied()
+            .or_else(|| self.ops.probe_style(hwnd));
+        let parent_rect = probe
+            .and_then(|p| p.owner_hwnd)
+            .and_then(|oh| self.ops.get_dwm_extended_frame_bounds(oh));
 
-        let moved = (clamped_visible.x - visible.x).abs() > 1.0
+        let role = if let Some(p) = probe {
+            let has_owner = p.has_owner();
+            let is_dialog_or_floating = p.is_dialog_or_floating_hint();
+            let is_sheet = p.is_dlg_modal_frame && has_owner;
+            let is_main_candidate = p.is_app_window && !has_owner && !is_dialog_or_floating;
+            let classified = classify_window_role(
+                is_main_candidate,
+                has_owner,
+                is_dialog_or_floating,
+                is_sheet,
+                visible,
+                parent_rect,
+            );
+            // If this non-tiled foreign window entered Stage without explicit owner flags,
+            // still treat it as Popup so it cannot occlude Stage top/bottom chrome.
+            if matches!(classified, WindowRole::Main) && !self.active_tiled_hwnds.contains(&hwnd) {
+                WindowRole::Popup
+            } else {
+                classified
+            }
+        } else {
+            WindowRole::Popup
+        };
+
+        let phys_layout =
+            monitor.compute_physical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
+        let safe_rect = phys_layout.stage_slot;
+        let clamped_visible = clamp_role_rect(role, visible, safe_rect, monitor.work_area)
+            .unwrap_or_else(|| StageLayout::clamp_popup_rect(visible, safe_rect, monitor.work_area));
+
+        let needs_move = (clamped_visible.x - visible.x).abs() > 1.0
             || (clamped_visible.y - visible.y).abs() > 1.0
             || (clamped_visible.width - visible.width).abs() > 1.0
             || (clamped_visible.height - visible.height).abs() > 1.0;
 
-        if moved {
+        let moved = if needs_move {
             let target_outer = insets.compensate_target(clamped_visible);
-            let _ = self.ops.set_window_rect_single(hwnd, target_outer, true);
-        }
+            if self.ops.set_window_rect_single(hwnd, target_outer, true) {
+                true
+            } else {
+                // Elevated popup: degrade gracefully without stalling.
+                self.uipi_blocked_hwnds.insert(hwnd);
+                false
+            }
+        } else {
+            false
+        };
 
         Some(PopupClampOutcome {
             hwnd,
+            role,
             moved,
             before_visible: visible,
-            after_visible: clamped_visible,
+            after_visible: if moved { clamped_visible } else { visible },
         })
     }
 
@@ -829,6 +1371,9 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let Some(entry) = self.journal.get(entity_id).cloned() else {
             return false;
         };
+        if let Some(hwnd) = entry.window_handle {
+            self.last_settled_slot.remove(&hwnd);
+        }
         let ok = self.apply_journal_entry_restore(&entry);
         let _ = self
             .journal
@@ -851,6 +1396,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
         self.active_tiled_hwnds.clear();
         self.active_tiled_entity_ids.clear();
+        self.last_settled_slot.clear();
         count
     }
 
@@ -866,6 +1412,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 count += 1;
             }
         }
+        self.last_settled_slot.clear();
         count
     }
 
@@ -885,7 +1432,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
     }
 }
 
-/// Pure-Rust Z-order & popup clamp guardian fed by Win32 `SetWinEventHook`
+/// Pure-Rust Z-order & universal popup clamp guardian fed by Win32 `SetWinEventHook`
 /// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_DESTROY`).
 #[derive(Debug, Default)]
 pub struct WinEventGuardian {
@@ -918,7 +1465,8 @@ impl WinEventGuardian {
         self.chrome_hwnds = chrome.into_iter().collect();
     }
 
-    /// Processes a single WinEvent and returns the corrective Z-order / clamp / prune action.
+    /// Processes a single WinEvent using default popup semantics (never hijacks unclassified
+    /// unrelated foreground main windows — `INV-038a`).
     pub fn process_event(
         &mut self,
         event: WinEvent,
@@ -926,10 +1474,51 @@ impl WinEventGuardian {
         stage_bounds: Option<Rect>,
         safe_rect: Option<Rect>,
     ) -> WinEventAction {
+        self.process_event_with_role(event, window_rect, stage_bounds, safe_rect, None, None)
+    }
+
+    /// Processes a single WinEvent with probed Win32 style flags & optional owner parent rect,
+    /// classifying via `macstage_core::capability::classify_window_role` so ONLY true child
+    /// popups/dialogs/sheets/utilities are clamped while unrelated foreign main windows are NEVER
+    /// hijacked (`INV-038a`).
+    pub fn process_event_with_role(
+        &mut self,
+        event: WinEvent,
+        window_rect: Option<Rect>,
+        stage_bounds: Option<Rect>,
+        safe_rect: Option<Rect>,
+        style_probe: Option<WindowStyleProbe>,
+        parent_rect: Option<Rect>,
+    ) -> WinEventAction {
         if event.hwnd == 0 || event.pid == self.self_pid || self.chrome_hwnds.contains(&event.hwnd)
         {
             return WinEventAction::None;
         }
+
+        let is_clampable_role = |for_foreground: bool| -> bool {
+            let Some(win) = window_rect else {
+                return false;
+            };
+            match style_probe {
+                Some(p) => {
+                    let has_owner = p.has_owner();
+                    let is_dialog_or_floating = p.is_dialog_or_floating_hint();
+                    let is_sheet = p.is_dlg_modal_frame && has_owner;
+                    let is_main_candidate = p.is_app_window && !has_owner && !is_dialog_or_floating;
+                    let role = classify_window_role(
+                        is_main_candidate,
+                        has_owner,
+                        is_dialog_or_floating,
+                        is_sheet,
+                        win,
+                        parent_rect,
+                    );
+                    !matches!(role, WindowRole::Main)
+                }
+                // Without style probe: never hijack an unknown foreign foreground main window!
+                None => !for_foreground,
+            }
+        };
 
         match event.kind {
             WinEventKind::Destroy => {
@@ -948,7 +1537,9 @@ impl WinEventGuardian {
                         foreground_hwnd: event.hwnd,
                     };
                 }
-                if Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect) {
+                if is_clampable_role(true)
+                    && Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect)
+                {
                     return WinEventAction::ClampPopup { hwnd: event.hwnd };
                 }
                 WinEventAction::None
@@ -957,7 +1548,9 @@ impl WinEventGuardian {
                 if !self.stage_active || self.tiled_hwnds.contains(&event.hwnd) {
                     return WinEventAction::None;
                 }
-                if Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect) {
+                if is_clampable_role(false)
+                    && Self::needs_popup_clamp(window_rect, stage_bounds, safe_rect)
+                {
                     return WinEventAction::ClampPopup { hwnd: event.hwnd };
                 }
                 WinEventAction::None
@@ -976,7 +1569,6 @@ impl WinEventGuardian {
         if !StageLayout::is_foreign_window_in_stage(Some(win), stage_bounds) {
             return false;
         }
-        // Only clamp if the popup actually infringes on the top bar / bottom rail / safe-zone edge.
         !safe.contains_rect(win)
     }
 }

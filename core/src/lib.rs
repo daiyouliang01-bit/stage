@@ -5,6 +5,7 @@
 //! on macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`), Linux, and Windows
 //! (`x86_64-pc-windows-gnu` / `x86_64-pc-windows-msvc`).
 
+pub mod capability;
 pub mod feed;
 pub mod ffi;
 pub mod journal;

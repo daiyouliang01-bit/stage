@@ -105,7 +105,9 @@ struct CommandPaletteModalView: View {
       cmd("cmd-ribbon-left", "舞台：向左滚动一栏", "ribbon stage scroll left 舞台 连排 左 滚动", "arrow.left.square", palette.textSecondary, "查看左侧窗口", "⌃⌥←") { if store.viewMode == .stage { store.scrollRibbon(delta: -1) } },
       cmd("cmd-ribbon-right", "舞台：向右滚动一栏", "ribbon stage scroll right 舞台 连排 右 滚动", "arrow.right.square", palette.textSecondary, "查看右侧窗口", "⌃⌥→") { if store.viewMode == .stage { store.scrollRibbon(delta: 1) } },
       cmd("cmd-ribbon-front", "舞台：回到固定前排", "ribbon stage scroll front home 舞台 连排 回到 前排", "arrow.up.to.line", palette.textSecondary, "偏移归零", "⌃⌥↑") { if store.viewMode == .stage { store.scrollRibbonToFront() } },
-      cmd("cmd-quota-refresh", "刷新全部订阅额度", "quota subscription refresh magpie claude gpt codex 额度 订阅 刷新", "arrow.clockwise.circle", palette.liveGreen, "重读本地实时采样与 Magpie 缓存") { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已刷新本地订阅额度") } },
+      cmd("cmd-quota-refresh", "刷新全部订阅额度", "quota subscription refresh claude gpt codex quotas 额度 订阅 刷新", "arrow.clockwise.circle", palette.liveGreen, "重读本机实时采样与 quotas.d 自定义额度") { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已刷新本地订阅额度") } },
+      cmd("cmd-toggle-quota-strip", store.showQuotaStrip ? "隐藏顶部额度条" : "显示顶部额度条", "quota bar strip top toggle hide show 额度 顶栏 隐藏 显示", "chart.pie", palette.accent, store.showQuotaStrip ? "当前已显示于单行 44pt 顶栏中央" : "当前已隐藏") { store.setShowQuotaStrip(!store.showQuotaStrip) },
+      cmd("cmd-toggle-marquee", store.showActivityMarquee ? "隐藏顶部活动跑马灯" : "显示顶部活动跑马灯", "marquee ticker activity bar top toggle hide show 跑马灯 活动 顶栏 隐藏 显示", "waveform.path.ecg", palette.accent, store.showActivityMarquee ? "当前已显示于单行 44pt 顶栏中央" : "当前已隐藏") { store.setShowActivityMarquee(!store.showActivityMarquee) },
       cmd("cmd-shelf-toggle", store.focusRightShelfOpen ? "收起 1 栏中转篮" : "展开 1 栏中转篮", "shelf drawer clipboard right 中转篮 剪贴板 抽屉 额度", "sidebar.right", palette.textSecondary, "仅舞台 1 栏生效", "⌃⌥S") { if store.ribbonMaxColumns != 1 { store.setRibbonMaxColumns(1) }; if store.viewMode != .stage { store.setViewMode(.stage) }; store.toggleFocusRightShelf() },
       cmd("cmd-todos", store.todosOpen ? "关闭待办抽屉" : "打开待办抽屉", "todo task checklist 待办 任务", "checklist", palette.textSecondary, "待办 \(store.todos.filter { $0.status != "done" }.count) 项") { store.toggleTodosDrawer() },
       cmd("cmd-workbench", store.activeWorkbenchId != nil ? "关闭书签耳" : "打开书签耳", "bookmark workbench 书签 工作台", "bookmark", palette.textSecondary, "伴随工作台抽屉") { store.toggleWorkbench() },
@@ -312,6 +314,9 @@ struct QuickSettingsModalView: View {
             }
             Text("默认跟随空间主窗所在屏；在空间模式将主窗拖到副屏后点「舞台」即可在副屏展开。").font(.system(size: 10)).foregroundColor(palette.textMuted)
 
+            SettingsToggleRow(title: "显示顶部额度条", subtitle: "在单行 44pt 顶栏中央展示本机直读与 quotas.d 订阅额度", palette: palette, isOn: Binding(get: { store.showQuotaStrip }, set: { store.setShowQuotaStrip($0) }))
+            SettingsToggleRow(title: "显示顶部活动跑马灯", subtitle: "在单行 44pt 顶栏中央展示所有运行中 App 的实时动态；可与额度条独立开关或全部留白", palette: palette, isOn: Binding(get: { store.showActivityMarquee }, set: { store.setShowActivityMarquee($0) }))
+            Divider().opacity(0.4)
             SettingsSegmentedRow(title: "空间卡片样式", options: SpatialCardDisplayStyle.allCases.map { ($0, $0.title) }, selection: store.spatialDisplayStyle, palette: palette) {
               if store.spatialDisplayStyle != $0 { store.toggleSpatialDisplayStyle() }
             }
@@ -361,8 +366,8 @@ struct QuickSettingsModalView: View {
             SettingsToggleRow(title: "允许用本机聚合器补全已打开 App 额度", subtitle: "默认仅直读本机缓存；开启后若已打开 App 缺少直读或快照过期，仅按当前账号补全（绝不显示未打开的 App）", palette: palette, isOn: Binding(get: { store.quotaAllowAggregatorFallback }, set: { store.setQuotaAllowAggregatorFallback($0) }))
             HStack {
               VStack(alignment: .leading, spacing: 2) {
-                Text("开放额度目录（~/.config/macstage/quotas.d）").font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary)
-                Text(store.customQuotaDropCount > 0 ? "已自动探测 \(store.customQuotaDropCount) 个自定义本地额度条目" : "放入任意 *.json 即可为 WorkBuddy / Cursor 等自动显示额度")
+                Text("开放额度目录（~/.stage/quotas.d）").font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary)
+                Text(store.customQuotaDropCount > 0 ? "已自动探测 \(store.customQuotaDropCount) 个自定义本地额度条目" : "放入任意 *.json 即可为任意 AI 工具、CLI 或自定义服务自动显示额度")
                   .font(.system(size: 10.5)).foregroundColor(palette.textSecondary)
               }
               Spacer()

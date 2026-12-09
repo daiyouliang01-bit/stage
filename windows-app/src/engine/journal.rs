@@ -266,6 +266,21 @@ impl StageJournal {
         Ok(entries)
     }
 
+    /// Rolls back a freshly recorded borrow entry when the immediately following Win32 move
+    /// fails (e.g., UIPI `ERROR_ACCESS_DENIED` on an elevated window) so `journal.json`
+    /// never retains unmoved windows.
+    pub fn rollback_unmoved_borrow(&mut self, entity_id: &str, generation: u64) -> io::Result<bool> {
+        let removed = self
+            .inner
+            .mark_returned_if_generation(entity_id, generation);
+        if removed.is_some() {
+            self.inner.save_atomic(&self.path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Recovers leftover entries from a previous crash on disk and clears the journal file.
     pub fn recover_from_disk(path: &Path) -> io::Result<Vec<JournalEntry>> {
         WindowJournal::recover_and_clear_file(path)

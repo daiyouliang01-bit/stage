@@ -8,7 +8,16 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use macstage_core::feed::{AgentActivityFeed, AgentFeedKind, AgentSignal};
+use macstage_core::capability::{
+    clamp_role_rect, classify_window_role, fit_window_in_slot, observe_actual_frame,
+    plan_adaptive_columns, CapabilityRegistry, FrameObservationOutcome, ResizableHint,
+    WindowCapabilities, WindowRole,
+};
+use macstage_core::feed::{
+    advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
+    ActivityPriority, AgentActivityFeed, AgentFeedKind, AgentSignal, UniversalActivityFeed,
+    UniversalAppSignal, UniversalFeedKind,
+};
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
@@ -18,8 +27,9 @@ use macstage_core::model::{
     EntityId, Point, Rect, RunningApp, StageEntity, StageEntityKind, ViewMode,
 };
 use macstage_core::quota::{
-    LocalQuotaParser, LocalTokenSpeedParser, QuotaAccountInfo, QuotaFormat, QuotaHealthLevel,
-    QuotaMatcher, QuotaMerger, QuotaParser, QuotaWindowInfo, TokenSpeedLevel,
+    match_entity_to_quota, parse_universal_quota_json, LocalQuotaParser, LocalTokenSpeedParser,
+    QuotaAccountInfo, QuotaEntityQuery, QuotaFormat, QuotaHealthLevel, QuotaMatcher, QuotaMerger,
+    QuotaParser, QuotaWindowInfo, TokenSpeedLevel,
 };
 use macstage_core::ribbon::{FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip};
 use macstage_core::tail::{FileTailReader, IncrementalFileTailer, TranscriptIncremental};
@@ -49,24 +59,39 @@ fn temp_file_path(tag: &str) -> PathBuf {
 #[test]
 fn parity_stage_layout_compute_with_and_without_drawer() {
     let visible = Rect::new(1440.0, 0.0, 1920.0, 1050.0);
+    // Flush edge-to-edge geometry (`#116`, `INV-001d`, `INV-044`): outerPad=0, gap=0, unified single topBar=44
     let l = StageLayout::compute(visible, true);
-    assert_eq!(l.top_bar, Rect::new(1452.0, 936.0, 1896.0, 102.0));
+    assert_eq!(l.top_bar, Rect::new(1440.0, 1006.0, 1920.0, 44.0));
     assert!(!l.shows_left_rail && l.left_rail == Rect::ZERO);
-    assert_eq!(l.right_drawer, Rect::new(3082.0, 60.0, 266.0, 866.0));
+    assert_eq!(l.right_drawer, Rect::new(3094.0, 40.0, 266.0, 966.0));
     assert!(l.shows_ribbon_scroll_bar);
-    assert_eq!(l.ribbon_scroll_bar, Rect::new(1452.0, 12.0, 1896.0, 40.0));
-    assert_eq!(l.stage_slot.min_x(), 1452.0);
-    assert_eq!(l.stage_slot.min_y(), l.ribbon_scroll_bar.max_y() + 8.0);
-    assert_eq!(l.right_drawer.min_x() - l.stage_slot.max_x(), 10.0);
-    assert_eq!(l.top_bar.min_y() - l.stage_slot.max_y(), 10.0);
+    assert_eq!(l.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 40.0));
+    assert_eq!(l.stage_slot.min_x(), 1440.0);
+    assert_eq!(l.stage_slot.min_y(), l.ribbon_scroll_bar.max_y());
+    assert_eq!(l.right_drawer.min_x() - l.stage_slot.max_x(), 0.0);
+    assert_eq!(l.top_bar.min_y() - l.stage_slot.max_y(), 0.0);
 
     let l2 = StageLayout::compute(visible, false);
     assert!(!l2.shows_left_rail && !l2.shows_right_drawer && l2.shows_ribbon_scroll_bar);
-    assert_eq!(l2.ribbon_scroll_bar, Rect::new(1452.0, 12.0, 1896.0, 40.0));
-    assert_eq!(l2.stage_slot.min_y(), l2.ribbon_scroll_bar.max_y() + 8.0);
-    assert_eq!(l2.stage_slot.min_x(), 1452.0);
-    assert_eq!(l2.stage_slot.width, 1896.0);
-    assert_eq!(l2.top_bar.min_y() - l2.stage_slot.max_y(), 10.0);
+    assert_eq!(l2.ribbon_scroll_bar, Rect::new(1440.0, 0.0, 1920.0, 40.0));
+    assert_eq!(l2.stage_slot.min_y(), l2.ribbon_scroll_bar.max_y());
+    assert_eq!(l2.stage_slot.min_x(), 1440.0);
+    assert_eq!(l2.stage_slot.width, 1920.0);
+    assert_eq!(l2.top_bar.min_y() - l2.stage_slot.max_y(), 0.0);
+
+    // Unified single 44pt top bar across ALL 4 `(show_quota, show_marquee)` toggle states (`#116`, `INV-044`)
+    assert_eq!(StageLayout::effective_top_bar_height(true, true), 44.0);
+    assert_eq!(StageLayout::effective_top_bar_height(true, false), 44.0);
+    assert_eq!(StageLayout::effective_top_bar_height(false, true), 44.0);
+    assert_eq!(StageLayout::effective_top_bar_height(false, false), 44.0);
+    let l_single = StageLayout::compute_with_top_bar(
+        visible,
+        false,
+        StageLayout::effective_top_bar_height(true, true),
+    );
+    assert_eq!(l_single.top_bar.height, 44.0);
+    assert_eq!(l_single.stage_slot.height, 966.0);
+    assert_eq!(l_single, l2);
 
     // Top-down Win32/Quartz layout symmetry check around primary height = 1050
     let td = StageLayout::compute_top_down(Rect::new(1440.0, 0.0, 1920.0, 1050.0), true);
@@ -75,6 +100,11 @@ fn parity_stage_layout_compute_with_and_without_drawer() {
     assert_eq!(
         StageLayout::appkit_to_quartz(l.ribbon_scroll_bar, 1050.0),
         td.ribbon_scroll_bar
+    );
+    let td_single = StageLayout::compute_top_down_with_top_bar(visible, false, 44.0);
+    assert_eq!(
+        StageLayout::appkit_to_quartz(l_single.stage_slot, 1050.0),
+        td_single.stage_slot
     );
 }
 
@@ -85,7 +115,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
         let cols = StageLayout::ribbon_columns(slot, n);
         assert_eq!(cols.len(), n);
         assert!(cols.windows(2).all(|w| w[0].width == w[1].width));
-        assert!(cols.windows(2).all(|w| w[1].min_x() - w[0].max_x() == 10.0));
+        assert!(cols.windows(2).all(|w| w[1].min_x() - w[0].max_x() == StageLayout::GAP));
         assert!(cols.last().unwrap().max_x() <= slot.max_x());
     }
     assert_eq!(
@@ -93,7 +123,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
             .iter()
             .map(|r| r.width)
             .collect::<Vec<_>>(),
-        vec![703.0, 703.0]
+        vec![708.0, 708.0]
     );
     assert!(StageLayout::ribbon_columns(slot, 0).is_empty());
 
@@ -121,7 +151,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
     .unwrap();
     assert_eq!(
         fit400.iter().map(|r| r.width).collect::<Vec<_>>(),
-        vec![426.0, 426.0, 426.0]
+        vec![433.0, 433.0, 433.0]
     );
     assert!(
         StageLayout::ribbon_columns_with_min_widths(
@@ -143,7 +173,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
         .iter()
         .map(|r| r.width)
         .collect::<Vec<_>>(),
-        vec![645.0, 645.0]
+        vec![650.0, 650.0]
     );
 
     let wide = Rect::new(1452.0, 46.0, 1896.0, 870.0);
@@ -155,7 +185,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
     .unwrap();
     assert_eq!(
         p_wide.iter().map(|r| r.width).collect::<Vec<_>>(),
-        vec![625.0, 625.0, 625.0]
+        vec![632.0, 632.0, 632.0]
     );
 
     let small = Rect::new(12.0, 46.0, 1416.0, 670.0);
@@ -167,7 +197,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
     .unwrap();
     assert_eq!(
         p_eq3.iter().map(|r| r.width).collect::<Vec<_>>(),
-        vec![465.0, 465.0, 465.0]
+        vec![472.0, 472.0, 472.0]
     );
     assert!(StageLayout::fit_ribbon_columns_zero_overlap(
         small,
@@ -184,7 +214,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
     .unwrap();
     assert_eq!(
         p_tight.iter().map(|r| r.width).collect::<Vec<_>>(),
-        vec![469.0, 469.0, 469.0]
+        vec![472.0, 472.0, 472.0]
     );
     assert_eq!(p_tight[0].min_x(), small.min_x());
     assert_eq!(p_tight[2].max_x(), small.max_x());
@@ -212,7 +242,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
         StageLayout::MIN_RIBBON_COLUMN_WIDTH,
     )
     .unwrap();
-    assert_eq!(p_two.iter().map(|r| r.width).collect::<Vec<_>>(), vec![703.0, 703.0]);
+    assert_eq!(p_two.iter().map(|r| r.width).collect::<Vec<_>>(), vec![708.0, 708.0]);
 
     let drawer_slot = Rect::new(12.0, 46.0, 1140.0, 670.0);
     assert!(StageLayout::fit_ribbon_columns_zero_overlap(
@@ -229,7 +259,7 @@ fn parity_stage_layout_ribbon_columns_and_zero_overlap() {
     .unwrap();
     assert_eq!(
         p_drawer2.iter().map(|r| r.width).collect::<Vec<_>>(),
-        vec![565.0, 565.0]
+        vec![570.0, 570.0]
     );
 }
 
@@ -402,11 +432,11 @@ fn parity_ribbon_strip_frozen_scroll_pin_reorder_and_fit() {
 
     let f_wide = RibbonStrip::fit_viewport(&all, &pinned, 3, Some(3), 0, None, wide_slot, |id| *mins.get(id).unwrap_or(&0.0));
     assert!(!f_wide.is_reduced() && f_wide.viewport.cap == 3);
-    assert_eq!(f_wide.rects.iter().map(|r| r.width).collect::<Vec<_>>(), vec![625.0, 625.0, 625.0]);
+    assert_eq!(f_wide.rects.iter().map(|r| r.width).collect::<Vec<_>>(), vec![632.0, 632.0, 632.0]);
 
     let f0 = RibbonStrip::fit_viewport(&all, &pinned, 3, Some(3), 0, None, small_slot, |id| *mins.get(id).unwrap_or(&0.0));
     assert!(f0.is_reduced() && f0.viewport.cap == 2);
-    assert_eq!(f0.rects.iter().map(|r| r.width).collect::<Vec<_>>(), vec![703.0, 703.0]);
+    assert_eq!(f0.rects.iter().map(|r| r.width).collect::<Vec<_>>(), vec![708.0, 708.0]);
     assert_eq!(f0.viewport.frozen_ids, sv(&["claude"]));
     assert_eq!(f0.viewport.visible_ids, sv(&["claude", "ag"]));
     assert_eq!(f0.viewport.max_offset, 4);
@@ -863,6 +893,7 @@ fn parity_quota_parser_matcher_merger_speed_and_format() {
         balance: None,
         source: s("Claude 本地"),
         is_active_account: true,
+        ..Default::default()
     };
     let magpie_fresh = QuotaAccountInfo {
         id: s("claude/me"),
@@ -875,6 +906,7 @@ fn parity_quota_parser_matcher_merger_speed_and_format() {
         balance: None,
         source: s("Magpie"),
         is_active_account: false,
+        ..Default::default()
     };
     let direct_only = QuotaMerger::merge(&[stale_claude.clone()], &[], &HashMap::new());
     let merged_all = QuotaMerger::merge(&[stale_claude], &[magpie_fresh], &HashMap::new());
@@ -1038,7 +1070,16 @@ fn cross_platform_dwm_journal_learner_and_ffi() {
     unsafe {
         let vis = ffi::MsRect { x: 1440.0, y: 0.0, width: 1920.0, height: 1050.0 };
         let layout = ffi::ms_layout_compute(vis, 1);
-        assert_eq!(layout.stage_slot.width, 1620.0);
+        assert_eq!(layout.stage_slot.width, 1654.0);
+        assert_eq!(ffi::ms_layout_effective_top_bar_height(0, 0), 44.0);
+        assert_eq!(ffi::ms_layout_effective_top_bar_height(1, 0), 44.0);
+        assert_eq!(ffi::ms_layout_effective_top_bar_height(0, 1), 44.0);
+        assert_eq!(ffi::ms_layout_effective_top_bar_height(1, 1), 44.0);
+        assert_eq!(layout.top_bar.height, 44.0);
+        assert_eq!(layout.stage_slot.height, 966.0);
+        let l_single = ffi::ms_layout_compute_with_top_bar(vis, 0, 44.0);
+        assert_eq!(l_single.top_bar.height, 44.0);
+        assert_eq!(l_single.stage_slot.height, 966.0);
         let mut out_cols = [ffi::MsRect::default(); 3];
         let mins = [424.0, 380.0, 0.0];
         let cnt = ffi::ms_layout_fit_ribbon_columns(
@@ -1050,7 +1091,7 @@ fn cross_platform_dwm_journal_learner_and_ffi() {
             out_cols.len(),
         );
         assert_eq!(cnt, 3);
-        assert_eq!(out_cols[0].width, 465.0);
+        assert_eq!(out_cols[0].width, 472.0);
 
         let c_in = CString::new("2026-12-08T01:00:00Z|你好").unwrap();
         let h_ptr = ffi::ms_stable_hash_hex(c_in.as_ptr());
@@ -1067,4 +1108,437 @@ fn cross_platform_dwm_journal_learner_and_ffi() {
     // CropRoi clamp
     let c = CropRoi { x: -5.0, y: 2.0, width: 0.01, height: f64::NAN }.clamped();
     assert!(c.x >= 0.0 && c.y >= 0.0 && c.width >= 0.18 && c.height >= 0.18 && c.x + c.width <= 1.0 + 1e-12 && c.y + c.height <= 1.0 + 1e-12);
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 Universal Stranger-App Capability, Quota, Marquee & C-ABI Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_universal_capability_learner_adaptive_tiler_and_roles() {
+    let slot = Rect::new(12.0, 60.0, 1400.0, 800.0);
+
+    // 1. Fixed-size Calculator (`232x322`) — centers cleanly inside slot, converges <= 2 obs, zero ping-pong (`BUG-053`).
+    let mut calc = WindowCapabilities::new();
+    let req1 = fit_window_in_slot(slot, &calc);
+    assert_eq!(req1, slot);
+    let act1 = Rect::new(req1.x, req1.y, 232.0, 322.0);
+    assert_eq!(
+        observe_actual_frame(&mut calc, req1, act1, ResizableHint::fixed()),
+        FrameObservationOutcome::Updated
+    );
+    assert!(!calc.resizable_w && !calc.resizable_h);
+    assert_eq!(calc.fixed_w, Some(232.0));
+    assert_eq!(calc.fixed_h, Some(322.0));
+    let req2 = fit_window_in_slot(slot, &calc);
+    assert_eq!(req2.width, 232.0);
+    assert_eq!(req2.height, 322.0);
+    assert!((req2.mid_x() - slot.mid_x()).abs() <= 1.0);
+    assert!((req2.mid_y() - slot.mid_y()).abs() <= 1.0);
+    assert_eq!(
+        observe_actual_frame(&mut calc, req2, req2, ResizableHint::fixed()),
+        FrameObservationOutcome::Settled
+    );
+    assert!(calc.converged && calc.is_settled_for(req2, req2));
+
+    // 2. Wide pro app (`Blender` min_w = 960pt > old 860pt cap!) automatically degrades 2-col -> 1-col (`INV-036a`).
+    let mut blender = WindowCapabilities::new();
+    let narrow_col = Rect::new(12.0, 60.0, 700.0, 800.0);
+    observe_actual_frame(
+        &mut blender,
+        narrow_col,
+        Rect::new(12.0, 60.0, 960.0, 800.0),
+        ResizableHint::unknown(),
+    );
+    assert_eq!(blender.effective_min_width(), 960.0);
+    let plan = plan_adaptive_columns(
+        slot,
+        &[blender.clone(), WindowCapabilities::new()],
+        2,
+        StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+    );
+    assert_eq!(plan.effective_cols, 1);
+    assert!(plan.degraded);
+    assert!(slot.contains_rect(plan.fitted_rects[0]));
+
+    // 3. Aspect-ratio locked video player (`16:9`) learned across 2 resizes without ping-pong.
+    let mut player = WindowCapabilities::new();
+    let r1 = Rect::new(0.0, 0.0, 800.0, 800.0);
+    observe_actual_frame(&mut player, r1, Rect::new(0.0, 0.0, 800.0, 450.0), ResizableHint::unknown());
+    let r2 = Rect::new(0.0, 0.0, 640.0, 450.0);
+    observe_actual_frame(&mut player, r2, Rect::new(0.0, 0.0, 640.0, 360.0), ResizableHint::unknown());
+    assert!(player.aspect_ratio.map(|ar| (ar - 16.0 / 9.0).abs() < 0.02).unwrap_or(false));
+    let fitted_vid = fit_window_in_slot(Rect::new(0.0, 0.0, 1280.0, 900.0), &player);
+    assert!((fitted_vid.width - 1280.0).abs() < 1e-6);
+    assert!((fitted_vid.height - 720.0).abs() < 1e-6);
+    assert_eq!(fit_window_in_slot(fitted_vid, &player), fitted_vid); // exact idempotence
+
+    // 4. Character-grid terminal (`9x18` cell step) learns grid step without capping `max_w`!
+    let mut term = WindowCapabilities::new();
+    let t_req = Rect::new(0.0, 0.0, 703.0, 866.0);
+    let t_act = Rect::new(0.0, 0.0, 695.0, 854.0);
+    observe_actual_frame(&mut term, t_req, t_act, ResizableHint::unknown());
+    assert!(term.grid_step_w.is_some() && term.max_w.is_none());
+    let wide_term = fit_window_in_slot(Rect::new(0.0, 0.0, 1400.0, 900.0), &term);
+    assert!(wide_term.width > 1360.0); // still expands freely when slot widens!
+
+    // 5. Windows UIPI elevated window (`ERROR_ACCESS_DENIED`) settles immediately on 1st observation.
+    let mut reg = CapabilityRegistry::new();
+    let out = reg.observe(
+        "elevated-admin",
+        slot,
+        Rect::new(50.0, 50.0, 600.0, 400.0),
+        ResizableHint::access_denied(),
+    );
+    assert_eq!(out, FrameObservationOutcome::Settled);
+    assert!(reg.get("elevated-admin").unwrap().access_denied);
+    assert!(reg.get("elevated-admin").unwrap().converged);
+
+    // 6. Universal window role classifier (`INV-038`, `BUG-054`, `BUG-074`)
+    let main_rect = Rect::new(100.0, 100.0, 900.0, 700.0);
+    assert_eq!(classify_window_role(true, false, false, false, main_rect, None), WindowRole::Main);
+    assert_eq!(classify_window_role(false, false, false, false, main_rect, None), WindowRole::Main);
+    // Compact stranger app Stickies `300x140` (`BUG-074`) -> Main
+    assert_eq!(
+        classify_window_role(true, false, false, false, Rect::new(0.0, 0.0, 300.0, 140.0), None),
+        WindowRole::Main
+    );
+    // Hidden `0x0` Win32/Java/WinForms owner window does NOT demote a main window to Popup!
+    assert_eq!(
+        classify_window_role(true, true, false, false, main_rect, Some(Rect::ZERO)),
+        WindowRole::Main
+    );
+    // Visible parent owner -> Popup
+    assert_eq!(
+        classify_window_role(false, true, false, false, Rect::new(200.0, 200.0, 420.0, 300.0), Some(main_rect)),
+        WindowRole::Popup
+    );
+    // Attached sheet -> Sheet, clamped to safe zone
+    let sheet_role = classify_window_role(false, true, true, true, Rect::new(200.0, 10.0, 400.0, 260.0), Some(main_rect));
+    assert_eq!(sheet_role, WindowRole::Sheet);
+    let safe = Rect::new(12.0, 120.0, 1416.0, 620.0);
+    let stage = Rect::new(0.0, 0.0, 1440.0, 900.0);
+    let clamped = clamp_role_rect(sheet_role, Rect::new(200.0, 10.0, 400.0, 260.0), safe, stage).unwrap();
+    assert!(clamped.min_y() >= safe.min_y());
+    // Tiny tooltip `80x30` -> Utility
+    assert_eq!(
+        classify_window_role(false, false, false, false, Rect::new(0.0, 0.0, 80.0, 30.0), None),
+        WindowRole::Utility
+    );
+}
+
+#[test]
+fn parity_universal_quota_fuzzy_json_and_collision_free_matcher() {
+    // BUG-059: `{used: 350, limit: 1000}` -> 35% used / 65% remaining (NOT 100% used!)
+    let b1 = parse_universal_quota_json(
+        br#"{"provider":"openrouter","used":350,"limit":1000,"tok_s":82.5,"balance":14.5,"currency":"USD","matchAliases":["OpenRouter"],"titleKeywords":["OpenRouter"]}"#,
+        Some(1_750_000_000.0),
+        "openrouter.json",
+    );
+    assert_eq!(b1.accounts.len(), 1);
+    assert!((b1.accounts[0].windows[0].used_percent - 35.0).abs() < 1e-6);
+    assert!((b1.accounts[0].windows[0].remaining_percent() - 65.0).abs() < 1e-6);
+    assert_eq!(b1.accounts[0].windows[0].display.as_deref(), Some("350 / 1000"));
+    assert_eq!(b1.accounts[0].balance.as_deref(), Some("$14.50"));
+    assert_eq!(b1.speeds.len(), 1);
+    assert!((b1.speeds[0].tokens_per_second - 82.5).abs() < 1e-6);
+
+    // Round-trip idempotence (`INV-039`)
+    let re_json = serde_json::to_vec(&b1).unwrap();
+    let b1_again = parse_universal_quota_json(&re_json, Some(1_750_000_000.0), "openrouter.json");
+    assert_eq!(b1_again, b1);
+
+    // `remaining/total`, `credits_used/credits_limit`, `rate_limits` map, `tps`, zero-div safety
+    let multi = br#"{
+      "accounts": [
+        {"provider":"my-llm","remaining":750,"total":1000,"tps":44.0,"bundleIds":["com.acme.MyLLM"],"processNames":["MyLLM.exe"]},
+        {"provider":"credit-tool","credits_used":40,"credits_limit":200,"tok_s":95.0},
+        {"provider":"codex-like","rate_limits":{"primary":{"used_percent":20,"window_minutes":300},"secondary":{"remaining_percent":60,"window_hours":168}}},
+        {"provider":"bad-zero","used":50,"limit":0}
+      ]
+    }"#;
+    let b2 = parse_universal_quota_json(multi, Some(1_750_000_000.0), "multi.json");
+    assert_eq!(b2.accounts.len(), 3);
+    assert!((b2.accounts[0].windows[0].used_percent - 25.0).abs() < 1e-6);
+    assert!((b2.accounts[1].windows[0].used_percent - 20.0).abs() < 1e-6);
+    assert_eq!(b2.accounts[2].windows.len(), 2);
+
+    // Collision-free matching (`BUG-061`, `INV-039b`):
+    // VS Code (`Code.exe`) must NOT match `opencode`, `zcode`, `codex`, `cursor`, or `windsurf`!
+    // WeCom must NOT match WeChat!
+    let catalog = vec![
+        QuotaAccountInfo {
+            id: s("q-opencode"), provider: s("opencode"), name: s("OpenCode"),
+            windows: vec![QuotaWindowInfo::new("w1", "5h", None, 10.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: s("q-zcode"), provider: s("zcode"), name: s("ZCode"),
+            windows: vec![QuotaWindowInfo::new("w2", "5h", None, 20.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: s("q-codex"), provider: s("codex"), name: s("Codex"),
+            windows: vec![QuotaWindowInfo::new("w3", "5h", None, 30.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: s("q-cursor"), provider: s("cursor"), name: s("Cursor"),
+            process_names: vec![s("Cursor.exe")],
+            title_keywords: vec![s("cursor")],
+            windows: vec![QuotaWindowInfo::new("w4", "5h", None, 40.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: s("q-windsurf"), provider: s("windsurf"), name: s("Windsurf"),
+            windows: vec![QuotaWindowInfo::new("w5", "5h", None, 50.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: s("q-wechat"), provider: s("wechat"), name: s("WeChat"),
+            bundle_ids: vec![s("com.tencent.xinWeChat")],
+            match_aliases: vec![s("微信"), s("WeChat")],
+            windows: vec![QuotaWindowInfo::new("w6", "5h", None, 15.0, None, None, None)],
+            ..Default::default()
+        },
+        b1.accounts[0].clone(),
+        b2.accounts[0].clone(),
+    ];
+
+    let vscode_q = QuotaEntityQuery {
+        bundle_id: Some("com.microsoft.VSCode"),
+        process_name: Some("C:\\Program Files\\Microsoft VS Code\\Code.exe"),
+        app_name: "Code",
+        window_title: Some("cursor.rs - Visual Studio Code"),
+        bound_provider: None,
+    };
+    assert!(match_entity_to_quota(&vscode_q, &catalog).is_empty());
+
+    let wecom_q = QuotaEntityQuery {
+        bundle_id: Some("com.tencent.WeWorkMac"),
+        process_name: Some("WeCom.exe"),
+        app_name: "企业微信",
+        window_title: Some("企业微信"),
+        bound_provider: None,
+    };
+    assert!(match_entity_to_quota(&wecom_q, &catalog).is_empty());
+
+    let cursor_q = QuotaEntityQuery {
+        bundle_id: Some("com.todesktop.230313mzl4w4u92"),
+        process_name: Some("Cursor.exe"),
+        app_name: "Cursor",
+        window_title: None,
+        bound_provider: None,
+    };
+    let cursor_hits = match_entity_to_quota(&cursor_q, &catalog);
+    assert_eq!(cursor_hits.len(), 1);
+    assert_eq!(cursor_hits[0].provider, "cursor");
+
+    let my_llm_q = QuotaEntityQuery {
+        bundle_id: None,
+        process_name: Some("C:\\Tools\\MyLLM.exe"),
+        app_name: "Stranger Tool",
+        window_title: None,
+        bound_provider: None,
+    };
+    assert_eq!(match_entity_to_quota(&my_llm_q, &catalog)[0].provider, "my-llm");
+
+    let browser_q = QuotaEntityQuery {
+        bundle_id: Some("com.google.Chrome"),
+        process_name: Some("chrome.exe"),
+        app_name: "Google Chrome",
+        window_title: Some("OpenRouter Dashboard - Google Chrome"),
+        bound_provider: None,
+    };
+    assert_eq!(match_entity_to_quota(&browser_q, &catalog)[0].provider, "openrouter");
+
+    // `INV-039b`: `normalized_token("acme-pass!")` fixed point + `parse_claude_usage_history` max timestamp
+    let t1 = QuotaMatcher::normalized_token("acme-pass!");
+    assert_eq!(t1, "acme");
+    assert_eq!(QuotaMatcher::normalized_token(&t1), t1);
+
+    let unsorted_claude = br#"{"samples":[
+        {"t":2000000,"u":{"fh":12.0,"sd":30.0}},
+        {"t":1000000,"u":{"fh":99.0,"sd":99.0}}
+    ]}"#;
+    let cl = LocalQuotaParser::parse_claude_usage_history(unsorted_claude, Some("a@b.com"), Some("pro")).unwrap();
+    assert!((cl.windows[0].used_percent - 12.0).abs() < 1e-6);
+}
+
+#[test]
+fn parity_universal_marquee_extractor_fairness_and_track_math() {
+    let unread = extract_title_activity(None, "(3) Slack - #general", None, None, false).unwrap();
+    assert_eq!(unread.kind, UniversalFeedKind::Unread);
+    assert_eq!(unread.unread_count, Some(3));
+    assert_eq!(unread.priority, ActivityPriority::High);
+
+    assert!(extract_title_activity(None, "Quarterly Report (2026)", None, None, false).is_none());
+
+    let prog = extract_title_activity(None, "Blender - Rendering 68%", None, None, false).unwrap();
+    assert_eq!(prog.kind, UniversalFeedKind::Progress);
+    assert_eq!(prog.progress_pct, Some(68.0));
+
+    let err = extract_title_activity(None, "Xcode — Build Failed", None, None, false).unwrap();
+    assert_eq!(err.kind, UniversalFeedKind::Error);
+    assert_eq!(err.priority, ActivityPriority::Urgent);
+
+    let done = extract_title_activity(Some("Downloading 80%"), "Downloads", None, None, false).unwrap();
+    assert_eq!(done.kind, UniversalFeedKind::Finished);
+
+    // Anti-spam coalescing + anti-starvation fairness (`BUG-064`, `INV-040`)
+    let mut feed = UniversalActivityFeed::new();
+    let base_sigs = vec![
+        UniversalAppSignal { entity_id: s("noisy"), app_name: s("Noisy"), window_title: s("Idle"), ..Default::default() },
+        UniversalAppSignal { entity_id: s("mail"), app_name: s("Mail"), window_title: s("Inbox"), ..Default::default() },
+        UniversalAppSignal { entity_id: s("xcode"), app_name: s("Xcode"), window_title: s("Editor"), ..Default::default() },
+    ];
+    assert!(!feed.ingest(&base_sigs, 100.0));
+
+    for step in 1..=20 {
+        let mut s_noisy = base_sigs[0].clone();
+        s_noisy.window_title = format!("Compiling {}%", step * 4);
+        let mut s_mail = base_sigs[1].clone();
+        if step == 1 {
+            s_mail.badge_label = Some("5".to_string());
+        }
+        let mut s_xcode = base_sigs[2].clone();
+        if step == 2 {
+            s_xcode.window_title = "Build Failed".to_string();
+        }
+        feed.ingest(&[s_noisy, s_mail, s_xcode], 100.0 + step as f64);
+    }
+    let noisy_events: Vec<_> = feed.events().iter().filter(|e| e.entity_id == "noisy").collect();
+    assert_eq!(noisy_events.len(), 1);
+    assert_eq!(noisy_events[0].repeat_count, 20);
+    let ticker = feed.ticker_items(&base_sigs, 130.0, 3);
+    let ents: HashSet<&str> = ticker.iter().map(|i| i.entity_id.as_str()).collect();
+    assert!(ents.contains("xcode") && ents.contains("mail") && ents.contains("noisy"));
+    assert_eq!(ticker[0].kind, UniversalFeedKind::Error);
+
+    // Ultrawide marquee repeat_count (`BUG-065`) + continuous phase + click hit-test (`BUG-066`)
+    let f_5k = compute_marquee_frame(2400.0, 140.0, 40.0, 3.5, 40.0);
+    assert!(f_5k.should_scroll);
+    assert_eq!(f_5k.cycle_width, 180.0);
+    assert!(f_5k.repeat_count > 4 && (f_5k.repeat_count as f64) * f_5k.cycle_width >= 2400.0 + 180.0);
+    assert!((f_5k.primary_offset - 140.0).abs() < 1e-9);
+    assert_eq!(marquee_hit_test_x(40.0, &f_5k), Some(0.0));
+    let next_p = advance_marquee_phase(140.0, 0.5, 40.0, 200.0);
+    assert!((next_p - 160.0).abs() < 1e-9);
+
+    // Legacy AgentActivityFeed duplicate signal ID dedup (`INV-040a`)
+    let legacy = AgentActivityFeed::new();
+    let dup = AgentSignal {
+        id: s("claude"), name: s("Claude"), is_streaming: true, unread_count: 0,
+        last_turn_id: None, last_turn_role: None, last_assistant_preview: String::new(),
+        session_updated_at: 0.0,
+    };
+    let legacy_items = legacy.ticker_items(&[dup.clone(), dup], 100.0, 8);
+    assert_eq!(legacy_items.len(), 1);
+}
+
+#[test]
+fn parity_round2_entity_merger_empty_bundle_multi_pid_and_omp_boundary() {
+    let mk = |pid: u32, bid: &str, name: &str, wid: u64| RunningApp {
+        pid,
+        name: s(name),
+        bundle_id: s(bid),
+        app_path: format!("/usr/local/bin/{}", name),
+        is_active: false,
+        window_count: 1,
+        primary_window_id: Some(wid),
+        window_title: format!("Win {}", pid),
+        bounds: Some(Rect::new(0.0, 0.0, 600.0, 400.0)),
+        windows: Some(vec![AppWindowInfo {
+            window_id: wid,
+            title: format!("Win {}", pid),
+            bounds: Rect::new(0.0, 0.0, 600.0, 400.0),
+        }]),
+    };
+    let inp = MergeInput {
+        running_apps: vec![
+            mk(101, "", "StrangerA", 1),
+            mk(202, "", "StrangerB", 2),
+            mk(303, "com.apple.Terminal", "Terminal", 3),
+            mk(404, "com.apple.Terminal", "Terminal", 4),
+        ],
+        project_root: s("/tmp"),
+        now: 1000.0,
+        ..Default::default()
+    };
+    let out = EntityMerger::merge(&inp);
+    assert_eq!(out.entities.len(), 4);
+    let ids: HashSet<&str> = out.entities.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids.len(), 4);
+
+    assert_eq!(AppProfile::transcript_kind("com.mongodb.compass", "app-compass", "MongoDB Compass"), None);
+    assert_eq!(AppProfile::transcript_kind("com.apple.Compressor", "app-compressor", "Compressor"), None);
+    assert_eq!(
+        AppProfile::transcript_kind(BundleId::OMP_CLI, EntityId::OMP, "OMP"),
+        Some(AgentTranscriptKind::Omp)
+    );
+    let cfg = AgentsConfig::from_json_bytes(
+        br#"{"patterns":[{"id":"omp","name":"OMP","bundleMatch":["omp"]}],"customAgents":[]}"#,
+    )
+    .unwrap();
+    assert!(cfg.match_running_app(&mk(500, "com.mongodb.compass", "MongoDB Compass", 5)).is_none());
+    assert!(cfg.match_running_app(&mk(501, "com.apple.Compressor", "Compressor", 6)).is_none());
+    assert!(cfg.match_running_app(&mk(502, "local.omp.cli", "omp", 7)).is_some());
+}
+
+#[test]
+fn parity_round2_c_abi_ffi_roundtrip() {
+    unsafe {
+        let mut caps = ffi::ms_capability_default();
+        let slot = ffi::MsRect { x: 0.0, y: 0.0, width: 1200.0, height: 800.0 };
+        let hint = ffi::MsResizableHint {
+            resizable_w: 0,
+            resizable_h: 0,
+            access_denied: 0,
+            min_w: 0.0,
+            min_h: 0.0,
+            max_w: 0.0,
+            max_h: 0.0,
+        };
+        let o1 = ffi::ms_capability_observe_frame(
+            &mut caps,
+            slot,
+            ffi::MsRect { x: 0.0, y: 0.0, width: 320.0, height: 420.0 },
+            hint,
+        );
+        assert_eq!(o1, 1);
+        let fitted = ffi::ms_capability_fit_in_slot(slot, &caps);
+        assert_eq!(fitted.width, 320.0);
+        assert_eq!(fitted.height, 420.0);
+        assert_eq!(ffi::ms_capability_observe_frame(&mut caps, fitted, fitted, hint), 0);
+        assert_eq!(caps.converged, 1);
+        assert_eq!(ffi::ms_capability_observe_frame(std::ptr::null_mut(), slot, fitted, hint), -1);
+
+        let role = ffi::ms_capability_classify_role(
+            1, 0, 0, 0,
+            ffi::MsRect { x: 0.0, y: 0.0, width: 300.0, height: 140.0 },
+            0,
+            ffi::MsRect::default(),
+        );
+        assert_eq!(role, 0);
+
+        let raw_q = br#"{"provider":"demo","used":250,"limit":1000,"tok_s":64}"#;
+        let fname = CString::new("demo.json").unwrap();
+        let q_ptr = ffi::ms_quota_parse_universal_json(raw_q.as_ptr(), raw_q.len(), 1_750_000_000.0, fname.as_ptr());
+        assert!(!q_ptr.is_null());
+        let q_str = CStr::from_ptr(q_ptr).to_str().unwrap();
+        assert!(q_str.contains("\"usedPercent\":25.0"));
+        ffi::ms_string_free(q_ptr);
+
+        let mf = ffi::ms_marquee_compute_frame(2400.0, 140.0, 40.0, 1.0, 40.0);
+        assert_eq!(mf.should_scroll, 1);
+        assert!(mf.repeat_count >= 14);
+        assert!((ffi::ms_marquee_hit_test_x(0.0, mf) - 40.0).abs() < 1e-9);
+
+        let curr = CString::new("(4) Mail - Inbox").unwrap();
+        let ext_ptr = ffi::ms_feed_extract_title_json(std::ptr::null(), curr.as_ptr(), std::ptr::null(), f64::NAN, 0);
+        assert!(!ext_ptr.is_null());
+        let ext_str = CStr::from_ptr(ext_ptr).to_str().unwrap();
+        assert!(ext_str.contains("\"unreadCount\":4"));
+        ffi::ms_string_free(ext_ptr);
+    }
 }

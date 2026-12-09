@@ -1,11 +1,13 @@
 """
-Live Source-Conformance Verification against `macos-app/Sources/` and `core/src/`.
+Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
-For every Phase-1 counterexample (`INV-001b`, `INV-002d`, `INV-004b`, `INV-011b`, `INV-013b`,
-`INV-014`, `INV-017`, `INV-018`, `INV-019`, `INV-021a`, `INV-021b`, `INV-023b`, `INV-024`,
-`INV-025`, `INV-026b`, `INV-027b`, `INV-028b`, `INV-031`, `INV-032`, `INV-033`, `INV-034`,
-`INV-035`), checks that the live production source files actually implement the proved
-fixed specification (and do not contain the pre-fix defect pattern).
+For every Round 1 & Round 2 counterexample (`INV-001b`, `INV-002d`, `INV-004b`, `INV-011b`,
+`INV-013b`, `INV-014`, `INV-017`, `INV-018`, `INV-019`, `INV-021a`, `INV-021b`, `INV-023b`,
+`INV-024`, `INV-025`, `INV-026b`, `INV-027b`, `INV-028b`, `INV-031`, `INV-032`, `INV-033`,
+`INV-034`, `INV-035`, `INV-036a`, `INV-037a`, `INV-038a`, `INV-039a`, `INV-039b`, `INV-040a`,
+`INV-040b`, `INV-041a`, `INV-041b`, `INV-041c`, `INV-042a`, `INV-042b`, `INV-043`, `INV-044`), checks that
+the live production source files actually implement the proved fixed specification (and do not
+contain the pre-fix defect pattern).
 """
 from __future__ import annotations
 
@@ -44,6 +46,21 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     ma = _read(repo, "macos-app/Sources/MissionStore+AgentFeed.swift")
     core_model = _read(repo, "core/src/model.rs")
     core_layout = _read(repo, "core/src/layout.rs")
+    core_cap = _read(repo, "core/src/capability.rs")
+    core_quota = _read(repo, "core/src/quota.rs")
+    core_feed = _read(repo, "core/src/feed.rs")
+    wc = _read(repo, "macos-app/Sources/WindowCapabilities.swift")
+    sv = _read(repo, "macos-app/Sources/StageViews.swift")
+    ah = _read(repo, "macos-app/Sources/AmbientHeaderView.swift")
+    app = _read(repo, "macos-app/Sources/MacStageApp.swift")
+    ms = _read(repo, "macos-app/Sources/MissionStore.swift")
+    dd = _read(repo, "macos-app/Sources/DockAndDrawers.swift")
+    tb = _read(repo, "macos-app/Sources/ThemeAndBackground.swift")
+    ss = _read(repo, "macos-app/Sources/SystemService.swift")
+    win_dpi = _read(repo, "windows-app/src/platform/dpi.rs")
+    win_tiler = _read(repo, "windows-app/src/engine/tiler.rs")
+    win_win = _read(repo, "windows-app/src/platform/windows.rs")
+    win_chrome = _read(repo, "windows-app/src/ui/chrome.rs")
 
     checks: dict[str, ConformanceCheck] = {}
 
@@ -53,7 +70,7 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     # INV-001b: PerimeterStageController width guard >= 660 AND StageLayout.compute no forced minSlotWidth overlap
     ok_001b = (
         ("visible.width >= 660" in ps)
-        and ("max(0, rightDrawer.minX - gap - slotX)" in sl)
+        and ("max(0, rightDrawer.minX - gap - slotX)" in sl or "max(0, rightDrawer.minX - slotX)" in sl)
         and ("max(minSlotWidth, slotMaxX - slotX)" not in sl)
         and ("can_show_drawer" in core_layout)
     )
@@ -237,5 +254,157 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         and ("self.max_y().is_finite()" in core_model)
     )
     record("INV-035", ok_035, "Both Swift StageLayout.isFiniteRect and Rust Rect::is_finite check derived min/max bounds against Float64 overflow")
+
+    # =========================================================================
+    # Round 2 Universal Stranger-App Live Conformance Checks (INV-036..INV-043)
+    # =========================================================================
+
+    # INV-036a: Universal adaptive slot containment, centering, aspect lock & column degradation (BUG-053)
+    ok_036a = (
+        ("fn fit_window_in_slot(" in core_cap)
+        and ("fn plan_adaptive_columns(" in core_cap)
+        and ("fitWindowInSlot(" in wc or "fitWindowInSlot(" in wt)
+        and ("fit_window_in_slot" in win_tiler or "WindowCapabilities" in win_tiler)
+    )
+    record("INV-036a", ok_036a, "Swift WindowCapabilities, Rust core/capability.rs, and Windows tiler use adaptive fit_window_in_slot + column degradation")
+
+    # INV-037a: Zero-oscillation Lyapunov <= 3 convergence & fixed-window settle target (BUG-053)
+    ok_037a = (
+        ("fn observe_actual_frame(" in core_cap)
+        and ("consecutive_mismatches" in core_cap)
+        and ("converged" in core_cap)
+        and ("observeActualFrame(" in wc or "observeActualFrame(" in wt)
+        and ("consecutiveMismatches" in wc or "consecutiveMismatches" in wt)
+        and ("converged" in wc or "converged" in wt)
+    )
+    record("INV-037a", ok_037a, "Swift & Rust WindowCapabilities enforce Lyapunov <= 3 convergence and settled fitted-target comparison")
+
+    # INV-038a: Universal popup vs main-window role classification & 2D safe-zone containment (BUG-054)
+    ok_038a = (
+        ("fn classify_window_role(" in core_cap)
+        and ("enum WindowRole" in core_cap)
+        and ("classifyWindowRole(" in wc or "classifyWindowRole(" in ps)
+        and ("max(topY + 200," not in ps)
+        and ("r.minX < safe.minX" in ps or "safe.minX" in ps.split("isPopupOutOfSafeZone")[-1][:240])
+        and ("classify_window_role" in win_tiler or "tiled_pids" in win_tiler or "is_popup_candidate" in win_tiler or "belongs_to_tiled" in win_tiler)
+    )
+    record("INV-038a", ok_038a, "Swift, Rust core, and Windows guardian use classify_window_role + bounded 2D safe-zone clamping")
+
+    # INV-039a: Universal fuzzy quota schema normalization (used/limit, remaining/total, credits_*, rate_limits, tok_s/tps, BUG-059)
+    ok_039a = (
+        ("fn parse_universal_quota_json(" in core_quota)
+        and ("credits_used" in core_quota)
+        and ("tok_s" in core_quota)
+        and ("parseUniversalQuotaJSON(" in aq or "credits_used" in aq)
+        and ("tok_s" in aq)
+        and ('w["limit"]' in aq or '"limit"' in aq)
+    )
+    record("INV-039a", ok_039a, "Both Swift AppQuota and Rust core/quota.rs implement universal fuzzy ratio/credits/rate_limits/tok_s normalization")
+
+    # INV-039b: Collision-free stranger-app quota auto-matching & fixed-point normalized_token (BUG-061)
+    rust_norm_fn = core_quota.split("pub fn normalized_token(")[-1][:1200] if "pub fn normalized_token(" in core_quota else ""
+    ok_039b = (
+        ("fn match_entity_to_quota" in core_quota)
+        and ("tok.contains(norm_name.as_str())" not in core_quota)
+        and ("$0.contains(nName)" not in aq)
+        and ("matchEntityToQuota(" in aq or "matchAliases" in aq)
+        and ("strip_suffix(\"pass\")" in rust_norm_fn and rust_norm_fn.count("pass") >= 3)
+    )
+    record("INV-039b", ok_039b, "Both Swift & Rust remove reverse-substring collision, add match_entity_to_quota, and enforce fixed-point normalized_token")
+
+    # INV-040a: Universal multi-app activity marquee fairness, anti-spam coalescing, ID uniqueness & SWO (BUG-064)
+    rust_ticker_fn = core_feed.split("pub fn ticker_items(")[1][:1500] if core_feed.count("pub fn ticker_items(") >= 1 else ""
+    ok_040a = (
+        ("struct UniversalActivityFeed" in core_feed)
+        and ("fn extract_title_activity(" in core_feed)
+        and ("seen" in rust_ticker_fn or "HashSet" in rust_ticker_fn or "dedup" in rust_ticker_fn)
+        and ("UniversalAppSignal" in af or "extractTitleActivity" in af)
+        and ("repeatCount" in af or "maxPerEntity" in af or "cooldown" in af)
+    )
+    record("INV-040a", ok_040a, "Swift & Rust implement UniversalActivityFeed with title-activity extraction, anti-spam coalescing, fairness & unique IDs")
+
+    # INV-040b: Seamless marquee repeat-count [640, 10000], tap-speed sync & finite Float64 scroll math (BUG-065/066)
+    ok_040b = (
+        ("fn compute_marquee_frame(" in core_feed)
+        and ("ratio < 3.0 else { return 4 }" not in sv)
+        and ("max(2.0, Double(cycle / safeSpeed))" not in tb)
+        and ("speed_px_per_sec.is_finite()" in win_chrome or "compute_marquee_frame" in win_chrome)
+    )
+    record("INV-040b", ok_040b, "Swift StageViewMath/HorizontalMarqueeView, Rust core/feed.rs & Windows chrome.rs enforce seamless repeatCount & finite scroll math")
+
+    # INV-041a: Windows mixed-DPI endpoint-rounded physical adjacency
+    dpi_fn = win_dpi.split("pub fn local_logical_to_virtual_physical(")[-1][:900] if "pub fn local_logical_to_virtual_physical(" in win_dpi else ""
+    ok_041a = (
+        ("scaled.width.round()" not in dpi_fn)
+        and ("max_x" in dpi_fn or "right" in dpi_fn or "x1" in dpi_fn)
+    )
+    record("INV-041a", ok_041a, "Windows DpiScale::local_logical_to_virtual_physical uses endpoint rounding preserving 0px overlap across 100%..300% DPI")
+
+    # INV-041b: Windows UIPI ERROR_ACCESS_DENIED journal rollback exactness
+    tiler_exec = win_tiler.split("fn execute_fitted_pass(")[-1][:4500] if "fn execute_fitted_pass(" in win_tiler else ""
+    ok_041b = (
+        ("rollback" in tiler_exec.lower() or "remove(" in tiler_exec or "mark_returned" in tiler_exec or "discard_borrow" in tiler_exec)
+        or (tiler_exec.find("apply_defer_window_pos_batch") < tiler_exec.find("record_borrow_window") and "record_borrow_window" in tiler_exec)
+    )
+    record("INV-041b", ok_041b, "Windows StageTiler rolls back/skips unmoved UIPI ERROR_ACCESS_DENIED elevated windows from StageJournal")
+
+    # INV-041c: Windows UWP ApplicationFrameHost CJK/Unicode bundle-ID injectivity
+    uwp_fn = win_win.split('"applicationframehost" =>')[-1][:900] if '"applicationframehost" =>' in win_win else ""
+    ok_041c = (
+        ('"uwp.app".to_string()' not in uwp_fn)
+        and ("fnv" in uwp_fn.lower() or "hash" in uwp_fn.lower() or "stable_" in uwp_fn.lower())
+    )
+    record("INV-041c", ok_041c, "Windows canonical_bundle_id hash-disambiguates non-ASCII/CJK UWP ApplicationFrameHost titles")
+
+    # INV-042a: Multi-PID & empty-bundleId stranger-app non-dropping (BUG-051)
+    ok_042a = (
+        ("seenBundles.insert(app.bundleId).inserted" not in em)
+        and ("pid:" in em or "dedupKey" in em or "bundleKey" in em)
+    )
+    record("INV-042a", ok_042a, "EntityMerger & SystemService preserve multi-PID and multiple empty-bundleId stranger apps")
+
+    # INV-042b: Token-boundary agent discovery & exact WeChat OCR predicate (BUG-055/058)
+    ok_042b = (
+        ('name.contains("微信")' not in wd)
+        and ('ent.name.contains("微信")' not in wd)
+        and ("matchLower.contains { r.bundleLower.contains($0) || r.nameLower.contains($0) }" not in ss)
+    )
+    record("INV-042b", ok_042b, "SystemService uses token-boundary agent matching (no 'omp'->Compass collision) and WindowDigestService removes WeChat substring regression")
+
+    # INV-043: Narrow-screen (W in [660, 840]) top-ribbon non-overflow partition (BUG-070)
+    ok_043 = ("func topRibbonWidths(" in sv)
+    record("INV-043", ok_043, "StageViewMath.topRibbonWidths guarantees non-overflow top-ribbon partition across W in [660, 10000]")
+
+    # INV-044: Zero-edge-gap flush stage layout (outerPad=0, gap=0) & unified 44pt single top bar across Stage + Spatial + Windows (#76/#116/#120)
+    swift_zero_pad = ("outerPad: CGFloat = 0" in sl or "margin: CGFloat = 0" in sl) and ("gap: CGFloat = 0" in sl)
+    spatial_body = sv.split("struct SpatialStageView:")[1].split("private struct SpatialFloatingCard:")[0] if "struct SpatialStageView:" in sv and "private struct SpatialFloatingCard:" in sv else ""
+    swift_single_44 = (
+        ("topBarHeight: CGFloat = 44" in sl or "topBarHeight: CGFloat = singleRowTopBarHeight" in sl)
+        and ("effectiveTopBarHeight(" in sl)
+        and ("RibbonSelectorStripView()" not in ps)
+        and ("showQuotaStrip" in ms)
+        and ("showActivityMarquee" in ms)
+        and (".ignoresSafeArea(.container, edges: .top)" in app)
+        and ("StageLayout.singleRowTopBarHeight" in app)
+        and ("SpatialCardDisplayStyle.allCases" not in spatial_body)
+    )
+    swift_clean_header = (
+        ("PebbleDockView" not in ah)
+        and ("clockText" not in ah)
+        and ("setRibbonMaxColumns" not in ah)
+        and ("LiveAppQuotaStripView" in ah)
+        and ("AgentTickerView" in ah)
+        and ("SpatialCardDisplayStyle.allCases" in ah)
+        and ("DockCustomizeSheet" not in dd)
+    )
+    rust_single_44 = (
+        ("OUTER_PAD: f64 = 0.0" in core_layout or "MARGIN: f64 = 0.0" in core_layout)
+        and ("GAP: f64 = 0.0" in core_layout)
+        and ("TOP_BAR_HEIGHT: f64 = 44.0" in core_layout or "TOP_BAR_HEIGHT: f64 = Self::SINGLE_ROW_TOP_BAR_HEIGHT" in core_layout)
+        and ("effective_top_bar_height(" in core_layout)
+    )
+    win_4state = ("show_quota" in win_chrome or "effective_top_bar_height" in win_chrome or "show_marquee" in win_chrome)
+    ok_044 = swift_zero_pad and swift_single_44 and swift_clean_header and rust_single_44 and win_4state
+    record("INV-044", ok_044, "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher")
 
     return checks

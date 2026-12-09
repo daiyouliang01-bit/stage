@@ -34,11 +34,15 @@ final class StorageService {
   }
 
   private init(dir: URL, dbPath: String, agentsPath: String, migrate: Bool) {
-    let fm = FileManager.default
-    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
     self.appSupportDir = dir; self.dbPath = dbPath; self.agentsConfigPath = agentsPath
-    if migrate { migrateLegacy(fm: fm) }
-    queue.sync { openAndMigrateDB() }
+    // BUG-067-init: perform directory creation, legacy migration & SQLite open off @MainActor on serial FIFO queue.
+    queue.async { [weak self] in
+      guard let self else { return }
+      let fm = FileManager.default
+      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      if migrate { self.migrateLegacy(fm: fm) }
+      self.openAndMigrateDB()
+    }
   }
 
   deinit { finalizeStatements(); if let db { sqlite3_close_v2(db); self.db = nil } }
@@ -193,11 +197,15 @@ final class StorageService {
     }
   }
 
+  func loadStartupSnapshot(messageLimit: Int = 2000, perEntityLimit: Int = 200) -> (messages: [StoredMessage], todos: [TodoTask], rawSettings: [String: Data]) {
+    (loadMessages(limit: messageLimit, perEntityLimit: perEntityLimit), loadTodos(), loadAllRawSettings())
+  }
+
   private func bindText(_ s: OpaquePointer, _ i: Int32, _ v: String) { sqlite3_bind_text(s, i, v, -1, SQLITE_TRANSIENT_VALUE) }
   private func colText(_ s: OpaquePointer, _ i: Int32) -> String { colOptText(s, i) ?? "" }
   private func colOptText(_ s: OpaquePointer, _ i: Int32) -> String? { sqlite3_column_text(s, i).map { String(cString: $0) } }
 
   private static let defaultAgentsJSON = """
-  {"patterns":[{"id":"antigravity","name":"Antigravity","bundleMatch":["com.google.antigravity","antigravity"],"modeLabel":"Workspace Agent"},{"id":"claude","name":"Claude","bundleMatch":["com.anthropic.claudefordesktop","claude"],"modeLabel":"Desktop & Code"},{"id":"omp","name":"OMP","bundleMatch":["local.cli.omp","omp"],"modeLabel":"CLI RPC","cliCommand":"omp"},{"id":"codex","name":"Codex","bundleMatch":["local.cli.codex","codex"],"modeLabel":"CLI / Workspace","cliCommand":"codex"},{"id":"trae","name":"Trae CN","bundleMatch":["trae"],"modeLabel":"AI IDE"},{"id":"opencode","name":"OpenCode","bundleMatch":["opencode"],"modeLabel":"AI Coding"},{"id":"zcode","name":"ZCode","bundleMatch":["zcode"],"modeLabel":"AI Coding"},{"id":"cursor","name":"Cursor","bundleMatch":["cursor"],"modeLabel":"AI IDE"},{"id":"chatgpt","name":"ChatGPT","bundleMatch":["com.openai.chat","chatgpt"],"modeLabel":"Desktop Assistant"},{"id":"doubao","name":"Doubao","bundleMatch":["doubao"],"modeLabel":"Desktop Assistant"},{"id":"workbuddy","name":"WorkBuddy","bundleMatch":["workbuddy"],"modeLabel":"AI Companion"},{"id":"deepseek","name":"DeepSeek Harness","bundleMatch":["deepseek"],"modeLabel":"AI Assistant"}],"customAgents":[]}
+  {"patterns":[{"id":"claude","name":"Claude","bundleMatch":["com.anthropic.claudefordesktop","claude"],"modeLabel":"Desktop & Code","cliCommand":"claude"},{"id":"codex","name":"Codex","bundleMatch":["local.cli.codex","codex"],"modeLabel":"CLI / Workspace","cliCommand":"codex"},{"id":"antigravity","name":"Antigravity","bundleMatch":["com.google.antigravity","antigravity"],"modeLabel":"Workspace Agent"},{"id":"cursor","name":"Cursor","bundleMatch":["com.todesktop.230313mzl4w4u92","cursor"],"modeLabel":"AI IDE"},{"id":"windsurf","name":"Windsurf","bundleMatch":["com.exafunction.windsurf","windsurf"],"modeLabel":"AI IDE"},{"id":"vscode","name":"VS Code","bundleMatch":["com.microsoft.vscode","com.microsoft.vscodeinsiders","visual studio code"],"modeLabel":"Code Editor"},{"id":"zed","name":"Zed","bundleMatch":["dev.zed.zed","zed"],"modeLabel":"Code Editor"},{"id":"aider","name":"Aider","bundleMatch":["local.cli.aider","aider"],"modeLabel":"CLI Coding","cliCommand":"aider"},{"id":"opencode","name":"OpenCode","bundleMatch":["local.cli.opencode","opencode"],"modeLabel":"AI Coding","cliCommand":"opencode"},{"id":"gemini-cli","name":"Gemini CLI","bundleMatch":["local.cli.gemini","gemini-cli"],"modeLabel":"CLI Agent","cliCommand":"gemini"},{"id":"kimi","name":"Kimi","bundleMatch":["com.moonshot.kimi","kimi"],"modeLabel":"AI Assistant"},{"id":"deepseek","name":"DeepSeek","bundleMatch":["com.deepseek.chat","deepseek"],"modeLabel":"AI Assistant"},{"id":"ollama","name":"Ollama","bundleMatch":["com.electron.ollama","ollama"],"modeLabel":"Local LLM","cliCommand":"ollama"},{"id":"lmstudio","name":"LM Studio","bundleMatch":["ai.elementlabs.lmstudio","lmstudio","lm studio"],"modeLabel":"Local LLM"},{"id":"chatgpt","name":"ChatGPT","bundleMatch":["com.openai.chat","chatgpt"],"modeLabel":"Desktop Assistant"},{"id":"trae","name":"Trae","bundleMatch":["com.trae.app","trae"],"modeLabel":"AI IDE"},{"id":"zcode","name":"ZCode","bundleMatch":["local.cli.zcode","zcode"],"modeLabel":"AI Coding","cliCommand":"zcode"},{"id":"omp","name":"OMP","bundleMatch":["local.cli.omp","omp"],"modeLabel":"CLI RPC","cliCommand":"omp"},{"id":"doubao","name":"Doubao","bundleMatch":["com.bytedance.doubao","doubao"],"modeLabel":"Desktop Assistant"},{"id":"workbuddy","name":"WorkBuddy","bundleMatch":["workbuddy"],"modeLabel":"AI Companion"}],"customAgents":[]}
   """
 }

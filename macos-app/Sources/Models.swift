@@ -62,11 +62,18 @@ struct CropROI: Codable, Equatable {
 }
 
 struct WindowBounds: Codable, Equatable { let x, y, width, height: Double }
-struct AppWindowInfo: Codable, Equatable { let windowId: Int; let title: String; let bounds: WindowBounds }
+struct AppWindowInfo: Codable, Equatable {
+  let windowId: Int; let title: String; let bounds: WindowBounds; let pid: Int?
+  init(windowId: Int, title: String, bounds: WindowBounds, pid: Int? = nil) { self.windowId = windowId; self.title = title; self.bounds = bounds; self.pid = pid }
+}
 struct RunningApp: Codable, Equatable {
   let pid: Int; let name, bundleId, appPath: String; let isActive: Bool
-  let windowCount: Int; let primaryWindowId: Int?; let windowTitle: String
-  let bounds: WindowBounds?; let windows: [AppWindowInfo]?
+  let windowCount: Int; let primaryWindowId: Int?; let windowTitle: String; let bounds: WindowBounds?; let windows: [AppWindowInfo]?
+  let processName: String?; let dockBadgeLabel: String?
+  init(pid: Int, name: String, bundleId: String, appPath: String, isActive: Bool, windowCount: Int, primaryWindowId: Int?, windowTitle: String, bounds: WindowBounds?, windows: [AppWindowInfo]?, processName: String? = nil, dockBadgeLabel: String? = nil) {
+    self.pid = pid; self.name = name; self.bundleId = bundleId; self.appPath = appPath; self.isActive = isActive; self.windowCount = windowCount
+    self.primaryWindowId = primaryWindowId; self.windowTitle = windowTitle; self.bounds = bounds; self.windows = windows; self.processName = processName; self.dockBadgeLabel = dockBadgeLabel
+  }
 }
 struct InstalledApp: Codable, Identifiable, Equatable {
   var id: String { "\(bundleId)-\(appPath)" }
@@ -122,6 +129,7 @@ struct StageEntity: Identifiable, Equatable {
   var windowId: Int?; var windowTitle: String; var windowBounds: WindowBounds?; var windowBadge: String?
   var windowCount: Int; var isActive: Bool; var lastActiveAt: Double; var isRunning, isStreaming: Bool
   var unreadCount: Int; var summary, activeSubId: String
+  var processName: String? = nil; var dockBadgeLabel: String? = nil
 
   var hasCliRunner: Bool {
     bundleId == BundleID.ompCLI || bundleId == BundleID.codexCLI || !(cliCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -132,7 +140,7 @@ struct StageEntity: Identifiable, Equatable {
       && windowId == o.windowId && windowTitle == o.windowTitle && windowBounds == o.windowBounds
       && windowBadge == o.windowBadge && windowCount == o.windowCount && isActive == o.isActive
       && isRunning == o.isRunning && isStreaming == o.isStreaming && unreadCount == o.unreadCount
-      && summary == o.summary && activeSubId == o.activeSubId
+      && summary == o.summary && activeSubId == o.activeSubId && dockBadgeLabel == o.dockBadgeLabel
   }
 }
 

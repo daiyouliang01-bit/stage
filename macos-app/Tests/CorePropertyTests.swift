@@ -241,14 +241,49 @@ enum CorePropertyTests {
         if l.showsRightDrawer && rectsOverlap(l.rightDrawer, l.ribbonScrollBar) {
           return "rightDrawer \(l.rightDrawer) overlaps ribbonScrollBar \(l.ribbonScrollBar)"
         }
-        if isFiniteRect(vis) && vis.width >= 660 && vis.height >= 424
-          && (vis.maxX - vis.minX) >= 660 && (vis.maxY - vis.minY) >= 424
-          && vis.origin.x.ulp < StageLayout.gap && vis.origin.y.ulp < StageLayout.gap {
+        let vStd = vis.standardized
+        if isFiniteRect(vis) && vStd.width >= 660 && vStd.height >= 424
+          && (vStd.maxX - vStd.minX) >= 660 && (vStd.maxY - vStd.minY) >= 424
+          && vStd.minX.ulp < 1.0 && vStd.minY.ulp < 1.0 && vStd.maxX.ulp < 1.0 && vStd.maxY.ulp < 1.0 {
           if l.stageSlot.width <= 0 || l.stageSlot.height <= 0 {
             return "valid visible \(vis) yielded empty stageSlot \(l.stageSlot)"
           }
-          if l.showsRightDrawer && l.rightDrawer.minX - l.stageSlot.maxX < 10 - 1e-6 {
-            return "10pt gap between stageSlot and rightDrawer violated"
+          // INV-001d: Zero-edge-gap flush geometry & exact 2D area conservation
+          let v = vis.standardized
+          if abs(l.topBar.minX - v.minX) > 1e-6 || abs(l.topBar.maxX - v.maxX) > 1e-6 || abs(l.topBar.maxY - v.maxY) > 1e-6 {
+            return "topBar not flush to visible edges: \(l.topBar) in \(v)"
+          }
+          if abs(l.ribbonScrollBar.minX - v.minX) > 1e-6 || abs(l.ribbonScrollBar.maxX - v.maxX) > 1e-6 || abs(l.ribbonScrollBar.minY - v.minY) > 1e-6 {
+            return "ribbonScrollBar not flush to visible edges: \(l.ribbonScrollBar) in \(v)"
+          }
+          if abs(l.stageSlot.minX - v.minX) > 1e-6 || abs(l.stageSlot.minY - l.ribbonScrollBar.maxY) > 1e-6 || abs(l.stageSlot.maxY - l.topBar.minY) > 1e-6 {
+            return "stageSlot has edge gap: slot=\(l.stageSlot) top=\(l.topBar) bot=\(l.ribbonScrollBar)"
+          }
+          if l.showsRightDrawer {
+            if abs(l.rightDrawer.minX - l.stageSlot.maxX) > 1e-6 || abs(l.rightDrawer.maxX - v.maxX) > 1e-6 {
+              return "rightDrawer not flush: slot=\(l.stageSlot) drawer=\(l.rightDrawer) vis=\(v)"
+            }
+          } else if abs(l.stageSlot.maxX - v.maxX) > 1e-6 {
+            return "stageSlot right edge not flush: \(l.stageSlot) in \(v)"
+          }
+          // INV-044 (#116): Unified single 44pt top bar across ALL 4 (showQuota, showMarquee) states + exact 2D area conservation
+          for (sq, sm) in [(true, true), (true, false), (false, true), (false, false)] {
+            let effH = StageLayout.effectiveTopBarHeight(showQuota: sq, showMarquee: sm)
+            if effH != 44.0 {
+              return "INV-044 violation: effectiveTopBarHeight(\(sq),\(sm))=\(effH) != 44"
+            }
+            let unified = StageLayout.compute(visible: vis, hasRightDrawer: hasDrawer, topBarHeight: effH)
+            if abs(unified.topBar.height - 44.0) > 1e-6 || abs(unified.stageSlot.height - l.stageSlot.height) > 1e-6 {
+              return "unified 44pt top bar diverged for (\(sq),\(sm)): \(unified)"
+            }
+          }
+          let totalArea = l.topBar.width * l.topBar.height
+            + l.ribbonScrollBar.width * l.ribbonScrollBar.height
+            + l.stageSlot.width * l.stageSlot.height
+            + (l.showsRightDrawer ? l.rightDrawer.width * l.rightDrawer.height : 0)
+          let expectedArea = v.width * v.height
+          if abs(totalArea - expectedArea) > max(1.0, expectedArea * 1e-9) {
+            return "2D area conservation violated: sum=\(totalArea) vs W*H=\(expectedArea)"
           }
         }
         return nil

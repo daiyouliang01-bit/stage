@@ -5,14 +5,24 @@ use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::time::Instant;
 
-use macstage_core::feed::{AgentActivityFeed, AgentSignal};
+use macstage_core::capability::{
+    classify_window_role, fit_window_in_slot, observe_actual_frame, plan_adaptive_columns,
+    ResizableHint, WindowCapabilities,
+};
+use macstage_core::feed::{
+    compute_marquee_frame, extract_title_activity, AgentActivityFeed, AgentSignal,
+    UniversalActivityFeed, UniversalAppSignal,
+};
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{DwmBorderInsets, StageLayout};
 use macstage_core::merger::{EntityMerger, MergeInput};
 use macstage_core::model::{
     AppWindowInfo, DiscoveredAgent, Rect, RunningApp, StoredMessage,
 };
-use macstage_core::quota::QuotaParser;
+use macstage_core::quota::{
+    match_entity_to_quota, parse_universal_quota_json, QuotaAccountInfo, QuotaEntityQuery,
+    QuotaParser, QuotaWindowInfo,
+};
 use macstage_core::ribbon::{FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip};
 use macstage_core::tail::TranscriptIncremental;
 
@@ -385,6 +395,169 @@ fn main() {
                 let g = j.bump_generation();
                 j.record_borrow(black_box(entry.clone()));
                 black_box(j.mark_returned_if_generation("app-chrome", g));
+            },
+        ));
+    }
+
+    // 10. Round 2 Universal Stranger-App Benchmarks (capability, universal quota, marquee)
+    {
+        let slot = Rect::new(12.0, 60.0, 1416.0, 800.0);
+        let mut caps_aspect = WindowCapabilities::new();
+        caps_aspect.aspect_ratio = Some(16.0 / 9.0);
+        results.push(run_bench(
+            "Capability.fit_window_in_slot (16:9)",
+            2_000_000,
+            None,
+            || {
+                black_box(fit_window_in_slot(black_box(slot), black_box(&caps_aspect)));
+            },
+        ));
+
+        let mut caps_fixed = WindowCapabilities::new();
+        caps_fixed.fixed_w = Some(420.0);
+        caps_fixed.fixed_h = Some(560.0);
+        let caps_3 = [caps_fixed, caps_aspect.clone(), WindowCapabilities::new()];
+        results.push(run_bench(
+            "Capability.plan_adaptive_columns (3-col)",
+            500_000,
+            None,
+            || {
+                black_box(plan_adaptive_columns(
+                    black_box(slot),
+                    black_box(&caps_3),
+                    3,
+                    StageLayout::MIN_RIBBON_COLUMN_WIDTH,
+                ));
+            },
+        ));
+
+        let mut learn_caps = WindowCapabilities::new();
+        let req_r = Rect::new(0.0, 0.0, 700.0, 800.0);
+        let act_r = Rect::new(0.0, 0.0, 700.0, 800.0);
+        results.push(run_bench(
+            "Capability.observe_actual_frame (settled)",
+            2_000_000,
+            None,
+            || {
+                black_box(observe_actual_frame(
+                    &mut learn_caps,
+                    black_box(req_r),
+                    black_box(act_r),
+                    ResizableHint::unknown(),
+                ));
+            },
+        ));
+
+        let parent = Some(Rect::new(0.0, 0.0, 1200.0, 800.0));
+        results.push(run_bench(
+            "Capability.classify_window_role",
+            2_000_000,
+            None,
+            || {
+                black_box(classify_window_role(
+                    false,
+                    true,
+                    false,
+                    false,
+                    black_box(Rect::new(200.0, 200.0, 420.0, 300.0)),
+                    parent,
+                ));
+            },
+        ));
+
+        let raw_univ_q = br#"{"provider":"openrouter","used":350,"limit":1000,"tok_s":88.5,"balance":12.4,"currency":"USD","matchAliases":["OpenRouter"],"bundleIds":["com.openrouter.app"],"processNames":["OpenRouter.exe"]}"#;
+        results.push(run_bench(
+            "Quota.parse_universal_quota_json",
+            50_000,
+            None,
+            || {
+                let b = parse_universal_quota_json(black_box(raw_univ_q), Some(1_750_000_000.0), "or.json");
+                black_box(b.accounts.len());
+            },
+        ));
+
+        let accounts: Vec<QuotaAccountInfo> = (0..20)
+            .map(|i| QuotaAccountInfo {
+                id: format!("q-{}", i),
+                provider: format!("tool{}", i),
+                name: format!("Tool {}", i),
+                process_names: vec![format!("Tool{}.exe", i)],
+                windows: vec![QuotaWindowInfo::new(format!("w{}", i), "5h", None, 25.0, None, None, None)],
+                ..Default::default()
+            })
+            .collect();
+        let query = QuotaEntityQuery {
+            bundle_id: Some("com.vendor.Tool17"),
+            process_name: Some("C:\\Apps\\Tool17.exe"),
+            app_name: "Tool 17",
+            window_title: Some("Workspace"),
+            bound_provider: None,
+        };
+        results.push(run_bench(
+            "Quota.match_entity_to_quota (20 accts)",
+            50_000,
+            None,
+            || {
+                let hits = match_entity_to_quota(black_box(&query), black_box(&accounts));
+                black_box(hits.len());
+            },
+        ));
+
+        results.push(run_bench(
+            "Feed.extract_title_activity",
+            500_000,
+            None,
+            || {
+                black_box(extract_title_activity(
+                    Some("Blender - Rendering 67%"),
+                    black_box("Blender - Rendering 68%"),
+                    Some("3"),
+                    None,
+                    false,
+                ));
+            },
+        ));
+
+        let mut ufeed = UniversalActivityFeed::new();
+        let usigs: Vec<UniversalAppSignal> = (0..100)
+            .map(|i| UniversalAppSignal {
+                entity_id: format!("app-{}", i),
+                app_name: format!("App {}", i),
+                window_title: if i % 10 == 0 {
+                    format!("Downloading {}%", (i * 7) % 99 + 1)
+                } else if i % 7 == 0 {
+                    "(3) Inbox".to_string()
+                } else {
+                    "Workspace".to_string()
+                },
+                is_busy: i % 10 == 0,
+                ..Default::default()
+            })
+            .collect();
+        ufeed.ingest(&usigs, 1000.0);
+        results.push(run_bench(
+            "Feed.UniversalActivityFeed (100 apps)",
+            2_000,
+            None,
+            || {
+                ufeed.ingest(black_box(&usigs), 1005.0);
+                let items = ufeed.ticker_items(black_box(&usigs), 1005.0, 12);
+                black_box(items.len());
+            },
+        ));
+
+        results.push(run_bench(
+            "Feed.compute_marquee_frame (5K width)",
+            2_000_000,
+            None,
+            || {
+                black_box(compute_marquee_frame(
+                    black_box(5120.0),
+                    black_box(240.0),
+                    black_box(40.0),
+                    black_box(123.456),
+                    black_box(42.0),
+                ));
             },
         ));
     }

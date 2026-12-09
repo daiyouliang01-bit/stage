@@ -38,12 +38,61 @@ typedef struct MsStageLayout {
   uint8_t shows_ribbon_scroll_bar;
 } MsStageLayout;
 
+typedef struct MsWindowCapabilities {
+  uint8_t resizable_w;
+  uint8_t resizable_h;
+  uint8_t converged;
+  uint8_t access_denied;
+  uint32_t consecutive_mismatches;
+  uint32_t observation_count;
+  double min_w;
+  double min_h;
+  double max_w;
+  double max_h;
+  double fixed_w;
+  double fixed_h;
+  double aspect_ratio;
+  double grid_step_w;
+  double grid_step_h;
+  double grid_base_w;
+  double grid_base_h;
+  double settle_tolerance;
+} MsWindowCapabilities;
+
+typedef struct MsResizableHint {
+  int8_t resizable_w;
+  int8_t resizable_h;
+  uint8_t access_denied;
+  double min_w;
+  double min_h;
+  double max_w;
+  double max_h;
+} MsResizableHint;
+
+typedef struct MsMarqueeFrame {
+  uint8_t should_scroll;
+  double cycle_width;
+  double primary_offset;
+  double primary_x;
+  double secondary_x;
+  uint32_t repeat_count;
+} MsMarqueeFrame;
+
 /* Memory management */
 void ms_string_free(char *ptr);
 
 /* Stage Layout & Geometry */
+double ms_layout_effective_top_bar_height(uint8_t show_quota, uint8_t show_marquee);
 MsStageLayout ms_layout_compute(MsRect visible, uint8_t has_right_drawer);
+MsStageLayout ms_layout_compute_with_top_bar(
+    MsRect visible,
+    uint8_t has_right_drawer,
+    double top_bar_height);
 MsStageLayout ms_layout_compute_top_down(MsRect visible, uint8_t has_right_drawer);
+MsStageLayout ms_layout_compute_top_down_with_top_bar(
+    MsRect visible,
+    uint8_t has_right_drawer,
+    double top_bar_height);
 MsRect ms_layout_clamp_popup(MsRect rect, MsRect safe_rect, MsRect stage_bounds);
 int32_t ms_layout_fit_ribbon_columns(
     MsRect slot,
@@ -62,6 +111,24 @@ uint8_t ms_layout_is_cross_display_move(
     MsPoint from_center,
     MsPoint to_center);
 
+/* Universal Stranger-App Capability Learner & Adaptive Tiler */
+MsWindowCapabilities ms_capability_default(void);
+MsRect ms_capability_fit_in_slot(MsRect slot, const MsWindowCapabilities *caps);
+int32_t ms_capability_observe_frame(
+    MsWindowCapabilities *caps,
+    MsRect requested,
+    MsRect actual,
+    MsResizableHint hint);
+int32_t ms_capability_classify_role(
+    uint8_t is_main_candidate,
+    uint8_t has_owner,
+    uint8_t is_dialog_or_floating,
+    uint8_t is_sheet,
+    MsRect rect,
+    uint8_t has_parent,
+    MsRect parent_rect);
+char *ms_capability_plan_columns_json(const char *input_json);
+
 /* Windows DWM Invisible Shadow-Border Compensation */
 MsDwmInsets ms_dwm_insets(MsRect outer_rect, MsRect visible_rect);
 MsRect ms_dwm_compensate_target(MsRect desired_visible, MsDwmInsets insets);
@@ -71,6 +138,27 @@ MsRect ms_dwm_visible_from_outer(MsRect outer_rect, MsDwmInsets insets);
 char *ms_stable_hash_hex(const char *input);
 double ms_parse_iso8601(const char *input);
 
+/* Universal Marquee Track Math & Activity Signal Bridges */
+MsMarqueeFrame ms_marquee_compute_frame(
+    double viewport_width,
+    double content_width,
+    double gap,
+    double elapsed_seconds,
+    double speed_px_per_sec);
+double ms_marquee_advance_phase(
+    double prev_offset,
+    double dt_seconds,
+    double speed_px_per_sec,
+    double new_cycle_width);
+double ms_marquee_hit_test_x(double tap_x, MsMarqueeFrame frame);
+char *ms_feed_extract_title_json(
+    const char *prev_title,
+    const char *curr_title,
+    const char *badge_label,
+    double progress_pct,
+    uint8_t is_busy);
+char *ms_feed_fair_ticker_json(const char *input_json);
+
 /* JSON Bridges (caller frees non-NULL return value with ms_string_free) */
 char *ms_entity_merge_json(const char *input_json);
 char *ms_quota_parse_magpie_json(const uint8_t *data, size_t len);
@@ -79,6 +167,12 @@ char *ms_quota_parse_drop_json(
     size_t len,
     double fallback_updated_at,
     const char *file_name);
+char *ms_quota_parse_universal_json(
+    const uint8_t *data,
+    size_t len,
+    double fallback_updated_at,
+    const char *file_name);
+char *ms_quota_match_entity_json(const char *input_json);
 char *ms_ribbon_reorder_json(const char *input_json);
 char *ms_focus_rail_order_json(const char *input_json);
 

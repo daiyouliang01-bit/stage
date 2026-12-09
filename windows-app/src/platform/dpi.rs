@@ -148,9 +148,10 @@ impl DpiScale {
 
     /// Anchors a monitor-local logical rectangle onto a monitor's physical origin (`origin_x`, `origin_y`).
     ///
-    /// Crucial for Windows mixed-DPI multi-monitor virtual desktops where a secondary monitor's
-    /// physical origin `(rcWork.left, rcWork.top)` is already in virtual-desktop pixels (including
-    /// negative coordinates when positioned left/above the primary display).
+    /// Uses endpoint rounding (`left = round(ox + min_x * sx)`, `right = round(ox + max_x * sx)`,
+    /// `width = right - left`) so adjacent logical columns ALWAYS map to strictly disjoint physical
+    /// pixel boundaries across ALL Windows DPIs (`100%..300%`) and negative virtual-desktop origins
+    /// (`INV-041a`).
     #[inline]
     pub fn local_logical_to_virtual_physical(
         self,
@@ -158,7 +159,7 @@ impl DpiScale {
         origin_phys_x: f64,
         origin_phys_y: f64,
     ) -> Rect {
-        let scaled = self.logical_to_physical_rect(local_logical);
+        let r = local_logical.sanitized();
         let ox = if origin_phys_x.is_finite() {
             origin_phys_x
         } else {
@@ -169,12 +170,13 @@ impl DpiScale {
         } else {
             0.0
         };
-        Rect::new(
-            (ox + scaled.x).round(),
-            (oy + scaled.y).round(),
-            scaled.width.round(),
-            scaled.height.round(),
-        )
+        let sx = self.scale_x();
+        let sy = self.scale_y();
+        let left = (ox + r.min_x() * sx).round();
+        let right = (ox + r.max_x() * sx).round();
+        let top = (oy + r.min_y() * sy).round();
+        let bottom = (oy + r.max_y() * sy).round();
+        Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
     }
 
     /// Inverse of [`Self::local_logical_to_virtual_physical`]: maps a virtual-desktop physical rect

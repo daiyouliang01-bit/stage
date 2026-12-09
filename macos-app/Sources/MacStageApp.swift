@@ -5,7 +5,7 @@ struct MissionControlRootView: View {
   @EnvironmentObject var store: MissionStore
 
   private enum ActiveSheet: String, Identifiable {
-    case agentRegistry, dockCustomize, commandPalette, settings, cropEditor
+    case agentRegistry, commandPalette, settings, cropEditor
     var id: String { rawValue }
   }
 
@@ -15,7 +15,6 @@ struct MissionControlRootView: View {
         guard store.viewMode == .spatial else { return nil }
         if store.cropEditorEntityId != nil { return .cropEditor }
         if store.agentRegistryOpen { return .agentRegistry }
-        if store.dockCustomizeOpen { return .dockCustomize }
         if store.commandPaletteOpen { return .commandPalette }
         return store.settingsOpen ? .settings : nil
       },
@@ -33,6 +32,10 @@ struct MissionControlRootView: View {
         AmbientNatureBackgroundView(theme: store.theme)
         VStack(spacing: 0) {
           AmbientHeaderView()
+            .frame(maxWidth: .infinity)
+            .frame(height: StageLayout.singleRowTopBarHeight)
+            .background { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
+            .overlay(alignment: .bottom) { Rectangle().fill(palette.rimBorder.opacity(0.65)).frame(height: 0.75) }
           HStack(spacing: 12) {
             SpatialStageView().frame(maxWidth: .infinity, maxHeight: .infinity)
             if store.todosOpen {
@@ -45,6 +48,7 @@ struct MissionControlRootView: View {
           .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.todosOpen)
           .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.activeWorkbenchId)
         }
+        .ignoresSafeArea(.container, edges: .top)
       }
       if let toast = store.toastMessage {
         VStack {
@@ -59,11 +63,11 @@ struct MissionControlRootView: View {
       }
     }
     .preferredColorScheme(store.theme == .dusk ? .dark : .light)
+    .background(SpatialWindowConfigurator())
     .sheet(item: activeSheet) { sheet in
       Group {
         switch sheet {
         case .agentRegistry: AgentRegistryModalView()
-        case .dockCustomize: DockCustomizeSheet()
         case .commandPalette: CommandPaletteModalView()
         case .settings: QuickSettingsModalView()
         case .cropEditor:
@@ -75,17 +79,67 @@ struct MissionControlRootView: View {
   }
 }
 
+/// Ensures the Spatial main NSWindow keeps a completely transparent, separator-free hidden titlebar on macOS 14–27 (`#127`).
+private struct SpatialWindowConfigurator: NSViewRepresentable {
+  final class AnchorView: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      apply()
+    }
+    override func layout() {
+      super.layout()
+      apply()
+    }
+    func apply() {
+      guard let win = window else { return }
+      MainActor.assumeIsolated { AppDelegate.configureMainWindow(win) }
+    }
+  }
+  func makeNSView(context: Context) -> AnchorView { AnchorView() }
+  func updateNSView(_ nsView: AnchorView, context: Context) { nsView.apply() }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
   static weak var sharedStore: MissionStore?
+
+  @MainActor
+  static func configureMainWindow(_ win: NSWindow) {
+    guard !(win is NSPanel), win.identifier?.rawValue != "MacStageMainBackdrop" else { return }
+    if win.titleVisibility != .hidden { win.titleVisibility = .hidden }
+    if !win.titlebarAppearsTransparent { win.titlebarAppearsTransparent = true }
+    if win.titlebarSeparatorStyle != .none { win.titlebarSeparatorStyle = .none }
+    if win.toolbar != nil { win.toolbar = nil }
+    if !win.styleMask.contains(.fullSizeContentView) { win.styleMask.insert(.fullSizeContentView) }
+    if win.isMovableByWindowBackground { win.isMovableByWindowBackground = false }
+    if !win.isOpaque { win.isOpaque = true }
+    win.minSize = NSSize(width: 960, height: 640)
+    if let closeBtn = win.standardWindowButton(.closeButton),
+       let titlebarView = closeBtn.superview {
+      let hideBackdrop: (NSView) -> Void = { sub in
+        guard !(sub is NSButton) else { return }
+        let cls = String(describing: type(of: sub))
+        if sub is NSVisualEffectView || cls.contains("Background") || cls.contains("Backdrop")
+            || cls.contains("Decoration") || cls.contains("Separator") || cls.contains("Pocket")
+            || cls.contains("Material") || cls.contains("Glass") {
+          if !sub.isHidden { sub.isHidden = true }
+          if sub.alphaValue > 0 { sub.alphaValue = 0 }
+        }
+      }
+      for sub in titlebarView.subviews { hideBackdrop(sub) }
+      if let container = titlebarView.superview {
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+        for sub in container.subviews where sub !== titlebarView { hideBackdrop(sub) }
+      }
+    }
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true)
     MainActor.assumeIsolated { Self.sharedStore?.start() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
       for win in NSApp.windows where !(win is NSPanel) && win.identifier?.rawValue != "MacStageMainBackdrop" {
-        win.titleVisibility = .hidden; win.titlebarAppearsTransparent = true
-        win.styleMask.insert(.fullSizeContentView); win.isMovableByWindowBackground = false
-        win.isOpaque = true; win.minSize = NSSize(width: 960, height: 640)
+        MainActor.assumeIsolated { Self.configureMainWindow(win) }
         if win.styleMask.contains(.fullScreen) {
           win.toggleFullScreen(nil)
           if let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame { win.setFrame(vis, display: true) }
@@ -100,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if NSApp.windows.contains(where: { $0.identifier?.rawValue == "MacStageMainBackdrop" && $0.isVisible }) { return false }
     if let mainWin = NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "MacStageMainBackdrop" && $0.frame.width > 400 }) {
+      MainActor.assumeIsolated { Self.configureMainWindow(mainWin) }
       if mainWin.isMiniaturized { mainWin.deminiaturize(nil) }
       else if !mainWin.isVisible { mainWin.alphaValue = 1; mainWin.makeKeyAndOrderFront(nil) }
       MainActor.assumeIsolated { Self.sharedStore?.resumeAfterWindowReopen() }
@@ -133,6 +188,7 @@ struct MacStageNativeApp: App {
     WindowGroup {
       MissionControlRootView().environmentObject(store).frame(minWidth: 960, minHeight: 640).onAppear { store.start() }
     }
+    .windowStyle(.hiddenTitleBar)
     .defaultSize(width: 1480, height: 920)
     .commands {
       CommandGroup(after: .toolbar) {

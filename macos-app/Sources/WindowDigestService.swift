@@ -58,6 +58,15 @@ final class WindowDigestService: ObservableObject {
 
   func digest(for entityId: String) -> WindowDigestSnapshot? { digestsByEntityId[entityId] }
 
+  /// Exact WeChat bundle-ID predicate preventing WeCom / DevTools false positives (`BUG-058` / `INV-042b`).
+  nonisolated static func isWeChatEntity(bundleId: String, name: String) -> Bool {
+    let bid = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if bid == BundleID.wechat.lowercased() { return true }
+    if !bid.isEmpty { return false }
+    let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return n == "微信" || n == "wechat"
+  }
+
   private func refreshOnce(specs: [(entity: StageEntity, roi: CropROI)]) async {
     guard !isScanning, !specs.isEmpty else { lastDebugSummary = "skip(scanning=\(isScanning),specs=\(specs.count))"; return }
     guard CGPreflightScreenCaptureAccess() else { lastDebugSummary = "no_screen_auth"; return }
@@ -69,7 +78,7 @@ final class WindowDigestService: ObservableObject {
       for (ent, rawRoi) in specs {
         if let backoff = timeoutBackoffUntil[ent.id], backoff > now { notes.append("\(ent.name):backoff"); continue }
         guard let win = SCWindowMatcher.match(entity: ent, in: windows) else { notes.append("\(ent.name):nomatch"); continue }
-        let isWeChat = ent.bundleId.lowercased().contains("xinwechat") || ent.name.contains("微信")
+        let isWeChat = Self.isWeChatEntity(bundleId: ent.bundleId, name: ent.name)
         let roi = ((isWeChat && rawRoi == .full) ? (win.frame.width >= 580 ? CropROI(x: 0.34, y: 0.06, width: 0.66, height: 0.66) : CropROI(x: 0.0, y: 0.06, width: 1.0, height: 0.66)) : rawRoi).clamped()
         let full = CGRect(origin: .zero, size: win.frame.size)
         let clip = full.intersection(CGRect(x: roi.x * win.frame.width, y: roi.y * win.frame.height, width: roi.width * win.frame.width, height: roi.height * win.frame.height))
@@ -167,15 +176,43 @@ final class WindowDigestService: ObservableObject {
   private nonisolated static let globalNoise = [
     "在本次会话中表现如何", "差一般好", "差 一般 好", "按 enter", "shift+enter", "@引用", "/选择操作", "跳过权限确认",
     "加入队列", "已使用", "自动压缩阈值", "使用限额", "消耗的使用限额", "mcp 工具", "新建会话", "powertools", "任务进度", "子智能体", "后台任务",
+    "press enter", "type a message", "write a message", "send a message", "rate this response", "new chat", "new session",
+    "mcp tools", "background tasks", "auto-compact", "skip permissions", "enter full screen", "exit full screen", "windowsharingsessionbutton",
   ]
-  private nonisolated static let chatNoise: Set<String> = ["发送", "按住说话", "长按鼠标", "语音输入", "长按鼠标 语音输入", "以下为新消息", "以上为历史消息", "引用"]
+  private nonisolated static let exactChromeNoise: Set<String> = [
+    "window", "close", "minimize", "zoom", "full screen", "toolbar", "title bar", "scroll bar",
+    "关闭", "最小化", "缩放", "全屏幕", "工具栏", "标题栏",
+  ]
+  private nonisolated static let chatNoise: Set<String> = [
+    "发送", "按住说话", "长按鼠标", "语音输入", "长按鼠标 语音输入", "以下为新消息", "以上为历史消息", "引用",
+    "send", "hold to talk", "voice message", "new messages", "unread messages", "reply", "quote", "forward",
+  ]
   private nonisolated static let pureSymbols: Set<String> = ["+", "-", "·", "•", "|", ">", "<", "...", "×"]
+  private nonisolated static let timestampKeywords = [
+    "昨天", "前天", "今天", "星期", "周一", "周二", "周三", "周四", "周五", "周六", "周日", "消息", "刚刚", "上午", "下午",
+    "today", "yesterday", "just now", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    " am", " pm", "am ", "pm ", "ago",
+    "jan ", "feb ", "mar ", "apr ", "may ", "jun ", "jul ", "aug ", "sep ", "oct ", "nov ", "dec ",
+  ]
 
-  private nonisolated static func isBoilerplateNoise(_ raw: String, isChat: Bool, isAgent: Bool) -> Bool {
+  nonisolated static func isBoilerplateNoise(_ raw: String, isChat: Bool, isAgent: Bool) -> Bool {
     let l = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-    if l.isEmpty || globalNoise.contains(where: l.contains) { return true }
+    if l.isEmpty || exactChromeNoise.contains(l) || globalNoise.contains(where: l.contains) { return true }
     if isAgent && (l.hasPrefix("当前额度") || l.contains("gemini 5h") || l.contains("claude/gpt 5h")) { return true }
     return isChat && (chatNoise.contains(l) || l.hasPrefix("长按鼠标") || (l.count <= 2 && pureSymbols.contains(l)))
+  }
+
+  /// Bilingual EN/CJK centered chat timestamp classifier (`BUG-073`).
+  nonisolated static func isChatTimestamp(_ text: String, minX: CGFloat, maxX: CGFloat) -> Bool {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty, t.count <= 26, minX.isFinite, maxX.isFinite, minX > 0.22, maxX < 0.78 else { return false }
+    let l = t.lowercased()
+    if l.contains(":") || l.contains("：") {
+      if l.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) { return true }
+    }
+    if timestampKeywords.contains(where: { l.contains($0) }) { return true }
+    if l.hasSuffix("am") || l.hasSuffix("pm"), l.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) { return true }
+    return false
   }
 
   private nonisolated static func stripLeadingIconGlyph(_ text: String) -> String {
@@ -247,7 +284,7 @@ final class WindowDigestService: ObservableObject {
       var groups: [Bubble] = []
       for r in rows where r.yTop >= 0.14 && r.yTop <= 0.89 && !isBoilerplateNoise(r.text, isChat: true, isAgent: false) && !isOCRFragment(r.text) {
         let t = r.text.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { continue }
-        let role: DigestLineItem.Role = (t.count <= 18 && r.minX > 0.28 && r.maxX < 0.72 && (t.contains(":") || t.contains("昨天") || t.contains("星期") || t.contains("消息")))
+        let role: DigestLineItem.Role = Self.isChatTimestamp(t, minX: r.minX, maxX: r.maxX)
           ? .timestamp : ((r.minX >= 0.34 && (r.maxX >= 0.76 || (r.minX + r.maxX) * 0.5 >= 0.54)) ? .outgoing : .incoming)
         push(&groups, role, t, r, gap: 0.036, cap: 240)
       }

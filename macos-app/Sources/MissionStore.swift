@@ -3,9 +3,24 @@ import Foundation
 import ScreenCaptureKit
 import SwiftUI
 
+/// High-frequency telemetry & downloads container isolated off `MissionStore.objectWillChange` (`BUG-069`).
+@MainActor
+final class TelemetryStoreState: ObservableObject {
+  @Published var gateway = GatewayStatus(port: 7890, online: false, latencyMs: 0, engineLabel: "本机网关")
+  @Published var widgetsTelemetry: WidgetsTelemetry = .empty
+  @Published var downloads: [DownloadFile] = []
+}
+
+/// High-frequency activity marquee feed container isolated off `MissionStore.objectWillChange` (`BUG-069`).
+@MainActor
+final class LiveFeedState: ObservableObject {
+  @Published var latestTickerText = "MacStage 原生单进程引擎就绪"
+  @Published var agentTickerItems: [AgentFeedItem] = []
+}
+
 @MainActor
 final class MissionStore: ObservableObject {
-  enum ExclusiveModal: Equatable { case agentRegistry, commandPalette, settings, dockCustomize }
+  enum ExclusiveModal: Equatable { case agentRegistry, commandPalette, settings }
 
   let projectRoot = AppPaths.projectRoot
 
@@ -23,24 +38,45 @@ final class MissionStore: ObservableObject {
   @Published var lastAppearanceSyncError: String? = nil
 
   @Published var entities: [StageEntity] = []
-  @Published var activeEntityId = EntityID.antigravity
-  @Published var ribbonIds = EntityID.defaultRibbon
+  @Published var activeEntityId = ""
+  @Published var ribbonIds: [String] = EntityID.defaultRibbon
   @Published var spatialRects: [String: SpatialRect] = [:]
   @Published var spatialZOrder: [String] = []
   @Published var messages: [StoredMessage] = []
   @Published var todos: [TodoTask] = []
-  @Published var downloads: [DownloadFile] = []
   @Published var installedApps: [InstalledApp] = []
   @Published var discoveredAgents: [DiscoveredAgent] = []
-  @Published var lastSendTargetId = ""
+  var lastSendTargetId = ""
   @Published var runningApps: [RunningApp] = []
-  @Published var runningAgentIds: Set<String> = []
-  @Published var gateway = GatewayStatus(port: 7890, online: false, latencyMs: 0, engineLabel: "FlClash · 本机代理")
-  @Published var widgetsTelemetry: WidgetsTelemetry = .empty
+  var runningAgentIds: Set<String> = []
+
+  // BUG-069: high-frequency telemetry, downloads & activity feed isolated into dedicated ObservableObject sub-stores.
+  let telemetryState = TelemetryStoreState()
+  let liveFeed = LiveFeedState()
+  var downloads: [DownloadFile] {
+    get { telemetryState.downloads }
+    set { if telemetryState.downloads != newValue { telemetryState.downloads = newValue } }
+  }
+  var gateway: GatewayStatus {
+    get { telemetryState.gateway }
+    set { if telemetryState.gateway != newValue { telemetryState.gateway = newValue } }
+  }
+  var widgetsTelemetry: WidgetsTelemetry {
+    get { telemetryState.widgetsTelemetry }
+    set { if !telemetryState.widgetsTelemetry.hasSamePayload(as: newValue) { telemetryState.widgetsTelemetry = newValue } }
+  }
+  var latestTickerText: String {
+    get { liveFeed.latestTickerText }
+    set { if liveFeed.latestTickerText != newValue { liveFeed.latestTickerText = newValue } }
+  }
+  var agentTickerItems: [AgentFeedItem] {
+    get { liveFeed.agentTickerItems }
+    set { if liveFeed.agentTickerItems != newValue { liveFeed.agentTickerItems = newValue } }
+  }
 
   @Published var shortcuts: [DockShortcutItem] = []
   @Published var workbenches: [CompanionWorkbench] = []
-  @Published var companionHostId = EntityID.antigravity
+  @Published var companionHostId = ""
   @Published var activeWorkbenchId: String? = nil { didSet { schedulePerimeterSync() } }
   @Published var todosOpen = false { didSet { schedulePerimeterSync() } }
   @Published var cropEditorEntityId: String? = nil { didSet { schedulePerimeterSync() } }
@@ -53,7 +89,7 @@ final class MissionStore: ObservableObject {
   @Published var ribbonPinnedIds: [String] = []
   @Published var ribbonOffset = 0
   @Published var ribbonDisplayedIds: [String] = []
-  @Published var finderSelectedPaths: [String] = []
+  var finderSelectedPaths: [String] = []
   @Published var dockLauncherEnabled = true
   @Published var dockLauncherInlineCount = 4
   @Published var dockLauncherApps: [SystemDockAppItem] = []
@@ -70,16 +106,16 @@ final class MissionStore: ObservableObject {
   @Published var quotaAllowAggregatorFallback = false
   @Published var customQuotaDropCount = 0
   @Published var quotaProviderBindings: [String: String] = [:]
+  @Published var showQuotaStrip = true { didSet { schedulePerimeterSync() } }
+  @Published var showActivityMarquee = true { didSet { schedulePerimeterSync() } }
   @Published var spatialAutoArrange = true
   @Published var spatialCollapsedIds: Set<String> = []
-  @Published var hoveredStageEntityId: String? = nil
+  var hoveredStageEntityId: String? = nil
   @Published var spatialLiveOverrideIds: Set<String> = []
   @Published var spatialDigestOverrideIds: Set<String> = []
-  @Published var lastManualFocusSelectAt: Date = .distantPast
+  var lastManualFocusSelectAt: Date = .distantPast
   @Published var toastMessage: String? = nil { didSet { schedulePerimeterSync() } }
-  @Published var clockText = ""
-  @Published var latestTickerText = "MacStage 原生单进程引擎就绪"
-  @Published var agentTickerItems: [AgentFeedItem] = []
+  var clockText = ""
   @Published var isAccessibilityAuthorized = DirectInputInjector.isAccessibilityTrusted(prompt: false)
   @Published var spatialPeekEntityId: String? = nil
 
@@ -102,7 +138,7 @@ final class MissionStore: ObservableObject {
   var spatialPeekActivateObserver: NSObjectProtocol?, systemThemeObserver: NSObjectProtocol?
   var ribbonGlobalKeyMonitor: Any?, ribbonLocalKeyMonitor: Any?
 
-  private var pollTask: Task<Void, Never>?, monitorSleepTask: Task<Void, Never>?, toastClearTask: Task<Void, Never>?
+  private var initialLoadTask: Task<Void, Never>?, pollTask: Task<Void, Never>?, monitorSleepTask: Task<Void, Never>?, toastClearTask: Task<Void, Never>?
   private var lastActiveAtById: [String: Double] = [:], telemetryTickCounter = 0, hasStarted = false, hasShutDown = false
   private var monitorWakeWorkspaceObservers: [NSObjectProtocol] = [], monitorWakeDefaultObservers: [NSObjectProtocol] = []
   private var screenParamsObserver: NSObjectProtocol?, terminateObserver: NSObjectProtocol?, deminiaturizeObserver: NSObjectProtocol?
@@ -112,16 +148,15 @@ final class MissionStore: ObservableObject {
   var monitorWakeObserverCount: Int { monitorWakeWorkspaceObservers.count + monitorWakeDefaultObservers.count }
   var hasScreenParamsObserver: Bool { screenParamsObserver != nil }
 
-  init() { seedInitialWorkbenches(); seedDefaultShortcuts(); clockText = nowHHMM() }
+  init() { seedInitialWorkbenches(); seedDefaultShortcuts(includeInstalledOptional: false) }
 
   private func schedulePerimeterSync() { DispatchQueue.main.async { [weak self] in self?.syncPerimeterIfActive() } }
 
   func start() {
     guard !hasStarted else { return }
-    hasStarted = true; hasShutDown = false; clockText = nowHHMM()
+    hasStarted = true; hasShutDown = false
     captureService.start(); digestService.start(); transcriptService.start(); shelfService.start()
     appCardService.isScanningAllowed = (viewMode == .spatial); appCardService.start()
-    loadInitialNativeState(); appCardService.isScanningAllowed = (viewMode == .spatial)
     refreshAvailableDisplays()
     // BUG-032: screenParamsObserver is isolated from monitorWakeDefaultObservers so all 4 app wake observers always install.
     if screenParamsObserver == nil {
@@ -132,22 +167,22 @@ final class MissionStore: ObservableObject {
     #if MACSTAGE_DEBUG_HARNESS
     startDebugCommandWatcher()
     #endif
-    startNativeMonitorLoop(); installRibbonShortcutMonitors(); installSystemAppearanceObserver(); applyInitialAppearanceOnLaunch()
+    installRibbonShortcutMonitors(); installSystemAppearanceObserver()
     if terminateObserver == nil {
       terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
         MainActor.assumeIsolated { self?.shutdown() }
       }
     }
-    if viewMode == .stage {
-      DispatchQueue.main.asyncAfter(deadline: .now() + StageTiming.restorePerimeterOnLaunchSeconds) { [weak self] in self?.perimeterStage.syncStageLayout(forceRetile: true) }
-    }
+    // BUG-067-init: offload SQLite startup reads, /Applications scan & Downloads scan off @MainActor for instant launch.
+    initialLoadTask?.cancel()
+    initialLoadTask = Task { [weak self] in await self?.loadInitialNativeStateAsync() }
   }
 
   func shutdown() {
     guard !hasShutDown else { return }
     hasShutDown = true; hasStarted = false
-    [pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask].forEach { $0?.cancel() }
-    pollTask = nil; monitorSleepTask = nil; ipcWatcherTask = nil; spatialPersistTask = nil; toastClearTask = nil
+    [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask].forEach { $0?.cancel() }
+    initialLoadTask = nil; pollTask = nil; monitorSleepTask = nil; ipcWatcherTask = nil; spatialPersistTask = nil; toastClearTask = nil
     monitorWakeWorkspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; monitorWakeWorkspaceObservers.removeAll()
     (monitorWakeDefaultObservers + [screenParamsObserver, terminateObserver, deminiaturizeObserver, spatialPeekActivateObserver].compactMap { $0 })
       .forEach { NotificationCenter.default.removeObserver($0) }
@@ -173,25 +208,41 @@ final class MissionStore: ObservableObject {
     toastClearTask = Task { try? await Task.sleep(nanoseconds: StageTiming.toastNanos); if !Task.isCancelled { toastMessage = nil } }
   }
 
-  private func loadInitialNativeState() {
-    messages = storage.loadMessages(); todos = storage.loadTodos()
-    let rawSettings = storage.loadAllRawSettings()
-    applyPersistedSettings(rawSettings)
-    let apps = systemService.listRunningApps()
-    runningApps = apps; discoveredAgents = systemService.discoverAllAgents(runningApps: apps)
-    installedApps = systemService.listInstalledApps(); downloads = systemService.listDownloads(); runningAgentIds = agentRunner.runningEntityIds
+  private func loadInitialNativeStateAsync() async {
+    let db = storage, sysSvc = systemService, telSvc = telemetryService
+    let boot = await Task.detached(priority: .userInitiated) {
+      let snap = db.loadStartupSnapshot()
+      let apps = sysSvc.listRunningApps()
+      let agents = sysSvc.discoverAllAgents(runningApps: apps)
+      let installed = sysSvc.listInstalledApps()
+      let dl = sysSvc.listDownloads()
+      let optPaths: [String: String] = [BundleID.chrome, BundleID.magpie, BundleID.flclash].reduce(into: [:]) { acc, bid in
+        if let p = AppBundleLocator.appPath(bundleId: bid) { acc[bid] = p }
+      }
+      return (snap.messages, snap.todos, snap.rawSettings, apps, agents, installed, dl, optPaths)
+    }.value
+    guard !Task.isCancelled, !hasShutDown else { return }
+
+    messages = boot.0; todos = boot.1
+    applyPersistedSettings(boot.2, installedOptionalPaths: boot.7)
+    runningApps = boot.3; discoveredAgents = boot.4; installedApps = boot.5; downloads = boot.6
+    runningAgentIds = agentRunner.runningEntityIds
+    appCardService.isScanningAllowed = (viewMode == .spatial)
     recomputeEntities()
-    if (rawSettings["spatial_v8_bento_two_rows"].flatMap { try? JSONDecoder().decode(Bool.self, from: $0) }) != true {
+    if (boot.2["spatial_v8_bento_two_rows"].flatMap { try? JSONDecoder().decode(Bool.self, from: $0) }) != true {
       spatialDisplayStyle = .nativeDigest; customCropROIs.removeAll(); spatialRects.removeAll()
       storage.saveSetting(key: "spatial_display_style", value: spatialDisplayStyle.rawValue)
       storage.saveSetting(key: "crop_rois", value: customCropROIs); resetSpatialLayout(silent: true)
       storage.saveSetting(key: "spatial_v8_bento_two_rows", value: true)
     }
-    Task { [weak self] in
-      guard let self else { return }
-      let localTel = await Task.detached(priority: .utility) { [telSvc = self.telemetryService] in telSvc.collectAllLocalOnly() }.value
-      self.applyTelemetry(localTel); await self.refreshTelemetry(forcePing: true, forceQuota: true)
+    applyInitialAppearanceOnLaunch()
+    startNativeMonitorLoop()
+    if viewMode == .stage {
+      DispatchQueue.main.asyncAfter(deadline: .now() + StageTiming.restorePerimeterOnLaunchSeconds) { [weak self] in self?.perimeterStage.syncStageLayout(forceRetile: true) }
     }
+    let localTel = await Task.detached(priority: .utility) { telSvc.collectAllLocalOnly() }.value
+    guard !Task.isCancelled, !hasShutDown else { return }
+    applyTelemetry(localTel); await refreshTelemetry(forcePing: true, forceQuota: true)
   }
 
   func installMonitorWakeObservers() {
@@ -214,7 +265,6 @@ final class MissionStore: ObservableObject {
       while !Task.isCancelled {
         guard let self else { break }
         StageActivity.isIdle = !NSApp.isActive && !self.perimeterStage.isActive
-        let c = self.nowHHMM(); if self.clockText != c { self.clockText = c }
         let ax = DirectInputInjector.isAccessibilityTrusted(prompt: false); if self.isAccessibilityAuthorized != ax { self.isAccessibilityAuthorized = ax }
         self.tilingEngine.hasBlockingModalOrSheet = self.hasBlockingModal
 
@@ -236,7 +286,7 @@ final class MissionStore: ObservableObject {
   }
 
   /// Direct raw-JSON settings load eliminating double JSON roundtrip (`PERF-011`).
-  private func applyPersistedSettings(_ raw: [String: Data]) {
+  private func applyPersistedSettings(_ raw: [String: Data], installedOptionalPaths: [String: String] = [:]) {
     let dec = JSONDecoder()
     func get<T: Decodable>(_ type: T.Type, _ key: String) -> T? { raw[key].flatMap { try? dec.decode(type, from: $0) } }
 
@@ -254,6 +304,8 @@ final class MissionStore: ObservableObject {
     if let v = get([String: String].self, "quota_provider_bindings") { quotaProviderBindings = v }
     if let v = get(String.self, "quota_bar_layout_mode"), let m = QuotaBarLayoutMode(rawValue: v) { quotaBarLayoutMode = m }
     if let v = get(Bool.self, "quota_allow_aggregator_fallback") { quotaAllowAggregatorFallback = v }
+    if let v = get(Bool.self, "show_quota_strip") { showQuotaStrip = v }
+    if let v = get(Bool.self, "show_activity_marquee") { showActivityMarquee = v }
     var legacyCols: Int?
     if let v = get(String.self, "view_mode"), let r = ViewMode.fromPersisted(v) { viewMode = r.mode; legacyCols = r.preferredColumns }
     if let v = get(String.self, "spatial_display_style"), let s = SpatialCardDisplayStyle(rawValue: v) { spatialDisplayStyle = s }
@@ -275,18 +327,23 @@ final class MissionStore: ObservableObject {
     let migratedV2 = get(Bool.self, "dock_shortcuts_v2_migrated") == true
     if let decoded = get([DockShortcutItem].self, "dock_shortcuts"), !decoded.isEmpty {
       if migratedV2 { shortcuts = decoded } else {
-        let fcPath = Self.resolvedAppPath(bundleId: BundleID.flclash, fallback: "/Applications/FlClash.app")
-        let mpPath = Self.resolvedAppPath(bundleId: BundleID.magpie, fallback: "/Applications/magpie.app")
-        var up = decoded.map { $0.type == .gateway ? DockShortcutItem(id: $0.id, type: .flclash, label: "FlClash 节点", expanded: true, appPath: fcPath, bundleId: BundleID.flclash) : $0 }
-        let req: [(DockShortcutItem, Int?)] = [
-          (.init(id: "sc-magpie", type: .magpie, label: "Magpie 路由·额度", expanded: true, appPath: mpPath, bundleId: BundleID.magpie), 2),
-          (.init(id: "sc-flclash", type: .flclash, label: "FlClash 节点", expanded: true, appPath: fcPath, bundleId: BundleID.flclash), nil),
-          (.init(id: "sc-pulse", type: .systemPulse, label: "算力·内存", expanded: true), nil),
-        ]
-        for (item, idx) in req where !up.contains(where: { $0.type == item.type }) { if let i = idx { up.insert(item, at: min(i, up.count)) } else { up.append(item) } }
+        let fcPath = installedOptionalPaths[BundleID.flclash] ?? AppBundleLocator.appPath(bundleId: BundleID.flclash)
+        let mpPath = installedOptionalPaths[BundleID.magpie] ?? AppBundleLocator.appPath(bundleId: BundleID.magpie)
+        var up = decoded.compactMap { item -> DockShortcutItem? in
+          guard item.type == .gateway else { return item }
+          guard let fcPath else { return item }
+          return DockShortcutItem(id: item.id, type: .flclash, label: "FlClash 节点", expanded: true, appPath: fcPath, bundleId: BundleID.flclash)
+        }
+        var optAdds: [(DockShortcutItem, Int?)] = [(.init(id: "sc-pulse", type: .systemPulse, label: "算力·内存", expanded: true), nil)]
+        if let mpPath { optAdds.insert((.init(id: "sc-magpie", type: .magpie, label: "Magpie 路由·额度", expanded: true, appPath: mpPath, bundleId: BundleID.magpie), 2), at: 0) }
+        if let fcPath { optAdds.append((.init(id: "sc-flclash", type: .flclash, label: "FlClash 节点", expanded: true, appPath: fcPath, bundleId: BundleID.flclash), nil)) }
+        for (item, idx) in optAdds where !up.contains(where: { $0.type == item.type }) { if let i = idx { up.insert(item, at: min(i, up.count)) } else { up.append(item) } }
         shortcuts = up; storage.saveSetting(key: "dock_shortcuts", value: up); storage.saveSetting(key: "dock_shortcuts_v2_migrated", value: true)
       }
-    } else if !migratedV2 { storage.saveSetting(key: "dock_shortcuts", value: shortcuts); storage.saveSetting(key: "dock_shortcuts_v2_migrated", value: true) }
+    } else {
+      shortcuts = Self.universalDefaultShortcuts { bid, _ in installedOptionalPaths[bid] }
+      if !migratedV2 { storage.saveSetting(key: "dock_shortcuts", value: shortcuts); storage.saveSetting(key: "dock_shortcuts_v2_migrated", value: true) }
+    }
 
     if let v = get([String: SpatialRect].self, "spatial_geometries") { spatialRects = v }
     if let v = get([String: CropROI].self, "crop_rois") { customCropROIs = v }
@@ -294,7 +351,7 @@ final class MissionStore: ObservableObject {
     if let v = get([String: String].self, "window_aliases") { windowAliases = v }
   }
 
-  static func resolvedAppPath(bundleId: String, fallback: String) -> String { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)?.path ?? fallback }
+  static func resolvedAppPath(bundleId: String, fallback: String) -> String { AppBundleLocator.appPath(bundleId: bundleId, fallbackPath: fallback) ?? fallback }
 
   func recomputeEntities() {
     let merged = EntityMerger.merge(.init(agents: discoveredAgents, runningApps: runningApps, messages: messages, runningAgentIds: runningAgentIds,
@@ -303,7 +360,10 @@ final class MissionStore: ObservableObject {
     if !entities.elementsEqual(result, by: { $0.isVisuallyEquivalent(to: $1) }) { entities = result }
     let nextBase = RibbonStrip.reconcileBaseOrder(existing: ribbonBaseOrderIds, aliveIds: result.filter { $0.windowCount > 0 && $0.pid > 0 }.map(\.id))
     if ribbonBaseOrderIds != nextBase { ribbonBaseOrderIds = nextBase }
-    if !entities.contains(where: { $0.id == activeEntityId }), let first = entities.first { activeEntityId = first.id }
+    if !entities.contains(where: { $0.id == activeEntityId }),
+       let first = entities.first(where: { $0.windowCount > 0 && $0.pid > 0 }) ?? entities.first { activeEntityId = first.id }
+    if companionHostId.isEmpty || !entities.contains(where: { $0.id == companionHostId }),
+       let host = entities.first(where: { $0.kind == .agent }) ?? entities.first { companionHostId = host.id }
     ensureSpatialDefaults(); transcriptService.updateTargets(entities: result, cliMessages: messages); appCardService.updateTargets(entities: result)
     let activeCount = entities.filter(\.isRunning).count
     let nextTicker = entities.first(where: \.isStreaming).map { "\($0.name) 正在执行本地流式任务 · 当前在线 \(activeCount) 项" }
@@ -316,13 +376,25 @@ final class MissionStore: ObservableObject {
     if agentRegistryOpen != (modal == .agentRegistry) { agentRegistryOpen = (modal == .agentRegistry) }
     if commandPaletteOpen != (modal == .commandPalette) { commandPaletteOpen = (modal == .commandPalette) }
     if settingsOpen != (modal == .settings) { settingsOpen = (modal == .settings) }
-    if dockCustomizeOpen != (modal == .dockCustomize) { dockCustomizeOpen = (modal == .dockCustomize) }
+    if dockCustomizeOpen { dockCustomizeOpen = false }
   }
 
   func setAgentRegistryOpen(_ open: Bool) { open ? openExclusiveModal(.agentRegistry) : (agentRegistryOpen ? (agentRegistryOpen = false) : ()) }
   func setCommandPaletteOpen(_ open: Bool) { open ? openExclusiveModal(.commandPalette) : (commandPaletteOpen ? (commandPaletteOpen = false) : ()) }
   func setSettingsOpen(_ open: Bool) { open ? openExclusiveModal(.settings) : (settingsOpen ? (settingsOpen = false) : ()) }
-  func setDockCustomizeOpen(_ open: Bool) { open ? openExclusiveModal(.dockCustomize) : (dockCustomizeOpen ? (dockCustomizeOpen = false) : ()) }
+  func setDockCustomizeOpen(_ open: Bool) { dockCustomizeOpen = false }
+
+  func setShowQuotaStrip(_ show: Bool) {
+    guard showQuotaStrip != show else { return }
+    showQuotaStrip = show; storage.saveSetting(key: "show_quota_strip", value: show)
+    if show { Task { await refreshQuotaAccounts(force: false) } }
+  }
+
+  func setShowActivityMarquee(_ show: Bool) {
+    guard showActivityMarquee != show else { return }
+    showActivityMarquee = show; storage.saveSetting(key: "show_activity_marquee", value: show)
+    if show { refreshAgentTicker() }
+  }
 
   func setGlobalShortcutsEnabled(_ enabled: Bool) {
     guard globalShortcutsEnabled != enabled else { return }

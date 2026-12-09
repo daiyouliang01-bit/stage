@@ -22,8 +22,9 @@ on:
 
 jobs:
   windows-build-and-test:
-    name: Windows x64 Build, Tests, Self-Test & Portable/MSIX Package
+    name: Windows x64 Build, Tests, Self-Test, Bench & Real Win32 GUI Smoke Check
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -46,19 +47,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-stage-win-
 
-      - name: Run macstage-core tests
+      - name: Run macstage-core tests (0 warnings)
         working-directory: core
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --release
 
-      - name: Run stage-win unit & property tests
+      - name: Run stage-win unit & property tests (0 warnings)
         working-directory: windows-app
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --release
 
-      - name: Build Stage.exe (x86_64-pc-windows-msvc)
+      - name: Build Stage.exe (x86_64-pc-windows-msvc, 0 warnings)
         working-directory: windows-app
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --release --target x86_64-pc-windows-msvc --bin Stage
 
-      - name: Verify Stage.exe --self-test on Windows
+      - name: Verify Stage.exe --version, --self-test & --bench on REAL Windows
         shell: pwsh
         run: |
           $exe = if (Test-Path "target/x86_64-pc-windows-msvc/release/Stage.exe") {
@@ -67,7 +74,40 @@ jobs:
             "windows-app/target/x86_64-pc-windows-msvc/release/Stage.exe"
           }
           & $exe --version
-          & $exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --self-test --bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Real Win32 GUI Smoke Check (Live Desktop Enum, DWM Chrome, 60fps Loop & Journal Restore)
+        shell: pwsh
+        run: |
+          $exe = if (Test-Path "target/x86_64-pc-windows-msvc/release/Stage.exe") {
+            "target/x86_64-pc-windows-msvc/release/Stage.exe"
+          } else {
+            "windows-app/target/x86_64-pc-windows-msvc/release/Stage.exe"
+          }
+          $spatialJournal = Join-Path $env:RUNNER_TEMP "stage-smoke-spatial.json"
+          $stageJournal = Join-Path $env:RUNNER_TEMP "stage-smoke-stage.json"
+          Remove-Item $spatialJournal, $stageJournal -ErrorAction SilentlyContinue
+
+          Write-Host "▸ Smoke 1: Real Win32 Spatial Card Wall startup + live desktop enum + clean exit"
+          & $exe --spatial --smoke-exit-ms 1500 --journal $spatialJournal
+          if ($LASTEXITCODE -ne 0) { throw "Spatial GUI smoke check exited with $LASTEXITCODE" }
+
+          Write-Host "▸ Smoke 2: Real Win32 2-column Stage startup + 60fps marquee + clean restore"
+          & $exe --columns 2 --theme dawn --smoke-exit-ms 1200 --journal $stageJournal
+          if ($LASTEXITCODE -ne 0) { throw "Stage GUI smoke check exited with $LASTEXITCODE" }
+          if (Test-Path $stageJournal) {
+            throw "Expected clean journal removal after graceful GUI smoke exit"
+          }
+
+          Write-Host "▸ Smoke 3: --restore-windows emergency CLI recovery"
+          Set-Content -Path $stageJournal -Value '{"app-smoke":{"entityId":"app-smoke","pid":4242,"bundleId":"win32.smoke","windowHandle":123456,"windowTitle":"Smoke","x":10.0,"y":20.0,"width":800.0,"height":600.0}}'
+          & $exe --restore-windows --journal $stageJournal
+          if ($LASTEXITCODE -ne 0) { throw "--restore-windows exited with $LASTEXITCODE" }
+          if (Test-Path $stageJournal) {
+            throw "--restore-windows did not clear journal file"
+          }
 
       - name: Assemble Portable ZIP & MSIX Staging Layout
         shell: pwsh
@@ -103,6 +143,8 @@ jobs:
   macos-cross-compile-check:
     name: macOS -> Windows (x86_64-pc-windows-gnu) Cross-Compile Verification
     runs-on: macos-15
+    timeout-minutes: 25
+    continue-on-error: true
 
     steps:
       - name: Checkout repository

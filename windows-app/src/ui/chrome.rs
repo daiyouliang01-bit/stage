@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use macstage_core::feed::{compute_marquee_frame, MarqueeFrame};
+use macstage_core::layout::StageLayout;
 use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
 use serde::{Deserialize, Serialize};
@@ -131,6 +133,8 @@ pub enum ChromeAction {
     SetColumns(usize),
     ToggleTheme,
     ToggleShelf,
+    ToggleQuotaStrip,
+    ToggleActivityMarquee,
     SelectEntity(String),
     TogglePinEntity(String),
     ReorderRibbon { from_id: String, to_index: isize },
@@ -143,27 +147,247 @@ pub enum ChromeAction {
     Quit,
 }
 
-/// Top ambient bar quota + activity marquee state.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct MarqueeState {
-    pub segments: Vec<String>,
-    pub scroll_offset_px: f64,
-    pub speed_px_per_sec: f64,
+/// Returns unified single top-bar height via `macstage_core::layout::StageLayout::effective_top_bar_height`
+/// (ALWAYS `44pt` across all 4 Quota/Marquee toggle states; Quota + Activity Marquee share the
+/// spacious center of the single `44pt` top bar, `#116`/`INV-044`).
+#[inline]
+pub fn effective_top_bar_height(show_quota_strip: bool, show_activity_marquee: bool) -> f64 {
+    StageLayout::effective_top_bar_height(show_quota_strip, show_activity_marquee)
 }
 
-impl MarqueeState {
-    pub fn new(speed_px_per_sec: f64) -> Self {
+/// Pure geometry partition for the unified single `44pt` top bar (`#116`, `INV-044`):
+/// - Left zone: compact brand + display/theme badge (NO duplicate 1/2/3-col switcher — bottom rail only!).
+/// - Center zone: Quota strip + Activity Marquee cleanly sharing the spacious center according to
+///   `(show_quota_strip, show_activity_marquee)` with strict zero overlap across `[640, 5120]pt`.
+/// - Right zone: Quota & Feed quick-toggle pills (`ToggleQuotaStrip`, `ToggleActivityMarquee`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopBarLayout {
+    pub bounds: Rect,
+    pub left_rect: Rect,
+    pub center_rect: Rect,
+    pub quota_rect: Option<Rect>,
+    pub marquee_rect: Option<Rect>,
+    pub quota_toggle_rect: Rect,
+    pub feed_toggle_rect: Rect,
+}
+
+impl TopBarLayout {
+    pub const HEIGHT: f64 = StageLayout::TOP_BAR_HEIGHT;
+
+    /// Computes strictly contained, pairwise-disjoint zones inside a single `44pt` top bar.
+    pub fn compute(
+        bar_width: f64,
+        bar_height: f64,
+        show_quota_strip: bool,
+        show_activity_marquee: bool,
+    ) -> Self {
+        let w = if bar_width.is_finite() {
+            bar_width.max(0.0)
+        } else {
+            0.0
+        };
+        let h = if bar_height.is_finite() && bar_height > 0.0 {
+            bar_height
+        } else {
+            Self::HEIGHT
+        };
+        let bounds = Rect::new(0.0, 0.0, w, h);
+        let pad_x = 12.0_f64.min(w * 0.05);
+        let pad_y = 6.0_f64.min((h - 16.0).max(0.0) * 0.5);
+        let item_h = (h - pad_y * 2.0).max(16.0).min(h);
+        let gap: f64 = 8.0;
+
+        // Right controls: Quota + Feed toggle pills (never duplicate 1/2/3 column buttons here!).
+        let toggle_w: f64 = if w >= 900.0 { 78.0 } else { 66.0 };
+        let right_total = (toggle_w * 2.0 + gap).min((w - pad_x * 2.0).max(0.0));
+        let eff_toggle_w = ((right_total - gap).max(0.0) * 0.5).floor();
+        let right_start = (w - pad_x - (eff_toggle_w * 2.0 + gap)).max(pad_x);
+        let quota_toggle_rect = Rect::new(right_start, pad_y, eff_toggle_w, item_h);
+        let feed_x = (right_start + eff_toggle_w + gap).min(w);
+        let feed_toggle_rect = Rect::new(
+            feed_x,
+            pad_y,
+            eff_toggle_w.min((w - feed_x).max(0.0)),
+            item_h,
+        );
+
+        // Left compact status badge ("STAGE · Display · Dusk" — zero column switcher!).
+        let avail_before_right = (right_start - pad_x - gap).max(0.0);
+        let left_base_w: f64 = if w >= 1200.0 {
+            196.0
+        } else if w >= 860.0 {
+            164.0
+        } else {
+            124.0
+        };
+        let left_w = left_base_w.min((avail_before_right * 0.42).floor());
+        let left_rect = Rect::new(pad_x, pad_y, left_w.max(0.0), item_h);
+
+        // Spacious center zone between left badge and right toggles.
+        let center_x = (left_rect.max_x() + gap).min(right_start);
+        let center_max_x = (right_start - gap).max(center_x);
+        let center_w = (center_max_x - center_x).max(0.0);
+        let center_rect = Rect::new(center_x, pad_y, center_w, item_h);
+
+        let (quota_rect, marquee_rect) = if center_w <= 2.0 {
+            (None, None)
+        } else {
+            match (show_quota_strip, show_activity_marquee) {
+                (true, true) => {
+                    let split_gap = 10.0_f64.min(center_w * 0.1);
+                    let usable = (center_w - split_gap).max(0.0);
+                    let q_w = (usable * 0.42).clamp(0.0, usable.min(480.0)).floor();
+                    let m_x = center_x + q_w + split_gap;
+                    let m_w = (center_max_x - m_x).max(0.0);
+                    (
+                        if q_w > 1.0 {
+                            Some(Rect::new(center_x, pad_y, q_w, item_h))
+                        } else {
+                            None
+                        },
+                        if m_w > 1.0 {
+                            Some(Rect::new(m_x, pad_y, m_w, item_h))
+                        } else {
+                            None
+                        },
+                    )
+                }
+                (true, false) => (Some(center_rect), None),
+                (false, true) => (None, Some(center_rect)),
+                (false, false) => (None, None),
+            }
+        };
+
         Self {
-            segments: Vec::new(),
-            scroll_offset_px: 0.0,
-            speed_px_per_sec: speed_px_per_sec.clamp(8.0, 240.0),
+            bounds,
+            left_rect,
+            center_rect,
+            quota_rect,
+            marquee_rect,
+            quota_toggle_rect,
+            feed_toggle_rect,
         }
     }
 
+    /// Static clickable control buttons hosted by the Top Bar (never includes `SetColumns`).
+    pub fn static_control_actions(&self) -> Vec<(Rect, ChromeAction)> {
+        vec![
+            (self.quota_toggle_rect, ChromeAction::ToggleQuotaStrip),
+            (self.feed_toggle_rect, ChromeAction::ToggleActivityMarquee),
+        ]
+    }
+}
+
+/// One clickable item inside the top ambient quota & universal stranger-app activity marquee.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarqueeSegment {
+    pub id: String,
+    /// Optional target Stage entity ID for click-to-focus ANY stranger window.
+    pub entity_id: Option<String>,
+    pub text: String,
+    pub is_urgent: bool,
+    pub is_live: bool,
+    /// Start X offset along the logical marquee strip (in px).
+    pub start_x: f64,
+    /// Estimated/measured chip width along the strip (in px).
+    pub width_px: f64,
+}
+
+impl MarqueeSegment {
+    pub fn estimate_width_px(text: &str) -> f64 {
+        let mut units = 0.0f64;
+        for ch in text.chars() {
+            units += if ch.is_ascii() { 7.8 } else { 14.0 };
+        }
+        (units + 24.0).clamp(56.0, 520.0)
+    }
+}
+
+/// Top ambient bar universal quota + multi-app activity marquee state.
+///
+/// Drives seamless 60fps double-buffered GDI+ wraparound scrolling via
+/// `macstage_core::feed::compute_marquee_frame` with hover-pause and click-to-focus hit testing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarqueeState {
+    pub segments: Vec<String>,
+    pub items: Vec<MarqueeSegment>,
+    pub scroll_offset_px: f64,
+    pub elapsed_secs: f64,
+    pub content_width_px: f64,
+    pub gap_px: f64,
+    pub speed_px_per_sec: f64,
+    pub paused_on_hover: bool,
+}
+
+impl Default for MarqueeState {
+    fn default() -> Self {
+        Self::new(38.0)
+    }
+}
+
+impl MarqueeState {
+    pub const SEGMENT_GAP_PX: f64 = 18.0;
+    pub const TRACK_WRAP_GAP_PX: f64 = 64.0;
+
+    pub fn new(speed_px_per_sec: f64) -> Self {
+        let safe_speed = if speed_px_per_sec.is_finite() {
+            speed_px_per_sec.clamp(8.0, 240.0)
+        } else {
+            38.0
+        };
+        Self {
+            segments: Vec::new(),
+            items: Vec::new(),
+            scroll_offset_px: 0.0,
+            elapsed_secs: 0.0,
+            content_width_px: 0.0,
+            gap_px: Self::TRACK_WRAP_GAP_PX,
+            speed_px_per_sec: safe_speed,
+            paused_on_hover: false,
+        }
+    }
+
+    /// Sets plain text segments (preserved for backward compatibility) and computes strip layout.
     pub fn set_segments(&mut self, segments: Vec<String>) {
-        self.segments = segments;
-        if self.segments.is_empty() {
+        let rich = segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| MarqueeSegment {
+                id: format!("seg-{}", i),
+                entity_id: None,
+                text,
+                is_urgent: false,
+                is_live: false,
+                start_x: 0.0,
+                width_px: 0.0,
+            })
+            .collect();
+        self.set_rich_segments(rich);
+    }
+
+    /// Sets clickable rich marquee segments (quota pills + universal stranger-app activity chips)
+    /// and lays out monotonic non-overlapping strip coordinates.
+    pub fn set_rich_segments(&mut self, mut items: Vec<MarqueeSegment>) {
+        let mut cursor = 0.0f64;
+        for (idx, item) in items.iter_mut().enumerate() {
+            if idx > 0 {
+                cursor += Self::SEGMENT_GAP_PX;
+            }
+            let w = if item.width_px.is_finite() && item.width_px >= 24.0 {
+                item.width_px
+            } else {
+                MarqueeSegment::estimate_width_px(&item.text)
+            };
+            item.start_x = cursor;
+            item.width_px = w;
+            cursor += w;
+        }
+        self.segments = items.iter().map(|it| it.text.clone()).collect();
+        self.items = items;
+        self.content_width_px = cursor;
+        if self.items.is_empty() {
             self.scroll_offset_px = 0.0;
+            self.elapsed_secs = 0.0;
         }
     }
 
@@ -177,17 +401,114 @@ impl MarqueeState {
         }
     }
 
-    /// Advances marquee scroll smoothly with wraparound around `content_width_px`.
+    /// Advances marquee scroll smoothly with overflow-safe Euclidean wraparound around
+    /// `content_width_px` (`INV-040b`: never produces NaN/Inf even on extreme `dt_secs`).
     pub fn advance(&mut self, dt_secs: f64, content_width_px: f64) {
-        if !dt_secs.is_finite()
+        if self.paused_on_hover
+            || !dt_secs.is_finite()
             || dt_secs <= 0.0
             || !content_width_px.is_finite()
             || content_width_px <= 1.0
         {
             return;
         }
-        self.scroll_offset_px =
-            (self.scroll_offset_px + self.speed_px_per_sec * dt_secs) % content_width_px;
+        let speed = if self.speed_px_per_sec.is_finite() {
+            self.speed_px_per_sec.clamp(8.0, 240.0)
+        } else {
+            self.speed_px_per_sec = 38.0;
+            38.0
+        };
+        let period = content_width_px / speed;
+        let dt_mod = if period.is_finite() && period > 0.0 {
+            dt_secs.rem_euclid(period)
+        } else {
+            0.0
+        };
+        let cur = if self.scroll_offset_px.is_finite() {
+            self.scroll_offset_px.rem_euclid(content_width_px)
+        } else {
+            0.0
+        };
+        let next = (cur + speed * dt_mod).rem_euclid(content_width_px);
+        self.scroll_offset_px = if next.is_finite() { next } else { 0.0 };
+        let next_elapsed = self.elapsed_secs + dt_secs.min(10.0);
+        if next_elapsed.is_finite() {
+            self.elapsed_secs = next_elapsed;
+        }
+    }
+
+    /// Advances marquee clock and computes a seamless wraparound `MarqueeFrame` via
+    /// `macstage_core::feed::compute_marquee_frame` across any screen width `[640, 10000]`.
+    pub fn advance_viewport(&mut self, dt_secs: f64, viewport_width_px: f64) -> MarqueeFrame {
+        if !self.paused_on_hover && dt_secs.is_finite() && dt_secs > 0.0 {
+            self.elapsed_secs += dt_secs.min(0.25);
+        }
+        let frame = self.frame_for_viewport(viewport_width_px);
+        self.scroll_offset_px = frame.primary_offset;
+        frame
+    }
+
+    /// Computes the current seamless marquee frame for `viewport_width_px`.
+    pub fn frame_for_viewport(&self, viewport_width_px: f64) -> MarqueeFrame {
+        let track_w = if self.content_width_px > 1.0 {
+            self.content_width_px
+        } else {
+            MarqueeSegment::estimate_width_px(&self.ticker_text())
+        };
+        compute_marquee_frame(
+            viewport_width_px,
+            track_w,
+            self.gap_px,
+            self.elapsed_secs,
+            self.speed_px_per_sec,
+        )
+    }
+
+    /// Hit-tests a pointer click at `click_x` inside `[marquee_left_x, marquee_left_x + viewport_width_px]`
+    /// against both primary and seamless wraparound marquee copies, returning the clicked stranger
+    /// app's `entity_id` for immediate click-to-focus.
+    pub fn hit_test_click(
+        &self,
+        click_x: f64,
+        marquee_left_x: f64,
+        viewport_width_px: f64,
+    ) -> Option<String> {
+        if self.items.is_empty()
+            || !click_x.is_finite()
+            || !marquee_left_x.is_finite()
+            || !viewport_width_px.is_finite()
+            || viewport_width_px <= 1.0
+        {
+            return None;
+        }
+        if click_x < marquee_left_x || click_x > marquee_left_x + viewport_width_px {
+            return None;
+        }
+        let frame = self.frame_for_viewport(viewport_width_px);
+        let copy_count = if frame.should_scroll {
+            frame.repeat_count.max(2)
+        } else {
+            1
+        };
+        for copy_idx in 0..copy_count {
+            let copy_origin = marquee_left_x
+                + if copy_idx == 0 {
+                    frame.primary_x
+                } else if copy_idx == 1 {
+                    frame.secondary_x
+                } else {
+                    frame.primary_x + (copy_idx as f64) * frame.cycle_width
+                };
+            let local_x = click_x - copy_origin;
+            for seg in &self.items {
+                if local_x >= seg.start_x && local_x <= seg.start_x + seg.width_px {
+                    if let Some(ref eid) = seg.entity_id {
+                        return Some(eid.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -196,6 +517,9 @@ impl MarqueeState {
 pub struct BottomRailItem {
     pub entity_id: String,
     pub label: String,
+    /// Optional matched universal quota badge (e.g. `"82%"`, `"64t/s"`).
+    #[serde(default)]
+    pub quota_badge: Option<String>,
     pub rect: Rect,
     pub is_visible_in_stage: bool,
     pub is_pinned: bool,
@@ -204,9 +528,12 @@ pub struct BottomRailItem {
     pub is_streaming: bool,
 }
 
-/// Drag-to-reorder & double-click warm-gold pin state machine for the 40pt bottom rail.
+/// Drag-to-reorder, double-click warm-gold pin, and bottom-left `1 | 2 | 3` column switcher
+/// state machine for the 40pt bottom rail (single authoritative location for column switching!).
 #[derive(Debug, Clone, Default)]
 pub struct BottomRailState {
+    /// Segmented `1 | 2 | 3` column switcher buttons anchored at the bottom-left of the 40pt rail.
+    pub column_buttons: Vec<(usize, Rect)>,
     pub items: Vec<BottomRailItem>,
     pub dragging_id: Option<String>,
     pub drag_origin_x: f64,
@@ -220,7 +547,8 @@ impl BottomRailState {
     pub const DOUBLE_CLICK_MS: u64 = 380;
     pub const DRAG_THRESHOLD_PX: f64 = 6.0;
 
-    /// Computes horizontal pill rects inside a 40pt bottom rail client rect.
+    /// Computes bottom-left `1 | 2 | 3` column switcher rects and horizontal entity pill rects
+    /// inside a 40pt bottom rail client rect (strictly pairwise disjoint!).
     pub fn layout_pills(
         &mut self,
         rail_client: Rect,
@@ -229,21 +557,40 @@ impl BottomRailState {
         active_id: Option<&str>,
         streaming_ids: &std::collections::HashSet<String>,
     ) {
+        self.column_buttons.clear();
         self.items.clear();
-        if viewport.ordered_ids.is_empty() || rail_client.is_empty() {
+        if rail_client.is_empty() {
             return;
         }
         let pad_x = 12.0;
         let pad_y = 5.0;
         let gap = 6.0;
-        let n = viewport.ordered_ids.len();
-        let avail_w = (rail_client.width - pad_x * 2.0 - gap * ((n.saturating_sub(1)) as f64))
-            .max(60.0);
-        let pill_w = (avail_w / (n as f64)).floor().clamp(64.0, 172.0);
         let pill_h = (rail_client.height - pad_y * 2.0).max(20.0);
 
+        // Bottom-left 1 / 2 / 3 column switcher (only place in chrome where column buttons live!).
+        let btn_w = if rail_client.width >= 320.0 { 30.0 } else { 24.0 };
+        let btn_gap = 4.0;
+        let mut cursor_x = rail_client.min_x() + pad_x;
+        for col in 1..=3usize {
+            let r = Rect::new(cursor_x, rail_client.min_y() + pad_y, btn_w, pill_h);
+            self.column_buttons.push((col, r));
+            cursor_x += btn_w + btn_gap;
+        }
+        let pills_start_x = cursor_x + 8.0;
+
+        if viewport.ordered_ids.is_empty() {
+            return;
+        }
+        let n = viewport.ordered_ids.len();
+        let avail_w = (rail_client.max_x()
+            - pad_x
+            - pills_start_x
+            - gap * ((n.saturating_sub(1)) as f64))
+            .max(60.0);
+        let pill_w = (avail_w / (n as f64)).floor().clamp(64.0, 172.0);
+
         for (idx, id) in viewport.ordered_ids.iter().enumerate() {
-            let x = rail_client.min_x() + pad_x + (idx as f64) * (pill_w + gap);
+            let x = pills_start_x + (idx as f64) * (pill_w + gap);
             let y = rail_client.min_y() + pad_y;
             let is_pinned = idx < viewport.pinned_count;
             let is_frozen = viewport.frozen_ids.iter().any(|f| f == id);
@@ -252,6 +599,7 @@ impl BottomRailState {
             self.items.push(BottomRailItem {
                 entity_id: id.clone(),
                 label,
+                quota_badge: None,
                 rect: Rect::new(x, y, pill_w, pill_h),
                 is_visible_in_stage,
                 is_pinned,
@@ -262,12 +610,24 @@ impl BottomRailState {
         }
     }
 
+    pub fn hit_test_column_button(&self, pt: Point) -> Option<usize> {
+        self.column_buttons
+            .iter()
+            .find(|(_, r)| r.contains_point(pt))
+            .map(|(cols, _)| *cols)
+    }
+
     pub fn hit_test(&self, pt: Point) -> Option<&BottomRailItem> {
         self.items.iter().find(|it| it.rect.contains_point(pt))
     }
 
     /// Starts a potential click or drag gesture on mouse-down.
     pub fn on_pointer_down(&mut self, pt: Point) -> Option<String> {
+        if self.hit_test_column_button(pt).is_some() {
+            self.dragging_id = None;
+            self.drag_moved = false;
+            return None;
+        }
         let hit = self.hit_test(pt)?;
         let id = hit.entity_id.clone();
         self.dragging_id = Some(id.clone());
@@ -289,10 +649,13 @@ impl BottomRailState {
         self.drag_moved
     }
 
-    /// Finishes mouse-up: emits `ReorderRibbon` if dragged across slots, `TogglePinEntity` on
-    /// double-click (warm-gold pin!), or `SelectEntity` on single click.
+    /// Finishes mouse-up: emits `SetColumns(1|2|3)` on bottom-left column buttons, `ReorderRibbon`
+    /// if dragged across slots, `TogglePinEntity` on double-click (warm-gold pin!), or
+    /// `SelectEntity` on single click.
     pub fn on_pointer_up(&mut self, pt: Point, now_ms: u64) -> Option<ChromeAction> {
-        let from_id = self.dragging_id.take()?;
+        let Some(from_id) = self.dragging_id.take() else {
+            return self.hit_test_column_button(pt).map(ChromeAction::SetColumns);
+        };
         let was_drag = self.drag_moved;
         self.drag_moved = false;
 
@@ -496,9 +859,22 @@ pub struct ChromeRenderSnapshot {
     pub theme: ThemeTone,
     pub view_mode: ViewMode,
     pub columns: usize,
+    /// Configurable toggle: show Universal Quota Strip in the center of the single `44pt` top bar (`true` by default).
+    pub show_quota_strip: bool,
+    /// Configurable toggle: show Universal Activity Marquee in the center of the single `44pt` top bar (`true` by default).
+    pub show_activity_marquee: bool,
+    pub quota_items: Vec<MarqueeSegment>,
+    pub activity_items: Vec<MarqueeSegment>,
     pub marquee_text: String,
     pub marquee_offset_px: f64,
+    pub marquee_items: Vec<MarqueeSegment>,
+    pub marquee_elapsed_secs: f64,
+    pub marquee_speed_px_per_sec: f64,
+    pub marquee_content_width_px: f64,
+    pub marquee_gap_px: f64,
+    pub marquee_paused: bool,
     pub monitor_label: String,
+    pub rail_column_buttons: Vec<(usize, Rect)>,
     pub rail_items: Vec<BottomRailItem>,
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_open: bool,
@@ -516,16 +892,18 @@ pub mod win32 {
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
 
+    use macstage_core::feed::compute_marquee_frame;
     use macstage_core::layout::StageLayout;
     use macstage_core::model::{Point, Rect};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+        GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RestoreDC, RoundRect, SaveDC,
+        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
         FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
         TRANSPARENT,
@@ -575,6 +953,7 @@ pub mod win32 {
     pub const WM_STAGE_TRAY: u32 = WM_APP + 42;
     pub const TIMER_MARQUEE_ID: usize = 1;
     pub const TIMER_POLL_ID: usize = 2;
+    pub const TIMER_SMOKE_EXIT_ID: usize = 3;
 
     const MENU_SPATIAL: usize = 2001;
     const MENU_COL1: usize = 2002;
@@ -584,9 +963,28 @@ pub mod win32 {
     const MENU_SHELF: usize = 2006;
     const MENU_RESTORE: usize = 2007;
     const MENU_QUIT: usize = 2008;
+    const MENU_TOGGLE_QUOTA: usize = 2009;
+    const MENU_TOGGLE_MARQUEE: usize = 2010;
 
     static RENDER_STATE: OnceLock<Mutex<ChromeRenderSnapshot>> = OnceLock::new();
     static PENDING_ACTIONS: OnceLock<Mutex<Vec<ChromeAction>>> = OnceLock::new();
+    static TOP_BAR_HIT_CHIPS: OnceLock<Mutex<Vec<(Rect, ChromeAction)>>> = OnceLock::new();
+
+    fn update_top_bar_hit_chips(chips: Vec<(Rect, ChromeAction)>) {
+        let cell = TOP_BAR_HIT_CHIPS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = chips;
+        }
+    }
+
+    fn hit_test_top_bar_action(pt: Point) -> Option<ChromeAction> {
+        let cell = TOP_BAR_HIT_CHIPS.get()?;
+        let guard = cell.lock().ok()?;
+        guard
+            .iter()
+            .find(|(r, _)| r.contains_point(pt))
+            .map(|(_, act)| act.clone())
+    }
 
     pub fn update_render_snapshot(snapshot: ChromeRenderSnapshot) {
         let cell = RENDER_STATE.get_or_init(|| Mutex::new(snapshot.clone()));
@@ -735,13 +1133,14 @@ pub mod win32 {
                 if !hwnd.is_null() {
                     unsafe {
                         SetLayeredWindowAttributes(hwnd, 0, 246, LWA_ALPHA);
-                        apply_dwm_chrome_style(hwnd, true);
+                        // Zero-edge-gap flush perimeter panels (`DWMWCP_DONOTROUND = 1`).
+                        apply_dwm_chrome_style(hwnd, true, false);
                     }
                 }
             }
             if !spatial_hwnd.is_null() {
                 unsafe {
-                    apply_dwm_chrome_style(spatial_hwnd, true);
+                    apply_dwm_chrome_style(spatial_hwnd, true, true);
                 }
             }
 
@@ -761,11 +1160,35 @@ pub mod win32 {
             host.start_clipboard_listener();
             if !host.top_bar_hwnd.is_null() {
                 unsafe {
-                    SetTimer(host.top_bar_hwnd, TIMER_MARQUEE_ID, 33, None);
+                    // 60fps smooth double-buffered GDI+ marquee pulse (~16ms) + 1s poll timer.
+                    SetTimer(host.top_bar_hwnd, TIMER_MARQUEE_ID, 16, None);
                     SetTimer(host.top_bar_hwnd, TIMER_POLL_ID, 1000, None);
                 }
             }
             Some(host)
+        }
+
+        /// Schedules a deterministic smoke-test auto-exit timer (`--smoke-exit-ms`).
+        pub fn schedule_smoke_exit(&self, duration_ms: u32) {
+            if !self.top_bar_hwnd.is_null() {
+                unsafe {
+                    SetTimer(
+                        self.top_bar_hwnd,
+                        TIMER_SMOKE_EXIT_ID,
+                        duration_ms.max(100),
+                        None,
+                    );
+                }
+            }
+        }
+
+        /// Requests an immediate redraw of the TopBar for 60fps marquee frames.
+        pub fn invalidate_top_bar(&self) {
+            if !self.top_bar_hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(self.top_bar_hwnd, null(), 0);
+                }
+            }
         }
 
         fn install_tray_icon(&mut self) {
@@ -862,12 +1285,15 @@ pub mod win32 {
                     self.top_bar_hwnd,
                     self.bottom_rail_hwnd,
                     self.shelf_hwnd,
-                    self.spatial_hwnd,
                 ] {
                     if !hwnd.is_null() {
-                        apply_dwm_chrome_style(hwnd, is_dark);
+                        apply_dwm_chrome_style(hwnd, is_dark, false);
                         InvalidateRect(hwnd, null(), 0);
                     }
+                }
+                if !self.spatial_hwnd.is_null() {
+                    apply_dwm_chrome_style(self.spatial_hwnd, is_dark, true);
+                    InvalidateRect(self.spatial_hwnd, null(), 0);
                 }
                 if !self.backdrop_hwnd.is_null() {
                     InvalidateRect(self.backdrop_hwnd, null(), 0);
@@ -876,19 +1302,34 @@ pub mod win32 {
         }
 
         /// Runs the native Win32 message loop, calling `on_tick` on each timer/action pulse.
+        /// Return `false` from `on_tick` to terminate the message loop cleanly.
         pub fn run_event_loop<F>(&self, mut on_tick: F)
         where
-            F: FnMut(&[ChromeAction], bool),
+            F: FnMut(&[ChromeAction], bool) -> bool,
         {
             let mut msg: MSG = unsafe { zeroed() };
             unsafe {
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                     let is_clipboard = msg.message == WM_CLIPBOARDUPDATE;
+                    let is_marquee_tick =
+                        msg.message == WM_TIMER && msg.wParam == TIMER_MARQUEE_ID;
+                    let is_smoke_exit =
+                        msg.message == WM_TIMER && msg.wParam == TIMER_SMOKE_EXIT_ID;
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    if is_smoke_exit {
+                        PostQuitMessage(0);
+                        break;
+                    }
                     let actions = drain_pending_actions();
                     if !actions.is_empty() || is_clipboard || msg.message == WM_TIMER {
-                        on_tick(&actions, is_clipboard);
+                        if !on_tick(&actions, is_clipboard) {
+                            PostQuitMessage(0);
+                            break;
+                        }
+                        if is_marquee_tick {
+                            self.invalidate_top_bar();
+                        }
                     }
                 }
             }
@@ -1018,7 +1459,7 @@ pub mod win32 {
         }
     }
 
-    unsafe fn apply_dwm_chrome_style(hwnd: HWND, is_dark: bool) {
+    unsafe fn apply_dwm_chrome_style(hwnd: HWND, is_dark: bool, rounded: bool) {
         let dark: i32 = if is_dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1026,8 +1467,9 @@ pub mod win32 {
             &dark as *const i32 as *const _,
             size_of::<i32>() as u32,
         );
-        // DWMWCP_ROUND = 2 (Windows 11 native rounded corners)
-        let corner: i32 = 2;
+        // DWMWCP_DONOTROUND = 1 (flush edge-to-edge Stage panels with 0 corner gap),
+        // DWMWCP_ROUND = 2 (Spatial Card Wall window).
+        let corner: i32 = if rounded { 2 } else { 1 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -1174,6 +1616,8 @@ pub mod win32 {
                     MENU_COL3 => push_action(ChromeAction::SetColumns(3)),
                     MENU_THEME => push_action(ChromeAction::ToggleTheme),
                     MENU_SHELF => push_action(ChromeAction::ToggleShelf),
+                    MENU_TOGGLE_QUOTA => push_action(ChromeAction::ToggleQuotaStrip),
+                    MENU_TOGGLE_MARQUEE => push_action(ChromeAction::ToggleActivityMarquee),
                     MENU_RESTORE => push_action(ChromeAction::RestoreAllWindows),
                     MENU_QUIT => {
                         push_action(ChromeAction::Quit);
@@ -1190,13 +1634,30 @@ pub mod win32 {
                 );
                 let x = (lparam & 0xFFFF) as i16 as f64;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
-                if kind_raw == ChromePanelKind::BottomRail as isize {
+                if kind_raw == ChromePanelKind::TopBar as isize {
+                    if msg == WM_LBUTTONUP {
+                        if let Some(act) = hit_test_top_bar_action(Point::new(x, y)) {
+                            push_action(act);
+                        }
+                    }
+                } else if kind_raw == ChromePanelKind::BottomRail as isize {
                     if let Some(cell) = RENDER_STATE.get() {
                         if let Ok(snap) = cell.lock() {
+                            let pt = Point::new(x, y);
+                            if msg == WM_LBUTTONUP {
+                                if let Some(&(cols, _)) = snap
+                                    .rail_column_buttons
+                                    .iter()
+                                    .find(|(_, r)| r.contains_point(pt))
+                                {
+                                    push_action(ChromeAction::SetColumns(cols));
+                                    return 0;
+                                }
+                            }
                             if let Some(hit) = snap
                                 .rail_items
                                 .iter()
-                                .find(|it| it.rect.contains_point(Point::new(x, y)))
+                                .find(|it| it.rect.contains_point(pt))
                             {
                                 if msg == WM_LBUTTONDBLCLK {
                                     push_action(ChromeAction::TogglePinEntity(
@@ -1245,6 +1706,8 @@ pub mod win32 {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(MENU_THEME, "Toggle Dusk / Dawn Theme (Ctrl+Alt+D)");
         add(MENU_SHELF, "Toggle Clipboard Shelf (Ctrl+Alt+S)");
+        add(MENU_TOGGLE_QUOTA, "Toggle Quota Strip (Top Bar)");
+        add(MENU_TOGGLE_MARQUEE, "Toggle Activity Marquee (Top Bar)");
         add(MENU_RESTORE, "Restore All Borrowed Windows (Ctrl+Alt+R)");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(MENU_QUIT, "Quit Stage (Ctrl+Alt+Q)");
@@ -1312,6 +1775,342 @@ pub mod win32 {
         EndPaint(hwnd, &ps);
     }
 
+    unsafe fn draw_top_bar_contents(
+        hdc: HDC,
+        rc: &RECT,
+        snap: &ChromeRenderSnapshot,
+        palette: &WinPalette,
+    ) {
+        let mut hit_chips: Vec<(Rect, ChromeAction)> = Vec::new();
+        let bar_w = (rc.right - rc.left).max(1) as f64;
+        let bar_h = (rc.bottom - rc.top).max(1) as f64;
+        let layout = super::TopBarLayout::compute(
+            bar_w,
+            bar_h,
+            snap.show_quota_strip,
+            snap.show_activity_marquee,
+        );
+
+        // Unified single 44pt top bar (`#116`, `INV-044`):
+        // - Left: compact brand + monitor/theme badge (NO clock, NO custom-app icons, NO duplicate 1/2/3 column switcher!).
+        // - Center: Quota strip + Activity Marquee share the spacious center with zero overlap across all 4 toggle states.
+        // - Right: compact Quota / Feed quick-toggle pills.
+        let header = format!("STAGE · {} · {}", snap.monitor_label, snap.theme.title());
+        let mut left_rc = RECT {
+            left: layout.left_rect.min_x().round() as i32,
+            top: layout.left_rect.min_y().round() as i32,
+            right: layout.left_rect.max_x().round() as i32,
+            bottom: layout.left_rect.max_y().round() as i32,
+        };
+        SetTextColor(hdc, palette.accent.to_colorref());
+        let w_header = to_wide(&header);
+        DrawTextW(
+            hdc,
+            w_header.as_ptr(),
+            -1,
+            &mut left_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let draw_toggle = |rect: Rect,
+                           active: bool,
+                           label: &str,
+                           act: ChromeAction,
+                           hits: &mut Vec<(Rect, ChromeAction)>| {
+            let left = rect.min_x().round() as i32;
+            let top = rect.min_y().round() as i32;
+            let right = rect.max_x().round() as i32;
+            let bottom = rect.max_y().round() as i32;
+            let border = if active {
+                palette.accent
+            } else {
+                palette.rim_border
+            };
+            let fill = if active {
+                palette.card_elevated_bg
+            } else {
+                palette.card_bg
+            };
+            let pen = CreatePen(PS_SOLID, 1, border.to_colorref());
+            let br = CreateSolidBrush(fill.to_colorref());
+            let old_pen = SelectObject(hdc, pen);
+            let old_br = SelectObject(hdc, br);
+            RoundRect(hdc, left, top, right, bottom, 8, 8);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_br);
+            DeleteObject(pen);
+            DeleteObject(br);
+            let mut tr = RECT {
+                left: left + 6,
+                top,
+                right: (right - 6).max(left + 6),
+                bottom,
+            };
+            SetTextColor(
+                hdc,
+                if active {
+                    palette.text_primary.to_colorref()
+                } else {
+                    palette.text_muted.to_colorref()
+                },
+            );
+            let w_lbl = to_wide(label);
+            DrawTextW(
+                hdc,
+                w_lbl.as_ptr(),
+                -1,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            hits.push((rect, act));
+        };
+        draw_toggle(
+            layout.quota_toggle_rect,
+            snap.show_quota_strip,
+            if snap.show_quota_strip {
+                "Quota ON"
+            } else {
+                "Quota OFF"
+            },
+            ChromeAction::ToggleQuotaStrip,
+            &mut hit_chips,
+        );
+        draw_toggle(
+            layout.feed_toggle_rect,
+            snap.show_activity_marquee,
+            if snap.show_activity_marquee {
+                "Feed ON"
+            } else {
+                "Feed OFF"
+            },
+            ChromeAction::ToggleActivityMarquee,
+            &mut hit_chips,
+        );
+
+        // Center zone of the unified single 44pt top bar:
+        // (true,true) -> Quota + Marquee side-by-side (zero overlap)
+        // (true,false) -> Quota fills center
+        // (false,true) -> Marquee fills center
+        // (false,false) -> clean empty spacer
+        if let Some(q_rect) = layout.quota_rect {
+            let q_left = q_rect.min_x().round() as i32;
+            let q_right = q_rect.max_x().round() as i32;
+            let strip_top = q_rect.min_y().round() as i32;
+            let strip_bottom = q_rect.max_y().round() as i32;
+            let saved = SaveDC(hdc);
+            IntersectClipRect(hdc, q_left, strip_top, q_right, strip_bottom);
+            let mut x = q_left;
+            for seg in &snap.quota_items {
+                let w_txt = to_wide(&seg.text);
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                let text_len = w_txt.len().saturating_sub(1) as i32;
+                let chip_w = if text_len > 0
+                    && GetTextExtentPoint32W(hdc, w_txt.as_ptr(), text_len, &mut sz) != 0
+                {
+                    (sz.cx + 20).max(52)
+                } else {
+                    seg.width_px.round() as i32
+                };
+                if x > q_right {
+                    break;
+                }
+                let x1 = (x + chip_w).min(q_right);
+                let border_c = if seg.is_urgent {
+                    palette.urgent_amber
+                } else if seg.is_live {
+                    palette.live_green
+                } else {
+                    palette.accent
+                };
+                let pen = CreatePen(PS_SOLID, 1, border_c.to_colorref());
+                let br = CreateSolidBrush(palette.card_elevated_bg.to_colorref());
+                let old_pen = SelectObject(hdc, pen);
+                let old_br = SelectObject(hdc, br);
+                RoundRect(hdc, x, strip_top + 1, x1, strip_bottom - 1, 8, 8);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_br);
+                DeleteObject(pen);
+                DeleteObject(br);
+                let mut tr = RECT {
+                    left: x + 8,
+                    top: strip_top + 1,
+                    right: (x1 - 8).max(x + 8),
+                    bottom: strip_bottom - 1,
+                };
+                SetTextColor(
+                    hdc,
+                    if seg.is_urgent {
+                        palette.urgent_amber.to_colorref()
+                    } else {
+                        palette.text_primary.to_colorref()
+                    },
+                );
+                DrawTextW(
+                    hdc,
+                    w_txt.as_ptr(),
+                    -1,
+                    &mut tr,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                if let Some(ref eid) = seg.entity_id {
+                    hit_chips.push((
+                        Rect::new(
+                            x as f64,
+                            strip_top as f64,
+                            (x1 - x).max(1) as f64,
+                            (strip_bottom - strip_top) as f64,
+                        ),
+                        ChromeAction::SelectEntity(eid.clone()),
+                    ));
+                }
+                x = x1 + 8;
+            }
+            RestoreDC(hdc, saved);
+        }
+
+        if let Some(m_rect) = layout.marquee_rect {
+            let m_left = m_rect.min_x().round() as i32;
+            let m_right = m_rect.max_x().round() as i32;
+            let strip_top = m_rect.min_y().round() as i32;
+            let strip_bottom = m_rect.max_y().round() as i32;
+            let viewport_w = (m_right - m_left).max(1) as f64;
+            let saved = SaveDC(hdc);
+            IntersectClipRect(hdc, m_left, strip_top, m_right, strip_bottom);
+
+            let feed_items = if !snap.activity_items.is_empty() {
+                &snap.activity_items
+            } else {
+                &snap.marquee_items
+            };
+            if feed_items.is_empty() {
+                let mut marquee_rc = RECT {
+                    left: m_left,
+                    top: strip_top,
+                    right: m_right,
+                    bottom: strip_bottom,
+                };
+                SetTextColor(hdc, palette.text_secondary.to_colorref());
+                let w_marquee = to_wide(&snap.marquee_text);
+                DrawTextW(
+                    hdc,
+                    w_marquee.as_ptr(),
+                    -1,
+                    &mut marquee_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            } else {
+                let mut chip_metrics: Vec<(f64, f64, &super::MarqueeSegment)> =
+                    Vec::with_capacity(feed_items.len());
+                let mut cursor_x = 0.0f64;
+                for (i, seg) in feed_items.iter().enumerate() {
+                    if i > 0 {
+                        cursor_x += super::MarqueeState::SEGMENT_GAP_PX;
+                    }
+                    let w_txt = to_wide(&seg.text);
+                    let mut sz = SIZE { cx: 0, cy: 0 };
+                    let text_len = w_txt.len().saturating_sub(1) as i32;
+                    let measured = if text_len > 0
+                        && GetTextExtentPoint32W(hdc, w_txt.as_ptr(), text_len, &mut sz) != 0
+                    {
+                        (sz.cx as f64 + 22.0).max(52.0)
+                    } else {
+                        seg.width_px.max(52.0)
+                    };
+                    chip_metrics.push((cursor_x, measured, seg));
+                    cursor_x += measured;
+                }
+
+                let frame = compute_marquee_frame(
+                    viewport_w,
+                    cursor_x.max(1.0),
+                    snap.marquee_gap_px,
+                    snap.marquee_elapsed_secs,
+                    snap.marquee_speed_px_per_sec,
+                );
+                let copies = if frame.should_scroll {
+                    frame.repeat_count.max(2)
+                } else {
+                    1
+                };
+                for copy_idx in 0..copies {
+                    let origin_x = (m_left as f64)
+                        + if copy_idx == 0 {
+                            frame.primary_x
+                        } else if copy_idx == 1 {
+                            frame.secondary_x
+                        } else {
+                            frame.primary_x + (copy_idx as f64) * frame.cycle_width
+                        };
+                    for &(rel_x, chip_w, seg) in &chip_metrics {
+                        let x0 = (origin_x + rel_x).round() as i32;
+                        let x1 = (origin_x + rel_x + chip_w).round() as i32;
+                        if x1 < m_left || x0 > m_right {
+                            continue;
+                        }
+                        let border_c = if seg.is_urgent {
+                            palette.urgent_amber
+                        } else if seg.is_live {
+                            palette.live_green
+                        } else {
+                            palette.rim_border
+                        };
+                        let fill_c = if seg.is_urgent || seg.is_live {
+                            palette.card_elevated_bg
+                        } else {
+                            palette.card_bg
+                        };
+                        let pen = CreatePen(PS_SOLID, 1, border_c.to_colorref());
+                        let br = CreateSolidBrush(fill_c.to_colorref());
+                        let old_pen = SelectObject(hdc, pen);
+                        let old_br = SelectObject(hdc, br);
+                        RoundRect(hdc, x0, strip_top + 1, x1, strip_bottom - 1, 8, 8);
+                        SelectObject(hdc, old_pen);
+                        SelectObject(hdc, old_br);
+                        DeleteObject(pen);
+                        DeleteObject(br);
+
+                        let mut tr = RECT {
+                            left: x0 + 10,
+                            top: strip_top + 1,
+                            right: x1 - 10,
+                            bottom: strip_bottom - 1,
+                        };
+                        SetTextColor(
+                            hdc,
+                            if seg.is_urgent {
+                                palette.urgent_amber.to_colorref()
+                            } else {
+                                palette.text_primary.to_colorref()
+                            },
+                        );
+                        let w_seg = to_wide(&seg.text);
+                        DrawTextW(
+                            hdc,
+                            w_seg.as_ptr(),
+                            -1,
+                            &mut tr,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        if let Some(ref eid) = seg.entity_id {
+                            hit_chips.push((
+                                Rect::new(
+                                    x0 as f64,
+                                    strip_top as f64,
+                                    (x1 - x0).max(1) as f64,
+                                    (strip_bottom - strip_top) as f64,
+                                ),
+                                ChromeAction::SelectEntity(eid.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+            RestoreDC(hdc, saved);
+        }
+        update_top_bar_hit_chips(hit_chips);
+    }
+
+
     unsafe fn draw_panel_contents(
         hdc: HDC,
         rc: &RECT,
@@ -1340,44 +2139,63 @@ pub mod win32 {
         SetBkMode(hdc, TRANSPARENT as i32);
 
         if kind_raw == ChromePanelKind::TopBar as isize {
-            let header = format!(
-                "STAGE  ·  {}  ·  {}  ·  {} Col",
-                snap.monitor_label,
-                snap.theme.title(),
-                snap.columns
-            );
-            let mut top_rc = RECT {
-                left: 16,
-                top: 10,
-                right: rc.right - 16,
-                bottom: 42,
-            };
-            SetTextColor(hdc, palette.accent.to_colorref());
-            let w_header = to_wide(&header);
-            DrawTextW(
-                hdc,
-                w_header.as_ptr(),
-                -1,
-                &mut top_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-
-            let mut marquee_rc = RECT {
-                left: 16 - (snap.marquee_offset_px.round() as i32 % 480),
-                top: 48,
-                right: rc.right - 16,
-                bottom: rc.bottom - 10,
-            };
-            SetTextColor(hdc, palette.text_primary.to_colorref());
-            let w_marquee = to_wide(&snap.marquee_text);
-            DrawTextW(
-                hdc,
-                w_marquee.as_ptr(),
-                -1,
-                &mut marquee_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+            draw_top_bar_contents(hdc, rc, snap, palette);
         } else if kind_raw == ChromePanelKind::BottomRail as isize {
+            // Bottom-left 1 | 2 | 3 column switcher (only location in chrome — zero duplicate in Top Bar!)
+            for &(cols, r) in &snap.rail_column_buttons {
+                let is_sel = snap.columns == cols;
+                let border_color = if is_sel {
+                    palette.accent
+                } else {
+                    palette.rim_border
+                };
+                let fill = if is_sel {
+                    palette.card_elevated_bg
+                } else {
+                    palette.card_bg
+                };
+                let pen = CreatePen(PS_SOLID, 1, border_color.to_colorref());
+                let br = CreateSolidBrush(fill.to_colorref());
+                let old_pen = SelectObject(hdc, pen);
+                let old_br = SelectObject(hdc, br);
+                RoundRect(
+                    hdc,
+                    r.min_x().round() as i32,
+                    r.min_y().round() as i32,
+                    r.max_x().round() as i32,
+                    r.max_y().round() as i32,
+                    8,
+                    8,
+                );
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_br);
+                DeleteObject(pen);
+                DeleteObject(br);
+
+                let mut tr = RECT {
+                    left: r.min_x().round() as i32 + 6,
+                    top: r.min_y().round() as i32,
+                    right: r.max_x().round() as i32 - 4,
+                    bottom: r.max_y().round() as i32,
+                };
+                SetTextColor(
+                    hdc,
+                    if is_sel {
+                        palette.accent.to_colorref()
+                    } else {
+                        palette.text_secondary.to_colorref()
+                    },
+                );
+                let lbl = format!("{}", cols);
+                let w_lbl = to_wide(&lbl);
+                DrawTextW(
+                    hdc,
+                    w_lbl.as_ptr(),
+                    -1,
+                    &mut tr,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             for item in &snap.rail_items {
                 let border_color = if item.is_pinned {
                     palette.ribbon_pin_tint
@@ -1410,7 +2228,10 @@ pub mod win32 {
                 DeleteObject(br);
 
                 let prefix = if item.is_pinned { "★ " } else { "" };
-                let label = format!("{}{}", prefix, item.label);
+                let label = match item.quota_badge.as_deref() {
+                    Some(badge) if !badge.is_empty() => format!("{}{} · {}", prefix, item.label, badge),
+                    _ => format!("{}{}", prefix, item.label),
+                };
                 let mut tr = RECT {
                     left: item.rect.min_x().round() as i32 + 8,
                     top: item.rect.min_y().round() as i32,

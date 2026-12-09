@@ -96,42 +96,71 @@ pub struct StageLayout {
 }
 
 impl StageLayout {
-    pub const MARGIN: f64 = 12.0;
-    pub const GAP: f64 = 10.0;
-    pub const TOP_BAR_HEIGHT: f64 = 102.0;
+    /// Zero outer padding for flush edge-to-edge Stage geometry (`#76`, `INV-001d`, `INV-044`).
+    pub const OUTER_PAD: f64 = 0.0;
+    /// Alias of [`Self::OUTER_PAD`] kept for backward compatibility (`0.0` flush edges).
+    pub const MARGIN: f64 = 0.0;
+    /// Zero inter-region seam gap for flush edge-to-edge Stage geometry (`#76`, `INV-001d`).
+    pub const GAP: f64 = 0.0;
+    /// Unified single-row top bar height (`44pt`, ALWAYS `44pt` across all 4 Quota/Marquee toggle
+    /// states — Quota strip & Activity Marquee live inside the spacious center of the single `44pt`
+    /// bar with NO Row 2, granting Stage +40pt vertical height uniformly, `#116`/`INV-044`).
+    pub const SINGLE_ROW_TOP_BAR_HEIGHT: f64 = 44.0;
+    /// Default & unified top bar height (`44pt` single row, NO Row 2).
+    pub const TOP_BAR_HEIGHT: f64 = 44.0;
     pub const LEFT_RAIL_WIDTH: f64 = 74.0;
     pub const RIGHT_DRAWER_WIDTH: f64 = 266.0;
     pub const RIBBON_SCROLL_BAR_HEIGHT: f64 = 40.0;
-    pub const RIBBON_SCROLL_BAR_GAP: f64 = 8.0;
+    pub const RIBBON_SCROLL_BAR_GAP: f64 = 0.0;
     pub const MIN_SLOT_WIDTH: f64 = 360.0;
     pub const MIN_SLOT_HEIGHT: f64 = 240.0;
     pub const MIN_RIBBON_COLUMN_WIDTH: f64 = 240.0;
-    pub const MIN_MANAGEABLE_WINDOW_WIDTH: f64 = 220.0;
-    pub const MIN_MANAGEABLE_WINDOW_HEIGHT: f64 = 150.0;
+    pub const MIN_MANAGEABLE_WINDOW_WIDTH: f64 = 160.0;
+    pub const MIN_MANAGEABLE_WINDOW_HEIGHT: f64 = 110.0;
     pub const MAX_CREDIBLE_MIN_WIDTH: f64 = 860.0;
 
-    /// Computes stage geometry in AppKit screen coordinates (origin bottom-left, Y upward).
-    /// Matches `StageLayout.compute(visible:hasRightDrawer:)` on standard screens while guaranteeing
-    /// strict pairwise disjointness (`stage_slot`, `top_bar`, `ribbon_scroll_bar`, `right_drawer`)
-    /// on arbitrarily small/adversarial/ULP-collapsed screen sizes (`BUG-002`, `#31`, `#34`).
+    /// Returns the unified single top-bar height (`44.0`) across ALL 4 `(show_quota, show_marquee)`
+    /// toggle states (`#116`, `INV-044`). Quota strip & Activity Marquee share the center of the
+    /// single `44pt` bar rather than adding a Row 2.
+    #[inline]
+    pub const fn effective_top_bar_height(_show_quota: bool, _show_marquee: bool) -> f64 {
+        Self::TOP_BAR_HEIGHT
+    }
+
+    /// Computes stage geometry in AppKit screen coordinates (origin bottom-left, Y upward)
+    /// using unified [`Self::TOP_BAR_HEIGHT`] (`44pt`) and flush zero-edge-gap geometry (`INV-001d`).
+    #[inline]
     pub fn compute(visible: Rect, has_right_drawer: bool) -> Self {
+        Self::compute_with_top_bar(visible, has_right_drawer, Self::TOP_BAR_HEIGHT)
+    }
+
+    /// Computes flush zero-edge-gap (`OUTER_PAD = 0`, `GAP = 0`) stage geometry in AppKit screen
+    /// coordinates (Y-up) for an explicit `top_bar_height` (unified default `44.0` from
+    /// [`Self::effective_top_bar_height`]), guaranteeing exact 2D area conservation and strict
+    /// pairwise disjointness across all screen sizes (`BUG-002`, `INV-001d`, `INV-044`).
+    pub fn compute_with_top_bar(visible: Rect, has_right_drawer: bool, top_bar_height: f64) -> Self {
         let vis = visible.sanitized();
         let eff_w = (vis.max_x() - vis.min_x()).max(0.0);
         let eff_h = (vis.max_y() - vis.min_y()).max(0.0);
-        let bar_w = (eff_w - Self::MARGIN * 2.0).max(0.0);
-        let inner_h = (eff_h - Self::MARGIN * 2.0).max(0.0);
-        let top_h = Self::TOP_BAR_HEIGHT.min(inner_h);
+        let bar_w = (eff_w - Self::OUTER_PAD * 2.0).max(0.0);
+        let inner_h = (eff_h - Self::OUTER_PAD * 2.0).max(0.0);
+        let req_top_h = if top_bar_height.is_finite() && top_bar_height >= 0.0 {
+            top_bar_height
+        } else {
+            Self::TOP_BAR_HEIGHT
+        };
+        let top_h = req_top_h.min(inner_h);
         let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT.min((inner_h - top_h).max(0.0));
 
         let top_bar = Rect::new(
-            vis.min_x() + Self::MARGIN,
-            vis.max_y() - Self::MARGIN - top_h,
+            vis.min_x() + Self::OUTER_PAD,
+            vis.max_y() - Self::OUTER_PAD - top_h,
             bar_w,
             top_h,
         );
         let ribbon_scroll_bar = Rect::new(
-            vis.min_x() + Self::MARGIN,
-            vis.min_y() + Self::MARGIN,
+            vis.min_x() + Self::OUTER_PAD,
+            vis.min_y() + Self::OUTER_PAD,
             bar_w,
             bot_h,
         );
@@ -139,22 +168,22 @@ impl StageLayout {
         let slot_h = (top_bar.min_y() - Self::GAP - slot_y).max(0.0);
 
         let can_show_drawer = has_right_drawer
-            && eff_w >= Self::MARGIN * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
+            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
         let drawer_w = if can_show_drawer {
             Self::RIGHT_DRAWER_WIDTH
         } else {
             Self::RIGHT_DRAWER_WIDTH.min(bar_w)
         };
         let right_drawer = Rect::new(
-            vis.max_x() - Self::MARGIN - drawer_w,
+            vis.max_x() - Self::OUTER_PAD - drawer_w,
             slot_y,
             drawer_w,
             slot_h,
         );
 
-        let slot_x = vis.min_x() + Self::MARGIN;
+        let slot_x = vis.min_x() + Self::OUTER_PAD;
         let slot_max_x = vis.max_x()
-            - Self::MARGIN
+            - Self::OUTER_PAD
             - if can_show_drawer {
                 Self::RIGHT_DRAWER_WIDTH + Self::GAP
             } else {
@@ -174,26 +203,43 @@ impl StageLayout {
         }
     }
 
-    /// Computes identical stage geometry in top-left Y-down coordinates (Windows Win32 / Quartz)
-    /// with the same strict pairwise disjointness guarantee (`BUG-002`, `#31`, `#34`).
+    /// Computes identical flush stage geometry in top-left Y-down coordinates (Windows Win32 / Quartz)
+    /// using unified [`Self::TOP_BAR_HEIGHT`] (`44pt`).
+    #[inline]
     pub fn compute_top_down(visible: Rect, has_right_drawer: bool) -> Self {
+        Self::compute_top_down_with_top_bar(visible, has_right_drawer, Self::TOP_BAR_HEIGHT)
+    }
+
+    /// Computes flush zero-edge-gap (`OUTER_PAD = 0`, `GAP = 0`) stage geometry in top-left Y-down
+    /// coordinates (Windows Win32 / Quartz) for an explicit `top_bar_height` (unified default `44.0`),
+    /// guaranteeing exact 2D area conservation and AppKit<->TopDown symmetry (`INV-001d`, `INV-044`).
+    pub fn compute_top_down_with_top_bar(
+        visible: Rect,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+    ) -> Self {
         let vis = visible.sanitized();
         let eff_w = (vis.max_x() - vis.min_x()).max(0.0);
         let eff_h = (vis.max_y() - vis.min_y()).max(0.0);
-        let bar_w = (eff_w - Self::MARGIN * 2.0).max(0.0);
-        let inner_h = (eff_h - Self::MARGIN * 2.0).max(0.0);
-        let top_h = Self::TOP_BAR_HEIGHT.min(inner_h);
+        let bar_w = (eff_w - Self::OUTER_PAD * 2.0).max(0.0);
+        let inner_h = (eff_h - Self::OUTER_PAD * 2.0).max(0.0);
+        let req_top_h = if top_bar_height.is_finite() && top_bar_height >= 0.0 {
+            top_bar_height
+        } else {
+            Self::TOP_BAR_HEIGHT
+        };
+        let top_h = req_top_h.min(inner_h);
         let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT.min((inner_h - top_h).max(0.0));
 
         let top_bar = Rect::new(
-            vis.min_x() + Self::MARGIN,
-            vis.min_y() + Self::MARGIN,
+            vis.min_x() + Self::OUTER_PAD,
+            vis.min_y() + Self::OUTER_PAD,
             bar_w,
             top_h,
         );
         let ribbon_scroll_bar = Rect::new(
-            vis.min_x() + Self::MARGIN,
-            vis.max_y() - Self::MARGIN - bot_h,
+            vis.min_x() + Self::OUTER_PAD,
+            vis.max_y() - Self::OUTER_PAD - bot_h,
             bar_w,
             bot_h,
         );
@@ -202,22 +248,22 @@ impl StageLayout {
         let slot_h = (slot_bottom - slot_y).max(0.0);
 
         let can_show_drawer = has_right_drawer
-            && eff_w >= Self::MARGIN * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
+            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::GAP;
         let drawer_w = if can_show_drawer {
             Self::RIGHT_DRAWER_WIDTH
         } else {
             Self::RIGHT_DRAWER_WIDTH.min(bar_w)
         };
         let right_drawer = Rect::new(
-            vis.max_x() - Self::MARGIN - drawer_w,
+            vis.max_x() - Self::OUTER_PAD - drawer_w,
             slot_y,
             drawer_w,
             slot_h,
         );
 
-        let slot_x = vis.min_x() + Self::MARGIN;
+        let slot_x = vis.min_x() + Self::OUTER_PAD;
         let slot_max_x = vis.max_x()
-            - Self::MARGIN
+            - Self::OUTER_PAD
             - if can_show_drawer {
                 Self::RIGHT_DRAWER_WIDTH + Self::GAP
             } else {
@@ -679,11 +725,14 @@ impl StageLayout {
     }
 }
 
-/// Cross-platform window minimum-width learner with credibility bounds (`[240, 860]`) and auto-healing.
+/// Cross-platform window minimum-width learner with credibility bounds, monotonic
+/// anti-oscillation hysteresis (`INV-037a`), per-entity isolation, and auto-healing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinWidthLearner {
     #[serde(skip)]
     pub session_by_entity_id: HashMap<String, f64>,
+    #[serde(skip)]
+    entity_bundle_by_id: HashMap<String, String>,
     pub verified_by_bundle_id: HashMap<String, f64>,
 }
 
@@ -705,12 +754,14 @@ impl MinWidthLearner {
             .collect();
         Self {
             session_by_entity_id: HashMap::new(),
+            entity_bundle_by_id: HashMap::new(),
             verified_by_bundle_id,
         }
     }
 
     pub fn clear_session(&mut self) {
         self.session_by_entity_id.clear();
+        self.entity_bundle_by_id.clear();
     }
 
     pub fn known_min_width(&self, entity_id: &str, bundle_id: &str) -> f64 {
@@ -730,6 +781,8 @@ impl MinWidthLearner {
     }
 
     /// Records a verified clamped minimum width if within `[MIN_RIBBON_COLUMN_WIDTH, MAX_CREDIBLE_MIN_WIDTH]`.
+    /// Uses strictly upward monotonic hysteresis (`width > prev + 4.0`) so `500 <-> 505` jitter
+    /// never oscillates forever (`INV-037a`).
     pub fn record_verified(
         &mut self,
         entity_id: &str,
@@ -737,21 +790,47 @@ impl MinWidthLearner {
         width: f64,
         persist: bool,
     ) -> bool {
-        if !width.is_finite()
-            || width < StageLayout::MIN_RIBBON_COLUMN_WIDTH
-            || width > StageLayout::MAX_CREDIBLE_MIN_WIDTH
+        self.record_verified_with_cap(
+            entity_id,
+            bundle_id,
+            width,
+            StageLayout::MAX_CREDIBLE_MIN_WIDTH,
+            persist,
+        )
+    }
+
+    /// Dynamic-cap variant for wide pro apps (`> 860pt` up to `max_credible_width`, `INV-036a`).
+    pub fn record_verified_with_cap(
+        &mut self,
+        entity_id: &str,
+        bundle_id: &str,
+        width: f64,
+        max_credible_width: f64,
+        persist: bool,
+    ) -> bool {
+        let cap = if max_credible_width.is_finite()
+            && max_credible_width >= StageLayout::MIN_RIBBON_COLUMN_WIDTH
         {
+            max_credible_width
+        } else {
+            StageLayout::MAX_CREDIBLE_MIN_WIDTH
+        };
+        if !width.is_finite() || width < StageLayout::MIN_RIBBON_COLUMN_WIDTH || width > cap {
             return false;
         }
         let mut changed = false;
+        if !bundle_id.is_empty() {
+            self.entity_bundle_by_id
+                .insert(entity_id.to_string(), bundle_id.to_string());
+        }
         let prev_ent = self.session_by_entity_id.get(entity_id).copied().unwrap_or(0.0);
-        if (prev_ent - width).abs() > 4.0 {
+        if width > prev_ent + 4.0 {
             self.session_by_entity_id.insert(entity_id.to_string(), width);
             changed = true;
         }
         if persist && !bundle_id.is_empty() {
             let prev_bun = self.verified_by_bundle_id.get(bundle_id).copied().unwrap_or(0.0);
-            if (prev_bun - width).abs() > 4.0 {
+            if width > prev_bun + 4.0 {
                 self.verified_by_bundle_id.insert(bundle_id.to_string(), width);
                 changed = true;
             }
@@ -760,6 +839,8 @@ impl MinWidthLearner {
     }
 
     /// Heals stale/overestimated min widths if the OS reports the window actually shrank narrower.
+    /// Protects multi-window same-bundle peers (`w1` vs `w2`) from deleting each other's
+    /// persisted bundle entry in an infinite ping-pong cycle (`INV-037a`).
     pub fn heal_if_narrower(
         &mut self,
         entity_id: &str,
@@ -777,10 +858,23 @@ impl MinWidthLearner {
             }
         }
         if !bundle_id.is_empty() {
-            if let Some(&old_persisted) = self.verified_by_bundle_id.get(bundle_id) {
-                if actual_width + 4.0 < old_persisted {
-                    self.verified_by_bundle_id.remove(bundle_id);
-                    changed = true;
+            // Do not erase shared bundle min-width if a sibling session window of the same bundle
+            // still strictly requires a wider minimum width (`INV-037a`).
+            let peer_needs_wider = self.session_by_entity_id.iter().any(|(other_id, &w)| {
+                other_id != entity_id
+                    && self
+                        .entity_bundle_by_id
+                        .get(other_id)
+                        .map(|b| b == bundle_id)
+                        .unwrap_or(false)
+                    && w > actual_width + 4.0
+            });
+            if !peer_needs_wider {
+                if let Some(&old_persisted) = self.verified_by_bundle_id.get(bundle_id) {
+                    if actual_width + 4.0 < old_persisted {
+                        self.verified_by_bundle_id.remove(bundle_id);
+                        changed = true;
+                    }
                 }
             }
         }

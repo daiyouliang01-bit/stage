@@ -1506,8 +1506,8 @@ enum SystemPropertyTests {
         }
 
         let reps = StageViewMath.marqueeRepeatCount(viewW: w, cycle: cycle)
-        if reps < 1 || reps > 32 {
-          return "marqueeRepeatCount \(reps) out of safe bounds [1, 32] for viewW=\(w), cycle=\(cycle)"
+        if reps < 1 || reps > 64 {
+          return "marqueeRepeatCount \(reps) out of safe bounds [1, 64] for viewW=\(w), cycle=\(cycle)"
         }
 
         let pct = StageViewMath.clampedPercent(x)

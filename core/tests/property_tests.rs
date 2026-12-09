@@ -5,19 +5,28 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
-use macstage_core::feed::{AgentActivityFeed, AgentFeedKind, AgentSignal};
+use macstage_core::capability::{
+    clamp_role_rect, classify_window_role, fit_window_in_slot, observe_actual_frame,
+    plan_adaptive_columns, FrameObservationOutcome, ResizableHint, WindowCapabilities, WindowRole,
+    MAX_UNSETTLED_OBSERVATIONS,
+};
+use macstage_core::feed::{
+    advance_marquee_phase, compare_feed_items, compute_marquee_frame, extract_title_activity,
+    marquee_hit_test_x, AgentActivityFeed, AgentFeedKind, AgentSignal, UniversalActivityFeed,
+    UniversalAppSignal, UniversalFeedKind, MAX_MARQUEE_REPEATS,
+};
 use macstage_core::ffi;
 use macstage_core::journal::{JournalEntry, WindowJournal};
 use macstage_core::layout::{DwmBorderInsets, MinWidthLearner, StageLayout};
-use macstage_core::merger::{EntityMerger, MergeInput};
+use macstage_core::merger::{AgentsConfig, AppProfile, EntityMerger, MergeInput};
 use macstage_core::model::{
     AppWindowInfo, BundleId, CropRoi, DiscoveredAgent, DisplayDescriptor, EntityId, Point, Rect,
     RunningApp, StoredMessage,
 };
 use macstage_core::pbt::{check_property, shrink_f64, shrink_vec, Rng};
 use macstage_core::quota::{
-    LocalQuotaParser, QuotaAccountInfo, QuotaFormat, QuotaMatcher, QuotaMerger, QuotaParser,
-    QuotaWindowInfo,
+    match_entity_to_quota, parse_universal_quota_json, LocalQuotaParser, QuotaAccountInfo,
+    QuotaEntityQuery, QuotaFormat, QuotaMatcher, QuotaMerger, QuotaParser, QuotaWindowInfo,
 };
 use macstage_core::ribbon::{
     natural_compare, FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip,
@@ -750,6 +759,7 @@ fn prop_bug_009_to_013_quota_invariants() {
                     balance: None,
                     source: if i % 2 == 0 { "本地".to_string() } else { "Magpie".to_string() },
                     is_active_account: rng.next_bool(),
+                    ..Default::default()
                 };
                 if i % 2 == 0 { direct.push(acc); } else { magpie.push(acc); }
             }
@@ -1113,7 +1123,8 @@ fn prop_prover_z3_counterexample_witnesses_all_fixed() {
     // INV-002d: [NaN, 400.0] must be rejected, and tiny slot ribbon_columns(count: 3) must not yield <=0 width
     let slot = Rect::new(0.0, 0.0, 1300.0, 700.0);
     assert!(StageLayout::ribbon_columns_with_min_widths(slot, &[f64::NAN, 400.0], 10.0, 240.0).is_none());
-    assert!(StageLayout::ribbon_columns(Rect::new(0.0, 0.0, 15.0, 500.0), 3).is_empty());
+    assert!(StageLayout::ribbon_columns_with_min_widths(Rect::new(0.0, 0.0, 15.0, 500.0), &[0.0, 0.0, 0.0], 10.0, 1.0).is_none());
+    assert!(StageLayout::ribbon_columns(Rect::new(0.0, 0.0, 2.0, 500.0), 3).is_empty());
 
     // INV-004b: NaN width in popup rect never leaks NaN into clamped output
     let clamped = StageLayout::clamp_popup_rect(
@@ -1222,6 +1233,7 @@ fn prop_prover_z3_counterexample_witnesses_all_fixed() {
         balance: Some("$42.00".to_string()),
         source: "Codex 本地".to_string(),
         is_active_account: true,
+        ..Default::default()
     };
     let codex_magpie = QuotaAccountInfo {
         id: "codex/me".to_string(),
@@ -1234,6 +1246,7 @@ fn prop_prover_z3_counterexample_witnesses_all_fixed() {
         balance: None,
         source: "Magpie".to_string(),
         is_active_account: false,
+        ..Default::default()
     };
     let merged_q = QuotaMerger::merge(&[codex_direct.clone()], &[codex_magpie], &HashMap::new());
     assert_eq!(merged_q.len(), 1);
@@ -1251,6 +1264,7 @@ fn prop_prover_z3_counterexample_witnesses_all_fixed() {
         balance: None,
         source: "Magpie".to_string(),
         is_active_account: true,
+        ..Default::default()
     };
     let chosen = QuotaMatcher::select_running_app_account(
         Some("com.openai.codex"),
@@ -1310,4 +1324,943 @@ fn prop_prover_z3_counterexample_witnesses_all_fixed() {
     let items = feed.ticker_items(&[s_unread_only], 25.0, 8);
     assert!(items.iter().any(|i| i.kind == AgentFeedKind::Unread));
     assert!(items.iter().any(|i| i.kind == AgentFeedKind::Started));
+}
+
+// ===========================================================================
+// Round 2 Universal Stranger-App Shrinking PBT Suites (`INV-036..041`, `BUG-051..074`)
+// ===========================================================================
+
+fn gen_random_caps(rng: &mut Rng) -> WindowCapabilities {
+    let mut c = WindowCapabilities::new();
+    c.resizable_w = rng.next_bool();
+    c.resizable_h = rng.next_bool();
+    if rng.gen_range_usize(0, 3) == 0 {
+        c.min_w = Some(rng.gen_adversarial_f64(100.0, 1400.0));
+    }
+    if rng.gen_range_usize(0, 3) == 0 {
+        c.max_w = Some(rng.gen_adversarial_f64(100.0, 2000.0));
+    }
+    if rng.gen_range_usize(0, 3) == 0 {
+        c.min_h = Some(rng.gen_adversarial_f64(100.0, 1200.0));
+    }
+    if rng.gen_range_usize(0, 3) == 0 {
+        c.max_h = Some(rng.gen_adversarial_f64(100.0, 1600.0));
+    }
+    if rng.gen_range_usize(0, 4) == 0 {
+        c.fixed_w = Some(rng.gen_adversarial_f64(150.0, 1200.0));
+    }
+    if rng.gen_range_usize(0, 4) == 0 {
+        c.fixed_h = Some(rng.gen_adversarial_f64(120.0, 1000.0));
+    }
+    if rng.gen_range_usize(0, 4) == 0 {
+        c.aspect_ratio = Some(rng.gen_adversarial_f64(0.25, 4.0));
+    }
+    if rng.gen_range_usize(0, 4) == 0 {
+        c.grid_step_w = Some(rng.gen_f64_range(4.0, 24.0));
+        c.grid_base_w = Some(rng.gen_f64_range(0.0, 24.0));
+    }
+    if rng.gen_range_usize(0, 4) == 0 {
+        c.grid_step_h = Some(rng.gen_f64_range(8.0, 32.0));
+        c.grid_base_h = Some(rng.gen_f64_range(0.0, 32.0));
+    }
+    c.settle_tolerance = rng.gen_adversarial_f64(1.0, 32.0);
+    c
+}
+
+/// INV-036 / PROP-BUG-053: Adaptive slot containment, centering, bitwise idempotence,
+/// and zero-overlap automatic column degradation across arbitrary learned capabilities.
+#[test]
+fn prop_inv_036_universal_adaptive_slot_containment_idempotence_and_degradation() {
+    check_property(
+        "INV-036 adaptive slot fit containment, idempotence & column degradation",
+        1000,
+        0x3600,
+        |rng| {
+            let slot = match rng.gen_range_usize(0, 5) {
+                0 => gen_adversarial_rect(rng),
+                1 => Rect::new(
+                    rng.gen_f64_range(-2000.0, 2000.0),
+                    rng.gen_f64_range(-2000.0, 2000.0),
+                    rng.gen_f64_range(320.0, 3840.0),
+                    rng.gen_f64_range(240.0, 2160.0),
+                ),
+                _ => gen_finite_rect(rng),
+            };
+            let n = rng.gen_range_usize(1, 5);
+            let caps: Vec<WindowCapabilities> = (0..n).map(|_| gen_random_caps(rng)).collect();
+            let desired = rng.gen_range_usize(1, 4);
+            (slot, caps, desired)
+        },
+        |(slot, caps, desired)| {
+            shrink_f64(slot.width)
+                .into_iter()
+                .map(|w| (Rect::new(slot.x, slot.y, w, slot.height), caps.clone(), *desired))
+                .collect()
+        },
+        |(slot, caps, desired)| {
+            let s = slot.sanitized();
+            for c in caps {
+                let f1 = fit_window_in_slot(*slot, c);
+                if !f1.is_finite() || f1.width < 0.0 || f1.height < 0.0 {
+                    return Err(format!("non-finite/negative fit: {:?}", f1));
+                }
+                if s.is_valid_finite() && !s.is_empty() {
+                    if f1.min_x() < s.min_x() || f1.max_x() > s.max_x()
+                        || f1.min_y() < s.min_y() || f1.max_y() > s.max_y()
+                    {
+                        return Err(format!("fit {:?} escaped slot {:?}", f1, s));
+                    }
+                    // Centering check when strictly smaller than slot (tolerant to ULP at huge coords)
+                    let scale = s.x.abs().max(s.y.abs()).max(s.width).max(s.height).max(1.0);
+                    let tol = 1e-6 * scale;
+                    if !f1.is_empty() && ((f1.mid_x() - s.mid_x()).abs() > tol || (f1.mid_y() - s.mid_y()).abs() > tol) {
+                        return Err(format!("fit {:?} not centered in {:?}", f1, s));
+                    }
+                }
+                // Exact idempotence: fit(fit(slot, c), c) == fit(slot, c)
+                let f2 = fit_window_in_slot(f1, c);
+                if f1 != f2 {
+                    return Err(format!("fit not idempotent: f1={:?} vs f2={:?} for caps={:?}", f1, f2, c));
+                }
+            }
+
+            // Adaptive column degradation + zero neighbor overlap
+            let plan = plan_adaptive_columns(*slot, caps, *desired, StageLayout::MIN_RIBBON_COLUMN_WIDTH);
+            if plan.effective_cols != plan.column_slots.len()
+                || plan.effective_cols != plan.fitted_rects.len()
+            {
+                return Err("plan lengths inconsistent".to_string());
+            }
+            for i in 0..plan.fitted_rects.len() {
+                let fr = plan.fitted_rects[i];
+                let cs = plan.column_slots[i];
+                if !fr.is_finite() || fr.width < 0.0 || fr.height < 0.0 {
+                    return Err(format!("invalid fitted rect in plan: {:?}", fr));
+                }
+                if !cs.is_empty()
+                    && (fr.min_x() < cs.min_x()
+                        || fr.max_x() > cs.max_x()
+                        || fr.min_y() < cs.min_y()
+                        || fr.max_y() > cs.max_y())
+                {
+                    return Err(format!("fitted rect {:?} escaped its column slot {:?}", fr, cs));
+                }
+                for j in (i + 1)..plan.fitted_rects.len() {
+                    if fr.overlaps_strictly(plan.fitted_rects[j]) {
+                        return Err(format!(
+                            "neighbor overlap in adaptive plan: {:?} vs {:?}",
+                            fr, plan.fitted_rects[j]
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Debug, Clone)]
+enum StubbornWindowModel {
+    Fixed(f64, f64),
+    MinClamped(f64, f64),
+    MaxClamped(f64, f64),
+    AspectLocked(f64),
+    GridStepped(f64, f64, f64, f64),
+    HostileJitter(Vec<(f64, f64)>),
+    AccessDenied(f64, f64),
+}
+
+impl StubbornWindowModel {
+    fn respond(&self, req: Rect, step: usize) -> (Rect, ResizableHint) {
+        match self {
+            Self::Fixed(fw, fh) => (Rect::new(req.x, req.y, *fw, *fh), ResizableHint::unknown()),
+            Self::MinClamped(mw, mh) => (
+                Rect::new(req.x, req.y, req.width.max(*mw), req.height.max(*mh)),
+                ResizableHint::unknown(),
+            ),
+            Self::MaxClamped(xw, xh) => (
+                Rect::new(req.x, req.y, req.width.min(*xw), req.height.min(*xh)),
+                ResizableHint::unknown(),
+            ),
+            Self::AspectLocked(ar) => {
+                let (w, h) = if req.width > req.height * ar {
+                    (req.height * ar, req.height)
+                } else {
+                    (req.width, req.width / ar)
+                };
+                (Rect::new(req.x, req.y, w.max(60.0), h.max(60.0)), ResizableHint::unknown())
+            }
+            Self::GridStepped(bw, sw, bh, sh) => {
+                let w = bw + ((req.width - bw).max(0.0) / sw).floor() * sw;
+                let h = bh + ((req.height - bh).max(0.0) / sh).floor() * sh;
+                (Rect::new(req.x, req.y, w.max(*sw), h.max(*sh)), ResizableHint::unknown())
+            }
+            Self::HostileJitter(pairs) => {
+                let (w, h) = pairs[step % pairs.len()];
+                (Rect::new(req.x, req.y, w, h), ResizableHint::unknown())
+            }
+            Self::AccessDenied(w, h) => {
+                (Rect::new(50.0, 50.0, *w, *h), ResizableHint::access_denied())
+            }
+        }
+    }
+}
+
+/// INV-037 / PROP-BUG-053: Lyapunov termination bound — EVERY stubborn/hostile stranger window
+/// converges in `<= MAX_UNSETTLED_OBSERVATIONS` (3) steps with zero infinite ping-pong loops!
+#[test]
+fn prop_inv_037_lyapunov_zero_oscillation_convergence_and_min_width_stability() {
+    check_property(
+        "INV-037 Lyapunov <=3-step convergence across all stubborn window models",
+        800,
+        0x3700,
+        |rng| {
+            let slot = Rect::new(
+                0.0,
+                0.0,
+                rng.gen_f64_range(400.0, 2400.0),
+                rng.gen_f64_range(300.0, 1400.0),
+            );
+            let model = match rng.gen_range_usize(0, 7) {
+                0 => StubbornWindowModel::Fixed(
+                    rng.gen_f64_range(200.0, 900.0),
+                    rng.gen_f64_range(160.0, 800.0),
+                ),
+                1 => StubbornWindowModel::MinClamped(
+                    rng.gen_f64_range(500.0, 1100.0),
+                    rng.gen_f64_range(350.0, 800.0),
+                ),
+                2 => StubbornWindowModel::MaxClamped(
+                    rng.gen_f64_range(220.0, 900.0),
+                    rng.gen_f64_range(200.0, 700.0),
+                ),
+                3 => StubbornWindowModel::AspectLocked(rng.gen_f64_range(0.5, 2.5)),
+                4 => StubbornWindowModel::GridStepped(
+                    rng.gen_f64_range(0.0, 20.0),
+                    rng.gen_f64_range(6.0, 16.0),
+                    rng.gen_f64_range(0.0, 24.0),
+                    rng.gen_f64_range(12.0, 26.0),
+                ),
+                5 => {
+                    let pts = (0..5)
+                        .map(|_| (rng.gen_f64_range(200.0, 1200.0), rng.gen_f64_range(200.0, 900.0)))
+                        .collect();
+                    StubbornWindowModel::HostileJitter(pts)
+                }
+                _ => StubbornWindowModel::AccessDenied(
+                    rng.gen_f64_range(300.0, 900.0),
+                    rng.gen_f64_range(200.0, 700.0),
+                ),
+            };
+            (slot, model)
+        },
+        |_| vec![],
+        |(slot, model)| {
+            let mut caps = WindowCapabilities::new();
+            let mut steps_until_converged = None;
+            for step in 0..8usize {
+                let req = fit_window_in_slot(*slot, &caps);
+                let (actual, hint) = model.respond(req, step);
+                let outcome = observe_actual_frame(&mut caps, req, actual, hint);
+                if caps.converged {
+                    steps_until_converged = Some(step + 1);
+                    if outcome == FrameObservationOutcome::Updated {
+                        return Err("converged=true paired with Updated outcome".to_string());
+                    }
+                    break;
+                }
+            }
+            let Some(k) = steps_until_converged else {
+                return Err(format!("failed to converge within 8 steps for {:?}", model));
+            };
+            if k as u32 > MAX_UNSETTLED_OBSERVATIONS {
+                return Err(format!(
+                    "converged in {} > {} steps for {:?}",
+                    k, MAX_UNSETTLED_OBSERVATIONS, model
+                ));
+            }
+            // Once converged, repeated observations (including degenerate/NaN rects from `#86`)
+            // MUST stay converged with `consecutive_mismatches <= MAX_UNSETTLED_OBSERVATIONS`!
+            for extra in 0..3 {
+                let req = if extra == 2 {
+                    Rect::new(f64::NAN, 0.0, 900.0, 600.0)
+                } else {
+                    fit_window_in_slot(*slot, &caps)
+                };
+                let (actual, hint) = model.respond(fit_window_in_slot(*slot, &caps), 10 + extra);
+                let out = observe_actual_frame(&mut caps, req, actual, hint);
+                if !caps.converged
+                    || out == FrameObservationOutcome::Updated
+                    || caps.consecutive_mismatches > MAX_UNSETTLED_OBSERVATIONS
+                {
+                    return Err(format!(
+                        "re-oscillated or exceeded mismatch bound ({}) after convergence on {:?}",
+                        caps.consecutive_mismatches, model
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // INV-037a `#72` counterexamples on MinWidthLearner:
+    // (a) 500 <-> 505 jitter stops flipping changed=true;
+    // (b) same-bundle w1/w2 ping-pong eliminated!
+    let mut learner = MinWidthLearner::new();
+    assert!(learner.record_verified("w1", "com.app.dual", 500.0, true));
+    assert!(learner.record_verified("w1", "com.app.dual", 505.0, true));
+    assert!(!learner.record_verified("w1", "com.app.dual", 500.0, true)); // monotonic: no flip!
+    assert!(!learner.record_verified("w1", "com.app.dual", 505.0, true)); // settled!
+
+    let mut dual = MinWidthLearner::new();
+    assert!(dual.record_verified("w1", "com.app.dual", 540.0, true));
+    // w2 shrinks to 480 -> must NOT wipe w1's verified bundle entry!
+    let _ = dual.heal_if_narrower("w2", "com.app.dual", 480.0);
+    assert_eq!(dual.known_min_width("w1", "com.app.dual"), 540.0);
+    assert!(!dual.record_verified("w1", "com.app.dual", 540.0, true)); // zero ping-pong!
+
+    // `#86` (`PROP-BUG-053b`) exact absorbing-state regression witness:
+    // invalid/NaN/non-positive rects arriving AFTER convergence at `consecutive_mismatches == 3`
+    // MUST NEVER increment `consecutive_mismatches` past `MAX_UNSETTLED_OBSERVATIONS` (3)!
+    let mut caps = WindowCapabilities::new();
+    let o1 = observe_actual_frame(
+        &mut caps,
+        Rect::new(0.0, 0.0, 649.5, 901.8),
+        Rect::new(0.0, 0.0, 195.6, 734.5),
+        ResizableHint::unknown(),
+    );
+    assert_eq!(o1, FrameObservationOutcome::Updated);
+    assert_eq!(caps.consecutive_mismatches, 1);
+
+    let o2 = observe_actual_frame(
+        &mut caps,
+        Rect::new(0.0, 0.0, 1537.2, 150.6),
+        Rect::new(0.0, 0.0, 282.9, 555.8),
+        ResizableHint::unknown(),
+    );
+    assert_eq!(o2, FrameObservationOutcome::Updated);
+    assert_eq!(caps.consecutive_mismatches, 2);
+
+    let o3 = observe_actual_frame(
+        &mut caps,
+        Rect::new(0.0, 0.0, 1077.0, 625.8),
+        Rect::new(0.0, 0.0, -50.0, 499.7),
+        ResizableHint::unknown(),
+    );
+    assert_eq!(o3, FrameObservationOutcome::ConvergedByBound);
+    assert!(caps.converged);
+    assert_eq!(caps.consecutive_mismatches, MAX_UNSETTLED_OBSERVATIONS);
+
+    // Post-convergence adversarial NaN / zero / negative / mismatched rects must stay absorbed at 3!
+    for (req, act) in [
+        (Rect::new(0.0, 0.0, f64::NAN, 987.4), Rect::new(0.0, 0.0, 269.8, 711.4)),
+        (Rect::new(0.0, 0.0, 800.0, 600.0), Rect::new(0.0, 0.0, 0.0, 0.0)),
+        (Rect::new(0.0, 0.0, -10.0, 600.0), Rect::new(0.0, 0.0, f64::INFINITY, 600.0)),
+        (Rect::new(0.0, 0.0, 1200.0, 900.0), Rect::new(0.0, 0.0, 300.0, 200.0)),
+    ] {
+        let o = observe_actual_frame(&mut caps, req, act, ResizableHint::unknown());
+        assert_eq!(o, FrameObservationOutcome::ConvergedByBound);
+        assert!(caps.converged);
+        assert_eq!(
+            caps.consecutive_mismatches, MAX_UNSETTLED_OBSERVATIONS,
+            "consecutive_mismatches must never exceed MAX_UNSETTLED_OBSERVATIONS (3)"
+        );
+    }
+
+    // Even a manually corrupted struct with consecutive_mismatches=99 is clamped by sanitized().
+    let mut poisoned = WindowCapabilities::new();
+    poisoned.consecutive_mismatches = 99;
+    let _ = observe_actual_frame(
+        &mut poisoned,
+        Rect::new(0.0, 0.0, f64::NAN, 400.0),
+        Rect::new(0.0, 0.0, 300.0, 400.0),
+        ResizableHint::unknown(),
+    );
+    assert!(poisoned.converged);
+    assert!(poisoned.consecutive_mismatches <= MAX_UNSETTLED_OBSERVATIONS);
+}
+
+/// INV-038 / PROP-BUG-054/074: Universal stranger popup vs main classification & safe-zone clamping.
+#[test]
+fn prop_inv_038_universal_window_role_classification_and_safe_zone_clamp() {
+    check_property(
+        "INV-038 universal window role classification & safe-zone clamp",
+        800,
+        0x3800,
+        |rng| {
+            let is_main = rng.next_bool();
+            let has_owner = rng.next_bool();
+            let is_dialog = rng.next_bool();
+            let is_sheet = rng.next_bool();
+            let rect = match rng.gen_range_usize(0, 5) {
+                0 => gen_adversarial_rect(rng),
+                1 => Rect::new(0.0, 0.0, rng.gen_f64_range(160.0, 1400.0), rng.gen_f64_range(110.0, 900.0)),
+                2 => Rect::new(0.0, 0.0, rng.gen_f64_range(10.0, 119.0), rng.gen_f64_range(10.0, 79.0)),
+                _ => gen_finite_rect(rng),
+            };
+            let parent = if rng.next_bool() {
+                Some(if rng.next_bool() { Rect::ZERO } else { Rect::new(0.0, 0.0, 1200.0, 800.0) })
+            } else {
+                None
+            };
+            (is_main, has_owner, is_dialog, is_sheet, rect, parent)
+        },
+        |_| vec![],
+        |(is_main, has_owner, is_dialog, is_sheet, rect, parent)| {
+            let role = classify_window_role(*is_main, *has_owner, *is_dialog, *is_sheet, *rect, *parent);
+
+            if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 {
+                if role != WindowRole::Utility {
+                    return Err(format!("invalid rect classified as {:?}", role));
+                }
+                return Ok(());
+            }
+            if *is_sheet && role != WindowRole::Sheet {
+                return Err(format!("sheet misclassified as {:?}", role));
+            }
+            if !*is_sheet && (rect.width < 120.0 || rect.height < 80.0) && role != WindowRole::Utility {
+                return Err(format!("tiny rect {:?} misclassified as {:?}", rect, role));
+            }
+            // Primary workspace window must NEVER be misclassified as Popup!
+            if *is_main
+                && !*has_owner
+                && !*is_dialog
+                && !*is_sheet
+                && rect.width >= 160.0
+                && rect.height >= 110.0
+                && role != WindowRole::Main
+            {
+                return Err(format!("main candidate {:?} misclassified as {:?}", rect, role));
+            }
+
+            let safe = Rect::new(12.0, 120.0, 1416.0, 620.0);
+            let stage = Rect::new(0.0, 0.0, 1440.0, 900.0);
+            if let Some(clamped) = clamp_role_rect(role, *rect, safe, stage) {
+                if !clamped.is_finite() || clamped.width < 0.0 || clamped.height < 0.0 {
+                    return Err(format!("non-finite clamped popup: {:?}", clamped));
+                }
+                let clamped2 = clamp_role_rect(role, clamped, safe, stage).unwrap();
+                if clamped != clamped2 {
+                    return Err(format!("popup clamp not idempotent: {:?} vs {:?}", clamped, clamped2));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-039 / PROP-BUG-059/061: Universal fuzzy quota normalization `[0,100]` complementarity,
+/// overflow/zero-div immunity, idempotence, `normalized_token` fixed-point, and zero cross-app collision.
+#[test]
+fn prop_inv_039_universal_quota_fuzzy_normalization_idempotence_and_no_collision() {
+    check_property(
+        "INV-039 universal quota schema normalization, complementarity & idempotence",
+        800,
+        0x3900,
+        |rng| {
+            let schema_kind = rng.gen_range_usize(0, 7);
+            let a = rng.gen_adversarial_f64(-100.0, 5000.0);
+            let b = rng.gen_adversarial_f64(-10.0, 5000.0);
+            let tps = rng.gen_adversarial_f64(-10.0, 60_000.0);
+            let fb_ts = rng.gen_adversarial_f64(1_600_000_000.0, 1_900_000_000.0);
+            let json = match schema_kind {
+                0 => serde_json::json!({ "provider": "acme", "used": a, "limit": b, "tok_s": tps }),
+                1 => serde_json::json!({ "provider": "acme", "remaining": a, "total": b, "tps": tps }),
+                2 => serde_json::json!({ "provider": "acme", "usedPercent": a, "tokensPerSecond": tps }),
+                3 => serde_json::json!({ "provider": "acme", "remainingPercent": a, "output_tps": tps }),
+                4 => serde_json::json!({ "provider": "acme", "credits_used": a, "credits_limit": b }),
+                5 => serde_json::json!({ "provider": "acme", "rate_limits": { "primary": { "used": a, "limit": b }, "secondary": { "remainingPercent": a } } }),
+                _ => serde_json::json!({ "acme": { "used": a, "limit": b, "balance": a, "currency": "USD" } }),
+            };
+            (serde_json::to_vec(&json).unwrap(), fb_ts)
+        },
+        |_| vec![],
+        |(bytes, fb_ts)| {
+            let fb = fb_ts.is_finite().then_some(*fb_ts);
+            let bundle1 = parse_universal_quota_json(bytes, fb, "test.json");
+            for acc in &bundle1.accounts {
+                for w in &acc.windows {
+                    if !w.used_percent.is_finite() || w.used_percent < 0.0 || w.used_percent > 100.0 {
+                        return Err(format!("used_percent out of [0,100]: {}", w.used_percent));
+                    }
+                    let rem = w.remaining_percent();
+                    if !rem.is_finite() || rem < 0.0 || rem > 100.0 || ((w.used_percent + rem) - 100.0).abs() > 1e-9 {
+                        return Err(format!("complementarity violated: used={} rem={}", w.used_percent, rem));
+                    }
+                }
+            }
+            for sp in &bundle1.speeds {
+                if !sp.tokens_per_second.is_finite() || sp.tokens_per_second <= 0.0 || sp.tokens_per_second > 50_000.0 {
+                    return Err(format!("invalid speed sample: {:?}", sp));
+                }
+            }
+            // Exact serialization round-trip idempotence!
+            let serialized = serde_json::to_vec(&bundle1).unwrap();
+            let bundle2 = parse_universal_quota_json(&serialized, fb, "test.json");
+            if bundle1 != bundle2 {
+                return Err(format!("parse_universal_quota_json not idempotent:\n  b1={:?}\n  b2={:?}", bundle1, bundle2));
+            }
+            Ok(())
+        },
+    );
+
+    // Fixed-point idempotence of `QuotaMatcher::normalized_token` across adversarial strings (`INV-039b`)
+    check_property(
+        "INV-039b normalized_token strict fixed-point f(f(x)) == f(x)",
+        800,
+        0x3901,
+        |rng| {
+            let mut s = rng.gen_unicode_string(18);
+            if rng.next_bool() {
+                s.push_str(match rng.gen_range_usize(0, 6) {
+                    0 => "-pass!",
+                    1 => "pass!!",
+                    2 => "-bridge-app!",
+                    3 => "-cn-desktop.",
+                    4 => "-ai-go?",
+                    _ => "-mac!",
+                });
+            }
+            s
+        },
+        |_| vec![],
+        |raw| {
+            let t1 = QuotaMatcher::normalized_token(raw);
+            let t2 = QuotaMatcher::normalized_token(&t1);
+            if t1 != t2 {
+                return Err(format!("non-idempotent normalized_token({:?}): {:?} vs {:?}", raw, t1, t2));
+            }
+            Ok(())
+        },
+    );
+
+    // Extreme finite overflow witness `(1e308, 1e-308)` from `@univ-prover` `#72`!
+    let ovf = parse_universal_quota_json(
+        br#"{"provider":"ovf","used":1e308,"limit":1e-308}"#,
+        None,
+        "ovf.json",
+    );
+    assert_eq!(ovf.accounts.len(), 1);
+    assert_eq!(ovf.accounts[0].windows[0].used_percent, 100.0);
+    assert_eq!(ovf.accounts[0].windows[0].remaining_percent(), 0.0);
+
+    // Randomized collision-immunity PBT across VS Code, Cursor, Windsurf, Codex, OpenCode, WeChat, WeCom (`BUG-061`)
+    let catalog = vec![
+        QuotaAccountInfo {
+            id: "a-opencode".into(), provider: "opencode".into(), name: "OpenCode".into(),
+            windows: vec![QuotaWindowInfo::new("w1", "5h", None, 10.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: "a-codex".into(), provider: "codex".into(), name: "Codex".into(),
+            windows: vec![QuotaWindowInfo::new("w2", "5h", None, 20.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: "a-cursor".into(), provider: "cursor".into(), name: "Cursor".into(),
+            process_names: vec!["Cursor.exe".into()], title_keywords: vec!["cursor".into()],
+            windows: vec![QuotaWindowInfo::new("w3", "5h", None, 30.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: "a-windsurf".into(), provider: "windsurf".into(), name: "Windsurf".into(),
+            windows: vec![QuotaWindowInfo::new("w4", "5h", None, 40.0, None, None, None)],
+            ..Default::default()
+        },
+        QuotaAccountInfo {
+            id: "a-wechat".into(), provider: "wechat".into(), name: "WeChat".into(),
+            bundle_ids: vec!["com.tencent.xinWeChat".into()], match_aliases: vec!["微信".into()],
+            windows: vec![QuotaWindowInfo::new("w5", "5h", None, 15.0, None, None, None)],
+            ..Default::default()
+        },
+    ];
+    check_property(
+        "INV-039b collision-free stranger-app auto-matcher",
+        400,
+        0x3902,
+        |rng| {
+            let titles = [
+                "cursor.rs - Visual Studio Code",
+                "opencode_test.ts - Code",
+                "codex.json - Windsurf",
+                "微信群 - 企业微信",
+                "readme.md",
+            ];
+            (rng.gen_range_usize(0, 4), titles[rng.gen_range_usize(0, titles.len())])
+        },
+        |_| vec![],
+        |(kind, title)| {
+            let (q, expected_provider): (QuotaEntityQuery<'_>, Option<&str>) = match kind {
+                0 => (QuotaEntityQuery { bundle_id: Some("com.microsoft.VSCode"), process_name: Some("Code.exe"), app_name: "Code", window_title: Some(title), bound_provider: None }, None),
+                1 => (QuotaEntityQuery { bundle_id: Some("com.tencent.WeWorkMac"), process_name: Some("WeCom.exe"), app_name: "企业微信", window_title: Some(title), bound_provider: None }, None),
+                2 => (QuotaEntityQuery { bundle_id: Some("com.todesktop.cursor"), process_name: Some("Cursor.exe"), app_name: "Cursor", window_title: Some(title), bound_provider: None }, Some("cursor")),
+                _ => (QuotaEntityQuery { bundle_id: Some("com.exafunction.windsurf"), process_name: Some("Windsurf.exe"), app_name: "Windsurf", window_title: Some(title), bound_provider: None }, Some("windsurf")),
+            };
+            let hits = match_entity_to_quota(&q, &catalog);
+            match expected_provider {
+                None => if !hits.is_empty() { return Err(format!("false collision on {:?}: {:?}", q, hits)); },
+                Some(p) => if hits.len() != 1 || hits[0].provider != p { return Err(format!("expected {} got {:?}", p, hits)); },
+            }
+            Ok(())
+        },
+    );
+}
+
+/// INV-040 / PROP-BUG-063..066: Universal marquee strict weak ordering, boundedness, unique IDs,
+/// anti-starvation fairness under noisy burst storms, and seamless track math across `[640, 10000]`.
+#[test]
+fn prop_inv_040_universal_marquee_fairness_swo_boundedness_and_track_math() {
+    check_property(
+        "INV-040 UniversalActivityFeed SWO, unique IDs, boundedness & anti-starvation",
+        400,
+        0x4000,
+        |rng| {
+            let n_apps = rng.gen_range_usize(3, 12);
+            let burst_rounds = rng.gen_range_usize(4, 15);
+            let limit = rng.gen_range_usize(1, 10);
+            let titles = [
+                "Idle",
+                "(3) Inbox",
+                "Compiling 45%",
+                "Downloading 82%",
+                "Build Failed",
+                "Build Succeeded",
+                "Rendering [4/10]",
+                "Document (2026)",
+            ];
+            let mut rounds = Vec::with_capacity(burst_rounds);
+            for r in 0..burst_rounds {
+                let mut sigs = Vec::with_capacity(n_apps);
+                for a in 0..n_apps {
+                    // App 0 is a noisy spammer changing progress every round!
+                    let title = if a == 0 && r > 0 {
+                        format!("Building {}%", (r * 7) % 99 + 1)
+                    } else {
+                        titles[rng.gen_range_usize(0, titles.len())].to_string()
+                    };
+                    sigs.push(UniversalAppSignal {
+                        entity_id: format!("app-{}", a),
+                        app_name: format!("App {}", a),
+                        window_title: title,
+                        badge_label: if rng.gen_range_usize(0, 5) == 0 {
+                            Some(format!("{}", rng.gen_range_usize(1, 20)))
+                        } else {
+                            None
+                        },
+                        progress_pct: None,
+                        is_busy: a == 0 && r > 0,
+                        is_streaming: a == 1 && rng.next_bool(),
+                        unread_count: if a == 2 && r > 0 { r } else { 0 },
+                        last_turn_id: None,
+                        last_turn_role: None,
+                        last_assistant_preview: String::new(),
+                        session_updated_at: 1000.0 + r as f64,
+                    });
+                }
+                rounds.push(sigs);
+            }
+            (rounds, limit)
+        },
+        |_| vec![],
+        |(rounds, limit)| {
+            let mut feed = UniversalActivityFeed::with_limits(16, 3, 20.0);
+            for (idx, r) in rounds.iter().enumerate() {
+                feed.ingest(r, 1000.0 + idx as f64);
+                if feed.events().len() > feed.max_events() {
+                    return Err(format!("events exceeded max_events: {}", feed.events().len()));
+                }
+                let mut seen = HashSet::new();
+                for ev in feed.events() {
+                    if !seen.insert(ev.id.as_str()) {
+                        return Err(format!("duplicate event ID: {}", ev.id));
+                    }
+                }
+            }
+            let last_sigs = rounds.last().unwrap();
+            let ticker = feed.ticker_items(last_sigs, 1000.0 + rounds.len() as f64, *limit);
+            if ticker.len() > *limit {
+                return Err(format!("ticker len {} > limit {}", ticker.len(), limit));
+            }
+            let mut seen_t = HashSet::new();
+            for item in &ticker {
+                if !seen_t.insert(item.id.as_str()) {
+                    return Err(format!("duplicate ticker ID: {}", item.id));
+                }
+            }
+            // Strict weak ordering check on `compare_feed_items` (irreflexivity, antisymmetry, transitivity)
+            let sample_len = ticker.len().min(6);
+            for i in 0..sample_len {
+                if compare_feed_items(&ticker[i], &ticker[i]) != Ordering::Equal {
+                    return Err("compare_feed_items not reflexive".to_string());
+                }
+                for j in 0..sample_len {
+                    if compare_feed_items(&ticker[i], &ticker[j])
+                        != compare_feed_items(&ticker[j], &ticker[i]).reverse()
+                    {
+                        return Err("compare_feed_items not antisymmetric".to_string());
+                    }
+                    for k in 0..sample_len {
+                        if compare_feed_items(&ticker[i], &ticker[j]) == Ordering::Less
+                            && compare_feed_items(&ticker[j], &ticker[k]) == Ordering::Less
+                            && compare_feed_items(&ticker[i], &ticker[k]) != Ordering::Less
+                        {
+                            return Err("compare_feed_items not transitive".to_string());
+                        }
+                    }
+                }
+            }
+            // Anti-starvation check: when limit >= 2 and >= 2 distinct entities have activity,
+            // app-0 alone MUST NOT monopolize all slots!
+            if *limit >= 2 && ticker.len() >= 2 {
+                let distinct_entities: HashSet<&str> =
+                    ticker.iter().map(|i| i.entity_id.as_str()).collect();
+                if distinct_entities.len() < 2 {
+                    // Only possible if only 1 entity had any activity at all; verify app-2 had unread!
+                    return Err(format!(
+                        "noisy app starved quiet apps! ticker={:?}",
+                        ticker.iter().map(|i| &i.entity_id).collect::<Vec<_>>()
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // Seamless marquee track math across `[640, 10000]` screen widths & adversarial inputs (`BUG-065/066`)
+    check_property(
+        "INV-040c extract_title_activity panic-free & bounded percentages across arbitrary Unicode",
+        500,
+        0x4002,
+        |rng| {
+            let prev = if rng.next_bool() { Some(rng.gen_unicode_string(30)) } else { None };
+            let curr = rng.gen_unicode_string(40);
+            let badge = if rng.next_bool() { Some(rng.gen_unicode_string(8)) } else { None };
+            let pct = if rng.next_bool() { Some(rng.gen_adversarial_f64(-50.0, 200.0)) } else { None };
+            (prev, curr, badge, pct, rng.next_bool())
+        },
+        |_| vec![],
+        |(prev, curr, badge, pct, busy)| {
+            if let Some(ex) = extract_title_activity(prev.as_deref(), curr, badge.as_deref(), *pct, *busy) {
+                if let Some(p) = ex.progress_pct {
+                    if !p.is_finite() || p < 0.0 || p > 100.0 {
+                        return Err(format!("invalid extracted progress_pct: {}", p));
+                    }
+                }
+                if ex.kind == UniversalFeedKind::Unread && ex.unread_count.unwrap_or(0) == 0 {
+                    return Err("Unread kind emitted with 0 unread_count".to_string());
+                }
+            }
+            Ok(())
+        },
+    );
+
+    check_property(
+        "INV-040b seamless marquee track math across [640, 10000] & adversarial floats",
+        800,
+        0x4001,
+        |rng| {
+            let vw = if rng.gen_range_usize(0, 5) == 0 {
+                rng.gen_adversarial_f64(0.0, 10_000.0)
+            } else {
+                rng.gen_f64_range(640.0, 10_000.0)
+            };
+            let cw = if rng.gen_range_usize(0, 5) == 0 {
+                rng.gen_adversarial_f64(0.0, 4000.0)
+            } else {
+                rng.gen_f64_range(160.0, 3000.0)
+            };
+            let gap = rng.gen_adversarial_f64(0.0, 120.0);
+            let elapsed = rng.gen_adversarial_f64(-1000.0, 1e12);
+            let speed = rng.gen_adversarial_f64(1.0, 200.0);
+            (vw, cw, gap, elapsed, speed)
+        },
+        |_| vec![],
+        |(vw, cw, gap, elapsed, speed)| {
+            let f = compute_marquee_frame(*vw, *cw, *gap, *elapsed, *speed);
+            if !f.cycle_width.is_finite()
+                || !f.primary_offset.is_finite()
+                || !f.primary_x.is_finite()
+                || !f.secondary_x.is_finite()
+            {
+                return Err(format!("non-finite MarqueeFrame: {:?}", f));
+            }
+            if f.repeat_count > MAX_MARQUEE_REPEATS {
+                return Err(format!("repeat_count exceeded cap: {}", f.repeat_count));
+            }
+            if f.should_scroll {
+                if f.primary_offset < 0.0 || f.primary_offset >= f.cycle_width {
+                    return Err(format!("offset out of [0, cycle): {:?}", f));
+                }
+                if ((f.secondary_x - f.primary_x) - f.cycle_width).abs() > 1e-6 * f.cycle_width.max(1.0) {
+                    return Err(format!("seam break: {:?}", f));
+                }
+                // Full coverage across `[640, 10000]` whenever 64 copies can physically cover it
+                if f.repeat_count < MAX_MARQUEE_REPEATS
+                    && (f.repeat_count as f64) * f.cycle_width + 1e-6 < *vw + f.cycle_width
+                {
+                    return Err(format!(
+                        "ultrawide gap: vw={} cycle={} reps={}",
+                        vw, f.cycle_width, f.repeat_count
+                    ));
+                }
+                let hit = marquee_hit_test_x(25.0, &f).unwrap();
+                if !hit.is_finite() || hit < 0.0 || hit >= f.cycle_width {
+                    return Err(format!("invalid hit test coord: {}", hit));
+                }
+                let p_next = advance_marquee_phase(f.primary_offset, 0.016, *speed, f.cycle_width);
+                if !p_next.is_finite() || p_next < 0.0 || p_next >= f.cycle_width {
+                    return Err(format!("invalid advanced phase: {}", p_next));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Regression witnesses for Round 2 `BUG-051`, `BUG-055`, `BUG-059`, `BUG-061`, `BUG-065`, `BUG-066`
+/// and every `@univ-prover` `#72` counterexample.
+#[test]
+fn prop_bug_051_055_059_061_065_066_round2_witnesses() {
+    // BUG-051: empty bundleId & multi-PID uniqueness under random mixes
+    check_property(
+        "PROP-BUG-051 empty bundleId & multi-PID never dropped or collided",
+        300,
+        0xB051,
+        |rng| {
+            let n = rng.gen_range_usize(2, 10);
+            let apps: Vec<RunningApp> = (0..n)
+                .map(|i| RunningApp {
+                    pid: 100 + i as u32,
+                    name: if i % 2 == 0 { String::new() } else { format!("App{}", i % 3) },
+                    bundle_id: if i % 2 == 0 { String::new() } else { "com.apple.Terminal".to_string() },
+                    app_path: format!("/bin/app{}", i),
+                    is_active: i == 0,
+                    window_count: 1,
+                    primary_window_id: Some(1000 + i as u64),
+                    window_title: format!("W{}", i),
+                    bounds: Some(Rect::new(0.0, 0.0, 600.0, 400.0)),
+                    windows: Some(vec![AppWindowInfo {
+                        window_id: 1000 + i as u64,
+                        title: format!("W{}", i),
+                        bounds: Rect::new(0.0, 0.0, 600.0, 400.0),
+                    }]),
+                })
+                .collect();
+            apps
+        },
+        |_| vec![],
+        |apps| {
+            let out = EntityMerger::merge(&MergeInput {
+                running_apps: apps.clone(),
+                project_root: "/tmp".to_string(),
+                now: 1000.0,
+                ..Default::default()
+            });
+            if out.entities.len() != apps.len() {
+                return Err(format!("dropped stranger PID/empty-bundle app: got {} expected {}", out.entities.len(), apps.len()));
+            }
+            let unique: HashSet<&str> = out.entities.iter().map(|e| e.id.as_str()).collect();
+            if unique.len() != apps.len() {
+                return Err("duplicate entity ID emitted".to_string());
+            }
+            Ok(())
+        },
+    );
+
+    // BUG-055 witness: MongoDB Compass / Apple Compressor never match `omp`
+    assert!(AppProfile::transcript_kind("com.mongodb.compass", "app-compass", "MongoDB Compass").is_none());
+    assert!(AppProfile::transcript_kind("com.apple.Compressor", "app-comp", "Compressor").is_none());
+    let cfg = AgentsConfig::from_json_bytes(
+        br#"{"patterns":[{"id":"omp","name":"OMP","bundleMatch":["omp"]}],"customAgents":[]}"#,
+    ).unwrap();
+    assert!(cfg.match_running_app(&RunningApp {
+        pid: 1, name: "MongoDB Compass".to_string(), bundle_id: "com.mongodb.compass".to_string(),
+        app_path: "/Applications/MongoDB Compass.app".to_string(), is_active: false,
+        window_count: 1, primary_window_id: Some(1), window_title: String::new(), bounds: None, windows: None
+    }).is_none());
+}
+
+/// INV-001d & INV-044 (`#116`): Zero-edge-gap flush geometry (`OUTER_PAD=0, GAP=0`),
+/// exact 2D area conservation `sum(areas) == W * H`, AppKit<->TopDown symmetry,
+/// and unified single `44pt` top bar across all 4 `(show_quota, show_marquee)` toggle states.
+#[test]
+fn prop_inv_001d_044_zero_edge_gap_flush_and_4state_top_bar() {
+    check_property(
+        "INV-001d/044 flush zero-edge-gap 2D area conservation & unified 44pt top bar",
+        800,
+        0x4400,
+        |rng| {
+            let w = rng.gen_f64_range(300.0, 6000.0).round();
+            let h = rng.gen_f64_range(160.0, 3200.0).round();
+            let x = rng.gen_f64_range(-2000.0, 2000.0).round();
+            let y = rng.gen_f64_range(-2000.0, 2000.0).round();
+            let has_drawer = rng.next_bool();
+            let show_quota = rng.next_bool();
+            let show_marquee = rng.next_bool();
+            (Rect::new(x, y, w, h), has_drawer, show_quota, show_marquee)
+        },
+        |(vis, d, q, m)| {
+            shrink_f64(vis.width)
+                .into_iter()
+                .filter(|&w| w >= 100.0)
+                .map(|w| (Rect::new(vis.x, vis.y, w, vis.height), *d, *q, *m))
+                .collect()
+        },
+        |(vis, has_drawer, show_quota, show_marquee)| {
+            let top_h = StageLayout::effective_top_bar_height(*show_quota, *show_marquee);
+            if top_h != 44.0 {
+                return Err(format!("wrong unified top_bar_height {} expected 44.0", top_h));
+            }
+            for (is_top_down, l) in [
+                (false, StageLayout::compute_with_top_bar(*vis, *has_drawer, top_h)),
+                (true, StageLayout::compute_top_down_with_top_bar(*vis, *has_drawer, top_h)),
+            ] {
+                // Flush zero-edge-gap outer edges
+                if l.top_bar.min_x() != vis.min_x() || l.top_bar.max_x() != vis.max_x() {
+                    return Err(format!("top_bar not flush horizontally: {:?} in {:?}", l.top_bar, vis));
+                }
+                if l.ribbon_scroll_bar.min_x() != vis.min_x() || l.ribbon_scroll_bar.max_x() != vis.max_x() {
+                    return Err("ribbon_scroll_bar not flush horizontally".to_string());
+                }
+                if !is_top_down {
+                    if l.top_bar.max_y() != vis.max_y() || l.ribbon_scroll_bar.min_y() != vis.min_y() {
+                        return Err("AppKit top/bottom bars not flush with screen edges".to_string());
+                    }
+                    if l.stage_slot.min_y() != l.ribbon_scroll_bar.max_y() || l.stage_slot.max_y() != l.top_bar.min_y() {
+                        return Err("AppKit stage_slot has vertical seam".to_string());
+                    }
+                } else {
+                    if l.top_bar.min_y() != vis.min_y() || l.ribbon_scroll_bar.max_y() != vis.max_y() {
+                        return Err("TopDown top/bottom bars not flush with screen edges".to_string());
+                    }
+                    if l.stage_slot.min_y() != l.top_bar.max_y() || l.stage_slot.max_y() != l.ribbon_scroll_bar.min_y() {
+                        return Err("TopDown stage_slot has vertical seam".to_string());
+                    }
+                }
+                // Exact 2D area conservation: sum(areas) == vis.width * vis.height
+                let drawer_area = if l.shows_right_drawer {
+                    l.right_drawer.width * l.right_drawer.height
+                } else {
+                    0.0
+                };
+                let sum_area = l.top_bar.width * l.top_bar.height
+                    + l.ribbon_scroll_bar.width * l.ribbon_scroll_bar.height
+                    + l.stage_slot.width * l.stage_slot.height
+                    + drawer_area;
+                let total_area = vis.width * vis.height;
+                if (sum_area - total_area).abs() > 1e-6 * total_area.max(1.0) {
+                    return Err(format!("area not conserved: sum={} vs total={}", sum_area, total_area));
+                }
+                // Unified 44pt top + 40pt bottom = 84pt total chrome -> Stage ALWAYS gets full vis.height - 84pt!
+                if vis.height >= 84.0 && (l.stage_slot.height - (vis.height - 84.0)).abs() > 1e-6 {
+                    return Err(format!(
+                        "expected stage_slot.height={} for unified 44pt top bar, got {}",
+                        vis.height - 84.0,
+                        l.stage_slot.height
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
 }

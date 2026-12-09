@@ -1,7 +1,9 @@
 //! Stage (MacStage) Native Windows 10/11 Client entry point (`Stage.exe`).
 //!
 //! Supported CLI options:
-//! - `--self-test`           Run full engine + Win32 simulation & journal recovery self-test suite
+//! - `--self-test`           Run full universal stranger-app engine + Win32 simulation & journal suite
+//! - `--bench`               Run stranger-app tiling, capability convergence, quota & 100-app marquee benchmarks
+//! - `--smoke-exit-ms <MS>`  Run real Win32 GUI startup + live desktop enumeration + 60fps loop, then exit cleanly
 //! - `--restore-windows`     Restore all borrowed windows from `%LOCALAPPDATA%\Stage\journal.json`
 //! - `--theme dusk|dawn`     Start with Dusk (dark) or Dawn (light) theme (default: dusk)
 //! - `--columns 1|2|3`       Start in 1, 2, or 3-column strict equal-width Stage mode
@@ -19,15 +21,18 @@ use stage_win::engine::journal::{
     default_journal_path, install_crash_and_signal_hooks, trigger_emergency_restore,
 };
 use stage_win::platform::dpi::enable_per_monitor_v2_dpi;
-use stage_win::selftest::run_self_test;
+use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::theme::WinPalette;
 
 enum CliCommand {
     Help,
     Version,
-    SelfTest,
+    Diagnostics { run_self_test: bool, run_bench: bool },
     RestoreWindows { journal_path: PathBuf },
-    LaunchGui(LaunchConfig),
+    LaunchGui {
+        config: LaunchConfig,
+        smoke_exit_ms: Option<u32>,
+    },
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, String> {
@@ -36,7 +41,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     let mut initial_mode = ViewMode::Spatial;
     let mut columns_explicit = false;
     let mut self_test = false;
+    let mut bench = false;
     let mut restore_windows = false;
+    let mut smoke_exit_ms: Option<u32> = None;
     let mut journal_path = default_journal_path();
     let mut agents_config_path: Option<PathBuf> = None;
 
@@ -46,6 +53,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
             "--self-test" => self_test = true,
+            "--bench" => bench = true,
             "--restore-windows" => restore_windows = true,
             "--spatial" => initial_mode = ViewMode::Spatial,
             "--theme" => {
@@ -67,6 +75,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                 }
                 columns = parsed;
                 columns_explicit = true;
+            }
+            "--smoke-exit-ms" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "Missing milliseconds value for --smoke-exit-ms".to_string())?;
+                let ms: u32 = val
+                    .parse()
+                    .map_err(|_| format!("Invalid --smoke-exit-ms '{}'; expected positive integer", val))?;
+                smoke_exit_ms = Some(ms.clamp(100, 60_000));
             }
             "--journal" => {
                 let val = it
@@ -94,6 +111,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                     }
                     columns = parsed;
                     columns_explicit = true;
+                } else if let Some(v) = other.strip_prefix("--smoke-exit-ms=") {
+                    let ms: u32 = v.parse().map_err(|_| {
+                        format!("Invalid --smoke-exit-ms='{}'; expected positive integer", v)
+                    })?;
+                    smoke_exit_ms = Some(ms.clamp(100, 60_000));
                 } else {
                     return Err(format!("Unknown argument: {} (try --help)", other));
                 }
@@ -101,8 +123,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
         }
     }
 
-    if self_test {
-        return Ok(CliCommand::SelfTest);
+    if self_test || bench {
+        return Ok(CliCommand::Diagnostics {
+            run_self_test: self_test,
+            run_bench: bench,
+        });
     }
     if restore_windows {
         return Ok(CliCommand::RestoreWindows { journal_path });
@@ -111,14 +136,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
         initial_mode = ViewMode::Stage;
     }
 
-    Ok(CliCommand::LaunchGui(LaunchConfig {
-        theme,
-        columns,
-        initial_mode,
-        journal_path,
-        agents_config_path,
-        quotas_dir: default_quotas_dir(),
-    }))
+    Ok(CliCommand::LaunchGui {
+        config: LaunchConfig {
+            theme,
+            columns,
+            initial_mode,
+            journal_path,
+            agents_config_path,
+            quotas_dir: default_quotas_dir(),
+        },
+        smoke_exit_ms,
+    })
 }
 
 fn print_usage() {
@@ -132,7 +160,9 @@ fn print_usage() {
            --theme <dusk|dawn>    Select Dusk (dark) or Dawn (light) theme [default: dusk]\n\
            --columns <1|2|3>      Launch directly into 1, 2, or 3-column equal-width Stage\n\
            --spatial              Launch into Spatial Card Wall mode (default)\n\
-           --self-test            Run built-in engine, DPI, DWM & journal verification suite\n\
+           --self-test            Run universal stranger-app engine, DPI, DWM & journal suite\n\
+           --bench                Run adaptive tiling, quota & 100-app marquee benchmarks\n\
+           --smoke-exit-ms <MS>   Launch real Win32 GUI smoke check and auto-exit cleanly after MS\n\
            --restore-windows      Restore all borrowed windows from journal.json and exit\n\
            --journal <PATH>       Override recovery journal path\n\
            --agents-config <PATH> Override config/agents.json path\n\
@@ -162,23 +192,37 @@ fn main() -> ExitCode {
             println!("Stage {} (stage-win / macstage-core)", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        CliCommand::SelfTest => {
-            let report = run_self_test();
-            if report.is_ok() {
-                println!(
-                    "Stage Windows --self-test: PASS ({} checks passed, 0 failed)",
-                    report.passed
-                );
+        CliCommand::Diagnostics {
+            run_self_test: do_test,
+            run_bench: do_bench,
+        } => {
+            let mut ok = true;
+            if do_test {
+                let report = run_self_test();
+                if report.is_ok() {
+                    println!(
+                        "Stage Windows --self-test: PASS ({} checks passed, 0 failed)",
+                        report.passed
+                    );
+                } else {
+                    ok = false;
+                    eprintln!(
+                        "Stage Windows --self-test: FAIL ({} passed, {} failed)",
+                        report.passed,
+                        report.failed.len()
+                    );
+                    for f in &report.failed {
+                        eprintln!("  - {}", f);
+                    }
+                }
+            }
+            if do_bench {
+                let bench_report = run_benchmarks();
+                println!("{}", bench_report.format_table());
+            }
+            if ok {
                 ExitCode::SUCCESS
             } else {
-                eprintln!(
-                    "Stage Windows --self-test: FAIL ({} passed, {} failed)",
-                    report.passed,
-                    report.failed.len()
-                );
-                for f in &report.failed {
-                    eprintln!("  - {}", f);
-                }
                 ExitCode::FAILURE
             }
         }
@@ -192,15 +236,18 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        CliCommand::LaunchGui(cfg) => {
-            install_crash_and_signal_hooks(cfg.journal_path.clone());
-            run_gui(cfg)
+        CliCommand::LaunchGui {
+            config,
+            smoke_exit_ms,
+        } => {
+            install_crash_and_signal_hooks(config.journal_path.clone());
+            run_gui(config, smoke_exit_ms)
         }
     }
 }
 
 #[cfg(windows)]
-fn run_gui(cfg: LaunchConfig) -> ExitCode {
+fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use macstage_core::model::Rect;
@@ -222,7 +269,6 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let self_pid = unsafe { GetCurrentProcessId() };
-    let quotas_dir = cfg.quotas_dir.clone();
     let mut app = StageApp::new(self_pid, cfg, RealWin32Ops);
 
     // Recover any windows left borrowed from a previous unclean crash before starting fresh.
@@ -239,23 +285,32 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
     let windows = enumerate_windows(self_pid);
     let fg = unsafe { GetForegroundWindow() as usize as u64 };
     app.refresh_windows(&windows, if fg != 0 { Some(fg) } else { None }, now_unix());
-    if let Some(ref qdir) = quotas_dir {
-        app.refresh_local_quotas(qdir, now_unix());
-    }
+    app.refresh_all_windows_quotas(now_unix());
 
     let initial_layout = app
         .active_monitor()
-        .map(|m| m.compute_physical_stage_layout(app.shelf_open))
+        .map(|m| m.compute_physical_stage_layout_with_top_bar(app.shelf_open, app.effective_top_bar_height()))
         .unwrap_or_else(|| {
-            macstage_core::layout::StageLayout::compute_top_down(
+            macstage_core::layout::StageLayout::compute_top_down_with_top_bar(
                 Rect::new(0.0, 0.0, 1920.0, 1040.0),
                 false,
+                app.effective_top_bar_height(),
             )
         });
     let Some(host) = Win32ChromeHost::create(&initial_layout, app.render_snapshot()) else {
         eprintln!("Failed to initialize Win32 Stage chrome windows.");
         return ExitCode::FAILURE;
     };
+    if let Some(ms) = smoke_exit_ms {
+        println!(
+            "Stage Windows GUI smoke check active: {} monitor(s), {} discovered window(s), {} entity(ies), auto-exit in {}ms",
+            app.monitors.len(),
+            windows.len(),
+            app.entities.len(),
+            ms
+        );
+        host.schedule_smoke_exit(ms);
+    }
     let _win_event_hooks = ActiveWinEventHooks::install();
     let mut dwm_thumbs = DwmThumbnailManager::new(
         Win32DwmThumbnailBackend,
@@ -267,7 +322,10 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
                    dwm_thumbs: &mut DwmThumbnailManager<Win32DwmThumbnailBackend>| {
         if let Some(mon) = app.active_monitor().cloned() {
             let has_shelf = app.shelf_open && app.desired_columns == 1;
-            let phys_layout = mon.compute_physical_stage_layout(has_shelf);
+            let phys_layout = mon.compute_physical_stage_layout_with_top_bar(
+                has_shelf,
+                app.effective_top_bar_height(),
+            );
             let is_stage = app.view_mode == macstage_core::model::ViewMode::Stage;
             let is_dark = WinPalette::for_tone(app.theme).is_dark;
             if is_stage {
@@ -297,7 +355,13 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
         let now = now_unix();
         let dt = last_tick.elapsed().as_secs_f64();
         last_tick = Instant::now();
-        app.marquee.advance(dt, 960.0);
+        if app.show_activity_marquee {
+            let viewport_w = app
+                .active_monitor()
+                .map(|m| (m.work_area.width - 24.0).max(320.0))
+                .unwrap_or(1200.0);
+            let _ = app.marquee.advance_viewport(dt, viewport_w);
+        }
 
         if is_clipboard {
             if let Some((seq, text, fmts)) = read_system_clipboard_text() {
@@ -325,20 +389,29 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
             needs_sync = true;
         }
 
-        // Process WinEventHook events for Z-order and popup safe-zone clamping.
+        // Process WinEventHook events for Z-order and universal popup safe-zone clamping.
         for ev in drain_win_events() {
             if let Some(mon) = app.active_monitor().cloned() {
                 let has_shelf = app.shelf_open && app.desired_columns == 1;
-                let phys_layout = mon.compute_physical_stage_layout(has_shelf);
+                let top_bar_h = app.effective_top_bar_height();
+                let phys_layout = mon.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
                 let win_rect = app.tiler.ops.get_dwm_extended_frame_bounds(ev.hwnd);
-                match app.guardian.process_event(
+                let style_probe = app.tiler.ops.probe_style(ev.hwnd);
+                let parent_rect = style_probe
+                    .and_then(|p| p.owner_hwnd)
+                    .and_then(|oh| app.tiler.ops.get_dwm_extended_frame_bounds(oh));
+                match app.guardian.process_event_with_role(
                     ev,
                     win_rect,
                     Some(mon.work_area),
                     Some(phys_layout.stage_slot),
+                    style_probe,
+                    parent_rect,
                 ) {
                     WinEventAction::ClampPopup { hwnd } => {
-                        let _ = app.tiler.clamp_popup_into_safe_zone(hwnd, &mon, has_shelf);
+                        let _ = app.tiler.clamp_popup_into_safe_zone_with_top_bar(
+                            hwnd, &mon, has_shelf, top_bar_h,
+                        );
                     }
                     WinEventAction::SyncZOrder { .. } => {
                         if let Some(&last_tiled) = app.tiler.active_tiled_hwnds.last() {
@@ -359,8 +432,8 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
             let wins = enumerate_windows(self_pid);
             let fg_now = unsafe { GetForegroundWindow() as usize as u64 };
             app.refresh_windows(&wins, if fg_now != 0 { Some(fg_now) } else { None }, now);
-            if let Some(ref qdir) = quotas_dir {
-                app.refresh_local_quotas(qdir, now);
+            if app.show_quota_strip {
+                app.refresh_all_windows_quotas(now);
             }
             needs_sync = true;
         }
@@ -370,20 +443,28 @@ fn run_gui(cfg: LaunchConfig) -> ExitCode {
         } else {
             update_render_snapshot(app.render_snapshot());
         }
+        !app.should_quit
     });
 
     dwm_thumbs.clear();
-    let _ = app.tiler.restore_all_borrowed();
+    let restored = app.tiler.restore_all_borrowed();
+    if smoke_exit_ms.is_some() {
+        println!(
+            "Stage Windows GUI smoke check PASS: cleanly exited & restored {} borrowed window(s)",
+            restored
+        );
+    }
     ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]
-fn run_gui(cfg: LaunchConfig) -> ExitCode {
+fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
     eprintln!(
-        "Stage native Win32 GUI requires Windows 10/11 (theme={}, columns={}).\n\
-         On macOS/Linux hosts, run `--self-test` or `cargo test` to verify all Windows engine invariants.",
+        "Stage native Win32 GUI requires Windows 10/11 (theme={}, columns={}, smoke_exit_ms={:?}).\n\
+         On macOS/Linux hosts, run `--self-test`, `--bench`, or `cargo test` to verify all Windows engine invariants.",
         cfg.theme.title(),
-        cfg.columns
+        cfg.columns,
+        smoke_exit_ms
     );
     ExitCode::SUCCESS
 }

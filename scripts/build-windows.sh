@@ -12,6 +12,7 @@ TARGET="${STAGE_WIN_TARGET:-x86_64-pc-windows-gnu}"
 PROFILE="release"
 RUN_TESTS=1
 PACKAGE_ZIP=1
+OFFLINE=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -19,6 +20,7 @@ for arg in "$@"; do
     --release) PROFILE="release" ;;
     --no-tests) RUN_TESTS=0 ;;
     --no-zip) PACKAGE_ZIP=0 ;;
+    --offline) OFFLINE=1 ;;
     --target=*) TARGET="${arg#*=}" ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -40,9 +42,17 @@ fi
 echo "▸ Rust toolchain: $(rustc --version)"
 echo "▸ Target triple : $TARGET"
 
+TEST_FLAGS=()
+if [[ "$PROFILE" == "release" ]]; then
+  TEST_FLAGS+=(--release)
+fi
+if [[ $OFFLINE -eq 1 ]]; then
+  TEST_FLAGS+=(--offline)
+fi
+
 if [[ $RUN_TESTS -eq 1 ]]; then
   echo "▸ Running host unit & property tests for windows-app (stage-win)..."
-  (cd "$WIN_DIR" && cargo test)
+  (cd "$WIN_DIR" && cargo test "${TEST_FLAGS[@]}")
 fi
 
 if [[ "$TARGET" == "x86_64-pc-windows-gnu" ]]; then
@@ -64,6 +74,9 @@ fi
 CARGO_FLAGS=(--target "$TARGET" --bin Stage)
 if [[ "$PROFILE" == "release" ]]; then
   CARGO_FLAGS+=(--release)
+fi
+if [[ $OFFLINE -eq 1 ]]; then
+  CARGO_FLAGS+=(--offline)
 fi
 
 echo "▸ Compiling Stage.exe ($PROFILE / $TARGET)..."
@@ -105,8 +118,17 @@ Quick Start:
   Stage.exe                       Launch GUI (Spatial Card Wall + Perimeter Stage)
   Stage.exe --columns 3           Launch directly into 3-column equal-width Stage
   Stage.exe --theme dawn          Launch with Dawn light theme (default: dusk)
-  Stage.exe --self-test           Run built-in geometry/DPI/DWM/journal verification suite
+  Stage.exe --self-test           Run universal stranger-app geometry/DPI/DWM/journal suite
+  Stage.exe --bench               Run adaptive tiling, quota & 100-app marquee benchmarks
+  Stage.exe --smoke-exit-ms 1500  Run live Win32 GUI smoke check and auto-exit cleanly
   Stage.exe --restore-windows     Restore all borrowed windows from %LOCALAPPDATA%\Stage\journal.json
+
+Universal Quotas (Zero-Config Drop-In JSON):
+  Place any *.json file (used/limit, remaining/total, credits_used/credits_limit, windows[], tok_s) in:
+    %LOCALAPPDATA%\Stage\quotas.d
+    %USERPROFILE%\.stage\quotas.d
+    %APPDATA%\Stage\quotas.d
+    or set %STAGE_QUOTAS_DIR%
 
 Global Hotkeys:
   Ctrl+Alt+1        Spatial Card Wall (DWM zero-permission live thumbnails)

@@ -83,7 +83,7 @@ impl QuotaWindowInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaAccountInfo {
     pub id: String,
@@ -97,6 +97,18 @@ pub struct QuotaAccountInfo {
     pub balance: Option<String>,
     pub source: String,
     pub is_active_account: bool,
+    /// Optional explicit match aliases for universal stranger-app binding (`quotas.d/*.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_aliases: Vec<String>,
+    /// Optional explicit bundle IDs (macOS / cross-platform) bound to this quota account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_ids: Vec<String>,
+    /// Optional explicit process / executable names (Windows `.exe` or Unix binary stem).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_names: Vec<String>,
+    /// Optional window-title keywords for browser/terminal-hosted stranger tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_keywords: Vec<String>,
 }
 
 impl QuotaAccountInfo {
@@ -376,6 +388,10 @@ impl QuotaParser {
                 balance,
                 source: "Magpie".to_string(),
                 is_active_account: false,
+                match_aliases: Vec::new(),
+                bundle_ids: Vec::new(),
+                process_names: Vec::new(),
+                title_keywords: Vec::new(),
             });
         }
         out.sort_by(|a, b| compare_opt_ts_desc(a.updated_at, b.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -568,6 +584,245 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Query descriptor for universal stranger-app-to-quota matching (`INV-039`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaEntityQuery<'a> {
+    pub bundle_id: Option<&'a str>,
+    pub process_name: Option<&'a str>,
+    pub app_name: &'a str,
+    pub window_title: Option<&'a str>,
+    pub bound_provider: Option<&'a str>,
+}
+
+const GENERIC_STOP_TOKENS: &[&str] = &[
+    "app", "application", "code", "chat", "client", "desktop", "editor", "browser", "window",
+    "main", "helper", "studio", "pro", "plus", "tool", "tools", "work", "home", "view", "viewer",
+    "player", "mail", "note", "notes", "docs", "file", "files", "terminal", "shell", "console",
+    "electron", "chromium", "exe", "bin", "com", "org", "net", "io", "ai", "dev", "mac", "win",
+    "windows", "macos", "cn", "us", "local", "cloud", "web", "gui", "cli", "microsoft", "apple",
+    "google", "tencent", "jetbrains",
+];
+
+fn is_generic_stop_token(tok: &str) -> bool {
+    GENERIC_STOP_TOKENS.contains(&tok)
+}
+
+/// Normalizes a process path or executable name into its lowercase binary stem
+/// (e.g. `C:\Program Files\Cursor\Cursor.exe` -> `cursor`, `/Applications/Code.app` -> `code`).
+fn normalize_process_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Split on both `/` and `\` so Windows paths parse identically on macOS/Linux.
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".app"))
+        .or_else(|| base.strip_suffix(".bin"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    stem.trim().to_string()
+}
+
+/// Splits an identifier (`com.microsoft.VSCode`, `WeWorkMac`, `Visual Studio Code`) into lowercase
+/// boundary tokens including whole dot-segments and camelCase sub-tokens.
+fn split_identity_segments(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.iter().any(|x| x == &s) {
+            out.push(s);
+        }
+    };
+    for part in trimmed.split(|c: char| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        if part.is_empty() {
+            continue;
+        }
+        push_unique(part.to_lowercase());
+        // Split camelCase boundaries (`xinWeChat` -> `xin`, `wechat`; `WeWorkMac` -> `we`, `work`, `mac`).
+        let chars: Vec<char> = part.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next_lower = chars.get(i + 1).map(|c| c.is_lowercase()).unwrap_or(false);
+            let boundary = (prev.is_lowercase() && curr.is_uppercase())
+                || (prev.is_uppercase() && curr.is_uppercase() && next_lower)
+                || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+                || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
+            if boundary {
+                let seg: String = chars[start..i].iter().collect::<String>().to_lowercase();
+                if seg.chars().count() >= 2 {
+                    push_unique(seg);
+                }
+                start = i;
+            }
+        }
+        if start > 0 && start < chars.len() {
+            let seg: String = chars[start..].iter().collect::<String>().to_lowercase();
+            if seg.chars().count() >= 2 {
+                push_unique(seg);
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether `needle` appears in `haystack` on token/word boundaries (case-insensitive).
+fn contains_word_boundary_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    let h = haystack.to_lowercase();
+    let is_cjk_needle = n.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let mut offset = 0usize;
+    while let Some(pos) = h[offset..].find(&n) {
+        let abs = offset + pos;
+        let end = abs + n.len();
+        if is_cjk_needle {
+            return true;
+        }
+        let left_ok = h[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let right_ok = h[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = abs + n.chars().next().map_or(1, char::len_utf8);
+        if offset >= h.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Identifies a distinct well-known app/IDE/chat family from its segments so cross-app collisions
+/// (WeChat vs WeCom, VS Code vs Cursor vs Windsurf vs Codex) are structurally impossible (`INV-039`).
+fn detect_distinct_family(
+    bundle_id: Option<&str>,
+    process_stem: &str,
+    app_name: &str,
+) -> Option<&'static str> {
+    let mut segs = Vec::new();
+    if let Some(bid) = bundle_id {
+        segs.extend(split_identity_segments(bid));
+    }
+    if !process_stem.is_empty() {
+        segs.extend(split_identity_segments(process_stem));
+    }
+    segs.extend(split_identity_segments(app_name));
+
+    let norm_name = QuotaMatcher::normalized_token(app_name);
+    let bid_low = bundle_id.unwrap_or("").trim().to_lowercase();
+
+    let has = |tok: &str| segs.iter().any(|s| s == tok);
+
+    // Distinct chat families (WeChat vs WeCom must NEVER collide!)
+    if has("wework") || has("weworkmac") || has("wecom") || app_name.contains("企业微信") {
+        return Some("wecom");
+    }
+    if has("xinwechat") || has("wechat") || app_name.contains("微信") {
+        return Some("wechat");
+    }
+    // Distinct IDE/editor families (VS Code vs Cursor vs Windsurf vs Trae vs Kiro vs Zed)
+    if bid_low == "com.microsoft.vscode"
+        || bid_low == "com.microsoft.vscodeinsiders"
+        || has("vscode")
+        || has("vscodeinsiders")
+        || norm_name == "visualstudiocode"
+        || (process_stem == "code" && !has("codex") && !has("opencode") && !has("zcode"))
+    {
+        return Some("vscode");
+    }
+    if has("cursor") {
+        return Some("cursor");
+    }
+    if has("windsurf") {
+        return Some("windsurf");
+    }
+    if has("codex") || has("chatgpt") || has("openai") {
+        return Some("codex");
+    }
+    if has("antigravity") || has("gemini") {
+        return Some("antigravity");
+    }
+    if has("claude") {
+        return Some("claude");
+    }
+    if has("opencode") {
+        return Some("opencode");
+    }
+    if has("zcode") {
+        return Some("zcode");
+    }
+    if has("deepseek") {
+        return Some("deepseek");
+    }
+    if has("trae") {
+        return Some("trae");
+    }
+    if has("qoder") {
+        return Some("qoder");
+    }
+    if has("kiro") {
+        return Some("kiro");
+    }
+    if has("workbuddy") || has("codebuddy") {
+        return Some("workbuddy");
+    }
+    if has("cline") || has("clinepass") {
+        return Some("cline");
+    }
+    if has("autoclaw") || has("zhipu") || has("glm") {
+        return Some("autoclaw");
+    }
+    if has("raccoon") || app_name.contains("小浣熊") {
+        return Some("raccoon");
+    }
+    if has("loomy") {
+        return Some("loomy");
+    }
+    if has("copilot") {
+        return Some("copilot");
+    }
+    if has("doubao") || app_name.contains("豆包") {
+        return Some("doubao");
+    }
+    if has("kimi") || has("moonshot") {
+        return Some("kimi");
+    }
+    if has("minimax") {
+        return Some("minimax");
+    }
+    if has("qwen") || app_name.contains("通义") {
+        return Some("qwen");
+    }
+    None
+}
+
+fn account_distinct_family(acc: &QuotaAccountInfo) -> Option<&'static str> {
+    detect_distinct_family(None, &acc.provider, &acc.name)
+}
+
 pub struct QuotaMatcher;
 
 const PROVIDER_RULES: &[(&[&str], &[&str])] = &[
@@ -579,7 +834,7 @@ const PROVIDER_RULES: &[(&[&str], &[&str])] = &[
     (&["qoder"], &["qoder-cn", "qoder"]),
     (&["kiro"], &["kiro"]),
     (&["workbuddy", "codebuddy"], &["workbuddy", "workbuddy-ai"]),
-    (&["cline"], &["clinepass", "cline"]),
+    (&["cline", "clinepass"], &["clinepass", "cline"]),
     (&["opencode"], &["opencode-go", "opencode"]),
     (&["autoclaw", "zhipu", "glm"], &["autoclaw-cn", "autoclaw"]),
     (&["raccoon", "小浣熊"], &["raccoon"]),
@@ -596,44 +851,65 @@ const PROVIDER_RULES: &[(&[&str], &[&str])] = &[
 
 impl QuotaMatcher {
     pub fn providers(bundle_id: Option<&str>, name: &str) -> Vec<&'static str> {
-        let mut hay = String::with_capacity(bundle_id.map_or(0, str::len) + 1 + name.len());
+        let mut segs = Vec::new();
         if let Some(bid) = bundle_id {
-            hay.push_str(bid);
+            segs.extend(split_identity_segments(bid));
         }
-        hay.push(' ');
-        hay.push_str(name);
-        let lower = hay.to_lowercase();
+        segs.extend(split_identity_segments(name));
+        let lower_name = name.to_lowercase();
         for &(needles, providers) in PROVIDER_RULES {
-            if needles.iter().any(|n| lower.contains(n)) {
+            if needles.iter().any(|&n| {
+                let is_cjk = n.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+                if is_cjk {
+                    lower_name.contains(n)
+                } else {
+                    segs.iter().any(|s| s == n)
+                }
+            }) {
                 return providers.to_vec();
             }
         }
         Vec::new()
     }
 
-    /// Fixed-point normalized provider/app token (`f(f(x)) == f(x)`, `INV-025`).
+    /// Fixed-point normalized provider/app token (`f(f(x)) == f(x)` for ALL UTF-8 inputs, `INV-025`/`INV-039b`).
     pub fn normalized_token(raw: &str) -> String {
         let mut s = raw.trim().to_lowercase();
         loop {
-            let mut changed = false;
+            let prev = s.clone();
+            s = s
+                .trim_end_matches(|c: char| {
+                    !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c)
+                })
+                .to_string();
             for suffix in [
                 "-bridge", "-cn", "-ai", "-go", "-pass", "pass", "-desktop", "-mac", "-app",
             ] {
                 if let Some(stripped) = s.strip_suffix(suffix) {
                     if stripped.chars().count() > 2 {
                         s = stripped.to_string();
-                        changed = true;
                         break;
                     }
                 }
             }
-            if !changed {
+            if s == prev {
                 break;
             }
         }
-        s.chars()
+        let mut clean: String = s
+            .chars()
             .filter(|&c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
-            .collect()
+            .collect();
+        loop {
+            if let Some(stripped) = clean.strip_suffix("pass") {
+                if stripped.chars().count() > 2 {
+                    clean = stripped.to_string();
+                    continue;
+                }
+            }
+            break;
+        }
+        clean
     }
 
     fn is_significant_token(tok: &str) -> bool {
@@ -645,74 +921,250 @@ impl QuotaMatcher {
         if has_cjk { count >= 2 } else { count >= 4 }
     }
 
-    fn sort_accounts(list: &mut [QuotaAccountInfo]) {
-        list.sort_by(|a, b| {
-            b.is_active_account
-                .cmp(&a.is_active_account)
-                .then_with(|| compare_opt_ts_desc(a.updated_at, b.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-
     pub fn accounts(
         bundle_id: Option<&str>,
         name: &str,
         all: &[QuotaAccountInfo],
         bound_provider: Option<&str>,
     ) -> Vec<QuotaAccountInfo> {
-        let available: Vec<&QuotaAccountInfo> = all.iter().filter(|a| a.has_quota_data()).collect();
+        let query = QuotaEntityQuery {
+            bundle_id,
+            process_name: None,
+            app_name: name,
+            window_title: None,
+            bound_provider,
+        };
+        Self::match_entity_to_quota(&query, all)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
 
-        if let Some(bound) = bound_provider.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut direct: Vec<QuotaAccountInfo> = available
-                .iter()
-                .filter(|a| a.provider.eq_ignore_ascii_case(bound))
-                .map(|&a| a.clone())
-                .collect();
-            if !direct.is_empty() {
-                Self::sort_accounts(&mut direct);
-                return direct;
-            }
-        }
-
-        let keys = Self::providers(bundle_id, name);
-        if !keys.is_empty() {
-            let mut hits: Vec<QuotaAccountInfo> = available
-                .iter()
-                .filter(|a| keys.iter().any(|&k| k == a.provider))
-                .map(|&a| a.clone())
-                .collect();
-            if !hits.is_empty() {
-                Self::sort_accounts(&mut hits);
-                return hits;
-            }
-        }
-
-        let norm_name = Self::normalized_token(name);
-        let norm_bundle = Self::normalized_token(bundle_id.unwrap_or(""));
-        if !Self::is_significant_token(&norm_name) && !Self::is_significant_token(&norm_bundle) {
+    /// Universal stranger-app auto-matcher (`INV-039`): binds ANY running app to its quota
+    /// accounts via strict collision-free precedence:
+    /// 1. Explicit `bound_provider` (tier 6)
+    /// 2. Exact `bundle_ids` (tier 5)
+    /// 3. Exact `process_names` stem (tier 4)
+    /// 4. Exact `match_aliases` / alias normalized token (tier 3)
+    /// 5. Boundary-checked known AI provider rules (tier 2)
+    /// 6. Exact non-stopword `normalized_token` match (tier 1.5)
+    /// 7. Word-boundary `title_keywords` match when app family does not conflict (tier 1)
+    ///
+    /// Returns matches from the highest achieved tier sorted deterministically by
+    /// `(is_active_account DESC, updated_at DESC, id ASC)`.
+    pub fn match_entity_to_quota<'a>(
+        query: &QuotaEntityQuery<'_>,
+        accounts: &'a [QuotaAccountInfo],
+    ) -> Vec<&'a QuotaAccountInfo> {
+        let available: Vec<&QuotaAccountInfo> =
+            accounts.iter().filter(|a| a.has_quota_data()).collect();
+        if available.is_empty() {
             return Vec::new();
         }
-        let app_hay = format!("{} {}", norm_name, norm_bundle);
-        let name_sig = Self::is_significant_token(&norm_name);
 
-        let mut dynamic: Vec<QuotaAccountInfo> = available
-            .iter()
-            .filter(|acc| {
-                let cands = [
-                    Self::normalized_token(&acc.provider),
-                    Self::normalized_token(&acc.name),
-                ];
-                cands.iter().any(|tok| {
-                    if !Self::is_significant_token(tok) {
+        let bid_trimmed = query.bundle_id.map(str::trim).filter(|s| !s.is_empty());
+        let bid_lower = bid_trimmed.map(str::to_lowercase);
+        let proc_stem = query
+            .process_name
+            .map(normalize_process_stem)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let app_trimmed = query.app_name.trim();
+        let app_lower = app_trimmed.to_lowercase();
+        let title_trimmed = query.window_title.map(str::trim).filter(|s| !s.is_empty());
+
+        let norm_name = Self::normalized_token(app_trimmed);
+        let norm_proc = Self::normalized_token(&proc_stem);
+        let bid_last_seg = bid_trimmed
+            .and_then(|b| b.rsplit('.').next())
+            .unwrap_or("");
+        let norm_bid_last = Self::normalized_token(bid_last_seg);
+
+        let mut query_segments = Vec::new();
+        if let Some(b) = bid_trimmed {
+            query_segments.extend(split_identity_segments(b));
+        }
+        if !proc_stem.is_empty() {
+            query_segments.extend(split_identity_segments(&proc_stem));
+        }
+        query_segments.extend(split_identity_segments(app_trimmed));
+
+        let query_family = detect_distinct_family(bid_trimmed, &proc_stem, app_trimmed);
+        let known_provider_keys = {
+            let mut ks = Self::providers(bid_trimmed, app_trimmed);
+            if ks.is_empty() && !proc_stem.is_empty() {
+                ks = Self::providers(None, &proc_stem);
+            }
+            ks
+        };
+
+        let bound_trimmed = query.bound_provider.map(str::trim).filter(|s| !s.is_empty());
+        let bound_norm = bound_trimmed.map(Self::normalized_token);
+
+        let mut scored: Vec<(u16, &QuotaAccountInfo)> = Vec::new();
+        let mut best_tier: u16 = 0;
+
+        for acc in available {
+            let acc_prov_norm = Self::normalized_token(&acc.provider);
+            let acc_name_norm = Self::normalized_token(&acc.name);
+            let acc_family = account_distinct_family(acc);
+
+            // Tier 6 (600): explicit bound provider
+            let mut tier: u16 = 0;
+            if let Some(bound) = bound_trimmed {
+                if acc.provider.eq_ignore_ascii_case(bound)
+                    || bound_norm
+                        .as_deref()
+                        .map(|bn| !bn.is_empty() && bn == acc_prov_norm)
+                        .unwrap_or(false)
+                {
+                    tier = 600;
+                }
+            }
+
+            // Tier 5 (500): exact bundle_id match
+            if tier == 0 {
+                if let Some(ref bl) = bid_lower {
+                    if acc
+                        .bundle_ids
+                        .iter()
+                        .any(|b| b.trim().eq_ignore_ascii_case(bl))
+                    {
+                        tier = 500;
+                    }
+                }
+            }
+
+            // Tier 4 (400): exact process stem match
+            if tier == 0 && !proc_stem.is_empty() {
+                if acc
+                    .process_names
+                    .iter()
+                    .any(|p| normalize_process_stem(p) == proc_stem)
+                {
+                    tier = 400;
+                }
+            }
+
+            // Tier 3 (300): exact match_aliases match
+            if tier == 0 && !acc.match_aliases.is_empty() {
+                let matched_alias = acc.match_aliases.iter().any(|raw_alias| {
+                    let al = raw_alias.trim().to_lowercase();
+                    if al.is_empty() {
                         return false;
                     }
-                    app_hay.contains(tok.as_str()) || (name_sig && tok.contains(norm_name.as_str()))
-                })
-            })
-            .map(|&a| a.clone())
+                    if (!app_lower.is_empty() && al == app_lower)
+                        || (!proc_stem.is_empty() && normalize_process_stem(&al) == proc_stem)
+                        || bid_lower.as_deref() == Some(al.as_str())
+                    {
+                        return true;
+                    }
+                    let al_norm = Self::normalized_token(&al);
+                    if Self::is_significant_token(&al_norm) && !is_generic_stop_token(&al_norm) {
+                        return (!norm_name.is_empty() && al_norm == norm_name)
+                            || (!norm_proc.is_empty() && al_norm == norm_proc)
+                            || (!norm_bid_last.is_empty() && al_norm == norm_bid_last);
+                    }
+                    false
+                });
+                if matched_alias {
+                    tier = 300;
+                }
+            }
+
+            // Family conflict barrier for automatic/fuzzy tiers (<= 200):
+            // prevents e.g. VS Code matching Cursor/Windsurf/Codex, or WeCom matching WeChat.
+            let family_conflicts = match (query_family, acc_family) {
+                (Some(qf), Some(af)) => qf != af,
+                _ => false,
+            };
+
+            // Tier 2 (200): boundary-checked known AI provider rules
+            if tier == 0 && !family_conflicts && !known_provider_keys.is_empty() {
+                if known_provider_keys
+                    .iter()
+                    .any(|&k| acc.provider.eq_ignore_ascii_case(k))
+                {
+                    tier = 200;
+                }
+            }
+
+            // Tier 1.5 (150): exact non-stopword normalized_token match (NO loose substring!)
+            if tier == 0 && !family_conflicts {
+                let acc_tokens: Vec<&str> = [acc_prov_norm.as_str(), acc_name_norm.as_str()]
+                    .into_iter()
+                    .filter(|t| Self::is_significant_token(t) && !is_generic_stop_token(t))
+                    .collect();
+
+                let exact_norm_hit = acc_tokens.iter().any(|&tok| {
+                    (Self::is_significant_token(&norm_name)
+                        && !is_generic_stop_token(&norm_name)
+                        && norm_name == tok)
+                        || (Self::is_significant_token(&norm_proc)
+                            && !is_generic_stop_token(&norm_proc)
+                            && norm_proc == tok)
+                        || (Self::is_significant_token(&norm_bid_last)
+                            && !is_generic_stop_token(&norm_bid_last)
+                            && norm_bid_last == tok)
+                        || query_segments
+                            .iter()
+                            .any(|seg| !is_generic_stop_token(seg) && Self::normalized_token(seg) == tok)
+                });
+                if exact_norm_hit {
+                    tier = 150;
+                }
+            }
+
+            // Tier 1 (100): explicit window title_keywords (only if query isn't a conflicting app family)
+            if tier == 0 && !family_conflicts && !acc.title_keywords.is_empty() {
+                // Only allow title-keyword matching when query is a neutral/host app (e.g. browser/terminal)
+                // or matches the account's own family.
+                let host_or_same_family = query_family.is_none() || query_family == acc_family;
+                if host_or_same_family {
+                    if let Some(title) = title_trimmed {
+                        if acc
+                            .title_keywords
+                            .iter()
+                            .any(|kw| contains_word_boundary_ci(title, kw))
+                        {
+                            tier = 100;
+                        }
+                    }
+                }
+            }
+
+            if tier > 0 {
+                if tier > best_tier {
+                    best_tier = tier;
+                }
+                scored.push((tier, acc));
+            }
+        }
+
+        if best_tier == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<&QuotaAccountInfo> = scored
+            .into_iter()
+            .filter(|(t, _)| *t == best_tier)
+            .map(|(_, a)| a)
             .collect();
-        Self::sort_accounts(&mut dynamic);
-        dynamic
+        out.sort_by(|a, b| {
+            b.is_active_account
+                .cmp(&a.is_active_account)
+                .then_with(|| compare_opt_ts_desc(a.updated_at, b.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Returns the single best matched quota account for a running stranger app, if any.
+    #[inline]
+    pub fn best_entity_quota<'a>(
+        query: &QuotaEntityQuery<'_>,
+        accounts: &'a [QuotaAccountInfo],
+    ) -> Option<&'a QuotaAccountInfo> {
+        Self::match_entity_to_quota(query, accounts).into_iter().next()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,7 +1226,11 @@ impl QuotaMatcher {
                     if acc.is_active_account != prev.is_active_account {
                         acc.is_active_account
                     } else {
-                        compare_opt_ts_desc(acc.updated_at, prev.updated_at) == Ordering::Less
+                        match compare_opt_ts_desc(acc.updated_at, prev.updated_at) {
+                            Ordering::Less => true,
+                            Ordering::Greater => false,
+                            Ordering::Equal => acc.id < prev.id,
+                        }
                     }
                 }
                 None => true,
@@ -1078,6 +1534,10 @@ impl LocalQuotaParser {
                 balance: None,
                 source: "Antigravity 实时".to_string(),
                 is_active_account: false,
+                match_aliases: Vec::new(),
+                bundle_ids: Vec::new(),
+                process_names: Vec::new(),
+                title_keywords: Vec::new(),
             });
         }
         out.sort_by(|a, b| compare_opt_ts_desc(a.updated_at, b.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -1171,6 +1631,10 @@ impl LocalQuotaParser {
                     balance: None,
                     source: "Antigravity 本地".to_string(),
                     is_active_account: false,
+                    match_aliases: Vec::new(),
+                    bundle_ids: Vec::new(),
+                    process_names: Vec::new(),
+                    title_keywords: Vec::new(),
                 });
             }
         }
@@ -1208,12 +1672,20 @@ impl LocalQuotaParser {
         plan: Option<&str>,
     ) -> Option<QuotaAccountInfo> {
         let obj: Value = serde_json::from_slice(data).ok()?;
-        let last = obj.get("samples")?.as_array()?.last()?;
-        let u = last.get("u")?.as_object()?;
-        let t_ms = json_f64(last.get("t"))?;
-        if !(t_ms > 0.0) {
-            return None;
+        let samples = obj.get("samples")?.as_array()?;
+        // Pick sample with maximum finite timestamp `t > 0` (order-independent, `INV-039b`).
+        let mut best: Option<(&Value, f64)> = None;
+        for sample in samples {
+            if let Some(t) = json_f64(sample.get("t")).filter(|&t| t > 0.0) {
+                if sample.get("u").and_then(|v| v.as_object()).is_some()
+                    && best.map_or(true, |(_, bt)| t >= bt)
+                {
+                    best = Some((sample, t));
+                }
+            }
         }
+        let (last, t_ms) = best?;
+        let u = last.get("u")?.as_object()?;
         let mut windows = Vec::new();
         if let Some(fh) = json_f64(u.get("fh")) {
             windows.push(QuotaWindowInfo::new(
@@ -1259,6 +1731,10 @@ impl LocalQuotaParser {
             balance: None,
             source: "Claude 本地".to_string(),
             is_active_account: false,
+            match_aliases: Vec::new(),
+            bundle_ids: Vec::new(),
+            process_names: Vec::new(),
+            title_keywords: Vec::new(),
         })
     }
 
@@ -1345,33 +1821,563 @@ impl LocalQuotaParser {
                 balance: None,
                 source: "Codex 本地".to_string(),
                 is_active_account: false,
+                match_aliases: Vec::new(),
+                bundle_ids: Vec::new(),
+                process_names: Vec::new(),
+                title_keywords: Vec::new(),
             });
         }
         None
     }
+}
 
-    pub fn parse_custom_quota_drop_file(
+/// Normalized output of [`parse_universal_quota_json`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalQuotaBundle {
+    pub accounts: Vec<QuotaAccountInfo>,
+    pub speeds: Vec<TokenSpeedSample>,
+}
+
+/// Free-function alias for [`QuotaMatcher::match_entity_to_quota`].
+#[inline]
+pub fn match_entity_to_quota<'a>(
+    query: &QuotaEntityQuery<'_>,
+    accounts: &'a [QuotaAccountInfo],
+) -> Vec<&'a QuotaAccountInfo> {
+    QuotaMatcher::match_entity_to_quota(query, accounts)
+}
+
+/// Free-function alias for [`LocalQuotaParser::parse_universal_quota_json`].
+#[inline]
+pub fn parse_universal_quota_json(
+    data: &[u8],
+    fallback_updated_at: Option<f64>,
+    file_name: &str,
+) -> UniversalQuotaBundle {
+    LocalQuotaParser::parse_universal_quota_json(data, fallback_updated_at, file_name)
+}
+
+fn json_f64_fuzzy(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    if let Some(n) = val.as_f64() {
+        return if n.is_finite() { Some(n) } else { None };
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().trim_end_matches('%').trim();
+        if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn first_f64<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    for &k in keys {
+        if let Some(v) = json_f64_fuzzy(obj.get(k)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn has_any_key(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|&k| obj.contains_key(k))
+}
+
+fn first_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = json_str(obj.get(k)).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn json_string_list(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim();
+        if t.is_empty() {
+            return;
+        }
+        let low = t.to_lowercase();
+        if seen.insert(low) {
+            out.push(t.to_string());
+        }
+    };
+    for &k in keys {
+        match obj.get(k) {
+            Some(Value::String(s)) => push(s),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn merge_string_lists(dst: &mut Vec<String>, src: &[String]) {
+    if src.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = dst.iter().map(|s| s.to_lowercase()).collect();
+    for item in src {
+        let t = item.trim();
+        if !t.is_empty() && seen.insert(t.to_lowercase()) {
+            dst.push(t.to_string());
+        }
+    }
+}
+
+fn fmt_compact_metric(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{:.1}", v)
+    }
+}
+
+fn parse_universal_window(
+    w: &serde_json::Map<String, Value>,
+    default_id: String,
+    default_label: &str,
+) -> Option<QuotaWindowInfo> {
+    const LIMIT_KEYS: &[&str] = &[
+        "limit",
+        "total",
+        "max",
+        "quota",
+        "budget",
+        "cap",
+        "capacity",
+        "allowance",
+    ];
+    const CREDITS_LIMIT_KEYS: &[&str] = &[
+        "credits_limit",
+        "creditsLimit",
+        "credits_total",
+        "creditsTotal",
+        "credit_limit",
+        "creditLimit",
+    ];
+    const TOKENS_LIMIT_KEYS: &[&str] = &[
+        "tokens_limit",
+        "tokensLimit",
+        "tokens_total",
+        "tokensTotal",
+    ];
+    const REQ_LIMIT_KEYS: &[&str] = &[
+        "requests_limit",
+        "requestsLimit",
+        "requests_total",
+        "requestsTotal",
+    ];
+
+    // Pre-clamp numerator into `[0, den]` before dividing so extreme finite inputs like
+    // `(1e308, 1e-308)` never overflow to `+Inf` (`INV-039a`).
+    let used_pct_from_ratio = |num: f64, den: f64, invert: bool| -> Option<f64> {
+        if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+            return None;
+        }
+        let clamped = num.clamp(0.0, den);
+        let ratio = if clamped <= 0.0 {
+            0.0
+        } else if clamped >= den {
+            1.0
+        } else {
+            (clamped / den).clamp(0.0, 1.0)
+        };
+        let pct = (ratio * 100.0).clamp(0.0, 100.0);
+        if !pct.is_finite() {
+            return None;
+        }
+        Some(if invert {
+            (100.0 - pct).clamp(0.0, 100.0)
+        } else {
+            pct
+        })
+    };
+
+    let mut used_pct: Option<f64> = None;
+    let mut auto_display: Option<String> = None;
+
+    // 1) Explicit ratio pairs: credits_used/credits_limit, tokens_used/tokens_limit, requests_used/requests_limit
+    if used_pct.is_none() {
+        if let (Some(u), Some(l)) = (
+            first_f64(w, &["credits_used", "creditsUsed", "credit_used", "creditUsed"]),
+            first_f64(w, CREDITS_LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(u, l, false) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(u), fmt_compact_metric(l)));
+            }
+        }
+    }
+    if used_pct.is_none() {
+        if let (Some(r), Some(l)) = (
+            first_f64(w, &["credits_remaining", "creditsRemaining", "credit_remaining", "creditRemaining"]),
+            first_f64(w, CREDITS_LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(r, l, true) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(r), fmt_compact_metric(l)));
+            }
+        }
+    }
+    if used_pct.is_none() {
+        if let (Some(u), Some(l)) = (
+            first_f64(w, &["tokens_used", "tokensUsed"]),
+            first_f64(w, TOKENS_LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(u, l, false) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(u), fmt_compact_metric(l)));
+            }
+        }
+    }
+    if used_pct.is_none() {
+        if let (Some(r), Some(l)) = (
+            first_f64(w, &["tokens_remaining", "tokensRemaining"]),
+            first_f64(w, TOKENS_LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(r, l, true) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(r), fmt_compact_metric(l)));
+            }
+        }
+    }
+    if used_pct.is_none() {
+        if let (Some(u), Some(l)) = (
+            first_f64(w, &["requests_used", "requestsUsed"]),
+            first_f64(w, REQ_LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(u, l, false) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(u), fmt_compact_metric(l)));
+            }
+        }
+    }
+
+    // 2) Generic `used / limit` or `remaining / total` pairs
+    let has_limit_field = has_any_key(w, LIMIT_KEYS)
+        || has_any_key(w, CREDITS_LIMIT_KEYS)
+        || has_any_key(w, TOKENS_LIMIT_KEYS)
+        || has_any_key(w, REQ_LIMIT_KEYS);
+
+    if used_pct.is_none() {
+        if let (Some(u), Some(l)) = (
+            first_f64(w, &["used", "usage", "consumed", "spent", "current", "count"]),
+            first_f64(w, LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(u, l, false) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(u), fmt_compact_metric(l)));
+            }
+        }
+    }
+    if used_pct.is_none() {
+        if let (Some(r), Some(t)) = (
+            first_f64(w, &["remaining", "left", "available"]),
+            first_f64(w, LIMIT_KEYS),
+        ) {
+            if let Some(p) = used_pct_from_ratio(r, t, true) {
+                used_pct = Some(p);
+                auto_display = Some(format!("{} / {}", fmt_compact_metric(r), fmt_compact_metric(t)));
+            }
+        }
+    }
+
+    // 3) Complementary `(used, remaining)` pair without explicit total
+    if used_pct.is_none() && !has_limit_field {
+        if let (Some(u), Some(r)) = (
+            first_f64(w, &["used", "credits_used", "creditsUsed"]),
+            first_f64(w, &["remaining", "left", "credits_remaining", "creditsRemaining"]),
+        ) {
+            if u >= 0.0 && r >= 0.0 && (u + r) > 0.0 && (u + r).is_finite() {
+                used_pct = used_pct_from_ratio(u, u + r, false);
+            }
+        }
+    }
+
+    // 4) Explicit percentage fields (`usedPercent` / `remainingPercent` etc.)
+    if used_pct.is_none() {
+        if let Some(u) = first_f64(
+            w,
+            &[
+                "usedPercent",
+                "used_percent",
+                "percentUsed",
+                "percent_used",
+                "usagePercent",
+                "usage_percent",
+                "usedPct",
+                "used_pct",
+                "utilization",
+            ],
+        ) {
+            used_pct = Some(u.clamp(0.0, 100.0));
+        } else if let Some(rem) = first_f64(
+            w,
+            &[
+                "remainingPercent",
+                "remaining_percent",
+                "percentRemaining",
+                "percent_remaining",
+                "leftPercent",
+                "left_percent",
+                "remainingPct",
+                "remaining_pct",
+            ],
+        ) {
+            used_pct = Some((100.0 - rem.clamp(0.0, 100.0)).clamp(0.0, 100.0));
+        } else if let Some(ratio) = first_f64(w, &["usedRatio", "used_ratio", "usedFraction", "used_fraction"]) {
+            used_pct = Some((ratio.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0));
+        } else if let Some(ratio) = first_f64(
+            w,
+            &[
+                "remainingRatio",
+                "remaining_ratio",
+                "remainingFraction",
+                "remaining_fraction",
+            ],
+        ) {
+            used_pct = Some(((1.0 - ratio.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0));
+        } else if !has_limit_field {
+            // Standalone `used` or `remaining` percentage shorthand (only when no denominator key is present).
+            if let Some(u) = json_f64_fuzzy(w.get("used")) {
+                used_pct = Some(u.clamp(0.0, 100.0));
+            } else if let Some(rem) = json_f64_fuzzy(w.get("remaining")) {
+                used_pct = Some((100.0 - rem.clamp(0.0, 100.0)).clamp(0.0, 100.0));
+            }
+        }
+    }
+
+    let final_used = used_pct
+        .filter(|x| x.is_finite())
+        .map(|x| ((x.clamp(0.0, 100.0) * 10_000.0).round() / 10_000.0).clamp(0.0, 100.0))?;
+
+    let id = first_str(w, &["id"])
+        .map(ToString::to_string)
+        .unwrap_or(default_id);
+    let raw_label = first_str(w, &["label", "name", "window", "period"]).unwrap_or(default_label);
+    let label = normalize_drop_window_label(raw_label);
+    let pool = first_str(w, &["pool", "family", "group", "tier"]).map(ToString::to_string);
+    let display = first_str(w, &["display", "summary", "text"])
+        .map(ToString::to_string)
+        .or(auto_display);
+    let resets_at = parse_drop_timestamp(
+        w.get("resetsAt")
+            .or_else(|| w.get("resets_at"))
+            .or_else(|| w.get("resetAt"))
+            .or_else(|| w.get("reset_at"))
+            .or_else(|| w.get("resetTime"))
+            .or_else(|| w.get("reset_time"))
+            .or_else(|| w.get("resetTimeMs"))
+            .or_else(|| w.get("reset_time_ms")),
+    );
+    let dur_sec = first_f64(
+        w,
+        &[
+            "windowDurationSeconds",
+            "window_duration_seconds",
+            "windowSeconds",
+            "window_seconds",
+        ],
+    )
+    .filter(|&s| s > 0.0)
+    .or_else(|| {
+        first_f64(w, &["windowMinutes", "window_minutes"])
+            .filter(|&m| m > 0.0)
+            .map(|m| m * 60.0)
+    })
+    .or_else(|| {
+        first_f64(w, &["windowHours", "window_hours"])
+            .filter(|&h| h > 0.0)
+            .map(|h| h * 3600.0)
+    });
+
+    Some(QuotaWindowInfo::new(
+        id,
+        label,
+        pool,
+        final_used,
+        display,
+        resets_at,
+        dur_sec,
+    ))
+}
+
+fn parse_universal_speed(
+    obj: &serde_json::Map<String, Value>,
+    fallback_provider: &str,
+    fallback_ts: f64,
+) -> Option<TokenSpeedSample> {
+    let provider = first_str(obj, &["provider", "service", "tool"])
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| fallback_provider.to_string());
+    if provider.is_empty() {
+        return None;
+    }
+
+    let direct_tps = first_f64(
+        obj,
+        &[
+            "tokensPerSecond",
+            "tokens_per_second",
+            "tokPerSec",
+            "tok_per_sec",
+            "tok_s",
+            "tokS",
+            "tps",
+            "outputTps",
+            "output_tps",
+            "speed",
+        ],
+    );
+    let nested_tps = obj
+        .get("speed")
+        .or_else(|| obj.get("metrics"))
+        .or_else(|| obj.get("performance"))
+        .and_then(|v| v.as_object())
+        .and_then(|sub| {
+            first_f64(
+                sub,
+                &[
+                    "tokensPerSecond",
+                    "tokens_per_second",
+                    "tokPerSec",
+                    "tok_per_sec",
+                    "tok_s",
+                    "tps",
+                ],
+            )
+        });
+    let tps = direct_tps.or(nested_tps)?;
+    if !tps.is_finite() || tps <= 0.0 || tps > 50_000.0 {
+        return None;
+    }
+    let tps = ((tps * 1000.0).round() / 1000.0).clamp(0.001, 50_000.0);
+    let out_toks = json_usize(
+        obj.get("lastOutputTokens")
+            .or_else(|| obj.get("last_output_tokens"))
+            .or_else(|| obj.get("outputTokens"))
+            .or_else(|| obj.get("output_tokens")),
+    )
+    .unwrap_or(0);
+    let dur_sec = first_f64(
+        obj,
+        &[
+            "durationSeconds",
+            "duration_seconds",
+            "duration",
+            "elapsedSeconds",
+            "elapsed_seconds",
+        ],
+    )
+    .map(|d| d.max(0.0))
+    .unwrap_or(0.0);
+    let sampled_at = if obj.get("sampledAt").and_then(|v| v.as_f64()) == Some(0.0) {
+        0.0
+    } else {
+        parse_drop_timestamp(
+            obj.get("sampledAt")
+                .or_else(|| obj.get("sampled_at"))
+                .or_else(|| obj.get("updatedAt"))
+                .or_else(|| obj.get("updated_at")),
+        )
+        .filter(|t| t.is_finite())
+        .unwrap_or(if fallback_ts.is_finite() { fallback_ts } else { 0.0 })
+    };
+    let model = first_str(obj, &["model", "modelName", "model_name"]).map(ToString::to_string);
+
+    Some(TokenSpeedSample {
+        provider,
+        tokens_per_second: tps,
+        last_output_tokens: out_toks,
+        duration_seconds: dur_sec,
+        sampled_at,
+        model,
+    })
+}
+
+fn looks_like_single_account_entry(dict: &serde_json::Map<String, Value>) -> bool {
+    const MARKERS: &[&str] = &[
+        "provider",
+        "windows",
+        "limits",
+        "buckets",
+        "rate_limits",
+        "rateLimits",
+        "used",
+        "limit",
+        "remaining",
+        "total",
+        "usedPercent",
+        "used_percent",
+        "remainingPercent",
+        "remaining_percent",
+        "credits_used",
+        "creditsUsed",
+        "credits_limit",
+        "creditsLimit",
+        "balance",
+        "tokensPerSecond",
+        "tokens_per_second",
+        "tok_s",
+        "tps",
+        "matchAliases",
+        "match_aliases",
+        "bundleIds",
+        "bundle_ids",
+        "processNames",
+        "process_names",
+    ];
+    MARKERS.iter().any(|&k| dict.contains_key(k))
+}
+
+fn format_numeric_balance(val: f64, currency: Option<&str>) -> Option<String> {
+    if !val.is_finite() {
+        return None;
+    }
+    let sym = match currency.map(|c| c.trim().to_uppercase()).as_deref() {
+        Some("USD") | Some("$") => "$",
+        Some("CNY") | Some("RMB") | Some("¥") => "¥",
+        Some("EUR") | Some("€") => "€",
+        Some("GBP") | Some("£") => "£",
+        _ => "",
+    };
+    if sym.is_empty() {
+        Some(format!("{:.2}", val))
+    } else {
+        Some(format!("{}{:.2}", sym, val))
+    }
+}
+
+impl LocalQuotaParser {
+    /// Universal zero-config fuzzy JSON normalizer (`INV-039`) accepting arbitrary third-party
+    /// and user-authored `quotas.d/*.json` schemas (`used/limit`, `remaining/total`,
+    /// `usedPercent`, `remainingPercent`, `credits_used/credits_limit`, `windows[]`,
+    /// `rate_limits`, `tok_s`/`tps`/`tokensPerSecond`, `matchAliases`/`bundleIds`/`processNames`/`titleKeywords`).
+    ///
+    /// Guarantees strict `[0, 100]` complementarity, zero-division/NaN/Inf immunity, finite
+    /// speed `> 0`, and idempotent re-parsing of serialized [`UniversalQuotaBundle`] output.
+    pub fn parse_universal_quota_json(
         data: &[u8],
         fallback_updated_at: Option<f64>,
         file_name: &str,
-    ) -> (Vec<QuotaAccountInfo>, Vec<TokenSpeedSample>) {
+    ) -> UniversalQuotaBundle {
         let Ok(root) = serde_json::from_slice::<Value>(data) else {
-            return (Vec::new(), Vec::new());
+            return UniversalQuotaBundle::default();
         };
-        let entries: Vec<&serde_json::Map<String, Value>> = match &root {
-            Value::Array(arr) => arr.iter().filter_map(|v| v.as_object()).collect(),
-            Value::Object(dict) => {
-                if let Some(Value::Array(nested)) = dict.get("accounts") {
-                    nested.iter().filter_map(|v| v.as_object()).collect()
-                } else {
-                    vec![dict]
-                }
-            }
-            _ => Vec::new(),
-        };
-        if entries.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
 
         let file_stem = Path::new(file_name)
             .file_stem()
@@ -1380,98 +2386,247 @@ impl LocalQuotaParser {
             .trim()
             .to_lowercase();
 
+        let safe_fallback_ts = fallback_updated_at.and_then(normalize_epoch_seconds);
+
         let mut out_accounts = Vec::new();
         let mut out_speeds = Vec::new();
 
-        for (idx, entry) in entries.iter().enumerate() {
-            let provider = json_str(entry.get("provider"))
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
+        // Collect `(implicit_provider_override, &Map)` entries deterministically.
+        let mut entries: Vec<(Option<String>, &serde_json::Map<String, Value>)> = Vec::new();
+
+        match &root {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        entries.push((None, obj));
+                    }
+                }
+            }
+            Value::Object(dict) => {
+                if let Some(Value::Array(sp_arr)) = dict.get("speeds") {
+                    for sp_val in sp_arr {
+                        if let Some(sp_obj) = sp_val.as_object() {
+                            if let Some(s) = parse_universal_speed(
+                                sp_obj,
+                                &file_stem,
+                                safe_fallback_ts.unwrap_or(0.0),
+                            ) {
+                                out_speeds.push(s);
+                            }
+                        }
+                    }
+                }
+                let mut found_container = false;
+                for container_key in ["accounts", "providers", "quotas", "items", "entries", "services", "tools"] {
+                    if let Some(Value::Array(nested)) = dict.get(container_key) {
+                        found_container = true;
+                        for item in nested {
+                            if let Some(obj) = item.as_object() {
+                                entries.push((None, obj));
+                            }
+                        }
+                        break;
+                    }
+                }
+                if !found_container {
+                    if let Some(data_val) = dict.get("data") {
+                        if let Some(arr) = data_val.as_array() {
+                            found_container = true;
+                            for item in arr {
+                                if let Some(obj) = item.as_object() {
+                                    entries.push((None, obj));
+                                }
+                            }
+                        } else if let Some(obj) = data_val.as_object() {
+                            found_container = true;
+                            entries.push((None, obj));
+                        }
+                    }
+                }
+                if !found_container {
+                    if !looks_like_single_account_entry(dict)
+                        && !dict.is_empty()
+                        && dict.values().all(|val| val.is_object())
+                    {
+                        // Provider-keyed dictionary: `{ "cursor": {...}, "windsurf": {...} }`
+                        let mut keys: Vec<&String> = dict.keys().collect();
+                        keys.sort();
+                        for k in keys {
+                            if k == "speeds" {
+                                continue;
+                            }
+                            if let Some(obj) = dict.get(k).and_then(|x| x.as_object()) {
+                                entries.push((Some(k.trim().to_lowercase()), obj));
+                            }
+                        }
+                    } else if !dict.contains_key("speeds") || looks_like_single_account_entry(dict) {
+                        entries.push((None, dict));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for (idx, (implicit_prov, entry)) in entries.into_iter().enumerate() {
+            let provider = first_str(entry, &["provider", "service", "tool", "vendor"])
+                .map(str::to_lowercase)
+                .or(implicit_prov.filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| file_stem.clone());
             if provider.is_empty() {
                 continue;
             }
-            let name = json_str(entry.get("name"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let name = first_str(entry, &["name", "displayName", "display_name", "title"])
                 .map(ToString::to_string)
                 .unwrap_or_else(|| provider.clone());
-            let user = json_str(entry.get("user"))
-                .map(str::trim)
+            let user = first_str(entry, &["user", "email", "account", "username"])
                 .unwrap_or("")
                 .to_string();
-            let plan = json_str(entry.get("plan"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let source = json_str(entry.get("source"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Magpie"))
+            let plan = first_str(entry, &["plan", "tier", "subscription"]).map(ToString::to_string);
+            let source = first_str(entry, &["source"])
+                .filter(|s| !s.eq_ignore_ascii_case("Magpie"))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "自定义本地".to_string());
             let is_active = entry
-                .get("isActive")
+                .get("isActiveAccount")
+                .or_else(|| entry.get("is_active_account"))
+                .or_else(|| entry.get("isActive"))
                 .or_else(|| entry.get("active"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let updated_at = parse_drop_timestamp(entry.get("updatedAt").or_else(|| entry.get("updated_at")))
-                .or(fallback_updated_at);
-            let balance = json_str(entry.get("balance"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let updated_at = parse_drop_timestamp(
+                entry
+                    .get("updatedAt")
+                    .or_else(|| entry.get("updated_at"))
+                    .or_else(|| entry.get("timestamp"))
+                    .or_else(|| entry.get("at")),
+            )
+            .or(safe_fallback_ts);
 
-            let parse_window = |w: &serde_json::Map<String, Value>, slot_idx: usize| -> Option<QuotaWindowInfo> {
-                let used_pct = if let Some(u) = json_f64(w.get("usedPercent").or_else(|| w.get("used"))) {
-                    u.clamp(0.0, 100.0)
-                } else if let Some(rem) = json_f64(w.get("remainingPercent").or_else(|| w.get("remaining"))) {
-                    (100.0 - rem.clamp(0.0, 100.0)).clamp(0.0, 100.0)
-                } else {
-                    return None;
-                };
-                let raw_label = json_str(w.get("label"))
-                    .or_else(|| json_str(w.get("name")))
-                    .unwrap_or("额度");
-                let label = normalize_drop_window_label(raw_label);
-                let pool = json_str(w.get("pool"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let display = json_str(w.get("display"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let resets_at = parse_drop_timestamp(w.get("resetsAt").or_else(|| w.get("resets_at")));
-                let dur_sec = json_f64(w.get("windowSeconds").or_else(|| w.get("window_seconds")))
-                    .filter(|&s| s > 0.0)
-                    .or_else(|| {
-                        json_f64(w.get("windowMinutes").or_else(|| w.get("window_minutes")))
-                            .filter(|&m| m > 0.0)
-                            .map(|m| m * 60.0)
-                    });
-                Some(QuotaWindowInfo::new(
-                    format!("custom-drop/{}/{}#{}", provider, idx, slot_idx),
-                    label,
-                    pool,
-                    used_pct,
-                    display,
-                    resets_at,
-                    dur_sec,
-                ))
-            };
+            let currency = first_str(entry, &["currency", "unit"]);
+            let balance = first_str(entry, &["balance", "balanceText", "balance_text"])
+                .map(ToString::to_string)
+                .or_else(|| {
+                    first_f64(entry, &["balance", "credits_balance", "creditsBalance"])
+                        .and_then(|v| format_numeric_balance(v, currency))
+                });
+
+            let match_aliases = json_string_list(
+                entry,
+                &["matchAliases", "match_aliases", "aliases", "alias"],
+            );
+            let bundle_ids = json_string_list(
+                entry,
+                &["bundleIds", "bundle_ids", "bundleId", "bundle_id"],
+            );
+            let process_names = json_string_list(
+                entry,
+                &[
+                    "processNames",
+                    "process_names",
+                    "processName",
+                    "process_name",
+                    "executables",
+                    "executable",
+                    "exe",
+                ],
+            );
+            let title_keywords = json_string_list(
+                entry,
+                &[
+                    "titleKeywords",
+                    "title_keywords",
+                    "windowTitles",
+                    "window_titles",
+                ],
+            );
 
             let mut windows = Vec::new();
-            if let Some(Value::Array(raw_wins)) = entry.get("windows") {
-                for (w_idx, w_val) in raw_wins.iter().enumerate() {
-                    if let Some(w_obj) = w_val.as_object() {
-                        if let Some(parsed) = parse_window(w_obj, w_idx) {
+
+            // 1) Array window containers (`windows`, `limits`, `buckets`, `quotas`)
+            for arr_key in ["windows", "limits", "buckets", "quotas"] {
+                if let Some(Value::Array(raw_wins)) = entry.get(arr_key) {
+                    for (w_idx, w_val) in raw_wins.iter().enumerate() {
+                        if let Some(w_obj) = w_val.as_object() {
+                            if let Some(parsed) = parse_universal_window(
+                                w_obj,
+                                format!("custom-drop/{}/{}#{}", provider, idx, windows.len() + w_idx),
+                                "额度",
+                            ) {
+                                windows.push(parsed);
+                            }
+                        }
+                    }
+                    if !windows.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            // 2) `rate_limits` / `rateLimits` (supports both Array and Object map `{ primary: {...}, secondary: {...} }`)
+            if windows.is_empty() {
+                if let Some(rl_val) = entry.get("rate_limits").or_else(|| entry.get("rateLimits")) {
+                    match rl_val {
+                        Value::Array(arr) => {
+                            for (w_idx, item) in arr.iter().enumerate() {
+                                if let Some(w_obj) = item.as_object() {
+                                    if let Some(parsed) = parse_universal_window(
+                                        w_obj,
+                                        format!("custom-drop/{}/{}#rl{}", provider, idx, w_idx),
+                                        "额度",
+                                    ) {
+                                        windows.push(parsed);
+                                    }
+                                }
+                            }
+                        }
+                        Value::Object(map) => {
+                            let mut keys: Vec<&String> = map.keys().collect();
+                            keys.sort();
+                            for (w_idx, k) in keys.into_iter().enumerate() {
+                                if let Some(w_obj) = map.get(k).and_then(|v| v.as_object()) {
+                                    let default_lbl = match k.as_str() {
+                                        "primary" => "5 小时",
+                                        "secondary" => "7 天",
+                                        other => other,
+                                    };
+                                    if let Some(parsed) = parse_universal_window(
+                                        w_obj,
+                                        format!("custom-drop/{}/{}#{}", provider, idx, w_idx),
+                                        default_lbl,
+                                    ) {
+                                        windows.push(parsed);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // 3) Nested single usage/quota/credits object
+            if windows.is_empty() {
+                for nested_key in ["quota", "usage", "credits"] {
+                    if let Some(sub) = entry.get(nested_key).and_then(|v| v.as_object()) {
+                        if let Some(parsed) = parse_universal_window(
+                            sub,
+                            format!("custom-drop/{}/{}#0", provider, idx),
+                            "额度",
+                        ) {
                             windows.push(parsed);
+                            break;
                         }
                     }
                 }
             }
+
+            // 4) Shorthand top-level metrics on `entry` itself
             if windows.is_empty() {
-                if let Some(shorthand) = parse_window(entry, 0) {
+                if let Some(shorthand) = parse_universal_window(
+                    entry,
+                    format!("custom-drop/{}/{}#0", provider, idx),
+                    "额度",
+                ) {
                     windows.push(shorthand);
                 }
             }
@@ -1482,8 +2637,11 @@ impl LocalQuotaParser {
                 } else {
                     user.to_lowercase()
                 };
+                let id = first_str(entry, &["id"])
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("custom-drop/{}/{}#{}", provider, user_slug, idx));
                 out_accounts.push(QuotaAccountInfo {
-                    id: format!("custom-drop/{}/{}#{}", provider, user_slug, idx),
+                    id,
                     provider: provider.clone(),
                     name,
                     user,
@@ -1493,46 +2651,31 @@ impl LocalQuotaParser {
                     balance,
                     source,
                     is_active_account: is_active,
+                    match_aliases,
+                    bundle_ids,
+                    process_names,
+                    title_keywords,
                 });
             }
 
-            if let Some(tps) = json_f64(
-                entry
-                    .get("tokensPerSecond")
-                    .or_else(|| entry.get("tokPerSec"))
-                    .or_else(|| entry.get("tokens_per_second")),
-            ) {
-                if tps > 0.0 && tps <= 50_000.0 {
-                    let out_toks = json_usize(
-                        entry
-                            .get("lastOutputTokens")
-                            .or_else(|| entry.get("last_output_tokens")),
-                    )
-                    .unwrap_or(0);
-                    let dur_sec = json_f64(
-                        entry
-                            .get("durationSeconds")
-                            .or_else(|| entry.get("duration_seconds")),
-                    )
-                    .map(|d| d.max(0.0))
-                    .unwrap_or(0.0);
-                    let model = json_str(entry.get("model"))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    out_speeds.push(TokenSpeedSample {
-                        provider,
-                        tokens_per_second: tps,
-                        last_output_tokens: out_toks,
-                        duration_seconds: dur_sec,
-                        sampled_at: updated_at.unwrap_or(0.0),
-                        model,
-                    });
-                }
+            if let Some(sp) = parse_universal_speed(entry, &provider, updated_at.unwrap_or(0.0)) {
+                out_speeds.push(sp);
             }
         }
 
-        (out_accounts, out_speeds)
+        UniversalQuotaBundle {
+            accounts: out_accounts,
+            speeds: out_speeds,
+        }
+    }
+
+    pub fn parse_custom_quota_drop_file(
+        data: &[u8],
+        fallback_updated_at: Option<f64>,
+        file_name: &str,
+    ) -> (Vec<QuotaAccountInfo>, Vec<TokenSpeedSample>) {
+        let bundle = Self::parse_universal_quota_json(data, fallback_updated_at, file_name);
+        (bundle.accounts, bundle.speeds)
     }
 
     /// Scans a `quotas.d` directory safely (non-hidden `*.json`, skips `*.json.example`, `<= 512 KB`).
@@ -1540,8 +2683,7 @@ impl LocalQuotaParser {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return (Vec::new(), Vec::new());
         };
-        let mut all_accounts = Vec::new();
-        let mut all_speeds = Vec::new();
+        let mut paths: Vec<(String, std::path::PathBuf, u64, Option<f64>)> = Vec::new();
         for ent in entries.flatten() {
             let path = ent.path();
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
@@ -1559,12 +2701,20 @@ impl LocalQuotaParser {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs_f64());
+            paths.push((fname.to_string(), path, meta.len(), mtime));
+        }
+        // Deterministic filename order across OS filesystems.
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut all_accounts = Vec::new();
+        let mut all_speeds = Vec::new();
+        for (fname, path, _len, mtime) in paths {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let (accs, spds) = Self::parse_custom_quota_drop_file(&bytes, mtime, fname);
-            all_accounts.extend(accs);
-            all_speeds.extend(spds);
+            let bundle = Self::parse_universal_quota_json(&bytes, mtime, &fname);
+            all_accounts.extend(bundle.accounts);
+            all_speeds.extend(bundle.speeds);
         }
         (all_accounts, all_speeds)
     }
@@ -1604,19 +2754,32 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+fn normalize_epoch_seconds(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw <= 0.0 || raw > 1e19 {
+        return None;
+    }
+    let mut num = raw;
+    for _ in 0..3 {
+        if num <= 10_000_000_000.0 {
+            break;
+        }
+        num /= 1000.0;
+    }
+    if num.is_finite() && num > 0.0 && num <= 10_000_000_000.0 {
+        // Canonical millisecond precision guarantees exact JSON decimal round-trip idempotence (`INV-039`).
+        Some((num * 1000.0).round() / 1000.0)
+    } else {
+        None
+    }
+}
+
 fn parse_drop_timestamp(v: Option<&Value>) -> Option<f64> {
     let val = v?;
     if let Some(s) = val.as_str() {
-        return QuotaParser::parse_iso8601_timestamp(s);
+        return QuotaParser::parse_iso8601_timestamp(s).and_then(normalize_epoch_seconds);
     }
     if let Some(num) = json_f64(Some(val)) {
-        if num > 0.0 {
-            return Some(if num > 10_000_000_000.0 {
-                num / 1000.0
-            } else {
-                num
-            });
-        }
+        return normalize_epoch_seconds(num);
     }
     None
 }
@@ -1672,6 +2835,10 @@ impl QuotaMerger {
         let mut best_by_key: HashMap<String, QuotaAccountInfo> = HashMap::new();
         let mut plan_by_key: HashMap<String, String> = HashMap::new();
         let mut balance_by_key: HashMap<String, String> = HashMap::new();
+        let mut aliases_by_key: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bundles_by_key: HashMap<String, Vec<String>> = HashMap::new();
+        let mut procs_by_key: HashMap<String, Vec<String>> = HashMap::new();
+        let mut titles_by_key: HashMap<String, Vec<String>> = HashMap::new();
 
         for acc in magpie.iter().chain(normalized_direct.iter()) {
             let user_key = acc.user.trim().to_lowercase();
@@ -1680,6 +2847,19 @@ impl QuotaMerger {
             } else {
                 format!("{}|{}", acc.provider.to_lowercase(), user_key)
             };
+
+            if !acc.match_aliases.is_empty() {
+                merge_string_lists(aliases_by_key.entry(key.clone()).or_default(), &acc.match_aliases);
+            }
+            if !acc.bundle_ids.is_empty() {
+                merge_string_lists(bundles_by_key.entry(key.clone()).or_default(), &acc.bundle_ids);
+            }
+            if !acc.process_names.is_empty() {
+                merge_string_lists(procs_by_key.entry(key.clone()).or_default(), &acc.process_names);
+            }
+            if !acc.title_keywords.is_empty() {
+                merge_string_lists(titles_by_key.entry(key.clone()).or_default(), &acc.title_keywords);
+            }
 
             if let Some(p) = acc.plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 match plan_by_key.get(&key) {
@@ -1740,6 +2920,18 @@ impl QuotaMerger {
                 acc.plan = chosen_plan;
                 acc.balance = chosen_balance;
                 acc.is_active_account = is_active;
+                if let Some(v) = aliases_by_key.remove(&key) {
+                    acc.match_aliases = v;
+                }
+                if let Some(v) = bundles_by_key.remove(&key) {
+                    acc.bundle_ids = v;
+                }
+                if let Some(v) = procs_by_key.remove(&key) {
+                    acc.process_names = v;
+                }
+                if let Some(v) = titles_by_key.remove(&key) {
+                    acc.title_keywords = v;
+                }
                 acc
             })
             .collect();

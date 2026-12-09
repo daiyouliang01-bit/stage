@@ -3,11 +3,20 @@ import Foundation
 
 /// Pure perimeter stage geometry & multi-display resolution (AppKit Y-up unless noted).
 struct StageLayout: Equatable {
-  static let margin: CGFloat = 12, gap: CGFloat = 10
-  static let topBarHeight: CGFloat = 102, leftRailWidth: CGFloat = 74, rightDrawerWidth: CGFloat = 266
-  static let ribbonScrollBarHeight: CGFloat = 40, ribbonScrollBarGap: CGFloat = 8
+  static let outerPad: CGFloat = 0, margin: CGFloat = 0, gap: CGFloat = 0
+  static let singleRowTopBarHeight: CGFloat = 44, twoRowTopBarHeight: CGFloat = 44, topBarHeight: CGFloat = 44
+  static let leftRailWidth: CGFloat = 74, rightDrawerWidth: CGFloat = 266
+  static let ribbonScrollBarHeight: CGFloat = 40, ribbonScrollBarGap: CGFloat = 0
   static let minSlotWidth: CGFloat = 360, minSlotHeight: CGFloat = 240, minRibbonColumnWidth: CGFloat = 240
-  static let minManageableWindowWidth: CGFloat = 220, minManageableWindowHeight: CGFloat = 150
+  static let minManageableWindowWidth: CGFloat = 160, minManageableWindowHeight: CGFloat = 110
+
+  static func isManageableWindowSize(width: CGFloat, height: CGFloat) -> Bool {
+    width.isFinite && height.isFinite && width >= minManageableWindowWidth && height >= minManageableWindowHeight
+  }
+
+  static func effectiveTopBarHeight(showQuota: Bool, showMarquee: Bool) -> CGFloat {
+    _ = (showQuota, showMarquee); return topBarHeight
+  }
 
   var topBar, leftRail, rightDrawer, ribbonScrollBar, stageSlot: CGRect
   var showsLeftRail, showsRightDrawer, showsRibbonScrollBar: Bool
@@ -18,16 +27,17 @@ struct StageLayout: Equatable {
       && r.minX.isFinite && r.minY.isFinite && r.maxX.isFinite && r.maxY.isFinite
   }
 
-  static func compute(visible: CGRect, hasRightDrawer: Bool) -> StageLayout {
+  static func compute(visible: CGRect, hasRightDrawer: Bool, topBarHeight: CGFloat = StageLayout.topBarHeight) -> StageLayout {
     guard isFiniteRect(visible) else {
       return StageLayout(topBar: .zero, leftRail: .zero, rightDrawer: .zero, ribbonScrollBar: .zero, stageSlot: .zero,
                          showsLeftRail: false, showsRightDrawer: false, showsRibbonScrollBar: false)
     }
     let v = visible.standardized
-    let availW = max(0, v.width - margin * 2), availH = max(0, v.height - margin * 2)
-    let ribbonScrollBar = CGRect(x: v.minX + margin, y: v.minY + margin, width: availW, height: min(ribbonScrollBarHeight, availH))
-    let topH = min(topBarHeight, max(0, v.maxY - margin - ribbonScrollBar.maxY))
-    let topBar = CGRect(x: v.minX + margin, y: v.maxY - margin - topH, width: availW, height: topH)
+    let reqTopH = (topBarHeight.isFinite && topBarHeight >= 0) ? topBarHeight : StageLayout.topBarHeight
+    let availW = max(0, v.width - outerPad * 2), availH = max(0, v.height - outerPad * 2)
+    let ribbonScrollBar = CGRect(x: v.minX + outerPad, y: v.minY + outerPad, width: availW, height: min(ribbonScrollBarHeight, availH))
+    let topH = min(reqTopH, max(0, v.maxY - outerPad - ribbonScrollBar.maxY))
+    let topBar = CGRect(x: v.minX + outerPad, y: v.maxY - outerPad - topH, width: availW, height: topH)
     let rawSlotY = ribbonScrollBar.maxY + ribbonScrollBarGap
     var slotH = max(0, topBar.minY - gap - rawSlotY)
     let slotY = slotH > 0 ? rawSlotY : min(rawSlotY, topBar.minY)
@@ -36,8 +46,8 @@ struct StageLayout: Equatable {
       slotH = max(0, slotH - max(gap, max(slotH.ulp, max(slotY.ulp, (slotY + slotH).ulp)))); vStep += 1
     }
     let drawerW = min(rightDrawerWidth, availW)
-    let rightDrawer = CGRect(x: v.maxX - margin - drawerW, y: slotY, width: drawerW, height: slotH)
-    let slotX = v.minX + margin
+    let rightDrawer = CGRect(x: v.maxX - outerPad - drawerW, y: slotY, width: drawerW, height: slotH)
+    let slotX = v.minX + outerPad
     var slotW = hasRightDrawer ? max(0, rightDrawer.minX - gap - slotX) : availW
     var hStep = 0
     while hasRightDrawer && slotW > 0 && rightDrawer.minX - (slotX + slotW) < gap && hStep < 4 {

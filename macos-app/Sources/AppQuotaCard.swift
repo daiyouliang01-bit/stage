@@ -16,23 +16,26 @@ private struct AppQuotaCardContent: View {
   var body: some View {
     let palette = StagePalette(theme: store.theme)
     let bound = store.quotaProviderBindings[entity.baseId]
-    let accounts = QuotaMatcher.accounts(for: entity.bundleId, name: entity.name, in: store.quotaAccounts, boundProvider: bound)
+    let query = QuotaEntityQuery(bundleId: entity.bundleId, processName: entity.processName, appName: entity.name, windowTitle: entity.windowTitle, boundProvider: bound)
+    let accounts = QuotaMatcher.matchEntityToQuota(query, in: store.quotaAccounts)
     let account = accounts.first(where: { $0.id == selectedAccountId }) ?? accounts.first
     let summaries = QuotaMatcher.allProviderSummaries(in: store.quotaAccounts)
+    let hasMagpie = AppBundleLocator.isInstalled(bundleId: BundleID.magpie) || store.quotaAccounts.contains { $0.source == "Magpie" }
     let session = transcriptService.snapshot(for: entity.id)
     let hasSession = session?.turns.isEmpty == false
 
     if account != nil || hasSession || !summaries.isEmpty {
       VStack(alignment: .leading, spacing: 7) {
         if showAll && !summaries.isEmpty {
-          allSubscriptionsView(summaries, bound: bound, palette: palette)
+          allSubscriptionsView(summaries, bound: bound, hasMagpie: hasMagpie, palette: palette)
         } else if account != nil || hasSession {
-          header(account: account, accounts: accounts, summaries: summaries, bound: bound, session: session, palette: palette)
+          header(account: account, accounts: accounts, summaries: summaries, bound: bound, hasMagpie: hasMagpie, session: session, palette: palette)
           if let account {
             if !account.windows.isEmpty { rings(account, palette: palette) }
             if let balance = account.balance, !balance.isEmpty { balanceLine(balance, hasWindows: !account.windows.isEmpty, palette: palette) }
             if account.provider == "claude" && QuotaFormat.isStale(account.updatedAt) {
-              Text("打开 Claude 用量面板或在 Magpie 刷新可同步最新周期").font(.system(size: 8.5)).foregroundColor(palette.textMuted).lineLimit(1)
+              Text(hasMagpie ? "打开 Claude 用量面板或在 Magpie 刷新可同步最新周期" : "打开 Claude 用量面板或刷新本地缓存可同步最新周期")
+                .font(.system(size: 8.5)).foregroundColor(palette.textMuted).lineLimit(1)
             }
           }
           if let session, !session.turns.isEmpty { sessionLine(session, palette: palette) }
@@ -49,7 +52,7 @@ private struct AppQuotaCardContent: View {
 
   private func header(
     account: QuotaAccountInfo?, accounts: [QuotaAccountInfo], summaries: [QuotaAccountInfo],
-    bound: String?, session: EntitySessionSnapshot?, palette: StagePalette
+    bound: String?, hasMagpie: Bool, session: EntitySessionSnapshot?, palette: StagePalette
   ) -> some View {
     HStack(spacing: 4.5) {
       RealAppIconView(appPath: entity.appPath, bundleId: entity.bundleId, fallbackName: entity.name, size: 15, cornerRadius: 4)
@@ -84,7 +87,7 @@ private struct AppQuotaCardContent: View {
         iconBtn("arrow.clockwise", "重新读取本地额度缓存（来源：\(account.source)）", palette) {
           Task { await store.refreshQuotaAccounts(force: true); store.showToast("已刷新本地订阅额度") }
         }
-        if account.source == "Magpie" || (account.provider == "claude" && QuotaFormat.isStale(account.updatedAt)) {
+        if hasMagpie && (account.source == "Magpie" || (account.provider == "claude" && QuotaFormat.isStale(account.updatedAt))) {
           iconBtn("gauge.with.dots.needle.33percent", "打开 Magpie 查看或刷新额度", palette) { AppBundleLocator.openOrActivate(bundleId: BundleID.magpie) }
         }
       }
@@ -158,15 +161,18 @@ private struct AppQuotaCardContent: View {
     .buttonStyle(.plain).help("点击展开全部 \(summaries.count) 个订阅额度，或为 \(entity.name) 绑定专属额度")
   }
 
-  private func allSubscriptionsView(_ summaries: [QuotaAccountInfo], bound: String?, palette: StagePalette) -> some View {
+  private func allSubscriptionsView(_ summaries: [QuotaAccountInfo], bound: String?, hasMagpie: Bool, palette: StagePalette) -> some View {
     let now = Date()
     return VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 5) {
         Image(systemName: "square.grid.2x2").font(.system(size: 9.5, weight: .semibold)).foregroundColor(palette.accent)
         Text("全部订阅（\(summaries.count)）").font(.system(size: 10.5, weight: .semibold)).foregroundColor(palette.textPrimary)
         Spacer()
+        iconBtn("folder", "打开通用 quotas.d 额度目录", palette) { store.openCustomQuotasDirectory() }
         iconBtn("arrow.clockwise", "刷新全部本地额度缓存", palette) { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已刷新全部本地订阅额度") } }
-        iconBtn("gauge.with.dots.needle.33percent", "打开 Magpie 刷新远端额度", palette) { AppBundleLocator.openOrActivate(bundleId: BundleID.magpie) }
+        if hasMagpie {
+          iconBtn("gauge.with.dots.needle.33percent", "打开 Magpie 刷新远端额度", palette) { AppBundleLocator.openOrActivate(bundleId: BundleID.magpie) }
+        }
         iconBtn("chevron.down", "收起总览", palette) { withAnimation(.easeInOut(duration: 0.16)) { showAll = false } }
       }
       ScrollView(.vertical, showsIndicators: false) {
@@ -196,13 +202,11 @@ private struct AppQuotaCardContent: View {
   }
 
   private func iconBtn(_ icon: String, _ help: String, _ palette: StagePalette, _ action: @escaping () -> Void) -> some View {
-    Button(action: action) { Image(systemName: icon).font(.system(size: 9.5, weight: .semibold)).foregroundColor(palette.textSecondary).stageIconCircle(palette: palette, size: 18, fill: palette.cardBg) }
-      .buttonStyle(.plain).help(help)
+    Button(action: action) { Image(systemName: icon).font(.system(size: 9.5, weight: .semibold)).foregroundColor(palette.textSecondary).stageIconCircle(palette: palette, size: 18, fill: palette.cardBg) }.buttonStyle(.plain).help(help)
   }
 
   private func rings(_ account: QuotaAccountInfo, palette: StagePalette) -> some View {
-    let stale = QuotaFormat.isStale(account.updatedAt), shown = Array(account.windows.prefix(8)), now = Date()
-    let perRow = max(1, shown.count <= 5 ? shown.count : (shown.count + 1) / 2)
+    let stale = QuotaFormat.isStale(account.updatedAt), shown = Array(account.windows.prefix(8)), now = Date(), perRow = max(1, shown.count <= 5 ? shown.count : (shown.count + 1) / 2)
     return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: perRow), alignment: .center, spacing: 6) {
       ForEach(shown) { w in
         let expired = w.isExpired(updatedAt: account.updatedAt, now: now), pct = StageViewMath.clampedPercent(w.remainingPercent)
@@ -220,11 +224,8 @@ private struct AppQuotaCardContent: View {
   }
 
   private func sessionLine(_ session: EntitySessionSnapshot, palette: StagePalette) -> some View {
-    let assistant = session.turns.filter { $0.role == .assistant }
-    let model = assistant.last(where: { !($0.modelLabel ?? "").isEmpty })?.modelLabel
-    let tools = assistant.reduce(0) { $0 + $1.toolCount }
+    let assistant = session.turns.filter { $0.role == .assistant }, model = assistant.last(where: { !($0.modelLabel ?? "").isEmpty })?.modelLabel, tools = assistant.reduce(0) { $0 + $1.toolCount }
     let parts = ["\(session.turns.count) 条", tools > 0 ? "工具 ×\(tools)" : nil, model.map(QuotaFormat.shortModel)].compactMap { $0 }
-    return HStack(spacing: 4) { Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 8.5)); Text(parts.joined(separator: " · ")).lineLimit(1) }
-      .font(.system(size: 9, design: .monospaced)).foregroundColor(palette.textSecondary)
+    return HStack(spacing: 4) { Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 8.5)); Text(parts.joined(separator: " · ")).lineLimit(1) }.font(.system(size: 9, design: .monospaced)).foregroundColor(palette.textSecondary)
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MacStage 构建脚本：编译 -> 原地签名 -> 重启。
+# MacStage 构建脚本：自动探测架构与稳定 SDK -> 编译 -> 原地签名 -> 重启。
 # 铁律：只覆盖 Contents/MacOS/MacStage，绝不删除/重建 .app 包（会丢失 TCC 授权，见 docs/decisions/0001）。
 set -euo pipefail
 
@@ -10,13 +10,11 @@ if [[ -f "$ROOT/.env.local" ]]; then
   source "$ROOT/.env.local"
   set +a
 fi
+
 APP="/Applications/MacStage.app"
 BIN="$APP/Contents/MacOS/MacStage"
-DEFAULT_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-if [[ ! -d "$DEFAULT_SDK" ]]; then
-  DEFAULT_SDK="$(xcrun --show-sdk-path 2>/dev/null || echo "$DEFAULT_SDK")"
-fi
-SDK="${MACSTAGE_SDK:-$DEFAULT_SDK}"
+ARCH="$(uname -m)"
+TARGET="${MACSTAGE_TARGET:-${ARCH}-apple-macosx14.0}"
 SIGN_ID="${MACSTAGE_SIGN_ID:--}"
 BUNDLE_ID="local.macstage.desktop"
 
@@ -31,6 +29,65 @@ for arg in "$@"; do
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
+
+# Portable macOS SDK selection (matching scripts/test.sh, BUG-072):
+# Prefer MACSTAGE_SDK / SDKROOT when explicitly set; automatically avoid beta MacOSX27.*
+# SDKs lacking CLT SwiftUIMacros when a stable 26.x / 15.x / 14.x SDK is available.
+collect_candidate_sdks() {
+  local seen=""
+  add_sdk() {
+    local p="$1"
+    [[ -n "$p" && -d "$p" ]] || return 0
+    local rp
+    rp="$(cd "$p" && pwd -P)"
+    case ":$seen:" in
+      *":$rp:"*) return 0 ;;
+    esac
+    seen="${seen}:${rp}"
+    echo "$rp"
+  }
+
+  if [[ -n "${MACSTAGE_SDK:-}" ]]; then
+    add_sdk "$MACSTAGE_SDK"
+    return 0
+  fi
+  if [[ -n "${SDKROOT:-}" ]]; then
+    add_sdk "$SDKROOT"
+  fi
+
+  local default_sdk=""
+  default_sdk="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || xcrun --show-sdk-path 2>/dev/null || true)"
+  local default_real=""
+  if [[ -n "$default_sdk" && -d "$default_sdk" ]]; then
+    default_real="$(cd "$default_sdk" && pwd -P)"
+  fi
+
+  if [[ "$default_real" == *"MacOSX27."* ]]; then
+    add_sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    for cand in /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk \
+                /Library/Developer/CommandLineTools/SDKs/MacOSX15.*.sdk \
+                /Library/Developer/CommandLineTools/SDKs/MacOSX14.*.sdk; do
+      [[ -d "$cand" ]] && add_sdk "$cand"
+    done
+    add_sdk "$default_real"
+  else
+    add_sdk "$default_real"
+    add_sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    for cand in /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk; do
+      [[ -d "$cand" && ! -L "$cand" ]] && add_sdk "$cand"
+    done
+  fi
+}
+
+CANDIDATE_SDKS=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && CANDIDATE_SDKS+=("$line")
+done < <(collect_candidate_sdks)
+
+if [[ ${#CANDIDATE_SDKS[@]} -eq 0 ]]; then
+  echo "ERROR: No valid macOS SDK found." >&2
+  exit 1
+fi
 
 if [[ $BOOTSTRAP -eq 1 ]]; then
   if [[ -d "$APP/Contents/MacOS" ]]; then
@@ -50,12 +107,13 @@ elif [[ ! -d "$APP/Contents/MacOS" ]]; then
   exit 1
 fi
 
-FLAGS=(-O -sdk "$SDK" -target arm64-apple-macosx14.0)
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+BASE_FLAGS=(-j "$JOBS" -O -target "$TARGET" -lsqlite3)
 if [[ $RELEASE -eq 0 ]]; then
-  FLAGS+=(-D MACSTAGE_DEBUG_HARNESS)
-  echo "▸ 开发构建（含 /tmp 调试接口）"
+  BASE_FLAGS+=(-D MACSTAGE_DEBUG_HARNESS)
+  echo "▸ 开发构建（含 /tmp 调试接口 · target=${TARGET}）"
 else
-  echo "▸ 发布构建"
+  echo "▸ 发布构建（target=${TARGET}）"
 fi
 
 SWIFT_FILES=()
@@ -63,8 +121,37 @@ while IFS= read -r -d '' f; do
   SWIFT_FILES+=("$f")
 done < <(find "$ROOT/macos-app/Sources" -name '*.swift' -print0 | sort -z)
 
-swiftc "${FLAGS[@]}" "${SWIFT_FILES[@]}" -o "$BIN.tmp"
+BUILD_OK=0
+LAST_ERR=""
+SELECTED_SDK=""
+for sdk in "${CANDIDATE_SDKS[@]}"; do
+  if err_out="$(swiftc "${BASE_FLAGS[@]}" -sdk "$sdk" "${SWIFT_FILES[@]}" -o "$BIN.tmp" 2>&1)"; then
+    SELECTED_SDK="$sdk"
+    BUILD_OK=1
+    if [[ -n "$err_out" ]]; then
+      echo "$err_out"
+    fi
+    break
+  else
+    LAST_ERR="$err_out"
+    if [[ "$err_out" == *"SwiftUIMacros"* || "$err_out" == *"external macro implementation"* || "$err_out" == *"failed to build module"* || "$err_out" == *"SDK"* ]]; then
+      echo "[build.sh] SDK $sdk incompatible with swiftc, trying fallback..." >&2
+      continue
+    fi
+    echo "$err_out" >&2
+    rm -f "$BIN.tmp"
+    exit 1
+  fi
+done
+
+if [[ $BUILD_OK -ne 1 ]]; then
+  echo "$LAST_ERR" >&2
+  rm -f "$BIN.tmp"
+  exit 1
+fi
+
 mv -f "$BIN.tmp" "$BIN"
+echo "▸ 使用 SDK: $SELECTED_SDK"
 
 # 背景视频资源：只往包内加/覆盖文件，不删除/重建 .app（由 scripts/render_background.swift 生成）。
 mkdir -p "$APP/Contents/Resources"

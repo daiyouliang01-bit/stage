@@ -14,8 +14,8 @@ private struct ROICropEditorContent: View {
   @State private var roi: CropROI = .full; @State private var dragStartOrigin: CGPoint? = nil; @State private var resizeStartSize: CGSize? = nil
 
   private static let presets: [(label: String, roi: CropROI)] = [
-    ("智能默认", .full), ("Antigravity 主会话", .antigravityMain), ("Claude 主会话", .claudeMain),
-    ("微信/聊天右侧", .wechatChat), ("右栏 IDE", .ideSession), ("整窗全景", .full),
+    ("整窗全景", .full), ("居中主区", .centerFocus), ("右侧主区", .assistantMain),
+    ("右侧对话区", .wechatChat), ("右半栏", .ideSession),
   ]
 
   var body: some View {

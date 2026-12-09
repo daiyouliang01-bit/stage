@@ -83,19 +83,21 @@ final class AppCardService: ObservableObject {
       let bid = ent.bundleId.lowercased()
       if bid == BundleID.flclash { out[ent.id] = snap(ent.id, .flclash, "FlClash 网络节点与分流", "本地原生控制"); continue }
       if bid == "com.apple.finder" {
-        let axTitle = (axTrusted && ent.pid > 0) ? AXWindowGateway.findWindow(pid: pid_t(ent.pid), windowTitle: "").flatMap(AXWindowGateway.title(of:)) : nil
+        let axTitle = (axTrusted && ent.pid > 0) ? AXWindowGateway.findWindow(pid: pid_t(ent.pid), windowTitle: "", windowId: ent.windowId).flatMap(AXWindowGateway.title(of:)) : nil
         let dir = resolveFinderDirectory(overridePath: finderOverrides[ent.id], windowTitle: axTitle ?? ent.windowTitle, projectRoot: projectRoot)
         out[ent.id] = snap(ent.id, .finder, dir.lastPathComponent.isEmpty ? dir.path : dir.lastPathComponent,
                            dir.path.replacingOccurrences(of: home, with: "~"), files: listDirectoryEntries(at: dir))
         continue
       }
       if axTrusted && ent.pid > 0 { ensureChromiumAXOnce(pid: pid_t(ent.pid)) }
-      guard axTrusted, ent.pid > 0, let win = AXWindowGateway.findWindow(pid: pid_t(ent.pid), windowTitle: ent.windowTitle) else {
+      let boundsHint = ent.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+      guard axTrusted, ent.pid > 0, let win = AXWindowGateway.findWindow(pid: pid_t(ent.pid), windowTitle: ent.windowTitle, boundsHint: boundsHint, windowId: ent.windowId) else {
         let fl: AppCardSnapshot.CardFlavor = bid.contains("systempreferences") ? .systemSettings : (bid.contains("terminal") ? .terminal : (bid.contains("notes") ? .notes : .genericApp))
         out[ent.id] = snap(ent.id, fl, ent.windowTitle.isEmpty ? ent.name : ent.windowTitle, "就绪 · 点击真窗操控"); continue
       }
       let title = AXWindowGateway.title(of: win) ?? ent.windowTitle
-      if bid == "com.apple.terminal" || bid.contains("iterm") || bid.contains("warp") || bid.contains("ghostty") {
+      if bid == "com.apple.terminal" || bid.contains("iterm") || bid.contains("warp") || bid.contains("ghostty")
+          || bid.contains("alacritty") || bid.contains("kitty") || bid.contains("wezterm") {
         out[ent.id] = snap(ent.id, .terminal, title.isEmpty ? ent.name : title, "终端输出直读", mono: readTerminalTail(in: win))
       } else if bid == "com.apple.systempreferences" {
         out[ent.id] = snap(ent.id, .systemSettings, title.isEmpty ? "系统设置" : title, "当前面板与快捷项", items: collectAXSummaryLines(in: win, maxItems: 14, includeButtons: true))
@@ -176,9 +178,21 @@ final class AppCardService: ObservableObject {
     return tail.isEmpty ? nil : tail
   }
 
+  /// Bilingual EN/CJK macOS Accessibility window-chrome noise filter (`BUG-073`).
+  private nonisolated static let axChromeNoiseSet: Set<String> = [
+    "window", "windowsharingsessionbutton", "close", "close button", "minimize", "minimize button",
+    "zoom", "zoom button", "full screen", "enter full screen", "exit full screen",
+    "toolbar", "title bar", "scroll bar", "horizontal scroll bar", "vertical scroll bar",
+    "关闭", "最小化", "缩放", "全屏幕", "进入全屏幕", "退出全屏幕", "工具栏", "标题栏", "滚动条",
+  ]
+
+  nonisolated static func isAXChromeNoise(_ text: String) -> Bool {
+    let norm = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return norm.isEmpty || axChromeNoiseSet.contains(norm)
+  }
+
   private nonisolated static func collectAXSummaryLines(in win: AXUIElement, maxItems: Int, includeButtons: Bool) -> [String] {
     var results: [String] = [], seen = Set<String>(), visited = 0
-    let noise: Set<String> = ["Window", "WindowSharingSessionButton", "关闭", "最小化", "缩放", "全屏幕"]
     func walk(_ el: AXUIElement, _ depth: Int) {
       if depth > 12 || visited > 450 || results.count >= maxItems { return }
       visited += 1
@@ -186,7 +200,7 @@ final class AppCardService: ObservableObject {
       if role == (kAXStaticTextRole as String) || role == "AXHeading" || role == "AXLink" || role == "AXWebArea" || (includeButtons && role == (kAXButtonRole as String)) {
         if let raw = AXWindowGateway.string(of: el, attribute: kAXValueAttribute as CFString) ?? AXWindowGateway.string(of: el, attribute: kAXTitleAttribute as CFString) {
           let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-          if clean.count >= 2 && clean.count <= 140 && !noise.contains(clean) && seen.insert(clean).inserted { results.append(clean) }
+          if clean.count >= 2 && clean.count <= 140 && !isAXChromeNoise(clean) && seen.insert(clean).inserted { results.append(clean) }
         }
       }
       var ref: CFTypeRef?

@@ -14,12 +14,101 @@ enum StageViewMath {
     return min(count - 1, max(0, Int(scaled)))
   }
 
+  struct TopRibbonWidths: Equatable {
+    let controlsWidth: Double
+    let quotaWidth: Double
+    let tickerWidth: Double
+    let composerWidth: Double
+    let horizontalGap: Double
+    let isCompact: Bool
+    var usedWidth: Double { controlsWidth + quotaWidth + tickerWidth + composerWidth + horizontalGap }
+  }
+
   static func marqueeRepeatCount(viewW: Double, cycle: Double) -> Int {
     guard viewW.isFinite, cycle.isFinite, cycle > 0 else { return 1 }
     if viewW <= 0 { return 2 }
-    let ratio = (viewW / cycle) + 1.0
-    guard ratio.isFinite, ratio < 3.0 else { return 4 }
-    return min(4, max(2, Int(ceil(ratio)) + 1))
+    let ratio = viewW / cycle
+    guard ratio.isFinite else { return 64 }
+    if ratio >= 62.0 { return 64 }
+    return min(64, max(2, Int(ceil(ratio)) + 2))
+  }
+
+  /// Monotonic non-overflow partition for top ribbon across narrow (660..840pt) through 5K displays (`BUG-070` / `INV-043`).
+  static func topRibbonWidths(totalWidth: Double, hasQuotaChips: Bool, isOneCol: Bool) -> TopRibbonWidths {
+    let safeW = (totalWidth.isFinite && totalWidth > 0) ? totalWidth : 0.0
+    let gap = min(safeW, 24.0)
+    let u0 = max(0.0, safeW - gap)
+
+    let ctrlBase = isOneCol ? 152.0 : 108.0
+    let cBase = min(u0, ctrlBase)
+    let u1 = max(0.0, u0 - cBase)
+
+    let qRaw = hasQuotaChips ? min(480.0, u1 * 0.35) : 0.0
+    let u2 = max(0.0, u1 - qRaw)
+
+    let tBase = min(u2, 132.0)
+    let u3 = max(0.0, u2 - tBase)
+
+    let compBase = min(u3, 136.0)
+    let u4 = max(0.0, u3 - compBase)
+
+    let ctrlExtra = min(isOneCol ? 68.0 : 48.0, u4 * 0.25)
+    let compExtra = min(104.0, u4 * 0.30)
+    let tExtra = min(828.0, max(0.0, u4 - ctrlExtra - compExtra))
+
+    return TopRibbonWidths(
+      controlsWidth: floor(cBase + ctrlExtra),
+      quotaWidth: floor(qRaw),
+      tickerWidth: floor(tBase + tExtra),
+      composerWidth: floor(compBase + compExtra),
+      horizontalGap: floor(gap),
+      isCompact: safeW < 920.0
+    )
+  }
+
+  struct TopBarCenterWidths: Equatable {
+    let quotaWidth: Double
+    let marqueeWidth: Double
+    let dividerWidth: Double
+    var usedWidth: Double { quotaWidth + marqueeWidth + dividerWidth }
+  }
+
+  /// Pure 4-state center partition for the unified single 44pt top bar (`#116` / `BUG-079`).
+  static func singleTopBarCenterWidths(
+    availableWidth: Double, showQuota: Bool, showMarquee: Bool, quotaIsEmpty: Bool = false
+  ) -> TopBarCenterWidths {
+    let safeW = (availableWidth.isFinite && availableWidth > 0) ? availableWidth : 0.0
+    guard showQuota || showMarquee, safeW > 0 else {
+      return TopBarCenterWidths(quotaWidth: 0, marqueeWidth: 0, dividerWidth: 0)
+    }
+    if showQuota && showMarquee {
+      let divW = min(safeW, 13.0)
+      let rem = max(0.0, safeW - divW)
+      let qRaw = quotaIsEmpty ? min(116.0, rem * 0.35) : min(440.0, rem * 0.42)
+      let mRaw = max(0.0, rem - qRaw)
+      return TopBarCenterWidths(quotaWidth: floor(qRaw), marqueeWidth: floor(mRaw), dividerWidth: floor(divW))
+    } else if showQuota {
+      return TopBarCenterWidths(quotaWidth: floor(safeW), marqueeWidth: 0, dividerWidth: 0)
+    } else {
+      return TopBarCenterWidths(quotaWidth: 0, marqueeWidth: floor(safeW), dividerWidth: 0)
+    }
+  }
+
+  struct Row2Layout: Equatable {
+    let quotaWidth: Double
+    let marqueeWidth: Double
+    let height: Double
+    let horizontalGap: Double
+    var usedWidth: Double { quotaWidth + marqueeWidth + horizontalGap }
+  }
+
+  /// Row 2 is merged into the unified single 44pt top bar (`#116`), so Row 2 height is always 0pt.
+  static func row2Height(showQuota: Bool, showMarquee: Bool) -> Double { 0.0 }
+
+  /// Compatibility partition delegating to the unified single-bar center layout (`height == 0`).
+  static func row2Widths(totalWidth: Double, showQuota: Bool, showMarquee: Bool) -> Row2Layout {
+    let c = singleTopBarCenterWidths(availableWidth: totalWidth, showQuota: showQuota, showMarquee: showMarquee)
+    return Row2Layout(quotaWidth: c.quotaWidth, marqueeWidth: c.marqueeWidth, height: 0.0, horizontalGap: c.dividerWidth)
   }
 
   static func clampedPercent(_ value: Double) -> Int {
@@ -35,49 +124,24 @@ struct SpatialStageView: View {
   @State private var appeared = false
 
   var body: some View {
-    let palette = StagePalette(theme: store.theme), visible = store.spatialVisibleEntities()
-    VStack(spacing: 0) {
-      GeometryReader { barGeo in
-        HStack(spacing: 12) {
-          HStack(spacing: 2) {
-            ForEach(SpatialCardDisplayStyle.allCases, id: \.self) { style in
-              let active = store.spatialDisplayStyle == style
-              Button { if !active { store.toggleSpatialDisplayStyle() } } label: {
-                Label(style.title, systemImage: style == .nativeDigest ? "doc.plaintext" : "sparkles.tv")
-                  .stagePill(fg: active ? palette.onAccent : palette.textSecondary, bg: active ? palette.accent : .clear, size: 10.5, weight: active ? .semibold : .medium, hPad: 9, vPad: 4)
-              }.buttonStyle(.plain)
-            }
-          }.padding(2.5).stageCapsule(palette: palette).fixedSize()
-          Spacer(minLength: 8)
-          AgentTickerView(fixedWidth: max(200, min(960, barGeo.size.width - 310)), height: 28, fontSize: 13.5)
-          Spacer(minLength: 8)
-          Button { store.setSpatialAutoArrange(!store.spatialAutoArrange) } label: {
-            let on = store.spatialAutoArrange
-            Label(on ? "自动排布" : "手动布局", systemImage: on ? "rectangle.3.group.fill" : "hand.draw")
-              .font(.system(size: 11, weight: .medium)).foregroundColor(on ? palette.onAccent : palette.textPrimary)
-              .padding(.horizontal, 10).padding(.vertical, 4).stageCapsule(palette: palette, fill: on ? palette.accent : palette.cardElevatedBg)
-          }.buttonStyle(.plain).fixedSize().help("自动排布：按窗口宽度自动分列。拖动标题栏或右下角缩放会切到手动布局；单击卡片放大操作，双击进入聚焦")
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-      }.frame(height: 30).padding(.horizontal, 18).padding(.vertical, 4)
-
-      GeometryReader { geo in
-        let auto = store.spatialAutoArrange, rects = auto ? store.autoLayoutRects(containerWidth: geo.size.width) : store.spatialRects
-        let rightExt = visible.compactMap { rects[$0.id] }.map { $0.x + $0.width + 48 }.max() ?? 1420
-        let bottomExt = visible.compactMap { rects[$0.id] }.map { $0.y + $0.height + 48 }.max() ?? 800
-        ScrollView(auto ? [.vertical] : [.horizontal, .vertical], showsIndicators: true) {
-          ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: auto ? geo.size.width : max(geo.size.width, rightExt), height: max(geo.size.height - 24, bottomExt))
-            ForEach(visible) { ent in
-              SpatialFloatingCard(entity: ent, rect: rects[ent.id] ?? SpatialRect(x: 32, y: 24, width: 450, height: 370),
-                                  appeared: appeared, appearOrder: Double(visible.firstIndex(where: { $0.id == ent.id }) ?? 0))
-                .zIndex(Double(store.spatialZOrder.firstIndex(of: ent.id) ?? 0))
-            }
-          }.animation(.spring(response: 0.38, dampingFraction: 0.86), value: rects).padding(.bottom, 24)
-        }
-        .onAppear { store.spatialContainerWidth = geo.size.width; DispatchQueue.main.async { appeared = true } }
-        .onDisappear { appeared = false }
-        .onChange(of: geo.size.width) { _, w in store.spatialContainerWidth = w }
+    let visible = store.spatialVisibleEntities()
+    GeometryReader { geo in
+      let auto = store.spatialAutoArrange, rects = auto ? store.autoLayoutRects(containerWidth: geo.size.width) : store.spatialRects
+      let rightExt = visible.compactMap { rects[$0.id] }.map { $0.x + $0.width + 48 }.max() ?? 1420
+      let bottomExt = visible.compactMap { rects[$0.id] }.map { $0.y + $0.height + 48 }.max() ?? 800
+      ScrollView(auto ? [.vertical] : [.horizontal, .vertical], showsIndicators: true) {
+        ZStack(alignment: .topLeading) {
+          Color.clear.frame(width: auto ? geo.size.width : max(geo.size.width, rightExt), height: max(geo.size.height - 24, bottomExt))
+          ForEach(visible) { ent in
+            SpatialFloatingCard(entity: ent, rect: rects[ent.id] ?? SpatialRect(x: 32, y: 24, width: 450, height: 370),
+                                appeared: appeared, appearOrder: Double(visible.firstIndex(where: { $0.id == ent.id }) ?? 0))
+              .zIndex(Double(store.spatialZOrder.firstIndex(of: ent.id) ?? 0))
+          }
+        }.animation(.spring(response: 0.38, dampingFraction: 0.86), value: rects).padding(.bottom, 24)
       }
+      .onAppear { store.spatialContainerWidth = geo.size.width; DispatchQueue.main.async { appeared = true } }
+      .onDisappear { appeared = false }
+      .onChange(of: geo.size.width) { _, w in store.spatialContainerWidth = w }
     }
     .overlay {
       if let peekId = store.spatialPeekEntityId {
@@ -356,7 +420,10 @@ private struct EntityCardContentInner: View {
     switch appSnap.flavor {
     case .finder:
       let home = FileManager.default.homeDirectoryForCurrentUser.path
-      let dirs = [("下载", "\(home)/Downloads"), ("桌面", "\(home)/Desktop"), ("文稿", "\(home)/Documents"), ("MacStage", AppPaths.projectRoot)]
+      let rootPath = AppPaths.projectRoot
+      let extraRoot: [(String, String)] = (rootPath != home && !URL(fileURLWithPath: rootPath).lastPathComponent.isEmpty)
+        ? [(URL(fileURLWithPath: rootPath).lastPathComponent, rootPath)] : []
+      let dirs = [("下载", "\(home)/Downloads"), ("桌面", "\(home)/Desktop"), ("文稿", "\(home)/Documents"), ("主目录", home)] + extraRoot
       VStack(alignment: .leading, spacing: 7) {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 5) {
@@ -392,26 +459,7 @@ private struct EntityCardContentInner: View {
         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(9)
         .background(palette.isDark ? Color.black.opacity(0.42) : Color.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     case .flclash:
-      let fc = store.widgetsTelemetry.flclash
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 8) {
-          Circle().fill(fc.running ? palette.liveGreen : palette.urgentAmber).frame(width: 7, height: 7)
-          Text(fc.primaryNode).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.textPrimary); Spacer()
-          if let d = fc.proxyDelayMs { Text("\(d)ms").font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(d > 600 ? palette.urgentAmber : palette.liveGreen) }
-        }.padding(9).background(palette.inputBg, in: RoundedRectangle(cornerRadius: 10))
-        FlClashModeStrip(currentMode: fc.mode, palette: palette, labels: [("rule", "规则模式"), ("global", "全局代理"), ("direct", "直接连接")]) { store.selectFlClashMode($0) }
-        if let grp = fc.groups.first(where: { $0.name == fc.primaryGroup }) ?? fc.groups.first {
-          ForEach(grp.proxies.prefix(10), id: \.self) { proxy in
-            let sel = (proxy == grp.selected)
-            Button { store.selectFlClashProxy(groupName: grp.name, proxyName: proxy) } label: {
-              HStack {
-                Text(proxy).font(.system(size: 11, weight: sel ? .semibold : .regular)).foregroundColor(sel ? palette.accent : palette.textPrimary).lineLimit(1); Spacer()
-                if sel { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundColor(palette.accent) }
-              }.padding(.horizontal, 9).padding(.vertical, 5).background(sel ? palette.accentSoft : palette.inputBg, in: RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.plain)
-          }
-        }
-      }
+      FlClashCardBodyView(telemetryState: store.telemetryState, palette: palette)
     case .systemSettings, .notes, .genericApp:
       VStack(alignment: .leading, spacing: 6) {
         Text(appSnap.subtitle).font(.system(size: 10, weight: .medium)).foregroundColor(palette.textMuted)
@@ -493,6 +541,35 @@ private struct EntityCardContentInner: View {
   }
 }
 
+private struct FlClashCardBodyView: View {
+  @EnvironmentObject var store: MissionStore
+  @ObservedObject var telemetryState: TelemetryStoreState
+  let palette: StagePalette
+
+  var body: some View {
+    let fc = telemetryState.widgetsTelemetry.flclash
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Circle().fill(fc.running ? palette.liveGreen : palette.urgentAmber).frame(width: 7, height: 7)
+        Text(fc.primaryNode).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.textPrimary); Spacer()
+        if let d = fc.proxyDelayMs { Text("\(d)ms").font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(d > 600 ? palette.urgentAmber : palette.liveGreen) }
+      }.padding(9).background(palette.inputBg, in: RoundedRectangle(cornerRadius: 10))
+      FlClashModeStrip(currentMode: fc.mode, palette: palette, labels: [("rule", "规则模式"), ("global", "全局代理"), ("direct", "直接连接")]) { store.selectFlClashMode($0) }
+      if let grp = fc.groups.first(where: { $0.name == fc.primaryGroup }) ?? fc.groups.first {
+        ForEach(grp.proxies.prefix(10), id: \.self) { proxy in
+          let sel = (proxy == grp.selected)
+          Button { store.selectFlClashProxy(groupName: grp.name, proxyName: proxy) } label: {
+            HStack {
+              Text(proxy).font(.system(size: 11, weight: sel ? .semibold : .regular)).foregroundColor(sel ? palette.accent : palette.textPrimary).lineLimit(1); Spacer()
+              if sel { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundColor(palette.accent) }
+            }.padding(.horizontal, 9).padding(.vertical, 5).background(sel ? palette.accentSoft : palette.inputBg, in: RoundedRectangle(cornerRadius: 8))
+          }.buttonStyle(.plain)
+        }
+      }
+    }
+  }
+}
+
 private enum FinderFileIconCache {
   private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.countLimit = 256; return c }()
   @MainActor static func icon(for path: String, isDirectory: Bool) -> NSImage {
@@ -508,21 +585,26 @@ private enum FinderFileIconCache {
 
 // MARK: - Top Bar Quota Marquee & Ribbon Selector Strip
 
-private struct LiveAppQuotaStripView: View {
+struct LiveAppQuotaStripView: View {
   @EnvironmentObject var store: MissionStore
-  let items: [LiveAppQuotaChipItem]; let layoutMode: QuotaBarLayoutMode; let availableWidth: CGFloat; let palette: StagePalette
+  let items: [LiveAppQuotaChipItem]; let layoutMode: QuotaBarLayoutMode; let availableWidth: CGFloat; var height: CGFloat = 34; let palette: StagePalette
   let onSelectEntity: (String) -> Void; let onEditAlias: (String) -> Void; let onRefresh: () -> Void
 
   var body: some View {
     if items.isEmpty {
       HStack(spacing: 5) {
-        Text("暂无已打开 App 本地额度").font(.system(size: 10)).foregroundColor(palette.textMuted)
+        Button { store.openCustomQuotasDirectory() } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "plus.circle").font(.system(size: 9.5, weight: .semibold))
+            Text("接入额度").font(.system(size: 10, weight: .medium)).lineLimit(1)
+          }.foregroundColor(palette.textSecondary)
+        }.buttonStyle(.plain).help("打开 ~/.stage/quotas.d，放入任意 *.json 即可展示额度")
         Button(action: onRefresh) {
           Image(systemName: "arrow.clockwise").font(.system(size: 9.5, weight: .semibold)).foregroundColor(palette.textSecondary).stageIconCircle(palette: palette, size: 17)
-        }.buttonStyle(.plain).help("重新读取本机 App 实时订阅缓存（不含 Magpie）")
+        }.buttonStyle(.plain).help("重新读取本机订阅缓存与 quotas.d")
       }.padding(.horizontal, 8).padding(.vertical, 4).stageCapsule(palette: palette, fill: palette.cardElevatedBg.opacity(0.65), border: palette.rimBorder.opacity(0.7), lineWidth: 0.75)
     } else {
-      HorizontalMarqueeView(width: availableWidth, height: 36, gap: 24, speed: 28,
+      HorizontalMarqueeView(width: availableWidth, height: height, gap: 24, speed: 28,
                             signature: "\(layoutMode.rawValue)|\(items.map(\.id).joined(separator: ";"))",
                             isSpatialMode: store.viewMode == .spatial, alwaysMarquee: items.count >= 2, pauseOnHover: true) { _ in
         if layoutMode == .twoByTwo {
@@ -574,16 +656,21 @@ private struct LiveAppQuotaStripView: View {
     }
     .buttonStyle(.plain).help(tooltipText(item))
     .contextMenu {
-      if store.ribbonPinnedIds.contains(item.entityId) {
-        Button("置顶到第 1 位") { store.pinRibbonEntityToFront(item.entityId) }
-        Button("取消固定") { store.togglePinRibbonEntity(item.entityId) }
+      if item.entityId.hasPrefix("quota-standalone:") {
+        Button("打开 quotas.d 额度目录") { store.openCustomQuotasDirectory() }
+        Button("立即刷新本地额度") { onRefresh() }
       } else {
-        Button("固定并常驻左侧") { store.togglePinRibbonEntity(item.entityId) }
-        Button("固定并置顶到第 1 位") { store.pinRibbonEntityToFront(item.entityId) }
+        if store.ribbonPinnedIds.contains(item.entityId) {
+          Button("置顶到第 1 位") { store.pinRibbonEntityToFront(item.entityId) }
+          Button("取消固定") { store.togglePinRibbonEntity(item.entityId) }
+        } else {
+          Button("固定并常驻左侧") { store.togglePinRibbonEntity(item.entityId) }
+          Button("固定并置顶到第 1 位") { store.pinRibbonEntityToFront(item.entityId) }
+        }
+        Divider()
+        Button("标注窗口名…") { onEditAlias(item.entityId) }
+        Button("立即刷新本机直读额度") { onRefresh() }
       }
-      Divider()
-      Button("标注窗口名…") { onEditAlias(item.entityId) }
-      Button("立即刷新本机直读额度") { onRefresh() }
     }
   }
 
@@ -604,64 +691,9 @@ private struct LiveAppQuotaStripView: View {
   }
 }
 
+/// Legacy Row 2 view stub — Quota & Activity Marquee are now merged into the single 44pt `AmbientHeaderView` (`#116`).
 struct RibbonSelectorStripView: View {
-  @EnvironmentObject var store: MissionStore
-  @State private var aliasTarget: StageEntity? = nil; @State private var aliasDraft = ""
-
-  var body: some View {
-    let palette = StagePalette(theme: store.theme)
-    let activeEnt = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.ribbonVisibleEntities().first
-    GeometryReader { geo in
-      let totalW = max(720, geo.size.width), isWide = totalW >= 1650, composerW: CGFloat = isWide ? 240 : 206
-      let middleAvail = max(360, totalW - 26 - (composerW + 84 + (store.ribbonMaxColumns == 1 ? 114 : 0) + 24) - 44)
-      let quotaW = min(isWide ? 520 : 400, max(240, floor(middleAvail * 0.44)))
-
-      HStack(spacing: 8) {
-        HStack(spacing: 6) {
-          Button { store.toggleQuotaBarLayoutMode() } label: {
-            Image(systemName: store.quotaBarLayoutMode == .twoByTwo ? "square.grid.2x2" : "rectangle.split.3x1")
-              .font(.system(size: 10, weight: .semibold)).foregroundColor(palette.textSecondary).stageIconCircle(palette: palette, size: 24, fill: palette.cardElevatedBg, border: true)
-          }.buttonStyle(.plain).fixedSize().help(store.quotaBarLayoutMode == .twoByTwo ? "当前：双排显示（点击切换单排）" : "当前：单排显示（点击切换双排）")
-
-          LiveAppQuotaStripView(
-            items: store.runningDirectQuotaChips(), layoutMode: store.quotaBarLayoutMode, availableWidth: quotaW, palette: palette,
-            onSelectEntity: { store.focusRibbonEntity($0) },
-            onEditAlias: { eid in if let t = store.entities.first(where: { $0.id == eid }) { aliasDraft = store.windowAliases[t.id] ?? t.windowBadge ?? ""; aliasTarget = t } },
-            onRefresh: { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已重读本机 App 实时订阅与速度日志") } }
-          )
-          Rectangle().fill(palette.rimBorder.opacity(0.45)).frame(width: 0.75, height: 18)
-        }.padding(.leading, 12)
-
-        AgentTickerView(fixedWidth: max(200, middleAvail - quotaW - 20), height: 28, fontSize: 13.5)
-        if let activeEnt { FloatingHUDComposer(entity: activeEnt, compact: true, shortPlaceholder: true).frame(width: composerW) }
-
-        if store.ribbonMaxColumns == 1 {
-          Button { store.toggleFocusRightShelf() } label: {
-            Label(store.focusRightShelfOpen ? "收起中转篮" : "中转篮", systemImage: store.focusRightShelfOpen ? "sidebar.right" : "tray.2")
-              .font(.system(size: 10.5, weight: .medium)).foregroundColor(store.focusRightShelfOpen ? palette.accent : palette.textPrimary)
-              .padding(.horizontal, 8.5).padding(.vertical, 4).stageCapsule(palette: palette, fill: store.focusRightShelfOpen ? palette.accentSoft : palette.cardElevatedBg)
-          }.buttonStyle(.plain).help("展开/收起右侧中转篮（快捷键 ⌃⌥S）")
-          if let activeEnt {
-            Button { store.explicitActivateEntityApp(activeEnt) } label: {
-              Image(systemName: "arrow.up.forward.app").font(.system(size: 10.5, weight: .semibold)).foregroundColor(palette.textSecondary)
-                .stageIconCircle(palette: palette, size: 22, fill: palette.cardElevatedBg, border: true)
-            }.buttonStyle(.plain).help("前置原窗口")
-          }
-        }
-        Button { store.fetchFinderSelectionToShelf() } label: {
-          Label("采集访达", systemImage: "doc.viewfinder").font(.system(size: 10.5, weight: .medium)).foregroundColor(palette.textPrimary)
-            .padding(.horizontal, 8.5).padding(.vertical, 4).stageCapsule(palette: palette)
-        }.buttonStyle(.plain).padding(.trailing, 12)
-      }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    }.frame(height: 36)
-      .popover(item: $aliasTarget) { t in
-        VStack(alignment: .leading, spacing: 10) {
-          Text("为「\(t.name)」设置窗口标识（如账号名）").font(.system(size: 12.5, weight: .semibold))
-          TextField("例如：工作号 / 主力号 / Flow", text: $aliasDraft).textFieldStyle(.roundedBorder).frame(width: 220)
-          HStack { Spacer(); Button("取消") { aliasTarget = nil }; Button("保存") { store.setWindowAlias(t.id, alias: aliasDraft); aliasTarget = nil }.buttonStyle(.borderedProminent) }
-        }.padding(14)
-      }
-  }
+  var body: some View { EmptyView() }
 }
 
 // MARK: - 40pt Unified Bottom Control Rail (PERF-002 Isolated Hover & Slider)
@@ -670,13 +702,18 @@ struct RibbonBottomScrollBarView: View {
   @EnvironmentObject var store: MissionStore
   @State private var dockPopoverOpen = false
 
+  private static let appsLauncherIconPath: String = {
+    ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app", "/Applications"]
+      .first { FileManager.default.fileExists(atPath: $0) } ?? "/Applications"
+  }()
+
   var body: some View {
     let palette = StagePalette(theme: store.theme), vp = store.ribbonViewport(), ordered = store.ribbonOrderedEntities()
     let total = ordered.count, isReduced = store.ribbonEffectiveColumns < min(store.ribbonMaxColumns, total)
 
     HStack(spacing: 9) {
       RailHoverButton(palette: palette, active: false, action: { store.openMacApplicationsLauncher() }) {
-        RealAppIconView(appPath: "/System/Applications/Apps.app", bundleId: nil, fallbackName: "应用", size: 22, cornerRadius: 6)
+        RealAppIconView(appPath: Self.appsLauncherIconPath, bundleId: nil, fallbackName: "应用", size: 22, cornerRadius: 6)
       }
       .help("打开 macOS 应用程序（右键可打开 /Applications 文件夹）")
       .contextMenu {
@@ -736,10 +773,10 @@ struct RibbonBottomScrollBarView: View {
     }
     .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
     .background {
-      if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .bottom).clipShape(Capsule()) }
-      else { Capsule().fill(.ultraThinMaterial).overlay(Capsule().fill(palette.panelBg)) }
+      if store.stageBarsDynamicBackground { StageBarDynamicBackdropView(theme: store.theme, edge: .bottom) }
+      else { Rectangle().fill(.ultraThinMaterial).overlay(Rectangle().fill(palette.panelBg)) }
     }
-    .overlay(Capsule().strokeBorder(LinearGradient(colors: [palette.rimBorder, palette.rimBorder.opacity(0.55)], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+    .overlay(alignment: .top) { Rectangle().fill(palette.rimBorder).frame(height: 0.9) }
   }
 
   private func dockPopover(_ palette: StagePalette, activeBids: Set<String>, runningPaths: Set<String>) -> some View {
@@ -1046,7 +1083,7 @@ struct FocusClipboardShelfView: View {
 
   var body: some View {
     let palette = StagePalette(theme: store.theme), pinned = shelf.pinnedItems, history = shelf.historyItems
-    DrawerShell(palette: palette, width: 266, cornerRadius: 22, title: "中转篮 & 剪贴板", icon: "tray.2.fill") {
+    DrawerShell(palette: palette, width: 266, cornerRadius: 0, title: "中转篮 & 剪贴板", icon: "tray.2.fill") {
       Button { store.fetchFinderSelectionToShelf() } label: {
         Image(systemName: "doc.viewfinder").font(.system(size: 11.5)).foregroundColor(palette.accent).stageIconCircle(palette: palette, size: 22, fill: palette.accentSoft)
       }.buttonStyle(.plain).help("采集当前访达选中文件到中转篮")

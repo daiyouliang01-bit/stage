@@ -8,10 +8,20 @@ use std::os::raw::c_char;
 use std::ptr;
 use std::slice;
 
+use crate::capability::{
+    classify_window_role, fit_window_in_slot, observe_actual_frame, plan_adaptive_columns,
+    FrameObservationOutcome, ResizableHint, WindowCapabilities, WindowRole,
+};
+use crate::feed::{
+    advance_marquee_phase, compute_marquee_frame, extract_title_activity, marquee_hit_test_x,
+    MarqueeFrame, UniversalActivityFeed, UniversalAppSignal,
+};
 use crate::layout::{DwmBorderInsets, StageLayout};
 use crate::merger::{EntityMerger, MergeInput};
 use crate::model::{Point, Rect};
-use crate::quota::{LocalQuotaParser, QuotaParser};
+use crate::quota::{
+    LocalQuotaParser, QuotaAccountInfo, QuotaEntityQuery, QuotaMatcher, QuotaParser,
+};
 use crate::ribbon::{FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip};
 use crate::tail::TranscriptIncremental;
 
@@ -159,16 +169,47 @@ unsafe fn c_str_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     CStr::from_ptr(ptr).to_str().ok()
 }
 
+/// Returns unified single top-bar height (`44.0` across all 4 toggle states, `#116`/`INV-044`).
+#[no_mangle]
+pub extern "C" fn ms_layout_effective_top_bar_height(show_quota: u8, show_marquee: u8) -> f64 {
+    StageLayout::effective_top_bar_height(show_quota != 0, show_marquee != 0)
+}
+
 /// Computes stage layout in AppKit coordinates (Y-up, bottom-left origin).
 #[no_mangle]
 pub extern "C" fn ms_layout_compute(visible: MsRect, has_right_drawer: u8) -> MsStageLayout {
     StageLayout::compute(visible.into(), has_right_drawer != 0).into()
 }
 
+/// Computes stage layout in AppKit coordinates (Y-up) with explicit `top_bar_height` (unified `44.0`).
+#[no_mangle]
+pub extern "C" fn ms_layout_compute_with_top_bar(
+    visible: MsRect,
+    has_right_drawer: u8,
+    top_bar_height: f64,
+) -> MsStageLayout {
+    StageLayout::compute_with_top_bar(visible.into(), has_right_drawer != 0, top_bar_height).into()
+}
+
 /// Computes stage layout in Win32 / Quartz coordinates (Y-down, top-left origin).
 #[no_mangle]
 pub extern "C" fn ms_layout_compute_top_down(visible: MsRect, has_right_drawer: u8) -> MsStageLayout {
     StageLayout::compute_top_down(visible.into(), has_right_drawer != 0).into()
+}
+
+/// Computes stage layout in Win32 / Quartz coordinates (Y-down) with explicit `top_bar_height` (unified `44.0`).
+#[no_mangle]
+pub extern "C" fn ms_layout_compute_top_down_with_top_bar(
+    visible: MsRect,
+    has_right_drawer: u8,
+    top_bar_height: f64,
+) -> MsStageLayout {
+    StageLayout::compute_top_down_with_top_bar(
+        visible.into(),
+        has_right_drawer != 0,
+        top_bar_height,
+    )
+    .into()
 }
 
 /// Clamps a popup rect into `safe_rect` between top and bottom stage bars.
@@ -423,6 +464,479 @@ pub unsafe extern "C" fn ms_focus_rail_order_json(input_json: *const c_char) -> 
     };
     let res = FocusRailOrder::order(&req.items, &req.usage, req.now);
     serde_json::to_string(&res)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+// ===========================================================================
+// Round 2 C-ABI: Universal Capability Learning, Universal Quota & Marquee
+// ===========================================================================
+
+/// C-ABI representation of [`WindowCapabilities`].
+/// Optional positive dimensions use `<= 0.0` (or `NaN`) to encode `None`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MsWindowCapabilities {
+    pub resizable_w: u8,
+    pub resizable_h: u8,
+    pub converged: u8,
+    pub access_denied: u8,
+    pub consecutive_mismatches: u32,
+    pub observation_count: u32,
+    pub min_w: f64,
+    pub min_h: f64,
+    pub max_w: f64,
+    pub max_h: f64,
+    pub fixed_w: f64,
+    pub fixed_h: f64,
+    pub aspect_ratio: f64,
+    pub grid_step_w: f64,
+    pub grid_step_h: f64,
+    pub grid_base_w: f64,
+    pub grid_base_h: f64,
+    pub settle_tolerance: f64,
+}
+
+/// C-ABI representation of [`ResizableHint`].
+/// `resizable_w`/`resizable_h`: `-1` = unknown, `0` = false, `1` = true.
+/// Optional positive bounds use `<= 0.0` (or `NaN`) to encode `None`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MsResizableHint {
+    pub resizable_w: i8,
+    pub resizable_h: i8,
+    pub access_denied: u8,
+    pub min_w: f64,
+    pub min_h: f64,
+    pub max_w: f64,
+    pub max_h: f64,
+}
+
+#[inline]
+fn ffi_opt_pos(v: f64) -> Option<f64> {
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn ffi_opt_nonneg(v: f64) -> Option<f64> {
+    if v.is_finite() && v >= 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+impl From<MsWindowCapabilities> for WindowCapabilities {
+    fn from(c: MsWindowCapabilities) -> Self {
+        let mut caps = WindowCapabilities::new();
+        caps.resizable_w = c.resizable_w != 0;
+        caps.resizable_h = c.resizable_h != 0;
+        caps.converged = c.converged != 0;
+        caps.access_denied = c.access_denied != 0;
+        caps.consecutive_mismatches = c.consecutive_mismatches;
+        caps.observation_count = c.observation_count;
+        caps.min_w = ffi_opt_pos(c.min_w);
+        caps.min_h = ffi_opt_pos(c.min_h);
+        caps.max_w = ffi_opt_pos(c.max_w);
+        caps.max_h = ffi_opt_pos(c.max_h);
+        caps.fixed_w = ffi_opt_pos(c.fixed_w);
+        caps.fixed_h = ffi_opt_pos(c.fixed_h);
+        caps.aspect_ratio = ffi_opt_pos(c.aspect_ratio);
+        caps.grid_step_w = ffi_opt_pos(c.grid_step_w);
+        caps.grid_step_h = ffi_opt_pos(c.grid_step_h);
+        caps.grid_base_w = ffi_opt_nonneg(c.grid_base_w);
+        caps.grid_base_h = ffi_opt_nonneg(c.grid_base_h);
+        caps.settle_tolerance = c.settle_tolerance;
+        caps.sanitized()
+    }
+}
+
+impl From<&WindowCapabilities> for MsWindowCapabilities {
+    fn from(c: &WindowCapabilities) -> Self {
+        Self {
+            resizable_w: u8::from(c.resizable_w),
+            resizable_h: u8::from(c.resizable_h),
+            converged: u8::from(c.converged),
+            access_denied: u8::from(c.access_denied),
+            consecutive_mismatches: c.consecutive_mismatches,
+            observation_count: c.observation_count,
+            min_w: c.min_w.unwrap_or(0.0),
+            min_h: c.min_h.unwrap_or(0.0),
+            max_w: c.max_w.unwrap_or(0.0),
+            max_h: c.max_h.unwrap_or(0.0),
+            fixed_w: c.fixed_w.unwrap_or(0.0),
+            fixed_h: c.fixed_h.unwrap_or(0.0),
+            aspect_ratio: c.aspect_ratio.unwrap_or(0.0),
+            grid_step_w: c.grid_step_w.unwrap_or(0.0),
+            grid_step_h: c.grid_step_h.unwrap_or(0.0),
+            grid_base_w: c.grid_base_w.unwrap_or(-1.0),
+            grid_base_h: c.grid_base_h.unwrap_or(-1.0),
+            settle_tolerance: c.settle_tolerance,
+        }
+    }
+}
+
+impl From<MsResizableHint> for ResizableHint {
+    fn from(h: MsResizableHint) -> Self {
+        Self {
+            resizable_w: if h.resizable_w < 0 {
+                None
+            } else {
+                Some(h.resizable_w != 0)
+            },
+            resizable_h: if h.resizable_h < 0 {
+                None
+            } else {
+                Some(h.resizable_h != 0)
+            },
+            min_w: ffi_opt_pos(h.min_w),
+            min_h: ffi_opt_pos(h.min_h),
+            max_w: ffi_opt_pos(h.max_w),
+            max_h: ffi_opt_pos(h.max_h),
+            access_denied: h.access_denied != 0,
+        }
+    }
+}
+
+/// Returns default unconstrained [`MsWindowCapabilities`].
+#[no_mangle]
+pub extern "C" fn ms_capability_default() -> MsWindowCapabilities {
+    MsWindowCapabilities::from(&WindowCapabilities::new())
+}
+
+/// Adaptively fits and centers a window inside `slot` honoring `caps` (`INV-036`).
+/// If `caps` is NULL, assumes unconstrained resizable capabilities.
+///
+/// # Safety
+/// `caps` must be either NULL or point to a valid [`MsWindowCapabilities`].
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_fit_in_slot(
+    slot: MsRect,
+    caps: *const MsWindowCapabilities,
+) -> MsRect {
+    let rust_caps = if caps.is_null() {
+        WindowCapabilities::new()
+    } else {
+        WindowCapabilities::from(*caps)
+    };
+    fit_window_in_slot(slot.into(), &rust_caps).into()
+}
+
+/// Updates `caps` in-place from a `(requested, actual, hint)` frame observation (`INV-037`).
+/// Returns `0` = Settled, `1` = Updated, `2` = ConvergedByBound, `-1` = NULL `caps`.
+///
+/// # Safety
+/// `caps` must be either NULL or a valid writable pointer to [`MsWindowCapabilities`].
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_observe_frame(
+    caps: *mut MsWindowCapabilities,
+    requested: MsRect,
+    actual: MsRect,
+    hint: MsResizableHint,
+) -> i32 {
+    if caps.is_null() {
+        return -1;
+    }
+    let mut rust_caps = WindowCapabilities::from(*caps);
+    let outcome = observe_actual_frame(&mut rust_caps, requested.into(), actual.into(), hint.into());
+    *caps = MsWindowCapabilities::from(&rust_caps);
+    match outcome {
+        FrameObservationOutcome::Settled => 0,
+        FrameObservationOutcome::Updated => 1,
+        FrameObservationOutcome::ConvergedByBound => 2,
+    }
+}
+
+/// Universal stranger-app window role classifier (`INV-038`).
+/// Returns `0` = Main, `1` = Sheet, `2` = Popup, `3` = Utility.
+#[no_mangle]
+pub extern "C" fn ms_capability_classify_role(
+    is_main_candidate: u8,
+    has_owner: u8,
+    is_dialog_or_floating: u8,
+    is_sheet: u8,
+    rect: MsRect,
+    has_parent: u8,
+    parent_rect: MsRect,
+) -> i32 {
+    let parent = if has_parent != 0 {
+        Some(parent_rect.into())
+    } else {
+        None
+    };
+    match classify_window_role(
+        is_main_candidate != 0,
+        has_owner != 0,
+        is_dialog_or_floating != 0,
+        is_sheet != 0,
+        rect.into(),
+        parent,
+    ) {
+        WindowRole::Main => 0,
+        WindowRole::Sheet => 1,
+        WindowRole::Popup => 2,
+        WindowRole::Utility => 3,
+    }
+}
+
+/// JSON bridge for `plan_adaptive_columns`.
+/// Input: `{"stageSlot":{...},"caps":[...],"desiredCols":3,"minColumnWidth":240.0}`.
+/// Caller frees returned string via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_capability_plan_columns_json(input_json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanReq {
+        stage_slot: Rect,
+        caps: Vec<WindowCapabilities>,
+        desired_cols: usize,
+        #[serde(default = "default_min_col_w")]
+        min_column_width: f64,
+    }
+    fn default_min_col_w() -> f64 {
+        StageLayout::MIN_RIBBON_COLUMN_WIDTH
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<PlanReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let plan = plan_adaptive_columns(req.stage_slot, &req.caps, req.desired_cols, req.min_column_width);
+    serde_json::to_string(&plan)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for `LocalQuotaParser::parse_universal_quota_json` (`INV-039`).
+/// Returns normalized `{"accounts":[...],"speeds":[...]}`. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes; `file_name` must be a NUL-terminated UTF-8 string (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn ms_quota_parse_universal_json(
+    data: *const u8,
+    len: usize,
+    fallback_updated_at: f64,
+    file_name: *const c_char,
+) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        return into_c_string("{\"accounts\":[],\"speeds\":[]}".to_string());
+    }
+    let bytes = slice::from_raw_parts(data, len);
+    let fname = c_str_to_str(file_name).unwrap_or("custom.json");
+    let fb = fallback_updated_at.is_finite().then_some(fallback_updated_at);
+    let bundle = LocalQuotaParser::parse_universal_quota_json(bytes, fb, fname);
+    serde_json::to_string(&bundle)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for `QuotaMatcher::match_entity_to_quota` (`INV-039`).
+/// Input: `{"bundleId":...,"processName":...,"appName":"...","windowTitle":...,"boundProvider":...,"accounts":[...]}`.
+/// Returns matched `QuotaAccountInfo[]` JSON. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_quota_match_entity_json(input_json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MatchReq {
+        #[serde(default)]
+        bundle_id: Option<String>,
+        #[serde(default)]
+        process_name: Option<String>,
+        #[serde(default)]
+        app_name: String,
+        #[serde(default)]
+        window_title: Option<String>,
+        #[serde(default)]
+        bound_provider: Option<String>,
+        #[serde(default)]
+        accounts: Vec<QuotaAccountInfo>,
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<MatchReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let query = QuotaEntityQuery {
+        bundle_id: req.bundle_id.as_deref(),
+        process_name: req.process_name.as_deref(),
+        app_name: &req.app_name,
+        window_title: req.window_title.as_deref(),
+        bound_provider: req.bound_provider.as_deref(),
+    };
+    let matched: Vec<&QuotaAccountInfo> = QuotaMatcher::match_entity_to_quota(&query, &req.accounts);
+    serde_json::to_string(&matched)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// C-ABI marquee layout & scroll frame geometry (`INV-040`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MsMarqueeFrame {
+    pub should_scroll: u8,
+    pub cycle_width: f64,
+    pub primary_offset: f64,
+    pub primary_x: f64,
+    pub secondary_x: f64,
+    pub repeat_count: u32,
+}
+
+impl From<MarqueeFrame> for MsMarqueeFrame {
+    fn from(f: MarqueeFrame) -> Self {
+        Self {
+            should_scroll: u8::from(f.should_scroll),
+            cycle_width: f.cycle_width,
+            primary_offset: f.primary_offset,
+            primary_x: f.primary_x,
+            secondary_x: f.secondary_x,
+            repeat_count: f.repeat_count as u32,
+        }
+    }
+}
+
+impl From<MsMarqueeFrame> for MarqueeFrame {
+    fn from(f: MsMarqueeFrame) -> Self {
+        Self {
+            should_scroll: f.should_scroll != 0,
+            cycle_width: f.cycle_width,
+            primary_offset: f.primary_offset,
+            primary_x: f.primary_x,
+            secondary_x: f.secondary_x,
+            repeat_count: f.repeat_count as usize,
+        }
+    }
+}
+
+/// Computes seamless marquee frame geometry across `[640, 10000]` screen widths (`INV-040`).
+#[no_mangle]
+pub extern "C" fn ms_marquee_compute_frame(
+    viewport_width: f64,
+    content_width: f64,
+    gap: f64,
+    elapsed_seconds: f64,
+    speed_px_per_sec: f64,
+) -> MsMarqueeFrame {
+    compute_marquee_frame(
+        viewport_width,
+        content_width,
+        gap,
+        elapsed_seconds,
+        speed_px_per_sec,
+    )
+    .into()
+}
+
+/// Advances marquee scroll phase continuously without resetting to `x = 0` (`BUG-066`).
+#[no_mangle]
+pub extern "C" fn ms_marquee_advance_phase(
+    prev_offset: f64,
+    dt_seconds: f64,
+    speed_px_per_sec: f64,
+    new_cycle_width: f64,
+) -> f64 {
+    advance_marquee_phase(prev_offset, dt_seconds, speed_px_per_sec, new_cycle_width)
+}
+
+/// Maps visual tap coordinate `tap_x` into canonical track offset `[0, cycle_width)` (`f64::NAN` if invalid).
+#[no_mangle]
+pub extern "C" fn ms_marquee_hit_test_x(tap_x: f64, frame: MsMarqueeFrame) -> f64 {
+    marquee_hit_test_x(tap_x, &frame.into()).unwrap_or(f64::NAN)
+}
+
+/// JSON bridge for `extract_title_activity` (`BUG-063`).
+/// Pass `progress_pct = NaN` (or negative) when no explicit progress is known.
+/// Returns JSON `ExtractedTitleActivity` or `"null"`. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// Non-NULL string arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ms_feed_extract_title_json(
+    prev_title: *const c_char,
+    curr_title: *const c_char,
+    badge_label: *const c_char,
+    progress_pct: f64,
+    is_busy: u8,
+) -> *mut c_char {
+    let Some(curr) = c_str_to_str(curr_title) else {
+        return into_c_string("null".to_string());
+    };
+    let prev = c_str_to_str(prev_title);
+    let badge = c_str_to_str(badge_label);
+    let pct = if progress_pct.is_finite() && progress_pct >= 0.0 {
+        Some(progress_pct)
+    } else {
+        None
+    };
+    let extracted = extract_title_activity(prev, curr, badge, pct, is_busy != 0);
+    serde_json::to_string(&extracted)
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// JSON bridge for `UniversalActivityFeed` anti-spam + fair round-robin ticker scheduling (`INV-040`).
+/// Input: `{"rounds":[[...signals...], ...], "now": 1000.0, "limit": 8, "maxEvents": 24, "maxPerEntity": 3, "coalesceWindowSecs": 30.0}`.
+/// Returns JSON array of `UniversalFeedItem`. Caller frees via `ms_string_free`.
+///
+/// # Safety
+/// `input_json` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_feed_fair_ticker_json(input_json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FeedReq {
+        #[serde(default)]
+        rounds: Vec<Vec<UniversalAppSignal>>,
+        #[serde(default)]
+        signals: Vec<UniversalAppSignal>,
+        #[serde(default)]
+        now: f64,
+        #[serde(default = "default_limit")]
+        limit: usize,
+        #[serde(default)]
+        max_events: Option<usize>,
+        #[serde(default)]
+        max_per_entity: Option<usize>,
+        #[serde(default)]
+        coalesce_window_secs: Option<f64>,
+    }
+    fn default_limit() -> usize {
+        8
+    }
+    let Some(raw) = c_str_to_str(input_json) else {
+        return ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<FeedReq>(raw) else {
+        return ptr::null_mut();
+    };
+    let mut feed = UniversalActivityFeed::with_limits(
+        req.max_events.unwrap_or(UniversalActivityFeed::DEFAULT_MAX_EVENTS),
+        req.max_per_entity.unwrap_or(UniversalActivityFeed::DEFAULT_MAX_PER_ENTITY),
+        req.coalesce_window_secs.unwrap_or(UniversalActivityFeed::DEFAULT_COALESCE_WINDOW),
+    );
+    let safe_now = if req.now.is_finite() { req.now } else { 0.0 };
+    for (i, round) in req.rounds.iter().enumerate() {
+        feed.ingest(round, safe_now + (i as f64));
+    }
+    let live_signals = if !req.signals.is_empty() {
+        req.signals.as_slice()
+    } else {
+        req.rounds.last().map(Vec::as_slice).unwrap_or(&[])
+    };
+    let items = feed.ticker_items(live_signals, safe_now + (req.rounds.len() as f64), req.limit);
+    serde_json::to_string(&items)
         .map(into_c_string)
         .unwrap_or(ptr::null_mut())
 }

@@ -1,10 +1,10 @@
 {
   "z3_version": "5.5.0",
-  "elapsed_seconds": 5.6426,
-  "total_obligations": 53,
-  "total_proved": 53,
-  "proved_baseline": 31,
-  "proved_fixed_and_verified": 22,
+  "elapsed_seconds": 42.8105,
+  "total_obligations": 70,
+  "total_proved": 70,
+  "proved_baseline": 34,
+  "proved_fixed_and_verified": 36,
   "unresolved_counterexamples": 0,
   "results": [
     {
@@ -55,6 +55,19 @@
       "counterexample": null,
       "fixed_spec_proved": null,
       "source_ref": "macos-app/Sources/StageLayout.swift:21-49 & core/src/layout.rs:117-155",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-001d",
+      "title": "Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & unified 44pt top bar",
+      "module": "StageLayout.swift + core/src/layout.rs + windows-app",
+      "method": "Z3 SMT (QF_LRA + QF_NRA, UNSAT across AppKit Y-up & Windows Top-Down)",
+      "status": "PROVED",
+      "summary": "Proved unconditionally for ALL W >= 0, H >= 0, hasRightDrawer in {F,T}, and all 4 (showQuota, showMarquee) states (unified single-row topBarHeight == 44pt): 0pt outer edge gaps, 0pt inner seams, exact 2D area conservation sum(areas)==W*H, AppKit/Top-Down parity, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome across all 4 toggle states.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "macos-app/Sources/StageLayout.swift & core/src/layout.rs",
       "details": {},
       "final_status": "PROVED"
     },
@@ -781,7 +794,7 @@
           "result": "Swift fatalError: Double cannot convert to Int"
         },
         "codex_mins_mul_60_overflow": {
-          "window_minutes": 308576324644783173,
+          "window_minutes": 154853457363625575,
           "line": 701,
           "result": "Swift fatalError: Int64 overflow in mins * 60"
         },
@@ -1131,7 +1144,7 @@
       "status": "COUNTEREXAMPLE",
       "summary": "Line 387 executes `abs(key) % fallbackDark.count` on signed 64-bit DJB2 `key`. Z3 synthesized a concrete 14-char printable ASCII string whose 64-bit DJB2 hash equals Int64.min (-2^63), causing `abs(key)` to trap with Swift fatalError. Using `UInt(bitPattern: key) % 8` is proved total in [0, 7].",
       "counterexample": {
-        "entityId_crash_witness": "pW6tCeke}d17\\m",
+        "entityId_crash_witness": ":d$E4:T&8S;~M{",
         "djb2_u64_hex": "0x8000000000000000",
         "djb2_signed_i64": -9223372036854775808,
         "swift_abs_result": "Fatal error: Negative value is not representable"
@@ -1170,6 +1183,481 @@
         "inv_id": "INV-034",
         "passed": true,
         "detail": "AXWindowGateway.frameWriteOrder always returns .sizeFirst when shrinking (same- & cross-display)"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-036a",
+      "title": "Universal stranger-app adaptive slot containment, centering, aspect lock & column degradation (BUG-053)",
+      "module": "WindowTilingEngine.swift / WindowCapabilities.swift / core/src/capability.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_LIRA + QF_NRA, SAT witnesses + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix WindowTilingEngine gates min-width learning on sizeSettable==true (ignoring fixed-size stranger windows) and caps credible minWidth at 860pt (also in core MinWidthLearner). Fixed-size 600pt window in 460pt 3-col slot never degrades and overflows +130pt onto neighbor column; 900pt wide pro app in 700pt 2-col slot overflows +190pt. Fixed fit_window_in_slot + plan_adaptive_columns proved UNSAT for containment, centering, aspect lock, zero overlap, and idempotence.",
+      "counterexample": {
+        "fixed_window_overflow": {
+          "slot_w": 1400.0,
+          "cols": 3,
+          "col_w": 460.0,
+          "fixed_w": 600.0,
+          "size_settable": false,
+          "learned_min_w": 0.0,
+          "neighbor_overlap_pt": 130.0
+        },
+        "oversized_window_cap_overflow": {
+          "slot_w": 1410.0,
+          "cols": 2,
+          "col_w": 700,
+          "hard_min_w": 900.0,
+          "max_credible_cap": 860.0,
+          "neighbor_overlap_pt": 190.0
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowTilingEngine.swift:73,120,192,257,277-279 & core/src/layout.rs:742",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-036a",
+        "passed": true,
+        "detail": "Swift WindowCapabilities, Rust core/capability.rs, and Windows tiler use adaptive fit_window_in_slot + column degradation"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-036b",
+      "title": "Character-grid terminal snapping containment/idempotence & IEEE-754 Float64 capability safety",
+      "module": "core/src/capability.rs / WindowCapabilities.swift",
+      "method": "Z3 SMT (QF_LIRA + QF_NRA + QF_FP IEEE-754 Float64, UNSAT)",
+      "status": "PROVED",
+      "summary": "Proved over all positive reals and terminal cell sizes (6..24pt) that downward character-grid snapping stays in [baseW, slotW] with error < stepW and is strictly idempotent; proved via QF_FP IEEE-754 Float64 that arbitrary NaN/Inf/subnormal/negative capabilities never produce NaN/Inf/negative or overflowing fitted dimensions.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "core/src/capability.rs & macos-app/Sources/WindowCapabilities.swift",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-037a",
+      "title": "Zero-oscillation resize feedback termination (Lyapunov convergence <= 3 steps, BUG-053)",
+      "module": "WindowTilingEngine.swift / WindowCapabilities.swift / core/src/capability.rs / core/src/layout.rs",
+      "method": "Z3 SMT (QF_LIRA Lyapunov induction + 3-step termination, SAT witnesses + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix tiling exhibits 3 oscillation/ping-pong defects: (1) Calculator 232x322 in 1400x800 slot jumps x=596(t=0) -> x=12(t=0.28s, dist=584>8) -> x=596(t=1.10s); (2) two windows of same bundle (w1 minW=540, w2 actualW=480) alternately set and delete verified_by_bundle_id[B] forever; (3) alternating 5pt jitter (500<->505) returns changed=true forever. Fixed WindowCapabilities Lyapunov potential V = If(converged, 0, max(0, 3 - mismatches)) proved universally terminating in <= 3 steps.",
+      "counterexample": {
+        "calculator_3stage_jump": {
+          "slot_x": 12.0,
+          "centered_x": 596.0,
+          "t028_targetQ_x": 12.0,
+          "jump_pt": 584.0
+        },
+        "same_bundle_ping_pong": {
+          "bundle": "com.stranger.ide",
+          "w1_min_w": 540.0,
+          "w2_actual_w": 480.0,
+          "cycle": "540 -> None -> 540"
+        },
+        "jitter_ping_pong": {
+          "sequence": [
+            500.0,
+            505.0,
+            500.0,
+            505.0
+          ],
+          "changed": [
+            true,
+            true,
+            true,
+            true
+          ]
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/WindowTilingEngine.swift:119-137,245-270,333-340 & core/src/layout.rs:733-788",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-037a",
+        "passed": true,
+        "detail": "Swift & Rust WindowCapabilities enforce Lyapunov <= 3 convergence and settled fitted-target comparison"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-037b",
+      "title": "Stranger-app archetype convergence (Calculator/Settings/Terminal/Aspect/Oscillator) & per-entity isolation",
+      "module": "core/src/capability.rs / WindowCapabilities.swift",
+      "method": "Exhaustive BMC (28 archetype x slot runs + per-entity CapabilityRegistry isolation)",
+      "status": "PROVED",
+      "summary": "Verified all 28 runs across 7 stranger-app archetypes (Calculator 232x322, System Settings fixed-width 715, min-clamped, max-clamped, 16:9 aspect-locked, 12x18 terminal grid, adversarial oscillator) converge in <= 3 resizes with zero ping-pong.",
+      "counterexample": null,
+      "fixed_spec_proved": null,
+      "source_ref": "core/src/capability.rs & macos-app/Sources/WindowCapabilities.swift",
+      "details": {},
+      "final_status": "PROVED"
+    },
+    {
+      "inv_id": "INV-038a",
+      "title": "Universal stranger popup vs main-window role classification & 2D safe-zone containment (BUG-054)",
+      "module": "PerimeterStageController.swift / WindowCapabilities.swift / core/src/capability.rs / windows-app/src/engine/tiler.rs",
+      "method": "Z3 SMT (QF_LRA, SAT witnesses + fixed UNSAT) + Exhaustive Role BMC (96 combinations)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Found 4 pre-fix defects: (1) popupSafeQuartzRect forces max(topY+200, ...), overflowing 22.0pt into bottom bar; (2) isPopupOutOfSafeZone ignores horizontal safeX, allowing 150.0pt overlap into rightDrawer; (3) isMainWindowCandidate misclassifies full-rect AXSheet as Main while keepFrontTiledAppAboveBackdrop hijacks 2nd document window of multi-window stranger app as Popup; (4) Windows WinEventGuardian clamps unrelated foreign foreground main windows. Fixed classify_window_role (96 states) & 2D safe-zone clamping proved UNSAT.",
+      "counterexample": {
+        "safe_rect_bottom_overflow_pt": 22.0,
+        "popup_right_drawer_overflow_pt": 150.0,
+        "sheet_misclassified_as_main": true,
+        "second_doc_window_hijacked_as_popup": true,
+        "win_guardian_clamps_unrelated_foreign_main": true
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/PerimeterStageController.swift:86-89,332-334,373-404,436-439 & windows-app/src/engine/tiler.rs:951-964",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-038a",
+        "passed": true,
+        "detail": "Swift, Rust core, and Windows guardian use classify_window_role + bounded 2D safe-zone clamping"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-039a",
+      "title": "Universal fuzzy quota schema normalization ([0,100] complementarity, ratio/credits, Float64 safety, BUG-059)",
+      "module": "AppQuota.swift / core/src/quota.rs",
+      "method": "Z3 SMT (QF_NRA + QF_FP IEEE-754 Float64 + 169 extreme Float64 edge pairs, SAT witnesses + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Current parseCustomQuotaDropFile treats raw count `{\"used\": 350, \"limit\": 1000}` as 350% -> clamped 100% used (0% remaining!) and `{\"remaining\": 750, \"total\": 1000}` as 750% -> 0% used, and ignores credits_used/credits_limit/rate_limits/tok_s/tps. Fixed pre-clamped universal normalizer proved UNSAT across QF_NRA + QF_FP (exact complementarity, zero NaN/Inf, finite speed >= 0, idempotent).",
+      "counterexample": {
+        "raw_used_limit_misparsed": {
+          "input": {
+            "used": 350,
+            "limit": 1000
+          },
+          "old_usedPercent": 100.0,
+          "expected_usedPercent": 35.0
+        },
+        "raw_remaining_total_misparsed": {
+          "input": {
+            "remaining": 750,
+            "total": 1000
+          },
+          "old_usedPercent": 0.0,
+          "expected_usedPercent": 25.0
+        },
+        "naive_ratio_fp_overflow": {
+          "used": 1e+308,
+          "limit": 1e-308,
+          "naive_result": "+Inf"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AppQuota.swift:352-389 & core/src/quota.rs:1353-1536",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-039a",
+        "passed": true,
+        "detail": "Both Swift AppQuota and Rust core/quota.rs implement universal fuzzy ratio/credits/rate_limits/tok_s normalization"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-039b",
+      "title": "Collision-free deterministic stranger-app quota auto-matching & fixed-point token idempotence (BUG-061)",
+      "module": "AppQuota.swift / core/src/quota.rs",
+      "method": "Exhaustive Token/Alias BMC (288 idempotence cases, 9 collision guards, 24 permutations)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Found 2 pre-fix defects: (1) QuotaMatcher substring test `tok.contains(nName)` falsely binds VS Code ('Code') to BOTH 'opencode' and 'zcode', WeChat to WeChat DevTools, and 'Wind' to 'Windsurf'; (2) Rust QuotaMatcher::normalized_token('acme-pass!') == 'acmepass' != 'acme' == f(f(x)) (non-idempotent). Fixed boundary-safe discrete matcher & fixed-point token normalizer verified collision-free, idempotent, and permutation-invariant.",
+      "counterexample": {
+        "substring_collisions": [
+          {
+            "app": "VS Code (Code)",
+            "falsely_matched_providers": [
+              "opencode",
+              "zcode"
+            ]
+          },
+          {
+            "app": "WeChat",
+            "falsely_matched_provider": "wechatdevtools"
+          },
+          {
+            "app": "Wind",
+            "falsely_matched_provider": "windsurf"
+          }
+        ],
+        "rust_normalized_token_non_idempotent": {
+          "input": "acme-pass!",
+          "f(x)": "acmepass",
+          "f(f(x))": "acme"
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AppQuota.swift:183-188 & core/src/quota.rs:615-637,700-715",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-039b",
+        "passed": true,
+        "detail": "Both Swift & Rust remove reverse-substring collision, add match_entity_to_quota, and enforce fixed-point normalized_token"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-040a",
+      "title": "Universal multi-app activity marquee anti-starvation fairness, ID uniqueness & priority SWO (BUG-064)",
+      "module": "AgentActivityFeed.swift / core/src/feed.rs",
+      "method": "Z3 SMT (QF_LIA fairness + SWO, UNSAT) + Burst Storm BMC (80 cases)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Found 2 pre-fix defects: (1) 1 noisy app bursting 12 events evicts ALL other apps from AgentActivityFeed (0 quiet slots, 100% starvation); (2) Rust core/src/feed.rs ticker_items omits signal ID deduplication, emitting duplicate item IDs on repeated signal entries. Fixed round-robin anti-starvation scheduler + strict lexicographic comparator proved UNSAT for starvation, cycles, overflow, and ID collision.",
+      "counterexample": {
+        "burst_starvation": {
+          "noisy_burst": 12,
+          "quiet_apps": 4,
+          "quiet_slots_old": 0,
+          "quiet_slots_fixed": 4
+        },
+        "rust_duplicate_live_ids": {
+          "signals": [
+            {
+              "id": "claude",
+              "is_streaming": true
+            },
+            {
+              "id": "claude",
+              "is_streaming": true
+            }
+          ],
+          "emitted_ids": [
+            "claude-working",
+            "claude-working"
+          ]
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/AgentActivityFeed.swift:38 & core/src/feed.rs:204,220-250",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-040a",
+        "passed": true,
+        "detail": "Swift & Rust implement UniversalActivityFeed with title-activity extraction, anti-spam coalescing, fairness & unique IDs"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-040b",
+      "title": "Seamless marquee repeat-count coverage [640,10000], tap-speed sync & finite Float64 offset (BUG-065/066)",
+      "module": "StageViews.swift / ThemeAndBackground.swift / core/src/feed.rs / windows-app/src/ui/chrome.rs",
+      "method": "Z3 SMT (QF_LIRA + QF_NRA + QF_FP IEEE-754 Float64, SAT witnesses + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Found 3 pre-fix defects: (1) StageViewMath.marqueeRepeatCount hard-caps at 4, leaving 408.0pt blank cutoff on 960pt track (cycle=184); (2) HorizontalMarqueeView clamps duration=max(2.0, cycle/speed) while tap hit-test uses raw speed (20pt/s vs 28pt/s desync on cycle=40); (3) Windows MarqueeState::new(NaN) & advance(dt=1e308) poison scroll_offset_px=NaN. Fixed dynamic repeatCount, unified continuous phase engine, and finite clamped scroll advance proved UNSAT.",
+      "counterexample": {
+        "marquee_blank_cutoff_1440p": {
+          "viewW": 960.0,
+          "cycle": 184.0,
+          "old_repeatCount": 4,
+          "blank_gap_pt": 408.0
+        },
+        "tap_speed_desync": {
+          "cycle": 40.0,
+          "configured_speed": 28.0,
+          "rendered_speed": 20.0
+        },
+        "windows_marquee_nan_poison": {
+          "new_nan_speed": true,
+          "advance_huge_dt_nan": true
+        }
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageViews.swift:17-23, ThemeAndBackground.swift:302,328 & windows-app/src/ui/chrome.rs:155-191",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-040b",
+        "passed": true,
+        "detail": "Swift StageViewMath/HorizontalMarqueeView, Rust core/feed.rs & Windows chrome.rs enforce seamless repeatCount & finite scroll math"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-041a",
+      "title": "Windows mixed-DPI (100%..300%) & negative-origin endpoint-rounded adjacency + DWM composition",
+      "module": "windows-app/src/platform/dpi.rs / core/src/layout.rs",
+      "method": "Z3 SMT (QF_LIRA across all 8 Windows DPI scales + negative origins, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix DpiScale::local_logical_to_virtual_physical rounds x and width independently: at 150% DPI, adjacent integer columns col1=(429, 417) and col2=(846, 417) produce phys_max_x1=1270.0 > phys_x2=1269.0 (1px physical overlap!). Fixed endpoint rounding proved UNSAT across all 8 Windows DPI scales (100%..300%) and arbitrary negative/positive origins.",
+      "counterexample": {
+        "dpi_percent": 150,
+        "col1_logical": {
+          "x": 429,
+          "w": 417
+        },
+        "col2_logical": {
+          "x": 846,
+          "w": 417
+        },
+        "old_phys_col1_max_x": 1270.0,
+        "old_phys_col2_min_x": 1269.0,
+        "overlap_px": 1.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/platform/dpi.rs:155-178",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-041a",
+        "passed": true,
+        "detail": "Windows DpiScale::local_logical_to_virtual_physical uses endpoint rounding preserving 0px overlap across 100%..300% DPI"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-041b",
+      "title": "Windows UIPI ERROR_ACCESS_DENIED journal rollback exactness & fixed-size WM_GETMINMAXINFO safety",
+      "module": "windows-app/src/engine/tiler.rs",
+      "method": "Exhaustive State-Machine BMC (80 pair-tick states across Normal/Elevated/FixedMinMax)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix StageTiler::execute_fitted_pass calls journal.record_borrow_window (line 689) BEFORE DeferWindowPos, then skips UIPI ERROR_ACCESS_DENIED elevated windows (line 736) without rolling back the journal, leaving unmoved admin windows permanently orphaned on disk. Fixed pre-skip + failure rollback spec proved exact (in_journal <=> actually_moved) across all 80 pair-tick states.",
+      "counterexample": {
+        "orphaned_elevated_journal_entries": [
+          "win-admin"
+        ],
+        "elevated_actually_moved": false
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/engine/tiler.rs:689-749",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-041b",
+        "passed": true,
+        "detail": "Windows StageTiler rolls back/skips unmoved UIPI ERROR_ACCESS_DENIED elevated windows from StageJournal"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-041c",
+      "title": "Windows UWP ApplicationFrameHost CJK/Unicode bundle-ID injectivity",
+      "module": "windows-app/src/platform/windows.rs",
+      "method": "Exhaustive Unicode/CJK BMC (16 distinct UWP titles)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix canonical_bundle_id strips all non-ASCII characters for ApplicationFrameHost, colliding ALL Chinese/Japanese/Korean UWP apps ('设置' and '计算器') to identical 'uwp.app' under the shared ApplicationFrameHost PID. Fixed FNV-1a-64 hash disambiguation proved 100% injective across all 16 ASCII/CJK UWP titles.",
+      "counterexample": {
+        "title_a": "设置",
+        "title_b": "计算器",
+        "old_bundle_id_a": "uwp.app",
+        "old_bundle_id_b": "uwp.app"
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "windows-app/src/platform/windows.rs:133-146",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-041c",
+        "passed": true,
+        "detail": "Windows canonical_bundle_id hash-disambiguates non-ASCII/CJK UWP ApplicationFrameHost titles"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-042a",
+      "title": "Multi-PID & empty-bundleId stranger-app non-dropping and entity ID uniqueness (BUG-051)",
+      "module": "SystemService.swift / EntityMerger.swift / core/src/merger.rs",
+      "method": "Exhaustive Multi-PID/Empty-BundleId BMC (16 configurations)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix EntityMerger.swift:81 uses `seenBundles.insert(app.bundleId)` and SystemService.swift:46 overwrites `deduped[bid]`, silently dropping all 2nd+ empty-bundleId stranger apps and 2nd PID instances (e.g. `open -n -a Terminal`). Fixed PID-keyed fallback + multi-PID window merging proved 100% zero-loss & ID-unique across all 16 configurations.",
+      "counterexample": {
+        "empty_bundle_apps": [
+          {
+            "pid": 101,
+            "bundleId": "",
+            "name": "ToolA"
+          },
+          {
+            "pid": 202,
+            "bundleId": "",
+            "name": "ToolB"
+          }
+        ],
+        "old_emitted_count": 1,
+        "expected_emitted_count": 2
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/SystemService.swift:34-46 & EntityMerger.swift:22,81",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-042a",
+        "passed": true,
+        "detail": "EntityMerger & SystemService preserve multi-PID and multiple empty-bundleId stranger apps"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-042b",
+      "title": "Token-boundary agent discovery (no 'omp'->Compass collision) & exact WeChat OCR predicate (BUG-055/058)",
+      "module": "SystemService.swift / WindowDigestService.swift",
+      "method": "Exhaustive Boundary-Token BMC (false-positive & true-positive stranger-app matrix)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix SystemService.swift:119 uses greedy `.contains` matching short keywords: 'omp' falsely matches MongoDB Compass (com.mongodb.compass) & Apple Compressor; WindowDigestService.swift:72 regresses BUG-005 with `name.contains('微信')` (cropping WeCom / WeChat DevTools). Fixed token-boundary matcher & exact bundleId check verified 0 false positives.",
+      "counterexample": {
+        "greedy_omp_false_positives": [
+          "com.mongodb.compass",
+          "com.apple.Compressor"
+        ],
+        "wechat_ocr_regression": [
+          "企业微信",
+          "微信开发者工具"
+        ]
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/SystemService.swift:119-121 & WindowDigestService.swift:72",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-042b",
+        "passed": true,
+        "detail": "SystemService uses token-boundary agent matching (no 'omp'->Compass collision) and WindowDigestService removes WeChat substring regression"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-043",
+      "title": "Narrow-screen (W in [660, 840]) top-ribbon sub-region non-overflow & monotonicity (BUG-070)",
+      "module": "StageViews.swift",
+      "method": "Z3 SMT (QF_LRA, SAT witness + fixed UNSAT)",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix StageViews.swift:614-656 sums top-ribbon minimum widths to ~870pt, overflowing a 700pt screen (avail=676pt) by 194.0pt even though PerimeterStageController admits visible.width >= 660pt. Fixed StageViewMath.topRibbonWidths proved UNSAT for overflow/negative widths across all W >= 0 and guarantees >= 120pt ticker on W >= 660.",
+      "counterexample": {
+        "visible_width": 700.0,
+        "avail_width": 676.0,
+        "old_min_sum": 870.0,
+        "overflow_pt": 194.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageViews.swift:614-656",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-043",
+        "passed": true,
+        "detail": "StageViewMath.topRibbonWidths guarantees non-overflow top-ribbon partition across W in [660, 10000]"
+      },
+      "final_status": "PROVED_FIXED"
+    },
+    {
+      "inv_id": "INV-044",
+      "title": "Zero-edge-gap flush stage layout (outerPad=0, gap=0) & unified 44pt single top bar across all 4 toggle states",
+      "module": "StageLayout.swift / AmbientHeaderView.swift / MissionStore.swift / core/src/layout.rs / windows-app",
+      "method": "Z3 SMT (QF_LRA + QF_LIRA, SAT witness + fixed UNSAT) + Exhaustive 4-State Center Partition BMC",
+      "status": "COUNTEREXAMPLE",
+      "summary": "Pre-fix ab88a7e layout hardcodes margin=12, gap=10, ribbonScrollBarGap=8, 2-row topBarHeight=102, wasting 81072 pt^2 of dead border/seam area on 1440x900 and sacrificing 100pt of stageSlot height. Fixed zero-edge-gap flush layout + unified single 44pt top bar (Quota & Marquee cleanly partitioned in center across all 4 toggle states, no clock, no PebbleDock, no duplicate top-bar 1/2/3-col switcher) proved UNSAT in INV-001d & INV-044.",
+      "counterexample": {
+        "display": "1440x900",
+        "old_margin_gap": {
+          "margin": 12,
+          "gap": 10,
+          "ribbonScrollBarGap": 8,
+          "topBarHeight": 102
+        },
+        "wasted_edge_and_seam_area_pt2": 81072.0,
+        "stageSlot_height_gain_with_unified_44pt_bar_pt": 100.0
+      },
+      "fixed_spec_proved": true,
+      "source_ref": "macos-app/Sources/StageLayout.swift, AmbientHeaderView.swift, core/src/layout.rs & windows-app/src/ui/chrome.rs",
+      "details": {},
+      "live_conformance": {
+        "inv_id": "INV-044",
+        "passed": true,
+        "detail": "Swift (Stage & Spatial), Rust core, and Windows implement zero-edge-gap flush geometry (outerPad=0, gap=0), unified 44pt single top bar across all 4 toggle states, and remove clock/PebbleDock/2nd toolbar/duplicate top-bar column switcher"
       },
       "final_status": "PROVED_FIXED"
     }

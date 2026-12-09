@@ -26,20 +26,32 @@ struct StagePalette {
   var ribbonPinTint: Color { isDark ? Color(red: 0.98, green: 0.72, blue: 0.24) : Color(red: 0.78, green: 0.46, blue: 0.04) }
 }
 
-// MARK: - Bundle Resolution (BUG-050)
+// MARK: - Bundle Resolution Cache (BUG-050 / BUG-067)
 
 enum AppBundleLocator {
+  private static let lock = NSLock()
+  private static var cache: [String: (path: String?, expiresAt: TimeInterval)] = [:]
+
+  static func invalidateCache() { lock.withLock { cache.removeAll() } }
+
   static func appPath(bundleId: String, fallbackPath: String? = nil) -> String? {
-    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) { return url.path }
-    if let fb = fallbackPath, FileManager.default.fileExists(atPath: fb) { return fb }
-    return nil
+    let key = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !key.isEmpty {
+      let now = ProcessInfo.processInfo.systemUptime
+      let cached: (hit: Bool, path: String?) = lock.withLock { guard let e = cache[key], now < e.expiresAt else { return (false, nil) }; return (true, e.path) }
+      if cached.hit { return cached.path ?? fallbackPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } }
+      let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: key)?.path
+      lock.withLock { if cache.count > 256 { cache.removeAll() }; cache[key] = (resolved, now + (resolved != nil ? 300.0 : 30.0)) }
+      if let resolved { return resolved }
+    }
+    return fallbackPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
   }
+
+  static func isInstalled(bundleId: String, fallbackPath: String? = nil) -> Bool { appPath(bundleId: bundleId, fallbackPath: fallbackPath) != nil }
 
   static func openOrActivate(bundleId: String, fallbackPath: String? = nil) {
     if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first { running.activate(options: []); return }
-    if let path = appPath(bundleId: bundleId, fallbackPath: fallbackPath) {
-      NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init())
-    }
+    if let path = appPath(bundleId: bundleId, fallbackPath: fallbackPath) { NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init()) }
   }
 }
 
@@ -47,36 +59,13 @@ enum AppBundleLocator {
 
 extension View {
   func stageGlass<S: InsettableShape>(_ shape: S, palette: StagePalette, fill: Color?, material: Bool, border: Color?, lineWidth: CGFloat) -> some View {
-    self
-      .background { if material { shape.fill(.ultraThinMaterial) } }
-      .background(fill ?? palette.panelBg, in: shape)
-      .overlay(shape.strokeBorder(border ?? palette.rimBorder, lineWidth: lineWidth))
+    self.background { if material { shape.fill(.ultraThinMaterial) } }.background(fill ?? palette.panelBg, in: shape).overlay(shape.strokeBorder(border ?? palette.rimBorder, lineWidth: lineWidth))
   }
-
-  func stageCapsule(palette: StagePalette, fill: Color? = nil, material: Bool = false, border: Color? = nil, lineWidth: CGFloat = 1) -> some View {
-    stageGlass(Capsule(), palette: palette, fill: fill ?? palette.cardElevatedBg, material: material, border: border, lineWidth: lineWidth)
-  }
-
-  func stageSurface(palette: StagePalette, radius: CGFloat = 12, fill: Color? = nil, material: Bool = false, border: Color? = nil, lineWidth: CGFloat = 1) -> some View {
-    stageGlass(RoundedRectangle(cornerRadius: radius, style: .continuous), palette: palette, fill: fill, material: material, border: border, lineWidth: lineWidth)
-  }
-
-  func stageIconCircle(palette: StagePalette, size: CGFloat = 24, fill: Color? = nil, border: Bool = false) -> some View {
-    frame(width: size, height: size).background(fill ?? palette.inputBg, in: Circle())
-      .overlay { if border { Circle().strokeBorder(palette.rimBorder, lineWidth: 0.85) } }
-  }
-
-  func stagePill(fg: Color, bg: Color, size: CGFloat = 10.5, weight: Font.Weight = .medium, design: Font.Design = .default, hPad: CGFloat = 8, vPad: CGFloat = 3.5) -> some View {
-    font(.system(size: size, weight: weight, design: design)).foregroundColor(fg)
-      .padding(.horizontal, hPad).padding(.vertical, vPad).background(bg, in: Capsule())
-  }
-
-  func stageKeyBadge(palette: StagePalette, radius: CGFloat = 5) -> some View {
-    font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(palette.textPrimary)
-      .padding(.horizontal, 5.5).padding(.vertical, 2)
-      .background(palette.cardElevatedBg, in: RoundedRectangle(cornerRadius: radius))
-      .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(palette.rimBorder, lineWidth: 0.7))
-  }
+  func stageCapsule(palette: StagePalette, fill: Color? = nil, material: Bool = false, border: Color? = nil, lineWidth: CGFloat = 1) -> some View { stageGlass(Capsule(), palette: palette, fill: fill ?? palette.cardElevatedBg, material: material, border: border, lineWidth: lineWidth) }
+  func stageSurface(palette: StagePalette, radius: CGFloat = 12, fill: Color? = nil, material: Bool = false, border: Color? = nil, lineWidth: CGFloat = 1) -> some View { stageGlass(RoundedRectangle(cornerRadius: radius, style: .continuous), palette: palette, fill: fill, material: material, border: border, lineWidth: lineWidth) }
+  func stageIconCircle(palette: StagePalette, size: CGFloat = 24, fill: Color? = nil, border: Bool = false) -> some View { frame(width: size, height: size).background(fill ?? palette.inputBg, in: Circle()).overlay { if border { Circle().strokeBorder(palette.rimBorder, lineWidth: 0.85) } } }
+  func stagePill(fg: Color, bg: Color, size: CGFloat = 10.5, weight: Font.Weight = .medium, design: Font.Design = .default, hPad: CGFloat = 8, vPad: CGFloat = 3.5) -> some View { font(.system(size: size, weight: weight, design: design)).foregroundColor(fg).padding(.horizontal, hPad).padding(.vertical, vPad).background(bg, in: Capsule()) }
+  func stageKeyBadge(palette: StagePalette, radius: CGFloat = 5) -> some View { font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(palette.textPrimary).padding(.horizontal, 5.5).padding(.vertical, 2).background(palette.cardElevatedBg, in: RoundedRectangle(cornerRadius: radius)).overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(palette.rimBorder, lineWidth: 0.7)) }
 }
 
 struct TrafficLightsView: View {
@@ -264,11 +253,24 @@ struct FlClashModeStrip: View {
   }
 }
 
-// MARK: - Unified Horizontal Marquee (Quota Strip + Agent Activity Ticker)
+// MARK: - Unified Continuous-Phase Horizontal Marquee (BUG-065 / BUG-066 / INV-040b)
 
 private struct MarqueeWidthKey: PreferenceKey {
   static var defaultValue: CGFloat = 0
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { let n = nextValue(); if n > 0 { value = n } }
+}
+
+private final class MarqueePhaseDriver {
+  private var phase = 0.0, lastTick: Double? = nil
+  func currentPhase(cycle: Double) -> Double { (cycle.isFinite && cycle >= 1 && phase.isFinite && phase >= 0) ? phase.truncatingRemainder(dividingBy: cycle) : 0 }
+  func pause() { lastTick = nil }
+  func advance(now: Double, cycle: Double, speed: Double, running: Bool) -> Double {
+    guard running, cycle.isFinite, cycle >= 1 else { lastTick = nil; return currentPhase(cycle: cycle) }
+    let dt = (lastTick.flatMap { (now.isFinite && $0.isFinite && now >= $0) ? min(0.25, now - $0) : nil }) ?? 0
+    lastTick = now.isFinite ? now : nil
+    phase = advanceMarqueePhase(phase: phase, dt: dt, cycle: cycle, speed: speed)
+    return phase
+  }
 }
 
 struct HorizontalMarqueeView<Content: View>: View {
@@ -277,55 +279,60 @@ struct HorizontalMarqueeView<Content: View>: View {
   var onTapTrackX: ((CGFloat) -> Void)? = nil
   @ViewBuilder let content: (_ isPrimaryCopy: Bool) -> Content
 
-  @State private var contentWidth: CGFloat = 0; @State private var animating = false
-  @State private var animEpoch = 0; @State private var startedAt = Date()
+  @State private var contentWidth: CGFloat = 0
+  @State private var phaseDriver = MarqueePhaseDriver()
   @State private var isHovered = false; @State private var appActive = NSApp?.isActive ?? true; @State private var screenAsleep = false
 
   var body: some View {
     let viewW = width.isFinite ? min(100_000, max(1, width)) : 140
     let safeGap = gap.isFinite ? max(0, gap) : 24
-    let safeSpeed = (speed.isFinite && speed > 0) ? speed : 28
-    let overflow = contentWidth > viewW + 4, canMarquee = alwaysMarquee || overflow
-    let shouldScroll = canMarquee && contentWidth > 0 && !(pauseOnHover && isHovered) && !(screenAsleep || (isSpatialMode && !appActive))
-    let cycle = max(1, contentWidth + safeGap)
-    let repeatCount = contentWidth > 0 ? StageViewMath.marqueeRepeatCount(viewW: Double(viewW), cycle: Double(cycle)) : 1
-    let fadeFrac = min(0.16, max(0.06, 36.0 / viewW))
+    let safeSpeed = (speed.isFinite && speed > 0) ? min(240, max(8, speed)) : 28
+    let frame = computeMarqueeFrame(viewportWidth: Double(viewW), contentWidth: Double(contentWidth),
+                                    gap: Double(safeGap), elapsed: 0, speed: Double(safeSpeed), alwaysMarquee: alwaysMarquee)
+    let overflow = contentWidth > viewW + 4
+    let shouldScroll = frame.shouldScroll && !(pauseOnHover && isHovered) && !(screenAsleep || (isSpatialMode && !appActive))
+    let cycle = CGFloat(frame.cycleWidth)
+    let repeatCount = max(1, frame.repeatCount)
+    let fadeFrac = min(0.10, max(0.008, 18.0 / viewW))
 
     let base = Group {
       if pauseOnHover && isHovered {
         if overflow { ScrollView(.horizontal, showsIndicators: false) { measuredCopy(true) } }
         else { measuredCopy(true).frame(maxWidth: viewW, alignment: .leading) }
       } else if shouldScroll {
-        ZStack(alignment: .leading) {
-          HStack(spacing: safeGap) { ForEach(0..<repeatCount, id: \.self) { measuredCopy($0 == 0) } }
-            .fixedSize(horizontal: true, vertical: false).offset(x: animating ? -cycle : 0)
-            .animation(animating ? .linear(duration: max(2.0, Double(cycle / safeSpeed))).repeatForever(autoreverses: false) : nil, value: animating)
-            .id(animEpoch)
-        }.frame(width: viewW, height: height, alignment: .leading).clipped().mask(edgeFadeMask(fadeFrac))
+        TimelineView(.animation(minimumInterval: nil, paused: !shouldScroll)) { ctx in
+          let phase = phaseDriver.advance(now: ctx.date.timeIntervalSinceReferenceDate, cycle: Double(cycle), speed: Double(safeSpeed), running: shouldScroll)
+          ZStack(alignment: .leading) {
+            HStack(spacing: safeGap) { ForEach(0..<repeatCount, id: \.self) { measuredCopy($0 == 0) } }
+              .fixedSize(horizontal: true, vertical: false)
+              .offset(x: -CGFloat(phase))
+          }.frame(width: viewW, height: height, alignment: .leading).clipped().mask(edgeFadeMask(fadeFrac))
+        }
       } else {
-        measuredCopy(true).fixedSize(horizontal: alwaysMarquee, vertical: false)
+        measuredCopy(true).fixedSize(horizontal: true, vertical: false)
           .frame(width: viewW, height: height, alignment: .leading).clipped()
           .mask { if alwaysMarquee { edgeFadeMask(fadeFrac) } else { Rectangle() } }
       }
     }
     .frame(width: viewW, height: height, alignment: .leading).clipped()
     .opacity(!pauseOnHover ? (isHovered ? 1.0 : 0.94) : 1.0)
-    .animation(pauseOnHover ? .easeInOut(duration: 0.18) : nil, value: isHovered)
-    .onHover { h in isHovered = h; if pauseOnHover { h ? pause() : sync(canMarquee) } }
+    .animation(pauseOnHover ? .easeInOut(duration: 0.16) : nil, value: isHovered)
+    .onHover { h in isHovered = h; if pauseOnHover && h { phaseDriver.pause() } }
     .onPreferenceChange(MarqueeWidthKey.self) { w in
-      if (contentWidth == 0 && w > 0) || abs(w - contentWidth) > 8 { contentWidth = w; sync(alwaysMarquee || w > viewW + 4) }
+      if w > 0, (contentWidth == 0 || abs(w - contentWidth) > 1.0) { contentWidth = w }
     }
-    .onChange(of: "\(signature)|\(Int(viewW / 24))|\(isSpatialMode)") { _, _ in sync(canMarquee) }
-    .onAppear { appActive = NSApp?.isActive ?? true; sync(canMarquee) }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true; sync(canMarquee) }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false; if isSpatialMode { pause() } }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in screenAsleep = true; pause() }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in screenAsleep = false; sync(canMarquee) }
+    .onAppear { appActive = NSApp?.isActive ?? true }
+    .onDisappear { phaseDriver.pause() }
+    .onChange(of: shouldScroll) { _, active in if !active { phaseDriver.pause() } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false; if isSpatialMode { phaseDriver.pause() } }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in screenAsleep = true; phaseDriver.pause() }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in screenAsleep = false }
 
     if let onTapTrackX {
       base.contentShape(Rectangle()).gesture(SpatialTapGesture().onEnded { val in
-        let elapsed = animating ? max(0, Date().timeIntervalSince(startedAt)) : 0
-        onTapTrackX(((val.location.x.isFinite ? max(0, val.location.x) : 0) + CGFloat(elapsed) * safeSpeed).truncatingRemainder(dividingBy: cycle))
+        let curPhase = shouldScroll ? phaseDriver.currentPhase(cycle: Double(cycle)) : 0
+        onTapTrackX(CGFloat(marqueeTrackX(tapX: Double(val.location.x), phase: curPhase, cycle: Double(cycle))))
       })
     } else { base }
   }
@@ -340,34 +347,15 @@ struct HorizontalMarqueeView<Content: View>: View {
       .init(color: .black, location: 1 - f), .init(color: .black.opacity(0.45), location: 1 - f * 0.45), .init(color: .clear, location: 1),
     ], startPoint: .leading, endPoint: .trailing)
   }
-
-  private func pause() {
-    var t = Transaction(); t.disablesAnimations = true
-    withTransaction(t) { animating = false; animEpoch &+= 1 }
-  }
-
-  private func sync(_ canMarquee: Bool) {
-    let activeNow = NSApp?.isActive ?? appActive
-    guard canMarquee, contentWidth > 0, !(pauseOnHover && isHovered), !screenAsleep, !(isSpatialMode && !activeNow) else { pause(); return }
-    var t = Transaction(); t.disablesAnimations = true
-    withTransaction(t) { animating = false; animEpoch &+= 1; startedAt = Date() }
-    let epoch = animEpoch
-    DispatchQueue.main.async {
-      guard animEpoch == epoch, !(pauseOnHover && isHovered), !screenAsleep, !(isSpatialMode && !(NSApp?.isActive ?? appActive)) else { return }
-      startedAt = Date(); animating = true
-    }
-  }
 }
 
 // MARK: - Window Occlusion Observer, Base NSView & Looping Player Box
 
 final class WindowOcclusionObserver {
   private weak var observedWindow: NSWindow?
-  private var winToken: NSObjectProtocol?
-  private var extraTokens: [(NotificationCenter, NSObjectProtocol)] = []
+  private var winToken: NSObjectProtocol?, extraTokens: [(NotificationCenter, NSObjectProtocol)] = []
   private let onChange: () -> Void
-  private(set) var appActive = NSApp?.isActive ?? true
-  private(set) var screenAsleep = false
+  private(set) var appActive = NSApp?.isActive ?? true, screenAsleep = false
 
   init(watchAppActive: Bool = false, watchScreenSleep: Bool = false, onChange: @escaping () -> Void) {
     self.onChange = onChange
@@ -382,7 +370,6 @@ final class WindowOcclusionObserver {
       extraTokens.append((ws, ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.screenAsleep = false; self?.onChange() }))
     }
   }
-
   func attach(to window: NSWindow?) {
     guard observedWindow !== window else { return }
     if let winToken { NotificationCenter.default.removeObserver(winToken); self.winToken = nil }
@@ -397,8 +384,7 @@ final class WindowOcclusionObserver {
 class NonInteractiveObservedNSView: NSView {
   fileprivate var observer: WindowOcclusionObserver?
   init(frame: NSRect = .zero, watchAppActive: Bool = false, watchScreenSleep: Bool = false) {
-    super.init(frame: frame)
-    observer = WindowOcclusionObserver(watchAppActive: watchAppActive, watchScreenSleep: watchScreenSleep) { [weak self] in self?.onActivityChanged() }
+    super.init(frame: frame); observer = WindowOcclusionObserver(watchAppActive: watchAppActive, watchScreenSleep: watchScreenSleep) { [weak self] in self?.onActivityChanged() }
   }
   @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -407,19 +393,9 @@ class NonInteractiveObservedNSView: NSView {
 }
 
 private final class LoopingPlayerBox {
-  let player = AVQueuePlayer()
-  private var looper: AVPlayerLooper?
-  private(set) var currentURL: URL?
-
-  init() {
-    player.isMuted = true; player.preventsDisplaySleepDuringVideoPlayback = false
-    player.allowsExternalPlayback = false; player.actionAtItemEnd = .advance
-  }
-  func load(url: URL) {
-    guard url != currentURL else { return }
-    currentURL = url; looper?.disableLooping(); player.removeAllItems()
-    looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
-  }
+  let player = AVQueuePlayer(); private var looper: AVPlayerLooper?; private(set) var currentURL: URL?
+  init() { player.isMuted = true; player.preventsDisplaySleepDuringVideoPlayback = false; player.allowsExternalPlayback = false; player.actionAtItemEnd = .advance }
+  func load(url: URL) { guard url != currentURL else { return }; currentURL = url; looper?.disableLooping(); player.removeAllItems(); looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url)) }
   func setPlaying(_ playing: Bool) { if playing && currentURL != nil { if player.rate == 0 { player.play() } } else { player.pause() } }
   func stop() { player.pause(); looper?.disableLooping(); looper = nil; player.removeAllItems(); currentURL = nil }
 }
@@ -512,36 +488,19 @@ final class LoopingVideoBackgroundNSView: NonInteractiveObservedNSView {
   override func onActivityChanged() { box.setPlaying((observer?.appActive ?? false) && (observer?.isWindowVisible ?? false)) }
 }
 
-@MainActor
-final class SharedStageBarVideoPlayer {
-  static let shared = SharedStageBarVideoPlayer()
-  private struct HolderEntry { weak var holder: AnyObject?; var visible: Bool }
-  private let box = LoopingPlayerBox()
-  private var holders: [ObjectIdentifier: HolderEntry] = [:]
-  private var sleepObserver: WindowOcclusionObserver?
-  var activeHolderCount: Int { pruneDeadHolders(); return holders.count }
-  private init() { sleepObserver = WindowOcclusionObserver(watchScreenSleep: true) { [weak self] in self?.updatePlayback() } }
-  func pruneDeadHolders() {
-    let before = holders.count; holders = holders.filter { $0.value.holder != nil }
-    if holders.isEmpty && before > 0 { box.stop() } else if holders.count != before { updatePlayback() }
+  @MainActor
+  final class SharedStageBarVideoPlayer {
+    static let shared = SharedStageBarVideoPlayer()
+    private struct HolderEntry { weak var holder: AnyObject?; var visible: Bool }
+    private let box = LoopingPlayerBox(); private var holders: [ObjectIdentifier: HolderEntry] = [:], sleepObserver: WindowOcclusionObserver?
+    var activeHolderCount: Int { pruneDeadHolders(); return holders.count }
+    private init() { sleepObserver = WindowOcclusionObserver(watchScreenSleep: true) { [weak self] in self?.updatePlayback() } }
+    func pruneDeadHolders() { let b = holders.count; holders = holders.filter { $0.value.holder != nil }; if holders.isEmpty && b > 0 { box.stop() } else if holders.count != b { updatePlayback() } }
+    func attach(holder: AnyObject, url: URL, visible: Bool) -> AVQueuePlayer { pruneDeadHolders(); holders[ObjectIdentifier(holder)] = HolderEntry(holder: holder, visible: visible); box.load(url: url); updatePlayback(); return box.player }
+    func updateVisibility(holder: AnyObject, visible: Bool) { pruneDeadHolders(); let id = ObjectIdentifier(holder); if holders[id] != nil { holders[id] = HolderEntry(holder: holder, visible: visible) }; updatePlayback() }
+    func detach(holderId: ObjectIdentifier) { holders.removeValue(forKey: holderId); pruneDeadHolders(); if holders.isEmpty { box.stop() } else { updatePlayback() } }
+    private func updatePlayback() { box.setPlaying(!(sleepObserver?.screenAsleep ?? false) && holders.values.contains { $0.holder != nil && $0.visible }) }
   }
-  func attach(holder: AnyObject, url: URL, visible: Bool) -> AVQueuePlayer {
-    pruneDeadHolders(); holders[ObjectIdentifier(holder)] = HolderEntry(holder: holder, visible: visible)
-    box.load(url: url); updatePlayback(); return box.player
-  }
-  func updateVisibility(holder: AnyObject, visible: Bool) {
-    pruneDeadHolders(); let id = ObjectIdentifier(holder)
-    if holders[id] != nil { holders[id] = HolderEntry(holder: holder, visible: visible) }
-    updatePlayback()
-  }
-  func detach(holderId: ObjectIdentifier) {
-    holders.removeValue(forKey: holderId); pruneDeadHolders()
-    if holders.isEmpty { box.stop() } else { updatePlayback() }
-  }
-  private func updatePlayback() {
-    box.setPlaying(!(sleepObserver?.screenAsleep ?? false) && holders.values.contains { $0.holder != nil && $0.visible })
-  }
-}
 
 enum StageBarVideoEdge { case top, bottom }
 

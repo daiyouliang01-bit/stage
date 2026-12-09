@@ -7,12 +7,14 @@ enum EntityID {
   static let wechat = "app-wechat"
   static let chrome = "app-chrome"
 
-  static let defaultRibbon = [antigravity, wechat, claude]
-  static let spatialPriority = [antigravity, wechat, claude, omp, chrome]
+  static let defaultRibbon: [String] = []
+  static let spatialPriority: [String] = []
 }
 
 enum BundleID {
   static let macStage = "local.macstage.desktop"
+  static let finder = "com.apple.finder"
+  static let terminal = "com.apple.Terminal"
   static let wechat = "com.tencent.xinWeChat"
   static let claude = "com.anthropic.claudefordesktop"
   static let antigravity = "com.google.antigravity"

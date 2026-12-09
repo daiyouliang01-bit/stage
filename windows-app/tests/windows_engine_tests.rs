@@ -10,11 +10,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use macstage_core::capability::WindowRole;
 use macstage_core::layout::{DwmBorderInsets, StageLayout};
 use macstage_core::model::{CropRoi, Point, Rect, Size, ThemeTone, ViewMode};
 use macstage_core::ribbon::RibbonStrip;
 
-use stage_win::app::{LaunchConfig, StageApp};
+use stage_win::app::{discover_windows_quota_dirs, LaunchConfig, StageApp};
 use stage_win::engine::tiler::{
     MockWin32Ops, MockWindowState, StageTiler, Win32WindowOps, WinEvent, WinEventAction,
     WinEventGuardian, WinEventKind,
@@ -26,9 +27,9 @@ use stage_win::platform::monitors::{
 };
 use stage_win::platform::windows::{
     canonical_bundle_id, classify_runtime_kind, process_stem_from_path, should_manage_window,
-    windows_to_running_apps, DiscoveredWindow, WindowRuntimeKind,
+    windows_to_running_apps, DiscoveredWindow, WindowRuntimeKind, WindowStyleProbe,
 };
-use stage_win::selftest::run_self_test;
+use stage_win::selftest::{run_benchmarks, run_self_test};
 use stage_win::ui::chrome::{
     BottomRailState, ChromeAction, ChromePanelKind, ClipboardShelf, HotkeyId, MarqueeState,
     ShelfItemKind, MAX_SHELF_HISTORY, NON_ACTIVATING_PANEL_EX_STYLE,
@@ -83,6 +84,7 @@ fn make_discovered(
     insets: DwmBorderInsets,
     dpi: DpiScale,
 ) -> DiscoveredWindow {
+    let style = WindowStyleProbe::standard_resizable();
     DiscoveredWindow {
         hwnd,
         pid,
@@ -103,6 +105,10 @@ fn make_discovered(
         is_topmost: false,
         is_elevated: false,
         has_owner: false,
+        owner_hwnd: None,
+        style_probe: style,
+        uwp_has_core_window: true,
+        uwp_child_pid: None,
         runtime_kind: classify_runtime_kind(class_name, exe, false),
         dpi,
     }
@@ -583,7 +589,21 @@ fn unit_chrome_non_activating_bottom_rail_drag_pin_and_shelf() {
     let mut rail = BottomRailState::default();
     let labels: HashMap<String, String> = all.iter().map(|s| (s.clone(), s.to_uppercase())).collect();
     rail.layout_pills(Rect::new(0.0, 0.0, 900.0, 40.0), &vp, &labels, Some("a"), &HashSet::new());
+    assert_eq!(rail.column_buttons.len(), 3);
     assert_eq!(rail.items.len(), 4);
+    // Bottom-left 1|2|3 column switcher sits strictly left of entity pills and emits SetColumns!
+    for &(col, col_rect) in &rail.column_buttons {
+        for it in &rail.items {
+            assert!(
+                !col_rect.overlaps_strictly(it.rect) && col_rect.max_x() <= it.rect.min_x(),
+                "bottom-rail column button {} overlapped entity pill",
+                col
+            );
+        }
+    }
+    let col2_center = rail.column_buttons[1].1.center();
+    assert_eq!(rail.on_pointer_down(col2_center), None);
+    assert_eq!(rail.on_pointer_up(col2_center, 50), Some(ChromeAction::SetColumns(2)));
 
     // Double-click item "b" -> TogglePinEntity("b")
     let b_center = rail.items[1].rect.center();
@@ -950,4 +970,808 @@ fn integration_cli_self_test_version_and_restore_windows() {
         !jpath.exists(),
         "--restore-windows must clear recovered journal.json"
     );
+
+    // Also verify combined `--self-test --bench` CLI invocation!
+    let sb = std::process::Command::new(bin)
+        .arg("--self-test")
+        .arg("--bench")
+        .output()
+        .expect("failed to execute Stage --self-test --bench");
+    assert!(
+        sb.status.success(),
+        "Stage --self-test --bench failed: {}",
+        String::from_utf8_lossy(&sb.stderr)
+    );
+    let sb_out = String::from_utf8_lossy(&sb.stdout);
+    assert!(sb_out.contains("PASS"));
+    assert!(sb_out.contains("adaptive_stranger_tiling_5_archetypes"));
+    assert!(sb_out.contains("noisy_100_app_marquee_fairness_60fps"));
+}
+
+// ============================================================================
+// 8. Round 2 Universal Stranger-App Discovery, Style Probes & UWP CoreWindow
+// ============================================================================
+
+#[test]
+fn unit_universal_stranger_runtime_style_probes_and_uwp_core_window() {
+    let dpi = DpiScale::from_percent(125);
+    let insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
+
+    // Runtime classification across all major Windows UI frameworks.
+    assert_eq!(classify_runtime_kind("Chrome_WidgetWin_1", "Notion", false), WindowRuntimeKind::Electron);
+    assert_eq!(classify_runtime_kind("Chrome_WidgetWin_1", "chrome", false), WindowRuntimeKind::Chromium);
+    assert_eq!(classify_runtime_kind("Chrome_WidgetWin_1", "msedge", false), WindowRuntimeKind::Chromium);
+    assert_eq!(classify_runtime_kind("Qt5QWindowIcon", "qBittorrent", false), WindowRuntimeKind::Qt);
+    assert_eq!(classify_runtime_kind("Qt6QWindow", "Telegram", false), WindowRuntimeKind::Qt);
+    assert_eq!(classify_runtime_kind("SunAwtFrame", "idea64", false), WindowRuntimeKind::Java);
+    assert_eq!(classify_runtime_kind("HwndWrapper[LinQPad;;abcd]", "LINQPad", false), WindowRuntimeKind::Wpf);
+    assert_eq!(classify_runtime_kind("WindowsForms10.Window.8.app.0.33c0d9d", "KeePass", false), WindowRuntimeKind::WinForms);
+    assert_eq!(classify_runtime_kind("CASCADIA_HOSTING_WINDOW_CLASS", "WindowsTerminal", false), WindowRuntimeKind::Terminal);
+    assert_eq!(classify_runtime_kind("mintty", "mintty", false), WindowRuntimeKind::Terminal);
+    assert_eq!(classify_runtime_kind("ApplicationFrameWindow", "CalculatorApp", false), WindowRuntimeKind::Uwp);
+    assert_eq!(classify_runtime_kind("Win32Class", "AdminTool", true), WindowRuntimeKind::Elevated);
+
+    // Style probe decoding.
+    let fixed_probe = WindowStyleProbe::fixed_size_window();
+    assert!(!fixed_probe.is_resizable_hint());
+    assert!(fixed_probe.has_caption);
+    assert!(!fixed_probe.is_dialog_or_floating_hint());
+
+    let modal_probe = WindowStyleProbe::modal_dialog(1001);
+    assert!(modal_probe.has_owner());
+    assert!(modal_probe.is_dlg_modal_frame);
+    assert!(modal_probe.is_dialog_or_floating_hint());
+
+    let overlay_probe = WindowStyleProbe::floating_overlay(None);
+    assert!(overlay_probe.is_no_activate);
+    assert!(overlay_probe.is_tool_window);
+
+    // UWP ApplicationFrameWindow with live CoreWindow vs suspended ghost frame vs cloaked.
+    let active_uwp = DiscoveredWindow::simulated(
+        9001, 501, "CalculatorApp", "Calculator", "ApplicationFrameWindow",
+        Rect::new(50.0, 50.0, 480.0, 620.0), insets, dpi, WindowStyleProbe::standard_resizable(), false,
+    );
+    let mut ghost_uwp = active_uwp.clone();
+    ghost_uwp.hwnd = 9002;
+    ghost_uwp.uwp_has_core_window = false;
+    let mut cloaked_uwp = active_uwp.clone();
+    cloaked_uwp.hwnd = 9003;
+    cloaked_uwp.is_cloaked = true;
+
+    // Owned modal dialog & WS_EX_NOACTIVATE overlay must NOT be managed as main columns.
+    let modal_dlg = DiscoveredWindow::simulated(
+        9004, 502, "Blender", "Export FBX", "GHOST_WindowClass",
+        Rect::new(200.0, 200.0, 520.0, 400.0), insets, dpi, modal_probe, false,
+    );
+    let osd_overlay = DiscoveredWindow::simulated(
+        9005, 503, "VolumeOSD", "Volume", "NativeHWNDHost",
+        Rect::new(50.0, 50.0, 400.0, 300.0), insets, dpi, overlay_probe, false,
+    );
+
+    assert!(should_manage_window(&active_uwp, 9999));
+    assert!(!should_manage_window(&ghost_uwp, 9999));
+    assert!(!should_manage_window(&cloaked_uwp, 9999));
+    assert!(!should_manage_window(&modal_dlg, 9999));
+    assert!(!should_manage_window(&osd_overlay, 9999));
+    assert_eq!(active_uwp.classify_role(None), WindowRole::Main);
+    assert!(matches!(modal_dlg.classify_role(None), WindowRole::Sheet | WindowRole::Popup));
+
+    // Bundle ID non-collision checks.
+    assert_ne!(canonical_bundle_id("WeChat", "WeChat"), canonical_bundle_id("WXWork", "WeCom"));
+    assert_ne!(canonical_bundle_id("Code", "VS Code"), canonical_bundle_id("Cursor", "Cursor"));
+    assert_ne!(canonical_bundle_id("Code", "VS Code"), canonical_bundle_id("Windsurf", "Windsurf"));
+}
+
+// ============================================================================
+// 9. Round 2 Adaptive Stranger-App Tiling, Centering & Zero-Oscillation PBT
+// ============================================================================
+
+#[test]
+fn prop_adaptive_stranger_tiling_centering_and_zero_oscillation() {
+    let mut rng = Prng::new(0x57A6E_2026);
+    let insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
+
+    for trial in 0..60 {
+        let jpath = temp_journal(&format!("prop-stranger-{}", trial));
+        let dpi_pct = [100u32, 125, 150, 200][rng.range_usize(0, 3)];
+        let scale = dpi_pct as f64 / 100.0;
+        let logical_w = rng.range_f64(1360.0, 2560.0).round();
+        let logical_h = rng.range_f64(820.0, 1440.0).round();
+        let origin_x = if trial % 2 == 0 { 0.0 } else { -(logical_w * scale).round() };
+        let mon = WinMonitor::simulated(
+            r"\\.\DISPLAY1",
+            Rect::new(origin_x, 0.0, (logical_w * scale).round(), (logical_h * scale).round()),
+            (40.0 * scale).round(),
+            dpi_pct,
+            true,
+        );
+
+        let mut ops = MockWin32Ops::default();
+        let mut discovered = Vec::new();
+
+        // Archetype 0: Fixed-size Settings window (smaller than 2-col slot)
+        let fw = rng.range_f64(360.0, 500.0).round() * scale;
+        let fh = rng.range_f64(320.0, 480.0).round() * scale;
+        let mut s_fixed = MockWindowState::new(9100, Rect::new(origin_x + 40.0, 40.0, fw, fh), insets);
+        s_fixed.style_probe = WindowStyleProbe::fixed_size_window();
+        s_fixed.fixed_visible_size_px = Some((fw, fh));
+        discovered.push(DiscoveredWindow::simulated(
+            9100, 1001, "ControlPanelTool", "Device Settings", "Win32DialogMain",
+            s_fixed.visible_rect(), insets, mon.dpi, s_fixed.style_probe, false,
+        ));
+        ops.insert(s_fixed);
+
+        // Archetype 1: Aspect-locked Video Player (16:9 or 4:3)
+        let ar = if trial % 2 == 0 { 16.0 / 9.0 } else { 4.0 / 3.0 };
+        let mut s_aspect = MockWindowState::new(
+            9101,
+            Rect::new(origin_x + 80.0, 60.0, (640.0 * scale).round(), (360.0 * scale).round()),
+            insets,
+        );
+        s_aspect.aspect_ratio = Some(ar);
+        discovered.push(DiscoveredWindow::simulated(
+            9101, 1002, "MpvPlayer", "Sample.mkv", "mpv",
+            s_aspect.visible_rect(), insets, mon.dpi, s_aspect.style_probe, false,
+        ));
+        ops.insert(s_aspect);
+
+        // Archetype 2: Character-grid Terminal (8x16 or 10x20 cell snapping)
+        let cell = if trial % 2 == 0 { (8.0, 16.0) } else { (10.0, 20.0) };
+        let mut s_grid = MockWindowState::new(
+            9102,
+            Rect::new(origin_x + 120.0, 80.0, (640.0 * scale).round(), (480.0 * scale).round()),
+            insets,
+        );
+        s_grid.grid_step_px = Some((cell.0 * scale, cell.1 * scale));
+        discovered.push(DiscoveredWindow::simulated(
+            9102, 1003, "PuTTY", "prod-box — PuTTY", "PuTTY",
+            s_grid.visible_rect(), insets, mon.dpi, s_grid.style_probe, false,
+        ));
+        ops.insert(s_grid);
+
+        let desired_cols = rng.range_usize(1, 3);
+        let mut app = StageApp::new(
+            9999,
+            LaunchConfig {
+                theme: ThemeTone::Dusk,
+                columns: desired_cols,
+                initial_mode: ViewMode::Stage,
+                journal_path: jpath.clone(),
+                agents_config_path: None,
+                quotas_dir: None,
+            },
+            ops,
+        );
+        app.set_monitors(vec![mon.clone()]);
+        app.refresh_windows(&discovered, Some(9100), 100.0);
+
+        // Allow up to 2 passes to observe + adaptively center, then run 6 steady-state passes.
+        let _ = app.sync_stage_tiling(None).unwrap();
+        let res_settled = app.sync_stage_tiling(None).unwrap();
+        let move_counts_after_settle: HashMap<u64, usize> = app
+            .tiler
+            .ops
+            .windows
+            .iter()
+            .map(|(&h, w)| (h, w.move_count))
+            .collect();
+
+        for _ in 0..6 {
+            let _ = app.sync_stage_tiling(None).unwrap();
+        }
+
+        // Invariant 1: ZERO resize ping-pong oscillation after convergence!
+        for (&h, w) in &app.tiler.ops.windows {
+            assert_eq!(
+                w.move_count, move_counts_after_settle[&h],
+                "trial {} hwnd {} oscillated after settling ({} -> {})",
+                trial, h, move_counts_after_settle[&h], w.move_count
+            );
+        }
+
+        // Invariant 2: Strict containment inside each equal-width column slot & zero neighbor overlap!
+        let mut visible_rects = Vec::new();
+        for plan in &res_settled.plans {
+            let col_phys = mon.logical_to_physical(plan.logical_column_rect);
+            let actual = app.tiler.ops.get_dwm_extended_frame_bounds(plan.hwnd).unwrap();
+            let tol = Rect::new(col_phys.x - 3.0, col_phys.y - 3.0, col_phys.width + 6.0, col_phys.height + 6.0);
+            assert!(
+                tol.contains_rect(actual),
+                "trial {} hwnd {} actual {:?} escaped column {:?}",
+                trial, plan.hwnd, actual, col_phys
+            );
+            // If window is noticeably smaller than its column, verify adaptive centering!
+            if actual.width + 16.0 < col_phys.width {
+                assert!(
+                    (actual.mid_x() - col_phys.mid_x()).abs() <= 4.0 * scale,
+                    "trial {} hwnd {} not horizontally centered: actual {:?} vs col {:?}",
+                    trial, plan.hwnd, actual, col_phys
+                );
+            }
+            if actual.height + 16.0 < col_phys.height {
+                assert!(
+                    (actual.mid_y() - col_phys.mid_y()).abs() <= 4.0 * scale,
+                    "trial {} hwnd {} not vertically centered: actual {:?} vs col {:?}",
+                    trial, plan.hwnd, actual, col_phys
+                );
+            }
+            visible_rects.push(actual);
+        }
+        visible_rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for pair in visible_rects.windows(2) {
+            assert!(
+                pair[0].max_x() <= pair[1].min_x() + 2.0,
+                "trial {} stranger windows overlapped: {:?} vs {:?}",
+                trial, pair[0], pair[1]
+            );
+        }
+
+        let _ = app.tiler.restore_all_borrowed();
+        assert!(!jpath.exists());
+    }
+}
+
+// ============================================================================
+// 10. Round 2 UIPI Zero Journal Corruption & Universal Child-Popup Clamping PBT
+// ============================================================================
+
+#[test]
+fn unit_uipi_elevated_access_denied_never_stalls_or_corrupts_journal() {
+    let jpath = temp_journal("uipi-clean-journal");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
+
+    let mut ops = MockWin32Ops::default();
+    let vis1 = Rect::new(50.0, 50.0, 800.0, 600.0);
+    let vis2 = Rect::new(150.0, 80.0, 750.0, 550.0);
+    ops.insert(MockWindowState::new(9201, vis1, insets));
+    let mut s_uipi = MockWindowState::new(9202, vis2, insets);
+    s_uipi.is_elevated = true;
+    let orig_uipi = s_uipi.outer_rect;
+    ops.insert(s_uipi);
+
+    // Note: Intentionally mark `is_elevated = false` on d2 to simulate runtime UIPI surprise
+    // (OpenProcess succeeded or wasn't flagged, then SetWindowPos returns ERROR_ACCESS_DENIED)!
+    let d1 = make_discovered(9201, 201, "NotepadPP", "notes.txt", "Notepad++", vis1, insets, mon.dpi);
+    let d2 = make_discovered(9202, 202, "Regedit", "Registry Editor", "RegEdit_RegEdit", vis2, insets, mon.dpi);
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&[d1, d2], Some(9201), 100.0);
+
+    let res = app.sync_stage_tiling(None).unwrap();
+    assert_eq!(res.skipped_elevated_hwnds, vec![9202]);
+    assert_eq!(app.tiler.ops.get_window_rect(9202), Some(orig_uipi));
+    // Crucial invariant: failed UIPI move MUST roll back its newly created journal entry!
+    let uipi_eid = app.entities.iter().find(|e| e.window_id == Some(9202)).unwrap().id.clone();
+    assert!(
+        !app.tiler.journal.contains(&uipi_eid),
+        "UIPI-blocked window must NEVER corrupt journal.json!"
+    );
+    assert_eq!(app.tiler.journal.len(), 1);
+    assert!(app.tiler.uipi_blocked_hwnds.contains(&9202));
+
+    let restored = app.tiler.restore_all_borrowed();
+    assert_eq!(restored, 1);
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_universal_stranger_child_popup_safe_zone_clamping() {
+    let mut rng = Prng::new(0x9090_C1A0);
+    let insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
+
+    for trial in 0..80 {
+        let dpi_pct = [100u32, 125, 150, 200][rng.range_usize(0, 3)];
+        let scale = dpi_pct as f64 / 100.0;
+        let origin_x = if trial % 2 == 0 { 0.0 } else { -(1920.0 * scale).round() };
+        let mon = WinMonitor::simulated(
+            r"\\.\DISPLAY1",
+            Rect::new(origin_x, 0.0, (1920.0 * scale).round(), (1080.0 * scale).round()),
+            (40.0 * scale).round(),
+            dpi_pct,
+            true,
+        );
+        let has_drawer = trial % 3 == 0;
+        let phys_layout = mon.compute_physical_stage_layout(has_drawer);
+        let safe = phys_layout.stage_slot;
+
+        let mut ops = MockWin32Ops::default();
+        // Parent stranger app window (any unfamiliar app).
+        let parent_hwnd = 9300;
+        ops.insert(MockWindowState::new(parent_hwnd, safe, insets));
+
+        // Child popup/dialog/sheet overlapping top bar or bottom 40pt rail!
+        let pw = rng.range_f64(260.0, 560.0).round() * scale;
+        let ph = rng.range_f64(180.0, 420.0).round() * scale;
+        let px = origin_x + rng.range_f64(20.0, 1400.0).round() * scale;
+        let py = if trial % 2 == 0 {
+            rng.range_f64(0.0, 40.0).round() * scale // infringes top bar!
+        } else {
+            mon.work_area.max_y() - ph + 30.0 * scale // infringes bottom 40pt rail!
+        };
+        let popup_hwnd = 9301;
+        let mut pstate = MockWindowState::new(popup_hwnd, Rect::new(px, py, pw, ph), insets);
+        pstate.style_probe = if trial % 2 == 0 {
+            WindowStyleProbe::modal_dialog(parent_hwnd)
+        } else {
+            WindowStyleProbe::floating_overlay(Some(parent_hwnd))
+        };
+        ops.insert(pstate);
+
+        let jpath = temp_journal(&format!("popup-{}", trial));
+        let mut tiler = StageTiler::new(ops, jpath.clone());
+        let outcome = tiler
+            .clamp_popup_into_safe_zone(popup_hwnd, &mon, has_drawer)
+            .expect("popup clamp outcome expected");
+        assert!(
+            matches!(outcome.role, WindowRole::Sheet | WindowRole::Popup | WindowRole::Utility),
+            "trial {} unexpected role {:?}", trial, outcome.role
+        );
+        let tol_safe = Rect::new(safe.x - 2.0, safe.y - 2.0, safe.width + 4.0, safe.height + 4.0);
+        assert!(
+            tol_safe.contains_rect(outcome.after_visible),
+            "trial {} clamped popup {:?} escaped safe_rect {:?}",
+            trial, outcome.after_visible, safe
+        );
+        let _ = std::fs::remove_file(&jpath);
+    }
+}
+
+// ============================================================================
+// 11. Round 2 Universal Windows Quotas & Noisy 100-App Marquee Fairness PBT
+// ============================================================================
+
+#[test]
+fn unit_universal_windows_quotas_fuzzy_json_symlinks_and_non_collision() {
+    assert!(!discover_windows_quota_dirs().is_empty());
+
+    let dir = std::env::temp_dir().join(format!(
+        "stage-win-univ-quotas-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let target_dir = dir.join("linked_source");
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    // Fuzzy schema 1: used / limit (BUG-059 regression check: 350/1000 => 65% remaining, NEVER 0%!)
+    std::fs::write(
+        dir.join("windsurf.json"),
+        br#"{"provider":"windsurf","name":"Windsurf","used":350,"limit":1000,"tok_s":88.5,"processNames":["Windsurf"]}"#,
+    )
+    .unwrap();
+    // Fuzzy schema 2: credits_used / credits_limit for opencode (must NOT match VS Code "Code"!)
+    std::fs::write(
+        dir.join("opencode.json"),
+        br#"{"provider":"opencode","name":"OpenCode","credits_used":20,"credits_limit":100,"processNames":["opencode"]}"#,
+    )
+    .unwrap();
+    // Fuzzy schema 3: symlinked JSON file (BUG-060 symlink support!)
+    let target_json = target_dir.join("custom_llm_real.json");
+    std::fs::write(
+        &target_json,
+        br#"{"provider":"ollamagui","name":"OllamaGUI","remaining":72,"total":100,"matchAliases":["ollamagui"]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&target_json, dir.join("ollamagui_link.json"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::copy(&target_json, dir.join("ollamagui_link.json"));
+    }
+
+    let dpi = DpiScale::STANDARD;
+    let insets = DwmBorderInsets::ZERO;
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let vis = Rect::new(40.0, 40.0, 900.0, 650.0);
+    for h in [9401u64, 9402, 9403] {
+        ops.insert(MockWindowState::new(h, vis, insets));
+    }
+    let w1 = make_discovered(9401, 401, "Windsurf", "Windsurf — lib.rs", "Chrome_WidgetWin_1", vis, insets, dpi);
+    let w2 = make_discovered(9402, 402, "Code", "Visual Studio Code", "Chrome_WidgetWin_1", vis, insets, dpi);
+    let w3 = make_discovered(9403, 403, "OllamaGUI", "OllamaGUI — Llama 3", "Qt6QWindowIcon", vis, insets, dpi);
+
+    let jpath = temp_journal("univ-quota-match");
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            agents_config_path: None,
+            quotas_dir: Some(dir.clone()),
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&[w1, w2, w3], Some(9401), 1_700_000_050.0);
+    app.refresh_local_quotas(&dir, 1_700_000_050.0);
+    let _ = app.sync_stage_tiling(None);
+
+    let ws_id = app.entities.iter().find(|e| e.window_id == Some(9401)).unwrap().id.clone();
+    let code_id = app.entities.iter().find(|e| e.window_id == Some(9402)).unwrap().id.clone();
+    let ollama_id = app.entities.iter().find(|e| e.window_id == Some(9403)).unwrap().id.clone();
+
+    let ws_rem = app.matched_quota_accounts[&ws_id].windows[0].remaining_percent();
+    assert!((ws_rem - 65.0).abs() <= 0.5, "used:350/limit:1000 must yield 65% remaining, got {}", ws_rem);
+    assert!(
+        !app.matched_quota_accounts.contains_key(&code_id),
+        "VS Code ('Code') MUST NOT collide with OpenCode!"
+    );
+    assert!(
+        app.matched_quota_accounts.contains_key(&ollama_id),
+        "Symlinked universal quota JSON must match stranger app OllamaGUI"
+    );
+    // Bottom rail pills expose matched universal quota badges!
+    let ws_pill = app.bottom_rail.items.iter().find(|p| p.entity_id == ws_id).unwrap();
+    assert!(ws_pill.quota_badge.as_deref().unwrap_or("").contains("65%"));
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&jpath);
+}
+
+#[test]
+fn prop_noisy_100_app_marquee_fairness_wraparound_and_click_to_focus() {
+    let dpi = DpiScale::STANDARD;
+    let insets = DwmBorderInsets::ZERO;
+    let mut ops = MockWin32Ops::default();
+    let mut wins = Vec::with_capacity(100);
+    for i in 0..100u64 {
+        let hwnd = 9500 + i;
+        let vis = Rect::new(40.0, 40.0, 800.0, 600.0);
+        ops.insert(MockWindowState::new(hwnd, vis, insets));
+        wins.push(make_discovered(
+            hwnd,
+            5000 + i as u32,
+            &format!("App{:03}", i),
+            &format!("Project {:03}", i),
+            "Win32App",
+            vis,
+            insets,
+            dpi,
+        ));
+    }
+
+    let jpath = temp_journal("marquee-100");
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 2,
+            initial_mode: ViewMode::Spatial,
+            journal_path: jpath.clone(),
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.refresh_windows(&wins, Some(9500), 3000.0);
+
+    // Noisy App000 spams 20 updates; quiet stranger apps emit real events.
+    for t in 1..=20 {
+        wins[0].title = format!("Compiling module {}%", (t * 4) % 90 + 1);
+        if t == 12 {
+            wins[15].title = "(5) Messages — App015".to_string();
+            wins[63].title = "Downloading archive 74% — App063".to_string();
+            wins[88].title = "Error: build failed — App088".to_string();
+        }
+        app.refresh_windows(&wins, Some(9500), 3000.0 + t as f64);
+    }
+
+    // Anti-spam fairness: quiet apps appear; spammer cannot monopolize ticker.
+    assert!(app.marquee.items.iter().any(|s| s.text.contains("App015")));
+    assert!(app.marquee.items.iter().any(|s| s.text.contains("App063")));
+    assert!(app.marquee.items.iter().any(|s| s.text.contains("App088")));
+    let spam_slots = app.marquee.items.iter().filter(|s| s.text.contains("App000")).count();
+    assert!(spam_slots <= 2, "Noisy app monopolized {} marquee slots", spam_slots);
+
+    // Seamless wraparound frame math across [640, 10000] viewport widths + hover pause!
+    for vw in [640.0, 1280.0, 1920.0, 3840.0, 5120.0, 10000.0] {
+        let f = app.marquee.advance_viewport(0.016, vw);
+        assert!(f.cycle_width.is_finite() && f.cycle_width > 0.0);
+        assert!(f.primary_x.is_finite() && f.secondary_x.is_finite());
+        if f.should_scroll {
+            assert!((f.repeat_count as f64) * f.cycle_width >= vw + f.cycle_width - 1.0);
+        }
+    }
+    let before_pause = app.marquee.elapsed_secs;
+    app.marquee.paused_on_hover = true;
+    let _ = app.marquee.advance_viewport(0.5, 1920.0);
+    assert_eq!(app.marquee.elapsed_secs, before_pause);
+    app.marquee.paused_on_hover = false;
+
+    // Click-to-focus ANY stranger window from marquee (App088)!
+    let seg88 = app
+        .marquee
+        .items
+        .iter()
+        .find(|s| s.text.contains("App088"))
+        .cloned()
+        .expect("App088 must be present in marquee");
+    let frame = app.marquee.frame_for_viewport(1600.0);
+    let click_x = 16.0 + frame.primary_x + seg88.start_x + seg88.width_px * 0.5;
+    let focused_id = app.click_marquee_at(click_x, 16.0, 1600.0, 3030.0);
+    assert!(focused_id.is_some());
+    assert_eq!(app.tiler.ops.foreground_hwnd, Some(9588));
+
+    // Also verify run_benchmarks() completes cleanly with finite ops/sec.
+    let bench = run_benchmarks();
+    assert_eq!(bench.entries.len(), 4);
+    for e in &bench.entries {
+        assert!(e.ops_per_sec.is_finite() && e.ops_per_sec > 0.0);
+    }
+
+    let _ = std::fs::remove_file(&jpath);
+}
+
+// ============================================================================
+// 12. Z3 Counterexample Regression PBTs (INV-041a/b/c, INV-038a, INV-040b)
+// ============================================================================
+
+#[test]
+fn prop_z3_round2_counterexamples_all_fixed() {
+    // INV-041a: Endpoint rounding guarantees ZERO 1px physical overlap on adjacent logical
+    // columns across ALL 8 Windows DPIs (100%..300%) and negative virtual-desktop origins!
+    let dpis = [100u32, 125, 150, 175, 200, 225, 250, 300];
+    let origins = [-3840.0, -1920.0, -640.0, 0.0, 1920.0];
+    // Exact Z3 counterexample at 150% DPI: col1=(429, 417) and col2=(846, 417).
+    let d150 = DpiScale::from_percent(150);
+    let p1 = d150.local_logical_to_virtual_physical(Rect::new(429.0, 100.0, 417.0, 800.0), 0.0, 0.0);
+    let p2 = d150.local_logical_to_virtual_physical(Rect::new(846.0, 100.0, 417.0, 800.0), 0.0, 0.0);
+    assert!(
+        p1.max_x() <= p2.min_x(),
+        "INV-041a regression at 150% DPI: p1 {:?} overlapped p2 {:?}",
+        p1, p2
+    );
+    let mut rng = Prng::new(0x041A_2300);
+    for &dpi_pct in &dpis {
+        let dpi = DpiScale::from_percent(dpi_pct);
+        for &ox in &origins {
+            for _ in 0..40 {
+                let x0 = rng.range_f64(0.0, 600.0).round();
+                let w1 = rng.range_f64(240.0, 700.0).round();
+                let w2 = rng.range_f64(240.0, 700.0).round();
+                let c1 = dpi.local_logical_to_virtual_physical(Rect::new(x0, 96.0, w1, 600.0), ox, -100.0);
+                let c2 = dpi.local_logical_to_virtual_physical(Rect::new(x0 + w1, 96.0, w2, 600.0), ox, -100.0);
+                assert!(
+                    c1.max_x() <= c2.min_x(),
+                    "INV-041a overlap at {}% DPI ox={}: {:?} vs {:?}",
+                    dpi_pct, ox, c1, c2
+                );
+            }
+        }
+    }
+
+    // INV-041c: CJK UWP apps ("设置" vs "计算器") hosted under shared ApplicationFrameHost
+    // MUST NEVER collide on canonical_bundle_id!
+    let b_settings_zh = canonical_bundle_id("ApplicationFrameHost", "设置");
+    let b_calc_zh = canonical_bundle_id("ApplicationFrameHost", "计算器");
+    let b_settings_en = canonical_bundle_id("ApplicationFrameHost", "Settings");
+    assert_ne!(b_settings_zh, b_calc_zh);
+    assert_ne!(b_settings_zh, "uwp.app");
+    assert_ne!(b_calc_zh, "uwp.app");
+    assert_eq!(b_settings_en, "uwp.settings");
+
+    // INV-038a: WinEventGuardian MUST NOT hijack an unrelated foreign foreground main window,
+    // while still clamping actual owned child dialogs/popups!
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let safe = mon.compute_physical_stage_layout(false).stage_slot;
+    let mut g = WinEventGuardian::new(9999);
+    g.update_active_sets(true, [101, 102], [501, 502]);
+    let foreign_main_rect = Rect::new(200.0, 20.0, 1000.0, 700.0);
+    assert_eq!(
+        g.process_event_with_role(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 777, pid: 77 },
+            Some(foreign_main_rect),
+            Some(mon.work_area),
+            Some(safe),
+            Some(WindowStyleProbe::standard_resizable()),
+            None,
+        ),
+        WinEventAction::None,
+        "INV-038a: unrelated foreign foreground main window must NOT be clamped!"
+    );
+    assert_eq!(
+        g.process_event_with_role(
+            WinEvent { kind: WinEventKind::Foreground, hwnd: 778, pid: 10 },
+            Some(Rect::new(300.0, 15.0, 420.0, 300.0)),
+            Some(mon.work_area),
+            Some(safe),
+            Some(WindowStyleProbe::modal_dialog(101)),
+            Some(safe),
+        ),
+        WinEventAction::ClampPopup { hwnd: 778 },
+        "INV-038a: owned child modal dialog overlapping top bar MUST be clamped!"
+    );
+
+    // INV-040b: MarqueeState NaN speed & extreme dt (1e308) immunity!
+    let mut m_nan = MarqueeState::new(f64::NAN);
+    assert!(m_nan.speed_px_per_sec.is_finite() && m_nan.speed_px_per_sec >= 8.0);
+    m_nan.advance(1e308, 500.0);
+    assert!(
+        m_nan.scroll_offset_px.is_finite()
+            && m_nan.scroll_offset_px >= 0.0
+            && m_nan.scroll_offset_px < 500.0,
+        "INV-040b: extreme dt produced non-finite or out-of-range offset {}",
+        m_nan.scroll_offset_px
+    );
+    m_nan.advance(f64::INFINITY, 500.0);
+    m_nan.advance(f64::NAN, 500.0);
+    assert!(m_nan.scroll_offset_px.is_finite() && m_nan.elapsed_secs.is_finite());
+}
+
+// ============================================================================
+// 13. Zero-Edge-Gap Flush Geometry & Unified Single 44pt Top Bar (Req #116 / INV-044)
+// ============================================================================
+
+#[test]
+fn prop_zero_edge_gap_flush_layout_and_4state_top_bar_toggles() {
+    let mut rng = Prng::new(0x0044_7600);
+    let dpis = [100u32, 125, 150, 175, 200, 225, 250, 300];
+
+    // Verify ALL 4 toggle states stay at unified single 44pt top bar height (NO Row 2)!
+    for &(q, m) in &[(true, true), (true, false), (false, true), (false, false)] {
+        assert_eq!(StageLayout::effective_top_bar_height(q, m), 44.0);
+        assert_eq!(stage_win::ui::chrome::effective_top_bar_height(q, m), 44.0);
+    }
+
+    // Verify TopBarLayout center partition across [640..5120]pt × all 4 toggle states:
+    // strict containment, zero overlap, exact 4-state center slots, NO duplicate SetColumns in top bar!
+    for &w in &[640.0, 660.0, 860.0, 1024.0, 1440.0, 1920.0, 2560.0, 3840.0, 5120.0] {
+        for &(q, m) in &[(true, true), (true, false), (false, true), (false, false)] {
+            let tb = stage_win::ui::TopBarLayout::compute(w, 44.0, q, m);
+            assert_eq!(tb.bounds, Rect::new(0.0, 0.0, w, 44.0));
+            assert_eq!(tb.quota_rect.is_some(), q);
+            assert_eq!(tb.marquee_rect.is_some(), m);
+            assert!(
+                !tb.static_control_actions()
+                    .iter()
+                    .any(|(_, a)| matches!(a, ChromeAction::SetColumns(_))),
+                "TopBar must NEVER host duplicate 1/2/3 SetColumns switcher!"
+            );
+            let mut zones = vec![tb.left_rect, tb.quota_toggle_rect, tb.feed_toggle_rect];
+            if let Some(qr) = tb.quota_rect {
+                zones.push(qr);
+            }
+            if let Some(mr) = tb.marquee_rect {
+                zones.push(mr);
+            }
+            for &z in &zones {
+                assert!(
+                    tb.bounds.contains_rect(z),
+                    "TopBar zone {:?} escaped bounds {:?} (q={}, m={})",
+                    z,
+                    tb.bounds,
+                    q,
+                    m
+                );
+            }
+            for i in 0..zones.len() {
+                for j in (i + 1)..zones.len() {
+                    assert!(
+                        !zones[i].overlaps_strictly(zones[j]),
+                        "TopBar zones overlapped at width={} (q={}, m={}): {:?} vs {:?}",
+                        w,
+                        q,
+                        m,
+                        zones[i],
+                        zones[j]
+                    );
+                }
+            }
+        }
+    }
+
+    for trial in 0..80 {
+        let dpi_pct = dpis[rng.range_usize(0, dpis.len() - 1)];
+        let scale = dpi_pct as f64 / 100.0;
+        let logical_w = rng.range_f64(900.0, 2560.0).round();
+        let logical_h = rng.range_f64(640.0, 1600.0).round();
+        let ox = if trial % 2 == 0 { 0.0 } else { -(logical_w * scale).round() };
+        let mon = WinMonitor::simulated(
+            r"\\.\DISPLAY1",
+            Rect::new(ox, 0.0, (logical_w * scale).round(), (logical_h * scale).round()),
+            (40.0 * scale).round(),
+            dpi_pct,
+            true,
+        );
+        let has_drawer = trial % 2 == 0;
+        let l44 = mon.compute_logical_stage_layout_with_top_bar(has_drawer, 44.0);
+        let l_def = mon.compute_logical_stage_layout(has_drawer);
+        assert_eq!(l44, l_def);
+        let local_w = mon.local_logical_work_area();
+
+        // Exact flush zero-edge-gap & 2D area conservation on logical layout!
+        assert_eq!(l44.top_bar.min_x(), 0.0);
+        assert_eq!(l44.top_bar.min_y(), 0.0);
+        assert_eq!(l44.top_bar.height, 44.0);
+        assert_eq!(l44.top_bar.max_x(), local_w.width);
+        assert_eq!(l44.stage_slot.min_x(), 0.0);
+        assert_eq!(l44.stage_slot.min_y(), l44.top_bar.max_y());
+        assert_eq!(l44.stage_slot.height, local_w.height - 84.0);
+        assert_eq!(l44.ribbon_scroll_bar.min_x(), 0.0);
+        assert_eq!(l44.ribbon_scroll_bar.min_y(), l44.stage_slot.max_y());
+        assert_eq!(l44.ribbon_scroll_bar.max_x(), local_w.width);
+        assert_eq!(l44.ribbon_scroll_bar.max_y(), local_w.height);
+        if has_drawer {
+            assert_eq!(l44.stage_slot.max_x(), l44.right_drawer.min_x());
+            assert_eq!(l44.right_drawer.max_x(), local_w.width);
+        } else {
+            assert_eq!(l44.stage_slot.max_x(), local_w.width);
+        }
+
+        // Endpoint-rounded physical flush adjacency (ZERO overlap, ZERO 1px seam)!
+        let p44 = mon.compute_physical_stage_layout_with_top_bar(has_drawer, 44.0);
+        assert_eq!(p44.top_bar.max_y(), p44.stage_slot.min_y());
+        assert_eq!(p44.stage_slot.max_y(), p44.ribbon_scroll_bar.min_y());
+        if has_drawer {
+            assert_eq!(p44.stage_slot.max_x(), p44.right_drawer.min_x());
+        }
+    }
+
+    // Verify StageApp 4-state ToggleQuotaStrip / ToggleActivityMarquee transitions:
+    // top bar stays uniformly 44pt across ALL 4 states while toggling Quota/Marquee cleanly.
+    let jpath = temp_journal("4state-app");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let vis = Rect::new(50.0, 50.0, 800.0, 600.0);
+    ops.insert(MockWindowState::new(9601, vis, DwmBorderInsets::ZERO));
+    let dw = make_discovered(9601, 601, "Windsurf", "Windsurf", "Chrome_WidgetWin_1", vis, DwmBorderInsets::ZERO, mon.dpi);
+
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: jpath.clone(),
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&[dw], Some(9601), 100.0);
+    assert_eq!(app.effective_top_bar_height(), 44.0);
+    let r_both = app.sync_stage_tiling(None).unwrap();
+    let h_both = r_both.plans[0].logical_column_rect.height;
+    assert_eq!(h_both, 1040.0 - 84.0);
+
+    // Toggle Quota OFF -> stays 44pt (Marquee fills center)
+    app.handle_action(ChromeAction::ToggleQuotaStrip, 101.0);
+    assert!(!app.show_quota_strip && app.show_activity_marquee);
+    assert_eq!(app.effective_top_bar_height(), 44.0);
+    assert!(app.quota_segments.is_empty());
+
+    // Toggle Marquee OFF -> BOTH OFF -> stays 44pt (clean empty center spacer)
+    app.handle_action(ChromeAction::ToggleActivityMarquee, 102.0);
+    assert!(!app.show_quota_strip && !app.show_activity_marquee);
+    assert_eq!(app.effective_top_bar_height(), 44.0);
+    assert!(app.marquee.items.is_empty());
+    let r_none = app.sync_stage_tiling(None).unwrap();
+    assert!((r_none.plans[0].logical_column_rect.height - h_both).abs() < 1e-6);
+
+    // Toggle Quota ON -> stays 44pt (Quota fills center, Marquee OFF)
+    app.handle_action(ChromeAction::ToggleQuotaStrip, 103.0);
+    assert!(app.show_quota_strip && !app.show_activity_marquee);
+    assert_eq!(app.effective_top_bar_height(), 44.0);
+    assert!(app.activity_segments.is_empty());
+
+    let _ = app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(&jpath);
 }

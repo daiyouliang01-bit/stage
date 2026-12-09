@@ -7,7 +7,21 @@ private func jsonObj(_ d: Data) -> [String: Any]? { try? JSONSerialization.jsonO
 private func jsonArr(_ d: Data) -> [[String: Any]]? { try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] }
 private func trimmedNonEmpty(_ v: Any?) -> String? { (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
 private func jsonFiniteDouble(_ v: Any?) -> Double? {
-  ((v as? Double) ?? (v as? Int).map(Double.init) ?? (v as? NSNumber)?.doubleValue).flatMap { $0.isFinite ? $0 : nil }
+  if let d = v as? Double { return d.isFinite ? d : nil }
+  if let i = v as? Int { return Double(i) }
+  if let n = v as? NSNumber {
+    if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+    let d = n.doubleValue; return d.isFinite ? d : nil
+  }
+  return nil
+}
+private func jsonFuzzyDouble(_ v: Any?) -> Double? {
+  if let d = jsonFiniteDouble(v) { return d }
+  guard let s = v as? String else { return nil }
+  var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  if t.hasSuffix("%") { t = String(t.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+  guard let d = Double(t), d.isFinite else { return nil }
+  return d
 }
 private func clampInt(_ v: Double, round: Bool = false, min lo: Int = Int.min, max hi: Int = Int.max) -> Int? {
   guard v.isFinite else { return nil }
@@ -56,12 +70,27 @@ struct QuotaAccountInfo: Equatable, Identifiable {
   let id, provider, name, user: String; let plan: String?; let updatedAt: Date?
   let windows: [QuotaWindowInfo]
   var balance: String? = nil; var source: String = "Magpie"; var isActiveAccount: Bool = false
+  var matchAliases: [String] = []; var bundleIds: [String] = []
+  var processNames: [String] = []; var titleKeywords: [String] = []
+  var statusText: String? = nil
   var hasQuotaData: Bool { !windows.isEmpty || (balance?.isEmpty == false) }
+}
+
+struct UniversalQuotaBundle: Equatable {
+  let accounts: [QuotaAccountInfo]
+  let speeds: [TokenSpeedSample]
+}
+
+struct QuotaEntityQuery: Equatable {
+  var bundleId: String? = nil; var processName: String? = nil
+  var appName: String; var windowTitle: String? = nil; var boundProvider: String? = nil
 }
 
 enum QuotaParser {
   private static let periodTable = [
     "weekly": "每周", "week": "每周", "month": "本月", "monthly": "本月", "daily": "每日", "day": "每日",
+    "hourly": "每小时", "hour": "每小时", "minute": "每分钟", "minutes": "每分钟", "rpm": "每分钟", "tpm": "每分钟",
+    "rpd": "每日", "tpd": "每日", "today": "今日", "session": "本轮", "rolling": "滚动", "cycle": "周期",
     "credits": "积分", "extra credits": "附加积分", "add-on credits": "附加积分", "total credits": "积分合计", "daily grant": "每日赠送",
   ]
 
@@ -95,7 +124,8 @@ enum QuotaParser {
     let digits = lower.prefix(while: { $0 >= "0" && $0 <= "9" })
     if !digits.isEmpty {
       let u = lower.dropFirst(digits.count).trimmingCharacters(in: .whitespaces)
-      if u == "hour" || u == "hours" || (allowShortUnits && u == "h") { return "\(digits) 小时" }
+      if u == "minute" || u == "minutes" || (allowShortUnits && (u == "m" || u == "min" || u == "mins")) { return "\(digits) 分钟" }
+      if u == "hour" || u == "hours" || (allowShortUnits && (u == "h" || u == "hr" || u == "hrs")) { return "\(digits) 小时" }
       if u == "day" || u == "days" || (allowShortUnits && u == "d") { return "\(digits) 天" }
     }
     return periodTable[lower] ?? s
@@ -139,8 +169,8 @@ enum QuotaParser {
 enum QuotaMatcher {
   private static let rules: [([String], [String])] = [
     (["codex", "chatgpt", "openai", "gpt"], ["codex"]), (["antigravity", "gemini"], ["antigravity", "antigravity-bridge"]),
-    (["claude"], ["claude"]), (["deepseek"], ["deepseek"]), (["trae"], ["trae-cn", "trae"]), (["qoder"], ["qoder-cn", "qoder"]),
-    (["kiro"], ["kiro"]), (["workbuddy", "codebuddy"], ["workbuddy", "workbuddy-ai"]), (["cline"], ["clinepass", "cline"]),
+    (["claude", "claudefordesktop"], ["claude"]), (["deepseek"], ["deepseek"]), (["trae"], ["trae-cn", "trae"]), (["qoder"], ["qoder-cn", "qoder"]),
+    (["kiro"], ["kiro"]), (["workbuddy", "codebuddy"], ["workbuddy", "workbuddy-ai"]), (["cline", "clinepass"], ["clinepass", "cline"]),
     (["opencode"], ["opencode-go", "opencode"]), (["autoclaw", "zhipu", "glm"], ["autoclaw-cn", "autoclaw"]),
     (["raccoon", "小浣熊"], ["raccoon"]), (["loomy"], ["loomy"]), (["cursor"], ["cursor"]), (["windsurf"], ["windsurf"]),
     (["copilot"], ["copilot", "github-copilot"]), (["doubao", "豆包"], ["doubao"]), (["kimi", "moonshot"], ["kimi"]),
@@ -152,10 +182,78 @@ enum QuotaMatcher {
     "opencode-go": ("OpenCode", "OC"), "autoclaw-cn": ("AutoClaw", "Claw"), "clinepass": ("ClinePass", "Cline"),
     "workbuddy": ("WorkBuddy", "WB"), "workbuddy-ai": ("WorkBuddy AI", "WB·AI"), "raccoon": ("小浣熊", "小浣熊"), "kiro": ("Kiro", "Kiro"), "loomy": ("Loomy", "Loomy"),
   ]
+  private static let genericStopTokens: Set<String> = [
+    "app", "application", "code", "chat", "client", "desktop", "editor", "browser", "window", "main", "helper",
+    "studio", "pro", "plus", "tool", "tools", "work", "home", "view", "viewer", "player", "mail", "note", "notes",
+    "docs", "file", "files", "terminal", "shell", "console", "electron", "chromium", "exe", "bin", "com", "org",
+    "net", "io", "ai", "dev", "mac", "win", "win32", "windows", "macos", "cn", "us", "local", "cloud", "web",
+    "gui", "cli", "microsoft", "apple", "google", "tencent", "jetbrains",
+  ]
+  private static func isCJK(_ u: UnicodeScalar) -> Bool { (0x4E00...0x9FFF).contains(u.value) }
+  private static func isIdentChar(_ u: UnicodeScalar) -> Bool { CharacterSet.alphanumerics.contains(u) || isCJK(u) }
+
+  static func normalizeProcessStem(_ raw: String) -> String {
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty else { return "" }
+    var base = t.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? t.lowercased()
+    for ext in [".exe", ".app", ".bin", ".cmd", ".bat"] where base.hasSuffix(ext) { base = String(base.dropLast(ext.count)); break }
+    return base.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func splitIdentitySegments(_ raw: String) -> [String] {
+    var out: [String] = [], seen = Set<String>()
+    func push(_ s: String) { if !s.isEmpty && seen.insert(s).inserted { out.append(s) } }
+    var cur: [UnicodeScalar] = []
+    func flush() {
+      guard !cur.isEmpty else { return }
+      let word = String(String.UnicodeScalarView(cur)); push(word.lowercased())
+      let chars = Array(word); var start = 0
+      for i in 1..<chars.count {
+        let p = chars[i - 1], c = chars[i], nLow = (i + 1 < chars.count) && chars[i + 1].isLowercase
+        let bnd = (p.isLowercase && c.isUppercase) || (p.isUppercase && c.isUppercase && nLow) || (p.isLetter && c.isNumber) || (p.isNumber && c.isLetter)
+        if bnd { let seg = String(chars[start..<i]).lowercased(); if seg.count >= 2 { push(seg) }; start = i }
+      }
+      if start > 0 && start < chars.count { let seg = String(chars[start...]).lowercased(); if seg.count >= 2 { push(seg) } }
+      cur.removeAll(keepingCapacity: true)
+    }
+    for u in raw.unicodeScalars { if isIdentChar(u) { cur.append(u) } else { flush() } }
+    flush(); return out
+  }
+
+  static func containsWordBoundaryCI(_ haystack: String, _ needle: String) -> Bool {
+    let n = needle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !n.isEmpty else { return false }
+    let h = haystack.lowercased()
+    if n.unicodeScalars.contains(where: isCJK) { return n.count >= 2 && h.contains(n) }
+    guard n.count >= 3 else { return false }
+    var searchStart = h.startIndex
+    while let r = h.range(of: n, range: searchStart..<h.endIndex) {
+      let leftOk = r.lowerBound == h.startIndex || !(h[h.index(before: r.lowerBound)].unicodeScalars.last.map(isIdentChar) ?? false)
+      let rightOk = r.upperBound == h.endIndex || !(h[r.upperBound].unicodeScalars.first.map(isIdentChar) ?? false)
+      if leftOk && rightOk { return true }
+      searchStart = h.index(after: r.lowerBound)
+      if searchStart >= h.endIndex { break }
+    }
+    return false
+  }
+
+  private static func detectDistinctFamily(bundleId: String?, processStem: String, appName: String) -> String? {
+    var segs = splitIdentitySegments(appName)
+    if let b = bundleId { segs.append(contentsOf: splitIdentitySegments(b)) }
+    if !processStem.isEmpty { segs.append(contentsOf: splitIdentitySegments(processStem)) }
+    let set = Set(segs), bidLow = (bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), norm = normalizedToken(appName)
+    if set.contains("wework") || set.contains("weworkmac") || set.contains("wecom") || appName.contains("企业微信") { return "wecom" }
+    if set.contains("webplusdevtools") || set.contains("wechatdevtools") || norm == "wechatdevtools" { return "wechatdevtools" }
+    if set.contains("xinwechat") || set.contains("wechat") || appName.contains("微信") { return "wechat" }
+    if bidLow == "com.microsoft.vscode" || bidLow == "com.microsoft.vscodeinsiders" || set.contains("vscode") || set.contains("vscodeinsiders")
+      || norm == "visualstudiocode" || (processStem == "code" && !set.contains("codex") && !set.contains("opencode") && !set.contains("zcode")) { return "vscode" }
+    return rules.first { r in r.0.contains { n in n.unicodeScalars.contains(where: isCJK) ? appName.contains(n) : set.contains(n) } }?.1.last
+  }
 
   static func providers(bundleId: String?, name: String) -> [String] {
-    let hay = ((bundleId ?? "") + " " + name).lowercased()
-    return rules.first { $0.0.contains(where: hay.contains) }?.1 ?? []
+    var segs = splitIdentitySegments(name); if let b = bundleId { segs.append(contentsOf: splitIdentitySegments(b)) }
+    let segSet = Set(segs), lowerName = name.lowercased()
+    return rules.first { $0.0.contains { n in n.unicodeScalars.contains(where: isCJK) ? lowerName.contains(n) : segSet.contains(n) } }?.1 ?? []
   }
 
   static func normalizedToken(_ raw: String) -> String {
@@ -172,29 +270,57 @@ enum QuotaMatcher {
   }
 
   static func accounts(for bundleId: String?, name: String, in all: [QuotaAccountInfo], boundProvider: String? = nil) -> [QuotaAccountInfo] {
-    let avail = all.filter(\.hasQuotaData)
-    let sortRule: (QuotaAccountInfo, QuotaAccountInfo) -> Bool = { $0.isActiveAccount != $1.isActiveAccount ? $0.isActiveAccount : sortAccountsDesc($0, $1) }
-    if let bound = trimmedNonEmpty(boundProvider) {
-      let direct = avail.filter { $0.provider.caseInsensitiveCompare(bound) == .orderedSame }
-      if !direct.isEmpty { return direct.sorted(by: sortRule) }
-    }
-    let keys = providers(bundleId: bundleId, name: name)
-    if !keys.isEmpty { let hits = avail.filter { keys.contains($0.provider) }; if !hits.isEmpty { return hits.sorted(by: sortRule) } }
-    let nName = normalizedToken(name), nBid = normalizedToken(bundleId ?? "")
-    guard isSignificant(nName) || isSignificant(nBid) else { return [] }
-    let hay = nName + " " + nBid
-    return avail.filter { acc in
-      [normalizedToken(acc.provider), normalizedToken(acc.name)].contains { isSignificant($0) && (hay.contains($0) || (isSignificant(nName) && $0.contains(nName))) }
-    }.sorted(by: sortRule)
+    matchEntityToQuota(QuotaEntityQuery(bundleId: bundleId, appName: name, boundProvider: boundProvider), in: all)
   }
+
+  /// Deterministic collision-free tiered matcher (`BUG-061`, `INV-039b`).
+  static func matchEntityToQuota(_ query: QuotaEntityQuery, in accounts: [QuotaAccountInfo]) -> [QuotaAccountInfo] {
+    let avail = accounts.filter(\.hasQuotaData); guard !avail.isEmpty else { return [] }
+    let bidTrim = trimmedNonEmpty(query.bundleId), bidLow = bidTrim?.lowercased(), procStem = query.processName.map(normalizeProcessStem) ?? ""
+    let appTrim = query.appName.trimmingCharacters(in: .whitespacesAndNewlines), appLow = appTrim.lowercased(), titleTrim = trimmedNonEmpty(query.windowTitle)
+    let normName = normalizedToken(appTrim), normProc = normalizedToken(procStem), normBidLast = normalizedToken(bidTrim?.split(separator: ".").last.map(String.init) ?? "")
+    let qSegs = splitIdentitySegments(appTrim) + (bidTrim.map(splitIdentitySegments) ?? []) + (procStem.isEmpty ? [] : splitIdentitySegments(procStem))
+    let qFam = detectDistinctFamily(bundleId: bidTrim, processStem: procStem, appName: appTrim)
+    let knownKeys = { let k = providers(bundleId: bidTrim, name: appTrim); return (!k.isEmpty || procStem.isEmpty) ? k : providers(bundleId: nil, name: procStem) }()
+    let boundTrim = trimmedNonEmpty(query.boundProvider), boundNorm = boundTrim.map(normalizedToken)
+
+    var scored: [(Int, QuotaAccountInfo)] = [], bestTier = 0
+    for acc in avail {
+      let apn = normalizedToken(acc.provider), ann = normalizedToken(acc.name)
+      let accFam = detectDistinctFamily(bundleId: nil, processStem: acc.provider, appName: acc.name), famConflict = (qFam != nil && accFam != nil && qFam != accFam)
+      var tier = 0
+      if let b = boundTrim, acc.provider.caseInsensitiveCompare(b) == .orderedSame || (boundNorm.map { !$0.isEmpty && $0 == apn } ?? false) { tier = 600 }
+      else if let bl = bidLow, acc.bundleIds.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == bl }) { tier = 500 }
+      else if !procStem.isEmpty, acc.processNames.contains(where: { normalizeProcessStem($0) == procStem }) { tier = 400 }
+      else if acc.matchAliases.contains(where: { raw in
+        let al = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !al.isEmpty else { return false }
+        if (!appLow.isEmpty && al == appLow) || (!procStem.isEmpty && normalizeProcessStem(al) == procStem) || (bidLow == al) { return true }
+        let alN = normalizedToken(al); guard isSignificant(alN), !genericStopTokens.contains(alN) else { return false }
+        return (!normName.isEmpty && alN == normName) || (!normProc.isEmpty && alN == normProc) || (!normBidLast.isEmpty && alN == normBidLast)
+      }) { tier = 300 }
+      else if !famConflict, knownKeys.contains(where: { acc.provider.caseInsensitiveCompare($0) == .orderedSame }) { tier = 200 }
+      else if !famConflict, [apn, ann].filter({ isSignificant($0) && !genericStopTokens.contains($0) }).contains(where: { tok in
+        [normName, normProc, normBidLast].contains { isSignificant($0) && !genericStopTokens.contains($0) && $0 == tok }
+          || qSegs.contains { !genericStopTokens.contains($0) && normalizedToken($0) == tok }
+      }) { tier = 150 }
+      else if !famConflict, (qFam == nil || qFam == accFam), let title = titleTrim, acc.titleKeywords.contains(where: { containsWordBoundaryCI(title, $0) }) { tier = 100 }
+      if tier > 0 { if tier > bestTier { bestTier = tier }; scored.append((tier, acc)) }
+    }
+    guard bestTier > 0 else { return [] }
+    return scored.filter { $0.0 == bestTier }.map(\.1).sorted { $0.isActiveAccount != $1.isActiveAccount ? $0.isActiveAccount : sortAccountsDesc($0, $1) }
+  }
+
+  static func bestEntityQuota(_ query: QuotaEntityQuery, in accounts: [QuotaAccountInfo]) -> QuotaAccountInfo? { matchEntityToQuota(query, in: accounts).first }
 
   static func selectRunningAppAccount(
     bundleId: String?, name: String, boundProvider: String? = nil, directAccounts: [QuotaAccountInfo],
-    mergedAccounts: [QuotaAccountInfo], allowAggregatorFallback: Bool, now: Date = Date()
+    mergedAccounts: [QuotaAccountInfo], allowAggregatorFallback: Bool, now: Date = Date(),
+    processName: String? = nil, windowTitle: String? = nil
   ) -> QuotaAccountInfo? {
-    let dBest = accounts(for: bundleId, name: name, in: directAccounts.filter { $0.source != "Magpie" }, boundProvider: boundProvider).first
+    let q = QuotaEntityQuery(bundleId: bundleId, processName: processName, appName: name, windowTitle: windowTitle, boundProvider: boundProvider)
+    let dBest = matchEntityToQuota(q, in: directAccounts.filter { $0.source != "Magpie" }).first
     guard allowAggregatorFallback else { return dBest }
-    let mBest = accounts(for: bundleId, name: name, in: mergedAccounts, boundProvider: boundProvider).first
+    let mBest = matchEntityToQuota(q, in: mergedAccounts).first
     guard let d = dBest else { return mBest }
     guard let m = mBest, !(d.id == m.id && d.source == m.source) else { return d }
     let dExp = !d.windows.isEmpty && d.windows.allSatisfy { $0.isExpired(updatedAt: d.updatedAt, now: now) }
@@ -346,48 +472,146 @@ enum LocalQuotaParser {
   }
 
   private static func parseDropTs(_ v: Any?) -> Date? {
-    (v as? String).flatMap(QuotaParser.parseDate) ?? jsonFiniteDouble(v).flatMap { $0 > 0 ? safeEpochDate($0 > 10_000_000_000 ? $0 / 1000.0 : $0) : nil }
+    (v as? String).flatMap(QuotaParser.parseDate) ?? jsonFuzzyDouble(v).flatMap { $0 > 0 ? safeEpochDate($0 > 10_000_000_000 ? $0 / 1000.0 : $0) : nil }
+  }
+  private static func firstStr(_ d: [String: Any], _ keys: [String]) -> String? { for k in keys { if let s = trimmedNonEmpty(d[k]) { return s } }; return nil }
+  private static func firstNum(_ d: [String: Any], _ keys: [String]) -> Double? { for k in keys { if let v = jsonFuzzyDouble(d[k]) { return v } }; return nil }
+  private static func strList(_ d: [String: Any], _ keys: [String]) -> [String] {
+    var out: [String] = [], seen = Set<String>()
+    func push(_ raw: String) { let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty && seen.insert(t.lowercased()).inserted { out.append(t) } }
+    for k in keys { if let s = d[k] as? String { push(s) } else if let arr = d[k] as? [Any] { arr.compactMap { $0 as? String }.forEach(push) } }
+    return out
+  }
+  private static func fmtMetric(_ v: Double) -> String { abs(v - v.rounded()) < 1e-6 ? "\(clampInt(v, round: true) ?? 0)" : String(format: "%.1f", v) }
+  private static func fmtNumericBalance(_ v: Double, currency: String?) -> String? {
+    guard v.isFinite else { return nil }
+    let sym = ["USD": "$", "$": "$", "CNY": "¥", "RMB": "¥", "¥": "¥", "EUR": "€", "€": "€", "GBP": "£", "£": "£"][currency?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""] ?? ""
+    return "\(sym)\(String(format: "%.2f", v))"
+  }
+  private static func ratioToUsedPct(num: Double, den: Double, invert: Bool) -> Double? {
+    guard num.isFinite, den.isFinite, den > 0 else { return nil }
+    let raw = (min(max(num, 0.0), den) / den) * 100.0; guard raw.isFinite else { return nil }
+    let pct = min(100.0, max(0.0, raw)); return invert ? min(100.0, max(0.0, 100.0 - pct)) : pct
+  }
+  private static let singleAccountMarkers: Set<String> = [
+    "provider", "service", "tool", "windows", "limits", "buckets", "rate_limits", "rateLimits", "used", "limit", "remaining", "total",
+    "usedPercent", "used_percent", "remainingPercent", "remaining_percent", "credits_used", "creditsUsed", "credits_limit", "creditsLimit",
+    "balance", "tokensPerSecond", "tokens_per_second", "tok_s", "tps", "matchAliases", "match_aliases", "bundleIds", "bundle_ids", "processNames", "process_names",
+  ]
+  private static func parseUniversalWindow(_ w: [String: Any], defaultId: String, defaultLabel: String) -> QuotaWindowInfo? {
+    let limK = ["limit", "total", "max", "quota", "budget", "cap", "capacity", "allowance"]
+    let cLimK = ["credits_limit", "creditsLimit", "credits_total", "creditsTotal", "credit_limit", "creditLimit"]
+    let tLimK = ["tokens_limit", "tokensLimit", "tokens_total", "tokensTotal"], rLimK = ["requests_limit", "requestsLimit", "requests_total", "requestsTotal"]
+    let hasLimit = (limK + cLimK + tLimK + rLimK).contains { w[$0] != nil }
+    var usedPct: Double? = nil, autoDisp: String? = nil
+    for (nk, dk, inv) in [
+      (["credits_used", "creditsUsed", "credit_used", "creditUsed"], cLimK, false), (["credits_remaining", "creditsRemaining", "credit_remaining", "creditRemaining"], cLimK, true),
+      (["tokens_used", "tokensUsed"], tLimK, false), (["tokens_remaining", "tokensRemaining"], tLimK, true),
+      (["requests_used", "requestsUsed"], rLimK, false), (["requests_remaining", "requestsRemaining"], rLimK, true),
+      (["used", "usage", "consumed", "spent", "current", "count"], limK, false), (["remaining", "left", "available"], limK, true),
+    ] as [([String], [String], Bool)] where usedPct == nil {
+      if let n = firstNum(w, nk), let d = firstNum(w, dk), let p = ratioToUsedPct(num: n, den: d, invert: inv) { usedPct = p; autoDisp = "\(fmtMetric(n)) / \(fmtMetric(d))" }
+    }
+    if usedPct == nil, !hasLimit, let u = firstNum(w, ["used", "credits_used", "creditsUsed"]), let r = firstNum(w, ["remaining", "left", "credits_remaining", "creditsRemaining"]), u >= 0, r >= 0, (u + r).isFinite, u + r > 0 {
+      usedPct = ratioToUsedPct(num: u, den: u + r, invert: false)
+    }
+    if usedPct == nil {
+      if let u = firstNum(w, ["usedPercent", "used_percent", "percentUsed", "percent_used", "usagePercent", "usage_percent", "usedPct", "used_pct", "utilization"]) { usedPct = min(100, max(0, u)) }
+      else if let r = firstNum(w, ["remainingPercent", "remaining_percent", "percentRemaining", "percent_remaining", "leftPercent", "left_percent", "remainingPct", "remaining_pct"]) { usedPct = min(100, max(0, 100.0 - min(100, max(0, r)))) }
+      else if let f = firstNum(w, ["usedRatio", "used_ratio", "usedFraction", "used_fraction"]) { usedPct = min(100, max(0, min(1, max(0, f)) * 100.0)) }
+      else if let f = firstNum(w, ["remainingRatio", "remaining_ratio", "remainingFraction", "remaining_fraction"]) { usedPct = min(100, max(0, (1.0 - min(1, max(0, f))) * 100.0)) }
+      else if !hasLimit { usedPct = jsonFuzzyDouble(w["used"]).map { min(100, max(0, $0)) } ?? jsonFuzzyDouble(w["remaining"]).map { min(100, max(0, 100.0 - min(100, max(0, $0)))) } }
+    }
+    guard let finalUsed = usedPct, finalUsed.isFinite else { return nil }
+    let dur = firstNum(w, ["windowDurationSeconds", "window_duration_seconds", "windowSeconds", "window_seconds"]).flatMap { $0 > 0 ? $0 : nil }
+      ?? firstNum(w, ["windowMinutes", "window_minutes"]).flatMap { $0 > 0 ? $0 * 60 : nil }
+      ?? firstNum(w, ["windowHours", "window_hours"]).flatMap { $0 > 0 ? $0 * 3600 : nil }
+    let rst = parseDropTs(w["resetsAt"] ?? w["resets_at"] ?? w["resetAt"] ?? w["reset_at"] ?? w["resetTime"] ?? w["reset_time"] ?? w["resetTimeMs"] ?? w["reset_time_ms"])
+    return QuotaWindowInfo(id: firstStr(w, ["id"]) ?? defaultId, label: QuotaParser.localizedPeriod(firstStr(w, ["label", "name", "window", "period"]) ?? defaultLabel, allowShortUnits: true),
+                           pool: firstStr(w, ["pool", "family", "group", "tier"]), usedPercent: finalUsed,
+                           display: firstStr(w, ["display", "summary", "text"]) ?? autoDisp, resetsAt: rst, windowDurationSeconds: dur)
+  }
+
+  private static func parseUniversalSpeed(_ obj: [String: Any], fallbackProv: String, fallbackTs: Date?) -> TokenSpeedSample? {
+    let prov = (firstStr(obj, ["provider", "service", "tool"]) ?? fallbackProv).lowercased(); guard !prov.isEmpty else { return nil }
+    let spdKeys = ["tokensPerSecond", "tokens_per_second", "tokPerSec", "tok_per_sec", "tok_s", "tokS", "tps", "outputTps", "output_tps", "speed"]
+    let nested = (obj["speed"] as? [String: Any]) ?? (obj["metrics"] as? [String: Any]) ?? (obj["performance"] as? [String: Any])
+    guard let tps = firstNum(obj, spdKeys) ?? nested.flatMap({ firstNum($0, spdKeys) }), tps.isFinite, tps > 0, tps <= 50_000 else { return nil }
+    return TokenSpeedSample(provider: prov, tokensPerSecond: tps,
+                            lastOutputTokens: jsonSafeInt(obj["lastOutputTokens"] ?? obj["last_output_tokens"] ?? obj["outputTokens"] ?? obj["output_tokens"], min: 0) ?? 0,
+                            durationSeconds: max(0, firstNum(obj, ["durationSeconds", "duration_seconds", "duration", "elapsedSeconds", "elapsed_seconds"]) ?? 0),
+                            sampledAt: parseDropTs(obj["sampledAt"] ?? obj["sampled_at"] ?? obj["updatedAt"] ?? obj["updated_at"]) ?? fallbackTs ?? .distantPast,
+                            model: firstStr(obj, ["model", "modelName", "model_name"]))
+  }
+
+  /// Universal fuzzy JSON quota normalizer (`BUG-059`, `INV-039a`).
+  static func parseUniversalQuotaJSON(_ data: Data, fallbackUpdatedAt: Date? = nil, fileName: String = "custom.json") -> UniversalQuotaBundle {
+    guard let root = try? JSONSerialization.jsonObject(with: data) else { return UniversalQuotaBundle(accounts: [], speeds: []) }
+    let stem = (fileName as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var entries: [(String?, [String: Any])] = [], outAcc: [QuotaAccountInfo] = [], outSpd: [TokenSpeedSample] = []
+    if let arr = root as? [[String: Any]] { entries = arr.map { (nil, $0) } }
+    else if let dict = root as? [String: Any] {
+      for sp in (dict["speeds"] as? [[String: Any]]) ?? [] { if let s = parseUniversalSpeed(sp, fallbackProv: stem, fallbackTs: fallbackUpdatedAt) { outSpd.append(s) } }
+      var found = false
+      for ck in ["accounts", "providers", "quotas", "items", "entries", "services", "tools"] {
+        if let arr = dict[ck] as? [[String: Any]] { entries = arr.map { (nil, $0) }; found = true; break }
+        if let map = dict[ck] as? [String: Any], !map.isEmpty, map.values.allSatisfy({ $0 is [String: Any] }) {
+          entries = map.keys.sorted().compactMap { k in (map[k] as? [String: Any]).map { (k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0) } }; found = true; break
+        }
+      }
+      if !found, let dv = dict["data"] {
+        if let arr = dv as? [[String: Any]] { entries = arr.map { (nil, $0) }; found = true } else if let o = dv as? [String: Any] { entries = [(nil, o)]; found = true }
+      }
+      if !found {
+        let isSingle = dict.keys.contains(where: singleAccountMarkers.contains)
+        if !isSingle, !dict.isEmpty, dict.values.allSatisfy({ $0 is [String: Any] }) {
+          entries = dict.keys.sorted().filter { $0 != "speeds" }.compactMap { k in (dict[k] as? [String: Any]).map { (k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0) } }
+        } else if dict["speeds"] == nil || isSingle { entries = [(nil, dict)] }
+      }
+    }
+    for (idx, (impProv, e)) in entries.enumerated() {
+      let prov = (firstStr(e, ["provider", "service", "tool", "vendor"])?.lowercased()) ?? (impProv?.nilIfEmpty) ?? stem
+      guard !prov.isEmpty else { continue }
+      let user = firstStr(e, ["user", "email", "account", "username"]) ?? "", rawSrc = firstStr(e, ["source"])
+      let src = (rawSrc != nil && rawSrc!.caseInsensitiveCompare("Magpie") != .orderedSame) ? rawSrc! : "自定义本地"
+      let upd = parseDropTs(e["updatedAt"] ?? e["updated_at"] ?? e["timestamp"] ?? e["at"]) ?? fallbackUpdatedAt, cur = firstStr(e, ["currency", "unit"])
+      let bal = firstStr(e, ["balance", "balanceText", "balance_text"]) ?? firstNum(e, ["balance", "credits_balance", "creditsBalance"]).flatMap { fmtNumericBalance($0, currency: cur) }
+      var wins: [QuotaWindowInfo] = []
+      for ak in ["windows", "limits", "buckets", "quotas"] where wins.isEmpty {
+        if let arr = e[ak] as? [[String: Any]] { wins = arr.enumerated().compactMap { parseUniversalWindow($0.element, defaultId: "custom-drop/\(prov)/\(idx)#\($0.offset)", defaultLabel: "额度") } }
+      }
+      if wins.isEmpty, let rl = e["rate_limits"] ?? e["rateLimits"] {
+        if let arr = rl as? [[String: Any]] { wins = arr.enumerated().compactMap { parseUniversalWindow($0.element, defaultId: "custom-drop/\(prov)/\(idx)#rl\($0.offset)", defaultLabel: "额度") } }
+        else if let map = rl as? [String: Any] {
+          wins = map.keys.sorted().enumerated().compactMap { wi, k in (map[k] as? [String: Any]).flatMap { parseUniversalWindow($0, defaultId: "custom-drop/\(prov)/\(idx)#\(wi)", defaultLabel: k == "primary" ? "5 小时" : (k == "secondary" ? "7 天" : k)) } }
+        }
+      }
+      if wins.isEmpty { for nk in ["quota", "usage", "credits"] { if let sub = e[nk] as? [String: Any], let pw = parseUniversalWindow(sub, defaultId: "custom-drop/\(prov)/\(idx)#0", defaultLabel: "额度") { wins = [pw]; break } } }
+      if wins.isEmpty, let short = parseUniversalWindow(e, defaultId: "custom-drop/\(prov)/\(idx)#0", defaultLabel: "额度") { wins = [short] }
+      let isAct = (e["isActiveAccount"] as? Bool) ?? (e["is_active_account"] as? Bool) ?? (e["isActive"] as? Bool) ?? (e["active"] as? Bool) ?? true
+      if !wins.isEmpty || bal != nil {
+        outAcc.append(QuotaAccountInfo(
+          id: firstStr(e, ["id"]) ?? "custom-drop/\(prov)/\(user.isEmpty ? stem : user.lowercased())#\(idx)", provider: prov,
+          name: firstStr(e, ["name", "displayName", "display_name", "title"]) ?? prov, user: user, plan: firstStr(e, ["plan", "tier", "subscription"]),
+          updatedAt: upd, windows: wins, balance: bal, source: src, isActiveAccount: isAct,
+          matchAliases: strList(e, ["matchAliases", "match_aliases", "aliases", "alias"]), bundleIds: strList(e, ["bundleIds", "bundle_ids", "bundleId", "bundle_id"]),
+          processNames: strList(e, ["processNames", "process_names", "processName", "process_name", "executables", "executable", "exe"]),
+          titleKeywords: strList(e, ["titleKeywords", "title_keywords", "windowTitles", "window_titles"]),
+          statusText: firstStr(e, ["status", "statusText", "status_text", "activity", "activityText", "activity_text"])
+        ))
+      }
+      if let sp = parseUniversalSpeed(e, fallbackProv: prov, fallbackTs: upd) { outSpd.append(sp) }
+    }
+    return UniversalQuotaBundle(accounts: outAcc, speeds: outSpd)
   }
 
   static func parseCustomQuotaDropFile(_ data: Data, fallbackUpdatedAt: Date?, fileName: String) -> (accounts: [QuotaAccountInfo], speeds: [TokenSpeedSample]) {
-    guard let root = try? JSONSerialization.jsonObject(with: data) else { return ([], []) }
-    let entries = (root as? [[String: Any]]) ?? ((root as? [String: Any]).map { ($0["accounts"] as? [[String: Any]]) ?? [$0] } ?? [])
-    guard !entries.isEmpty else { return ([], []) }
-    let stem = (fileName as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-    var outAcc: [QuotaAccountInfo] = [], outSpd: [TokenSpeedSample] = []
-
-    for (idx, e) in entries.enumerated() {
-      let prov = (trimmedNonEmpty(e["provider"]) ?? stem).lowercased()
-      guard !prov.isEmpty else { continue }
-      let user = trimmedNonEmpty(e["user"]) ?? "", rawSrc = trimmedNonEmpty(e["source"])
-      let src = (rawSrc != nil && rawSrc!.caseInsensitiveCompare("Magpie") != .orderedSame) ? rawSrc! : "自定义本地"
-      let upd = parseDropTs(e["updatedAt"] ?? e["updated_at"]) ?? fallbackUpdatedAt, bal = trimmedNonEmpty(e["balance"])
-      func parseWin(_ w: [String: Any], _ slot: Int) -> QuotaWindowInfo? {
-        guard let used = jsonFiniteDouble(w["usedPercent"] ?? w["used"]) ?? jsonFiniteDouble(w["remainingPercent"] ?? w["remaining"]).map({ 100.0 - max(0, min(100, $0)) }) else { return nil }
-        let dur = jsonFiniteDouble(w["windowSeconds"] ?? w["window_seconds"]).flatMap { $0 > 0 ? $0 : nil } ?? jsonFiniteDouble(w["windowMinutes"] ?? w["window_minutes"]).flatMap { $0 > 0 ? $0 * 60 : nil }
-        return QuotaWindowInfo(id: "custom-drop/\(prov)/\(idx)#\(slot)",
-                               label: QuotaParser.localizedPeriod((w["label"] as? String) ?? (w["name"] as? String) ?? "额度", allowShortUnits: true),
-                               pool: trimmedNonEmpty(w["pool"]), usedPercent: used, display: trimmedNonEmpty(w["display"]),
-                               resetsAt: parseDropTs(w["resetsAt"] ?? w["resets_at"]), windowDurationSeconds: dur)
-      }
-      var wins = ((e["windows"] as? [[String: Any]]) ?? []).enumerated().compactMap { parseWin($0.element, $0.offset) }
-      if wins.isEmpty, let short = parseWin(e, 0) { wins.append(short) }
-      if !wins.isEmpty || bal != nil {
-        outAcc.append(QuotaAccountInfo(id: "custom-drop/\(prov)/\(user.isEmpty ? stem.lowercased() : user.lowercased())#\(idx)",
-                                       provider: prov, name: trimmedNonEmpty(e["name"]) ?? prov, user: user, plan: trimmedNonEmpty(e["plan"]),
-                                       updatedAt: upd, windows: wins, balance: bal, source: src,
-                                       isActiveAccount: (e["isActive"] as? Bool) ?? (e["active"] as? Bool) ?? true))
-      }
-      if let tps = jsonFiniteDouble(e["tokensPerSecond"] ?? e["tokPerSec"] ?? e["tokens_per_second"]), tps > 0, tps <= 50_000 {
-        outSpd.append(TokenSpeedSample(provider: prov, tokensPerSecond: tps,
-                                       lastOutputTokens: jsonSafeInt(e["lastOutputTokens"] ?? e["last_output_tokens"], min: 0) ?? 0,
-                                       durationSeconds: max(0, jsonFiniteDouble(e["durationSeconds"] ?? e["duration_seconds"]) ?? 0),
-                                       sampledAt: upd ?? .distantPast, model: trimmedNonEmpty(e["model"])))
-      }
-    }
-    return (outAcc, outSpd)
+    let b = parseUniversalQuotaJSON(data, fallbackUpdatedAt: fallbackUpdatedAt, fileName: fileName); return (b.accounts, b.speeds)
   }
 }
+
+func parseUniversalQuotaJSON(_ data: Data, fallbackUpdatedAt: Date? = nil, fileName: String = "custom.json") -> UniversalQuotaBundle { LocalQuotaParser.parseUniversalQuotaJSON(data, fallbackUpdatedAt: fallbackUpdatedAt, fileName: fileName) }
+func matchEntityToQuota(_ query: QuotaEntityQuery, in accounts: [QuotaAccountInfo]) -> [QuotaAccountInfo] { QuotaMatcher.matchEntityToQuota(query, in: accounts) }
 
 enum QuotaMerger {
   static func merge(direct: [QuotaAccountInfo], magpie: [QuotaAccountInfo], activeUsersByProvider: [String: String] = [:]) -> [QuotaAccountInfo] {
@@ -397,14 +621,23 @@ enum QuotaMerger {
       guard a.provider == "codex", a.user.isEmpty, let u = soleCodex else { return a }
       return QuotaAccountInfo(id: "codex-local/\(u.lowercased())", provider: a.provider, name: a.name, user: u,
                               plan: a.plan, updatedAt: a.updatedAt, windows: a.windows, balance: a.balance,
-                              source: a.source, isActiveAccount: a.isActiveAccount)
+                              source: a.source, isActiveAccount: a.isActiveAccount, matchAliases: a.matchAliases,
+                              bundleIds: a.bundleIds, processNames: a.processNames, titleKeywords: a.titleKeywords, statusText: a.statusText)
+    }
+    func mergeList(_ dst: inout [String], _ src: [String]) {
+      var seen = Set(dst.map { $0.lowercased() })
+      for s in src { let t = s.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty && seen.insert(t.lowercased()).inserted { dst.append(t) } }
     }
     var best: [String: QuotaAccountInfo] = [:], planBy: [String: String] = [:], balBy: [String: String] = [:]
+    var aliasBy: [String: [String]] = [:], bidBy: [String: [String]] = [:], procBy: [String: [String]] = [:], kwBy: [String: [String]] = [:], stBy: [String: String] = [:]
     for acc in magpie + normDirect {
       let uk = acc.user.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let key = uk.isEmpty ? "\(acc.provider.lowercased())|\(acc.id)" : "\(acc.provider.lowercased())|\(uk)"
       if let p = trimmedNonEmpty(acc.plan), planBy[key] == nil || (planBy[key] == "订阅" && p != "订阅") { planBy[key] = p }
       if let b = acc.balance, !b.isEmpty, balBy[key] == nil { balBy[key] = b }
+      mergeList(&aliasBy[key, default: []], acc.matchAliases); mergeList(&bidBy[key, default: []], acc.bundleIds)
+      mergeList(&procBy[key, default: []], acc.processNames); mergeList(&kwBy[key, default: []], acc.titleKeywords)
+      if let st = trimmedNonEmpty(acc.statusText), stBy[key] == nil { stBy[key] = st }
       if let prev = best[key] {
         let pd = prev.updatedAt ?? .distantPast, cd = acc.updatedAt ?? .distantPast, cDir = acc.source != "Magpie", pDir = prev.source != "Magpie"
         if cd > pd || (cd == pd && (cDir != pDir ? cDir : acc.id < prev.id)) { best[key] = acc }
@@ -422,7 +655,10 @@ enum QuotaMerger {
                               plan: (acc.plan?.isEmpty == false && acc.plan != "订阅") ? acc.plan : (planBy[key] ?? acc.plan),
                               updatedAt: acc.updatedAt, windows: acc.windows,
                               balance: (acc.balance?.isEmpty == false) ? acc.balance : balBy[key],
-                              source: acc.source, isActiveAccount: isActive)
+                              source: acc.source, isActiveAccount: isActive,
+                              matchAliases: aliasBy[key] ?? acc.matchAliases, bundleIds: bidBy[key] ?? acc.bundleIds,
+                              processNames: procBy[key] ?? acc.processNames, titleKeywords: kwBy[key] ?? acc.titleKeywords,
+                              statusText: trimmedNonEmpty(acc.statusText) ?? stBy[key])
     }.sorted(by: sortAccountsDesc)
   }
 }
@@ -501,45 +737,34 @@ struct TokenSpeedSample: Equatable {
 }
 
 enum LocalTokenSpeedParser {
-  private static let nPlanner = Data("PLANNER_RESPONSE".utf8), nCreated = Data("created_at".utf8)
-  private static let nTokenCount = Data("token_count".utf8), nOutTok = Data("output_tokens".utf8)
-  private static let nTimestamp = Data("timestamp".utf8), nModel = Data("model".utf8), nAssistant = Data("assistant".utf8)
+  private static let nPlanner = Data("PLANNER_RESPONSE".utf8), nCreated = Data("created_at".utf8), nTokenCount = Data("token_count".utf8)
+  private static let nOutTok = Data("output_tokens".utf8), nTimestamp = Data("timestamp".utf8), nModel = Data("model".utf8), nAssistant = Data("assistant".utf8)
 
   private static func buildSample(_ prov: String, out: Int, start: Date, end: Date, minDt: Double, model: String?) -> TokenSpeedSample? {
-    let dt = end.timeIntervalSince(start)
-    guard dt.isFinite, dt >= minDt && dt <= 600.0 else { return nil }
-    let tps = Double(out) / dt
-    guard tps.isFinite, tps >= 0.5 && tps <= 600.0 else { return nil }
+    let dt = end.timeIntervalSince(start); guard dt.isFinite, dt >= minDt && dt <= 600.0 else { return nil }
+    let tps = Double(out) / dt; guard tps.isFinite, tps >= 0.5 && tps <= 600.0 else { return nil }
     return TokenSpeedSample(provider: prov, tokensPerSecond: tps, lastOutputTokens: out, durationSeconds: dt, sampledAt: end, model: model)
   }
 
   static func parseAntigravityTranscript(_ tailData: Data, fallbackEndAt: Date?) -> TokenSpeedSample? {
-    let slices = splitJSONLSlices(tailData)
-    var lastValid = slices.count - 1
+    let slices = splitJSONLSlices(tailData); var lastValid = slices.count - 1
     while lastValid >= 0 && !(jsonObj(Data(slices[lastValid]))?["type"] is String) { lastValid -= 1 }
     guard lastValid >= 0 else { return nil }
     for i in stride(from: lastValid, through: 0, by: -1) {
-      guard slices[i].range(of: nPlanner) != nil, let obj = jsonObj(Data(slices[i])),
-            (obj["type"] as? String) == "PLANNER_RESPONSE", let out = jsonSafeInt(obj["output_tokens"], min: 0), out > 0,
-            let start = (obj["created_at"] as? String).flatMap(QuotaParser.parseDate) else { continue }
+      guard slices[i].range(of: nPlanner) != nil, let obj = jsonObj(Data(slices[i])), (obj["type"] as? String) == "PLANNER_RESPONSE",
+            let out = jsonSafeInt(obj["output_tokens"], min: 0), out > 0, let start = (obj["created_at"] as? String).flatMap(QuotaParser.parseDate) else { continue }
       var endAt: Date? = i == lastValid ? fallbackEndAt : nil
-      if i < lastValid {
-        for j in (i + 1)...lastValid where slices[j].range(of: nCreated) != nil {
-          if let next = jsonObj(Data(slices[j])), next["type"] is String, let ts = (next["created_at"] as? String).flatMap(QuotaParser.parseDate), ts > start { endAt = ts; break }
-        }
-      }
+      if i < lastValid { for j in (i + 1)...lastValid where slices[j].range(of: nCreated) != nil { if let next = jsonObj(Data(slices[j])), next["type"] is String, let ts = (next["created_at"] as? String).flatMap(QuotaParser.parseDate), ts > start { endAt = ts; break } } }
       if let end = endAt, let s = buildSample("antigravity", out: out, start: start, end: end, minDt: 0.8, model: trimmedNonEmpty(obj["model"])) { return s }
     }
     return nil
   }
 
   static func parseCodexSession(_ tailData: Data) -> TokenSpeedSample? {
-    let slices = splitJSONLSlices(tailData)
-    guard slices.count >= 2 else { return nil }
+    let slices = splitJSONLSlices(tailData); guard slices.count >= 2 else { return nil }
     for i in stride(from: slices.count - 1, through: 1, by: -1) {
-      guard slices[i].range(of: nTokenCount) != nil, slices[i].range(of: nOutTok) != nil,
-            let obj = jsonObj(Data(slices[i])), let curTs = (obj["timestamp"] as? String).flatMap(QuotaParser.parseDate),
-            let p = obj["payload"] as? [String: Any], (p["type"] as? String) == "token_count" else { continue }
+      guard slices[i].range(of: nTokenCount) != nil, slices[i].range(of: nOutTok) != nil, let obj = jsonObj(Data(slices[i])),
+            let curTs = (obj["timestamp"] as? String).flatMap(QuotaParser.parseDate), let p = obj["payload"] as? [String: Any], (p["type"] as? String) == "token_count" else { continue }
       let info = p["info"] as? [String: Any]
       guard let out = jsonSafeInt((info?["last_token_usage"] as? [String: Any])?["output_tokens"], min: 0), out > 0 else { continue }
       var model = trimmedNonEmpty(info?["model"]) ?? trimmedNonEmpty(p["model"]), startAt: Date? = nil
@@ -556,11 +781,9 @@ enum LocalTokenSpeedParser {
   }
 
   static func parseClaudeSession(_ tailData: Data) -> TokenSpeedSample? {
-    let slices = splitJSONLSlices(tailData)
-    guard slices.count >= 2 else { return nil }
+    let slices = splitJSONLSlices(tailData); guard slices.count >= 2 else { return nil }
     func row(_ s: Data.SubSequence) -> (ts: Date, type: String, msgId: String?, out: Int, model: String?)? {
-      guard s.range(of: nTimestamp) != nil, let obj = jsonObj(Data(s)),
-            let ts = (obj["timestamp"] as? String).flatMap(QuotaParser.parseDate), let type = obj["type"] as? String else { return nil }
+      guard s.range(of: nTimestamp) != nil, let obj = jsonObj(Data(s)), let ts = (obj["timestamp"] as? String).flatMap(QuotaParser.parseDate), let type = obj["type"] as? String else { return nil }
       let msg = obj["message"] as? [String: Any], usage = (msg?["usage"] as? [String: Any]) ?? (obj["usage"] as? [String: Any])
       return (ts, type, msg?["id"] as? String, jsonSafeInt(usage?["output_tokens"], min: 0) ?? 0, trimmedNonEmpty(msg?["model"]) ?? trimmedNonEmpty(obj["model"]))
     }
@@ -570,14 +793,9 @@ enum LocalTokenSpeedParser {
       var startIdx = i, tEnd = cur.ts, maxOut = cur.out, model = cur.model
       if let mid = cur.msgId, !mid.isEmpty {
         var k = i - 1
-        while k >= 0 {
-          guard let prev = row(slices[k]) else { k -= 1; continue }
-          guard prev.type == "assistant" && prev.msgId == mid else { break }
-          startIdx = k; tEnd = max(tEnd, prev.ts); maxOut = max(maxOut, prev.out); model = model ?? prev.model; k -= 1
-        }
+        while k >= 0 { guard let prev = row(slices[k]) else { k -= 1; continue }; guard prev.type == "assistant" && prev.msgId == mid else { break }; startIdx = k; tEnd = max(tEnd, prev.ts); maxOut = max(maxOut, prev.out); model = model ?? prev.model; k -= 1 }
       }
-      i = startIdx - 1
-      guard maxOut > 0, startIdx > 0 else { continue }
+      i = startIdx - 1; guard maxOut > 0, startIdx > 0 else { continue }
       var startAt: Date? = nil
       for j in stride(from: startIdx - 1, through: 0, by: -1) {
         guard let c = row(slices[j]), (cur.msgId == nil || c.msgId != cur.msgId) else { continue }

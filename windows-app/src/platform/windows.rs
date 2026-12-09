@@ -1,9 +1,11 @@
-//! Universal Windows top-level window discovery with DWM cloaked filtering,
-//! invisible shadow-border compensation, UWP/Win32/Electron classification,
-//! and graceful handling of elevated (administrator) processes.
+//! Universal Windows top-level window discovery with Win32 style/ex-style probing,
+//! UWP `ApplicationFrameWindow` child `Windows.UI.Core.CoreWindow` resolution, DWM cloaked
+//! filtering, invisible shadow-border compensation, Win32/UWP/Electron/Chromium/Qt/Java/WPF/
+//! WinForms/Terminal classification, and graceful UIPI elevated-process fallback.
 
 use std::collections::BTreeMap;
 
+use macstage_core::capability::{classify_window_role, ResizableHint, WindowRole};
 use macstage_core::layout::{DwmBorderInsets, StageLayout};
 use macstage_core::model::{AppWindowInfo, BundleId, Rect, RunningApp};
 use serde::{Deserialize, Serialize};
@@ -13,17 +15,150 @@ use super::dpi::DpiScale;
 /// Opaque Win32 `HWND` represented portably as `u64`.
 pub type RawHwnd = u64;
 
+/// Portable Win32 `GWL_STYLE` / `GWL_EXSTYLE` bit constants matching `WinUser.h`.
+pub const STYLE_WS_POPUP: u32 = 0x8000_0000;
+pub const STYLE_WS_CAPTION: u32 = 0x00C0_0000;
+pub const STYLE_WS_THICKFRAME: u32 = 0x0004_0000;
+pub const STYLE_WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+
+pub const EXSTYLE_WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+pub const EXSTYLE_WS_EX_TOPMOST: u32 = 0x0000_0008;
+pub const EXSTYLE_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub const EXSTYLE_WS_EX_APPWINDOW: u32 = 0x0004_0000;
+pub const EXSTYLE_WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Portable Win32 `GWL_STYLE`, `GWL_EXSTYLE`, and `GetWindow(GW_OWNER)` probe snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowStyleProbe {
+    pub style: u32,
+    pub ex_style: u32,
+    pub owner_hwnd: Option<RawHwnd>,
+    /// `WS_THICKFRAME` — sizing border.
+    pub has_thick_frame: bool,
+    /// `WS_MAXIMIZEBOX` — maximize button enabled.
+    pub has_maximize_box: bool,
+    /// `WS_POPUP` — pop-up style (dialogs, frameless Electron/CEF, splash screens).
+    pub is_popup: bool,
+    /// `WS_CAPTION` — title bar / caption present.
+    pub has_caption: bool,
+    /// `WS_EX_TOOLWINDOW`
+    pub is_tool_window: bool,
+    /// `WS_EX_APPWINDOW`
+    pub is_app_window: bool,
+    /// `WS_EX_TOPMOST`
+    pub is_topmost: bool,
+    /// `WS_EX_DLGMODALFRAME` — modal dialog border.
+    pub is_dlg_modal_frame: bool,
+    /// `WS_EX_NOACTIVATE` — non-activating floating overlay/IME/OSD.
+    pub is_no_activate: bool,
+}
+
+impl Default for WindowStyleProbe {
+    fn default() -> Self {
+        Self::standard_resizable()
+    }
+}
+
+impl WindowStyleProbe {
+    /// Decodes raw Win32 `GWL_STYLE`, `GWL_EXSTYLE`, and `GW_OWNER` into structured flags.
+    pub fn from_raw(style: u32, ex_style: u32, owner_hwnd: Option<RawHwnd>) -> Self {
+        let owner = owner_hwnd.filter(|&h| h != 0);
+        Self {
+            style,
+            ex_style,
+            owner_hwnd: owner,
+            has_thick_frame: (style & STYLE_WS_THICKFRAME) != 0,
+            has_maximize_box: (style & STYLE_WS_MAXIMIZEBOX) != 0,
+            is_popup: (style & STYLE_WS_POPUP) != 0,
+            has_caption: (style & STYLE_WS_CAPTION) == STYLE_WS_CAPTION,
+            is_tool_window: (ex_style & EXSTYLE_WS_EX_TOOLWINDOW) != 0,
+            is_app_window: (ex_style & EXSTYLE_WS_EX_APPWINDOW) != 0,
+            is_topmost: (ex_style & EXSTYLE_WS_EX_TOPMOST) != 0,
+            is_dlg_modal_frame: (ex_style & EXSTYLE_WS_EX_DLGMODALFRAME) != 0,
+            is_no_activate: (ex_style & EXSTYLE_WS_EX_NOACTIVATE) != 0,
+        }
+    }
+
+    /// Standard resizable top-level desktop window (`WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX`).
+    pub fn standard_resizable() -> Self {
+        Self::from_raw(
+            STYLE_WS_CAPTION | STYLE_WS_THICKFRAME | STYLE_WS_MAXIMIZEBOX,
+            EXSTYLE_WS_EX_APPWINDOW,
+            None,
+        )
+    }
+
+    /// Frameless resizable window (Electron / custom-chrome Chromium / borderless Qt/WPF).
+    pub fn frameless_resizable() -> Self {
+        Self::from_raw(
+            STYLE_WS_POPUP | STYLE_WS_THICKFRAME | STYLE_WS_MAXIMIZEBOX,
+            EXSTYLE_WS_EX_APPWINDOW,
+            None,
+        )
+    }
+
+    /// Fixed-size utility or settings window (caption present, no `WS_THICKFRAME` or `WS_MAXIMIZEBOX`).
+    pub fn fixed_size_window() -> Self {
+        Self::from_raw(STYLE_WS_CAPTION, EXSTYLE_WS_EX_APPWINDOW, None)
+    }
+
+    /// Owned modal dialog (`WS_POPUP | WS_CAPTION`, `WS_EX_DLGMODALFRAME`).
+    pub fn modal_dialog(owner_hwnd: RawHwnd) -> Self {
+        Self::from_raw(
+            STYLE_WS_POPUP | STYLE_WS_CAPTION,
+            EXSTYLE_WS_EX_DLGMODALFRAME,
+            Some(owner_hwnd),
+        )
+    }
+
+    /// Floating non-activating overlay/OSD/palette window.
+    pub fn floating_overlay(owner_hwnd: Option<RawHwnd>) -> Self {
+        Self::from_raw(
+            STYLE_WS_POPUP,
+            EXSTYLE_WS_EX_TOOLWINDOW | EXSTYLE_WS_EX_NOACTIVATE | EXSTYLE_WS_EX_TOPMOST,
+            owner_hwnd,
+        )
+    }
+
+    /// True if Win32 window styles indicate the window can be resized by the window manager.
+    #[inline]
+    pub fn is_resizable_hint(&self) -> bool {
+        self.has_thick_frame || self.has_maximize_box
+    }
+
+    /// True if Win32 styles mark this window as a dialog, utility palette, or floating popup.
+    #[inline]
+    pub fn is_dialog_or_floating_hint(&self) -> bool {
+        self.is_dlg_modal_frame
+            || self.is_no_activate
+            || (self.is_tool_window && !self.is_app_window)
+            || (self.is_popup && !self.has_thick_frame && !self.is_app_window)
+    }
+
+    #[inline]
+    pub fn has_owner(&self) -> bool {
+        self.owner_hwnd.is_some()
+    }
+}
+
 /// Runtime architecture classification of a discovered Windows window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WindowRuntimeKind {
     Win32,
     Uwp,
     Electron,
+    Chromium,
+    Qt,
+    Java,
+    Wpf,
+    WinForms,
+    Terminal,
     Elevated,
     Unknown,
 }
 
-/// Snapshot of a top-level Windows window with DWM bounds and runtime metadata.
+/// Snapshot of a top-level Windows window with Win32 style probes, UWP child CoreWindow
+/// resolution, DWM bounds, and runtime metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveredWindow {
     pub hwnd: RawHwnd,
@@ -49,8 +184,117 @@ pub struct DiscoveredWindow {
     pub is_topmost: bool,
     pub is_elevated: bool,
     pub has_owner: bool,
+    /// Raw owner window handle from `GetWindow(GW_OWNER)` when owned.
+    #[serde(default)]
+    pub owner_hwnd: Option<RawHwnd>,
+    /// Detailed Win32 `GWL_STYLE` / `GWL_EXSTYLE` / `GW_OWNER` capability probe.
+    #[serde(default)]
+    pub style_probe: WindowStyleProbe,
+    /// For UWP `ApplicationFrameWindow`, true if a live `Windows.UI.Core.CoreWindow` child exists.
+    #[serde(default = "default_true")]
+    pub uwp_has_core_window: bool,
+    /// Resolved real UWP child process ID when hosted inside `ApplicationFrameHost.exe`.
+    #[serde(default)]
+    pub uwp_child_pid: Option<u32>,
     pub runtime_kind: WindowRuntimeKind,
     pub dpi: DpiScale,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl DiscoveredWindow {
+    /// Convenience constructor for deterministic simulation, `--self-test`, and tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulated(
+        hwnd: RawHwnd,
+        pid: u32,
+        process_name: &str,
+        title: &str,
+        class_name: &str,
+        visible_rect: Rect,
+        dwm_insets: DwmBorderInsets,
+        dpi: DpiScale,
+        style_probe: WindowStyleProbe,
+        is_elevated: bool,
+    ) -> Self {
+        let outer_rect = dwm_insets.compensate_target(visible_rect);
+        let runtime_kind = classify_runtime_kind(class_name, process_name, is_elevated);
+        let is_uwp = runtime_kind == WindowRuntimeKind::Uwp;
+        Self {
+            hwnd,
+            pid,
+            title: title.to_string(),
+            class_name: class_name.to_string(),
+            process_path: format!(r"C:\Apps\{}\{}.exe", process_name, process_name),
+            process_name: process_name.to_string(),
+            bundle_id: canonical_bundle_id(process_name, title),
+            outer_rect,
+            visible_rect,
+            dwm_insets,
+            is_cloaked: false,
+            is_visible: true,
+            is_minimized: false,
+            is_maximized: false,
+            is_tool_window: style_probe.is_tool_window,
+            is_app_window: style_probe.is_app_window,
+            is_topmost: style_probe.is_topmost,
+            is_elevated,
+            has_owner: style_probe.has_owner(),
+            owner_hwnd: style_probe.owner_hwnd,
+            style_probe,
+            uwp_has_core_window: is_uwp,
+            uwp_child_pid: None,
+            runtime_kind,
+            dpi,
+        }
+    }
+
+    /// True if this window's Win32 style flags allow resizing.
+    #[inline]
+    pub fn is_resizable_hint(&self) -> bool {
+        self.style_probe.is_resizable_hint()
+    }
+
+    /// Converts Win32 `GWL_STYLE`/`GWL_EXSTYLE`/UIPI state into a `macstage_core::capability::ResizableHint`.
+    pub fn to_resizable_hint(&self) -> ResizableHint {
+        if self.is_elevated {
+            ResizableHint::access_denied()
+        } else if !self.style_probe.is_resizable_hint() {
+            ResizableHint::fixed()
+        } else {
+            ResizableHint::resizable(true, true)
+        }
+    }
+
+    /// Classifies this window universally (Main vs Sheet vs Popup vs Utility) via
+    /// `macstage_core::capability::classify_window_role` (zero hardcoded app names).
+    pub fn classify_role(&self, parent_rect: Option<Rect>) -> WindowRole {
+        let has_owner = self.has_owner || self.owner_hwnd.is_some();
+        let is_dialog_or_floating = self.style_probe.is_dialog_or_floating_hint()
+            || (self.is_tool_window && !self.is_app_window);
+        let is_sheet = self.style_probe.is_dlg_modal_frame && has_owner;
+        let is_main_candidate = self.is_app_window
+            || (!self.is_tool_window
+                && !has_owner
+                && !self.style_probe.is_dlg_modal_frame
+                && !self.style_probe.is_no_activate);
+        classify_window_role(
+            is_main_candidate,
+            has_owner,
+            is_dialog_or_floating,
+            is_sheet,
+            self.visible_rect,
+            parent_rect,
+        )
+    }
+
+    /// True if this window is an owned popup/dialog/floating child window of another app.
+    #[inline]
+    pub fn is_popup_or_dialog(&self) -> bool {
+        !matches!(self.classify_role(None), WindowRole::Main)
+    }
 }
 
 /// System/shell window classes that must never be tiled or borrowed by Stage.
@@ -75,7 +319,8 @@ const IGNORED_WINDOW_CLASSES: &[&str] = &[
     "StageSpatialWnd",
 ];
 
-/// Classifies a window's runtime kind from Win32 class name, executable name, and access rights.
+/// Classifies ANY unfamiliar Windows window's UI framework/runtime from Win32 class name,
+/// executable name, and privilege elevation state.
 pub fn classify_runtime_kind(
     class_name: &str,
     process_name: &str,
@@ -84,18 +329,57 @@ pub fn classify_runtime_kind(
     if is_elevated {
         return WindowRuntimeKind::Elevated;
     }
-    if class_name == "ApplicationFrameWindow" || process_name.eq_ignore_ascii_case("ApplicationFrameHost") {
+    let lower_proc = process_name.trim().to_ascii_lowercase();
+    let stem = lower_proc.strip_suffix(".exe").unwrap_or(&lower_proc);
+    let lower_cls = class_name.to_ascii_lowercase();
+
+    if class_name.eq_ignore_ascii_case("ApplicationFrameWindow")
+        || stem == "applicationframehost"
+    {
         return WindowRuntimeKind::Uwp;
     }
+    if lower_cls == "cascadia_hosting_window_class"
+        || lower_cls == "consolewindowclass"
+        || lower_cls == "mintty"
+        || lower_cls == "putty"
+        || lower_cls == "virtualconsoleclass"
+        || lower_cls.starts_with("org.wezfurlong.wezterm")
+        || matches!(
+            stem,
+            "windowsterminal" | "wt" | "mintty" | "putty" | "alacritty" | "wezterm-gui" | "conemu64"
+        )
+    {
+        return WindowRuntimeKind::Terminal;
+    }
     if class_name.starts_with("Chrome_WidgetWin_") {
-        let lower = process_name.to_ascii_lowercase();
         let is_browser = matches!(
-            lower.as_str(),
+            stem,
             "chrome" | "msedge" | "brave" | "opera" | "vivaldi" | "arc" | "chromium"
         );
-        if !is_browser {
-            return WindowRuntimeKind::Electron;
-        }
+        return if is_browser {
+            WindowRuntimeKind::Chromium
+        } else {
+            WindowRuntimeKind::Electron
+        };
+    }
+    if lower_cls.starts_with("qt5qwindow")
+        || lower_cls.starts_with("qt6qwindow")
+        || (lower_cls.starts_with("qt") && lower_cls.contains("qwindow"))
+        || lower_cls == "qwidget"
+    {
+        return WindowRuntimeKind::Qt;
+    }
+    if lower_cls.starts_with("sunawt")
+        || lower_cls.starts_with("glasswndclass")
+        || matches!(stem, "java" | "javaw")
+    {
+        return WindowRuntimeKind::Java;
+    }
+    if class_name.starts_with("HwndWrapper[") {
+        return WindowRuntimeKind::Wpf;
+    }
+    if class_name.starts_with("WindowsForms10.") {
+        return WindowRuntimeKind::WinForms;
     }
     if !class_name.is_empty() {
         WindowRuntimeKind::Win32
@@ -104,8 +388,8 @@ pub fn classify_runtime_kind(
     }
 }
 
-/// Maps a Windows executable stem (e.g. `"Claude"`, `"WeChat"`, `"Code"`) into a canonical
-/// cross-platform Stage `bundle_id` so `config/agents.json` & `macstage_core` rules match uniformly.
+/// Maps a Windows executable stem (e.g. `"Claude"`, `"WeChat"`, `"Code"`, or ANY unfamiliar
+/// third-party executable) into a canonical non-colliding Stage `bundle_id`.
 pub fn canonical_bundle_id(process_name: &str, window_title: &str) -> String {
     let lower = process_name.trim().to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
@@ -114,12 +398,14 @@ pub fn canonical_bundle_id(process_name: &str, window_title: &str) -> String {
         "antigravity" => BundleId::ANTIGRAVITY.to_string(),
         "claude" | "claude-desktop" => BundleId::CLAUDE.to_string(),
         "wechat" | "weixin" => BundleId::WECHAT.to_string(),
+        "wxwork" | "wecom" => "com.tencent.WeWork".to_string(),
         "chrome" => BundleId::CHROME.to_string(),
         "flclash" => BundleId::FLCLASH.to_string(),
         "magpie" => BundleId::MAGPIE.to_string(),
         "omp" => BundleId::OMP_CLI.to_string(),
         "codex" => BundleId::CODEX_CLI.to_string(),
         "cursor" => "cursor".to_string(),
+        "windsurf" => "com.codeium.windsurf".to_string(),
         "trae" | "traecn" => "trae".to_string(),
         "opencode" => "opencode".to_string(),
         "zcode" => "zcode".to_string(),
@@ -131,17 +417,33 @@ pub fn canonical_bundle_id(process_name: &str, window_title: &str) -> String {
         "windowsterminal" | "wt" => "com.microsoft.WindowsTerminal".to_string(),
         "explorer" => "com.microsoft.Explorer".to_string(),
         "applicationframehost" => {
-            // UWP host process: derive stable key from app title so distinct UWP apps don't collide.
-            let slug: String = window_title
+            // UWP host process fallback when child CoreWindow process image is unavailable:
+            // preserve clean ASCII slugs AND disambiguate non-ASCII / CJK titles via FNV-1a-64
+            // so distinct UWP apps ("设置" vs "计算器") NEVER collide (`INV-041c`).
+            let trimmed = window_title.trim();
+            if trimmed.is_empty() {
+                return "uwp.untitled".to_string();
+            }
+            let has_non_ascii = !trimmed.is_ascii();
+            let slug: String = trimmed
                 .to_ascii_lowercase()
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect();
             let slug = slug.trim_matches('-');
-            if slug.is_empty() {
-                "uwp.app".to_string()
-            } else {
+            if !has_non_ascii && !slug.is_empty() {
                 format!("uwp.{}", slug)
+            } else {
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in trimmed.as_bytes() {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                if slug.is_empty() {
+                    format!("uwp.u-{:016x}", hash)
+                } else {
+                    format!("uwp.{}-{:016x}", slug, hash)
+                }
             }
         }
         "" => "win32.unknown".to_string(),
@@ -167,8 +469,9 @@ pub fn process_stem_from_path(path: &str) -> String {
 ///
 /// Enforces:
 /// - Excludes Stage's own PID, invisible windows, `DWMWA_CLOAKED` (other Virtual Desktops / suspended UWP),
-/// - Excludes pure `WS_EX_TOOLWINDOW` popups unless explicitly marked `WS_EX_APPWINDOW`,
-/// - Excludes owned transient dialogs (`has_owner && !is_app_window`),
+/// - Excludes ghost UWP `ApplicationFrameWindow` shells that have no active `Windows.UI.Core.CoreWindow` child,
+/// - Excludes pure `WS_EX_TOOLWINDOW` / `WS_EX_NOACTIVATE` overlays unless explicitly `WS_EX_APPWINDOW`,
+/// - Excludes owned transient dialogs / modal sheets (`has_owner && !is_app_window`),
 /// - Excludes Windows shell / taskbar / Stage chrome classes,
 /// - Excludes tiny transient tooltips/bubbles smaller than `StageLayout::MIN_MANAGEABLE_WINDOW_*` in logical DIPs.
 pub fn should_manage_window(w: &DiscoveredWindow, self_pid: u32) -> bool {
@@ -187,16 +490,29 @@ pub fn should_manage_window(w: &DiscoveredWindow, self_pid: u32) -> bool {
     {
         return false;
     }
-    if w.is_tool_window && !w.is_app_window {
+    // Ghost/suspended UWP shell frames without an active CoreWindow child must not be tiled.
+    if w.class_name.eq_ignore_ascii_case("ApplicationFrameWindow") && !w.uwp_has_core_window {
         return false;
     }
-    if w.has_owner && !w.is_app_window {
+    if (w.is_tool_window || w.style_probe.is_tool_window) && !w.is_app_window {
+        return false;
+    }
+    if w.style_probe.is_no_activate && !w.is_app_window {
+        return false;
+    }
+    if (w.has_owner || w.owner_hwnd.is_some()) && !w.is_app_window {
+        return false;
+    }
+    if w.style_probe.is_dlg_modal_frame && !w.is_app_window {
         return false;
     }
     // Minimized windows report off-screen iconic bounds (-32000, -32000); still manageable if they
-    // have a title and aren't cloaked/tool windows.
+    // have a title and aren't cloaked/tool/owned windows.
     if w.is_minimized {
         return true;
+    }
+    if !matches!(w.classify_role(None), WindowRole::Main) {
+        return false;
     }
     let logical = w.dpi.physical_to_logical_rect(w.visible_rect);
     logical.width >= StageLayout::MIN_MANAGEABLE_WINDOW_WIDTH
@@ -260,8 +576,10 @@ pub fn windows_to_running_apps(
     apps
 }
 
-/// Enumerates all top-level Windows windows via `EnumWindows`, checking `DWMWA_CLOAKED`,
-/// `DWMWA_EXTENDED_FRAME_BOUNDS`, and `QueryFullProcessImageNameW` (with graceful elevated fallback).
+/// Enumerates all top-level Windows windows via `EnumWindows`, probing `GWL_STYLE`,
+/// `GWL_EXSTYLE`, `GW_OWNER`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS`, UWP
+/// `ApplicationFrameWindow` child `Windows.UI.Core.CoreWindow` PIDs, and
+/// `QueryFullProcessImageNameW` (with graceful UIPI elevated fallback).
 pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
     #[cfg(windows)]
     {
@@ -275,10 +593,9 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindowVisible, IsZoomed, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST,
+            EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW,
+            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
         };
 
         use super::dpi::dpi_for_window;
@@ -286,6 +603,45 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
         struct EnumCtx {
             self_pid: u32,
             out: Vec<DiscoveredWindow>,
+        }
+
+        struct UwpChildCtx {
+            host_pid: u32,
+            has_core_window: bool,
+            child_pid: Option<u32>,
+        }
+
+        unsafe extern "system" fn uwp_child_callback(child: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut UwpChildCtx);
+            let mut cbuf = [0u16; 128];
+            let clen = GetClassNameW(child, cbuf.as_mut_ptr(), cbuf.len() as i32);
+            if clen > 0 {
+                let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
+                if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+                    ctx.has_core_window = true;
+                    let mut cpid: u32 = 0;
+                    GetWindowThreadProcessId(child, &mut cpid);
+                    if cpid != 0 && cpid != ctx.host_pid {
+                        ctx.child_pid = Some(cpid);
+                        return 0; // Found live CoreWindow with real UWP PID; stop scan.
+                    }
+                }
+            }
+            1
+        }
+
+        unsafe fn probe_uwp_core_window(frame_hwnd: HWND, host_pid: u32) -> (bool, Option<u32>) {
+            let mut ctx = UwpChildCtx {
+                host_pid,
+                has_core_window: false,
+                child_pid: None,
+            };
+            EnumChildWindows(
+                frame_hwnd,
+                Some(uwp_child_callback),
+                &mut ctx as *mut UwpChildCtx as LPARAM,
+            );
+            (ctx.has_core_window, ctx.child_pid)
         }
 
         unsafe fn rect_from_win32(r: RECT) -> Rect {
@@ -376,15 +732,28 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             };
             let dwm_insets = DwmBorderInsets::from_outer_and_visible(outer_rect, visible_rect);
 
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
-            let is_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
-            let is_topmost = (ex_style & WS_EX_TOPMOST) != 0;
-            let has_owner = !GetWindow(hwnd, GW_OWNER).is_null();
+            let owner_raw = GetWindow(hwnd, GW_OWNER);
+            let owner_hwnd = if owner_raw.is_null() {
+                None
+            } else {
+                Some(owner_raw as usize as u64)
+            };
+            let style_probe = WindowStyleProbe::from_raw(style, ex_style, owner_hwnd);
+
             let is_minimized = IsIconic(hwnd) != 0;
             let is_maximized = IsZoomed(hwnd) != 0;
 
-            let (process_path, is_elevated) = query_process_image(pid);
+            let is_uwp_frame = class_name.eq_ignore_ascii_case("ApplicationFrameWindow");
+            let (uwp_has_core_window, uwp_child_pid) = if is_uwp_frame {
+                probe_uwp_core_window(hwnd, pid)
+            } else {
+                (true, None)
+            };
+            let effective_pid = uwp_child_pid.unwrap_or(pid);
+
+            let (process_path, is_elevated) = query_process_image(effective_pid);
             let process_name = if process_path.is_empty() {
                 if is_elevated {
                     "ElevatedApp".to_string()
@@ -394,14 +763,29 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             } else {
                 process_stem_from_path(&process_path)
             };
-            let bundle_id = canonical_bundle_id(&process_name, &title);
-            let runtime_kind = classify_runtime_kind(&class_name, &process_name, is_elevated);
+            let bundle_id = if is_uwp_frame && !process_name.is_empty()
+                && !process_name.eq_ignore_ascii_case("ApplicationFrameHost")
+            {
+                let base = canonical_bundle_id(&process_name, &title);
+                if let Some(stem) = base.strip_prefix("win32.") {
+                    format!("uwp.{}", stem)
+                } else {
+                    base
+                }
+            } else {
+                canonical_bundle_id(&process_name, &title)
+            };
+            let runtime_kind = if is_uwp_frame && !is_elevated {
+                WindowRuntimeKind::Uwp
+            } else {
+                classify_runtime_kind(&class_name, &process_name, is_elevated)
+            };
             let hwnd_u64 = hwnd as usize as u64;
             let dpi = dpi_for_window(hwnd_u64);
 
             ctx.out.push(DiscoveredWindow {
                 hwnd: hwnd_u64,
-                pid,
+                pid: effective_pid,
                 title,
                 class_name,
                 process_path,
@@ -414,11 +798,15 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
                 is_visible,
                 is_minimized,
                 is_maximized,
-                is_tool_window,
-                is_app_window,
-                is_topmost,
+                is_tool_window: style_probe.is_tool_window,
+                is_app_window: style_probe.is_app_window,
+                is_topmost: style_probe.is_topmost,
                 is_elevated,
-                has_owner,
+                has_owner: style_probe.has_owner(),
+                owner_hwnd,
+                style_probe,
+                uwp_has_core_window,
+                uwp_child_pid,
                 runtime_kind,
                 dpi,
             });

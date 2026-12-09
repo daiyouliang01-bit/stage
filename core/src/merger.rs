@@ -34,6 +34,21 @@ pub struct AgentsConfig {
     pub custom_agents: Vec<AgentPattern>,
 }
 
+/// Splits an app bundle ID, path stem, or display name into lowercase boundary tokens
+/// so short keywords like `"omp"` never falsely match `"com.mongodb.compass"` or `"Compressor"` (`BUG-055`).
+fn has_exact_boundary_token(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    let h = haystack.to_lowercase();
+    if h == n {
+        return true;
+    }
+    h.split(|c: char| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .any(|seg| seg == n)
+}
+
 impl AgentsConfig {
     pub fn from_json_bytes(data: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(data)
@@ -50,14 +65,22 @@ impl AgentsConfig {
     }
 
     /// Matches a running app (macOS bundleId or Windows exe name/path/title) against `agents.json`.
+    /// Short ASCII needles (`<= 4` chars, e.g. `"omp"`, `"trae"`, `"kiro"`) require exact boundary
+    /// token equality so stranger apps like `com.mongodb.compass` or `Compressor` never collide (`BUG-055`).
     pub fn match_running_app(&self, app: &RunningApp) -> Option<&AgentPattern> {
         let bid = app.bundle_id.to_lowercase();
         let name = app.name.to_lowercase();
-        let exe_stem = Path::new(&app.app_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
+        let exe_stem = app
+            .app_path
+            .rsplit(['/', '\\'])
+            .next()
             .unwrap_or("")
+            .trim()
             .to_lowercase();
+        let exe_stem = exe_stem
+            .strip_suffix(".exe")
+            .or_else(|| exe_stem.strip_suffix(".app"))
+            .unwrap_or(&exe_stem);
 
         for pattern in self.all_patterns() {
             for needle in &pattern.bundle_match {
@@ -65,7 +88,17 @@ impl AgentsConfig {
                 if n.is_empty() {
                     continue;
                 }
-                if bid.contains(&n) || name.contains(&n) || (!exe_stem.is_empty() && exe_stem.contains(&n)) {
+                let is_short_ascii = n.is_ascii() && n.len() <= 4;
+                let matched = if is_short_ascii {
+                    has_exact_boundary_token(&bid, &n)
+                        || has_exact_boundary_token(&name, &n)
+                        || (!exe_stem.is_empty() && has_exact_boundary_token(exe_stem, &n))
+                } else {
+                    bid.contains(&n)
+                        || name.contains(&n)
+                        || (!exe_stem.is_empty() && exe_stem.contains(&n))
+                };
+                if matched {
                     return Some(pattern);
                 }
             }
@@ -147,8 +180,8 @@ impl AppProfile {
         }
         if base == EntityId::OMP
             || bid == BundleId::OMP_CLI
-            || bid.contains("omp")
-            || lname == "omp"
+            || has_exact_boundary_token(&bid, "omp")
+            || has_exact_boundary_token(&lname, "omp")
         {
             return Some(AgentTranscriptKind::Omp);
         }
@@ -381,16 +414,39 @@ impl EntityMerger {
             }
         }
 
-        // 2) Remaining running desktop apps.
+        // 2) Remaining running desktop apps (preserving empty-bundleId & multi-PID stranger instances, `BUG-051`).
+        let mut seen_bundle_pids: FastHashSet<(&str, u32)> =
+            FastHashSet::with_capacity_and_hasher(input.running_apps.len(), FastBuildHasher);
+        for agent in &input.agents {
+            if !agent.bundle_id.is_empty() {
+                if let Some(rm) = running_by_bundle.get(agent.bundle_id.as_str()) {
+                    seen_bundle_pids.insert((agent.bundle_id.as_str(), rm.pid));
+                }
+            }
+        }
+
         for app in &input.running_apps {
             if app.bundle_id == BundleId::MAC_STAGE {
                 continue;
             }
-            if !seen_bundle_ids.insert(app.bundle_id.as_str()) {
+            if !seen_bundle_pids.insert((app.bundle_id.as_str(), app.pid)) {
                 continue;
             }
 
-            let base_entity_id = Self::entity_id_for_app(&app.bundle_id, &app.name);
+            let is_duplicate_bundle = !app.bundle_id.is_empty()
+                && !seen_bundle_ids.insert(app.bundle_id.as_str());
+
+            let base_entity_id = if app.bundle_id.is_empty() {
+                Self::entity_id_for_app_with_pid(&app.bundle_id, &app.name, app.pid)
+            } else if is_duplicate_bundle {
+                format!(
+                    "{}#pid-{}",
+                    Self::entity_id_for_app(&app.bundle_id, &app.name),
+                    app.pid
+                )
+            } else {
+                Self::entity_id_for_app(&app.bundle_id, &app.name)
+            };
             let app_windows = dedup_windows(app.windows.as_deref().unwrap_or(&[]));
 
             if app_windows.len() >= 2 {
@@ -539,6 +595,32 @@ impl EntityMerger {
             slug.pop();
         }
         format!("app-{}", slug)
+    }
+
+    /// PID-disambiguated entity slug for stranger apps that lack a bundle ID (`BUG-051`).
+    pub fn entity_id_for_app_with_pid(bundle_id: &str, name: &str, pid: u32) -> String {
+        if !bundle_id.trim().is_empty() {
+            return Self::entity_id_for_app(bundle_id, name);
+        }
+        let mut slug = String::new();
+        let mut in_sep = false;
+        for ch in name.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                in_sep = false;
+            } else if !in_sep && !slug.is_empty() {
+                slug.push('-');
+                in_sep = true;
+            }
+        }
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            format!("app-pid-{}", pid)
+        } else {
+            format!("app-{}-pid-{}", slug, pid)
+        }
     }
 
     /// Short disambiguating badge for multi-window apps.

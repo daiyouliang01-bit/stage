@@ -6,6 +6,8 @@ enum SystemTestMain {
   static func main() async {
     PBT.resetStats()
     await SystemPropertyTests.run()
+    print("")
+    await SystemStrangerAppTests.run()
     print("\nSystem PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
     for f in PBT.failures {
       print("  FAIL \(f)")

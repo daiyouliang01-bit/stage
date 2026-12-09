@@ -75,13 +75,41 @@ impl WinMonitor {
 
     /// Computes Stage's top-down logical layout for this monitor using `macstage_core::layout::StageLayout`.
     pub fn compute_logical_stage_layout(&self, has_right_drawer: bool) -> StageLayout {
-        StageLayout::compute_top_down(self.local_logical_work_area(), has_right_drawer)
+        self.compute_logical_stage_layout_with_top_bar(has_right_drawer, StageLayout::TOP_BAR_HEIGHT)
+    }
+
+    /// Computes Stage's zero-edge-gap flush top-down logical layout with explicit `top_bar_height`
+    /// (unified single `44pt` top bar across all 4 Quota/Marquee toggle states, `#116`/`INV-044`).
+    pub fn compute_logical_stage_layout_with_top_bar(
+        &self,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+    ) -> StageLayout {
+        StageLayout::compute_top_down_with_top_bar(
+            self.local_logical_work_area(),
+            has_right_drawer,
+            top_bar_height,
+        )
     }
 
     /// Computes Stage's layout mapped into virtual-desktop physical pixels for Win32 `SetWindowPos` /
     /// `DeferWindowPos`, preserving exact origin anchoring across mixed-DPI negative-offset monitors.
     pub fn compute_physical_stage_layout(&self, has_right_drawer: bool) -> StageLayout {
-        let logical = self.compute_logical_stage_layout(has_right_drawer);
+        self.compute_physical_stage_layout_with_top_bar(
+            has_right_drawer,
+            StageLayout::TOP_BAR_HEIGHT,
+        )
+    }
+
+    /// Computes Stage's zero-edge-gap flush physical layout with explicit logical `top_bar_height`
+    /// (unified `44pt`), using Z3-proved endpoint rounding for 0px seams across all Windows DPIs.
+    pub fn compute_physical_stage_layout_with_top_bar(
+        &self,
+        has_right_drawer: bool,
+        top_bar_height: f64,
+    ) -> StageLayout {
+        let logical =
+            self.compute_logical_stage_layout_with_top_bar(has_right_drawer, top_bar_height);
         let map = |r: Rect| {
             if r == Rect::ZERO {
                 Rect::ZERO

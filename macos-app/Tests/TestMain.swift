@@ -45,6 +45,10 @@ enum TestMain {
     if !CommandLine.arguments.contains("--legacy-only") {
       print("")
       CorePropertyTests.run()
+      print("")
+      StrangerAppCapabilityTests.run()
+      print("")
+      UniversalQuotaFeedTests.run()
       print("\nCore PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
       for f in PBT.failures { print("  FAIL \(f)") }
     }

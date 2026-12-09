@@ -1,6 +1,6 @@
 # Stage (MacStage) Formal Invariants & Machine-Checked Proofs
 
-This document catalogs all **35 implicit invariant families (53 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, and Windows DWM border-compensation geometry.
+This document catalogs all **44 implicit invariant families (70 machine-checked formal verification obligations)** across the Stage (`macos-app/`, `core/`, `windows-app/`) geometry, multi-display coordinates, popup safe-zone clamping, ribbon/focus ordering, entity merging, incremental JSONL/UTF-8 tailing, quota aggregation, activity feed, borrow-and-return window restoration, Z-order/non-activation state machines, Windows DWM border-compensation geometry, and **Round 2 Universal Stranger-App Workspace + Zero-Edge-Gap Unified 44pt Chrome invariants (`INV-001d`, `INV-036`..`INV-044`)** covering flush zero-seam geometry, unified single-row 44pt top bar with 4-state Quota/Marquee center partition, adaptive capability learning, Lyapunov zero-oscillation convergence, universal role classification, fuzzy quota normalization, collision-free provider auto-matching, anti-starvation multi-app marquee fairness, seamless scroll math, Windows mixed-DPI/UIPI/UWP safety, multi-PID/empty-bundleId identity, and narrow-screen responsive chrome.
 
 Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bounded model checking + live source-conformance suite in [`formal/verify_invariants.py`](../formal/verify_invariants.py).
 
@@ -10,13 +10,13 @@ Every invariant below is machine-checked by executing the Z3 SMT + exhaustive bo
 # 1) One-time venv setup (already installed at formal/.venv with Z3 5.5.0)
 cd formal && uv venv .venv && uv pip install --python .venv/bin/python z3-solver && cd ..
 
-# 2) Run all 53 formal proofs + live Swift/Rust fix-conformance checks (~9.7s wall time)
+# 2) Run all 70 formal proofs + live Swift/Rust/Windows fix-conformance checks (~10s wall time)
 formal/.venv/bin/python formal/verify_invariants.py
 
-# 3) Strict zero-counterexample CI gate (exits 0 iff all 53 obligations are PROVED / PROVED_FIXED)
+# 3) Strict zero-counterexample CI gate (exits 0 iff all 70 obligations are PROVED / PROVED_FIXED)
 formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 
-# 4) Re-run Phase-1 baseline witness report only (skips live conformance check)
+# 4) Re-run baseline witness report only (skips live conformance check)
 formal/.venv/bin/python formal/verify_invariants.py --baseline-only
 ```
 
@@ -24,16 +24,16 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 
 ---
 
-## Verification Summary (Phase 1 Baseline $\to$ Phase 2 Post-Fix)
+## Verification Summary (Round 1 `INV-001`..`INV-035` + Round 2 `INV-001d`, `INV-036`..`INV-044`)
 
-| Metric | Phase 1 (Pre-Fix Baseline) | Phase 2 (Post-Fix Live Verification) |
+| Metric | Round 1 (`ab88a7e`, `INV-001`..`035`) | Round 2 Post-Fix Live Verification (`INV-001`..`044`) |
 | :--- | ---: | ---: |
-| Total formal obligations (`INV-001`..`INV-035`) | 53 | **53** |
-| **PROVED** directly on baseline & fixed code | 31 | **31** |
-| **COUNTEREXAMPLE FOUND** in pre-fix Swift | 22 | **0 unresolved** |
-| **PROVED / FIXED** (fixed spec proved UNSAT/0-violation + live Swift & Rust conformance verified) | 0 (22/22 specs proved) | **22 / 22 (100%)** |
-| **Total PROVED** | 31 / 53 | **53 / 53 (100%)** |
-| Solver & Runtime | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC (`~9.8s`, exit `0`) |
+| Total formal obligations | 53 | **70** (+17 Round 2 obligations) |
+| **PROVED** directly on baseline & fixed spec | 31 | **34** (+3 direct: `INV-001d`, `INV-036b`, `INV-037b`) |
+| **COUNTEREXAMPLE FOUND** in pre-fix code | 22 | **0 unresolved** (all 36 historical R1+R2 witnesses fixed) |
+| **PROVED / FIXED** (fixed spec `UNSAT`/BMC + live Swift/Rust/Windows conformance verified) | 22 / 22 (100%) | **36 / 36 (100%)** |
+| **Total PROVED** | 53 / 53 (100%) | **70 / 70 (100%, `--require-zero-counterexamples` exit `0`)** |
+| Solver & Runtime | Z3 5.5.0 + Python 3.12 BMC | Z3 5.5.0 + Python 3.12 BMC (`formal/verification_report.json`) |
 
 ---
 
@@ -57,6 +57,15 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 - **Source**: `macos-app/Sources/StageLayout.swift:21-49` & `core/src/layout.rs:117-155`
 - **Formal Specification**: Over ALL non-negative screen dimensions $(W \ge 0, H \ge 0)$ (even sub-minimum screens $< 660 \times 424$): all computed dimensions are $\ge 0$, `topBar` and `ribbonScrollBar` never overlap whenever both have positive height (or $H \ge 24$), positive-height `stageSlot` keeps $\ge 8\text{pt}$ bottom and $\ge 10\text{pt}$ top clearance, and positive-width `stageSlot` keeps $\ge 10\text{pt}$ clearance from `rightDrawer`.
 - **Proof Method**: Z3 SMT (`QF_LRA`, `UNSAT`)
+- **Status**: **PROVED**
+
+### `INV-001d` — Zero-Edge-Gap Flush Containment (`outerPad = 0, gap = 0`), Exact Area Conservation & Unified `44pt` Top Bar
+- **Source**: `macos-app/Sources/StageLayout.swift` & `core/src/layout.rs` & `windows-app/`
+- **Formal Specification**: For ALL $(v_x, v_y, v_w, v_h)$ with $v_w \ge 0, v_h \ge 0$, `hasRightDrawer` $\in \{\top,\bot\}$, and all 4 `(showQuota, showMarquee)` states (unified single-row $\text{topBarH} = 44\text{pt}$, bottom rail $40\text{pt}$), in BOTH AppKit Y-up and Windows Top-Down coordinates:
+  1. Zero outer margins & zero inner seams (`topBar`, `ribbonScrollBar`, `stageSlot`, `rightDrawer` flush edge-to-edge).
+  2. Exact height conservation $h_{\text{top}} + h_{\text{slot}} + h_{\text{bot}} = v_h$, exact width conservation $w_{\text{slot}} + w_{\text{drawer}} = v_w$, and **exact 2D area conservation** $\sum \text{area}_i = v_w \cdot v_h$.
+  3. Exact `stageSlot.height == v_h - 84` for all $v_h \ge 84$ across all 4 toggle states (a uniform $+40\text{pt}$ vertical gain over a 2-row `84pt` top bar, and $+100\text{pt}$ over the Round 1 `102pt`+margins layout).
+- **Proof Method**: Z3 SMT (`QF_LRA` + `QF_NRA`, `UNSAT`)
 - **Status**: **PROVED**
 
 ### `INV-002a` — Strict Equal-Width, Zero-Overlap, Min-Width & Containment (`ribbonColumns(minWidths:)`)
@@ -325,3 +334,106 @@ Machine-readable output is written to [`formal/verification_report.json`](../for
 - **Pre-Fix Counterexample**: Shrinking a `2000pt` window from a 2560pt display into `(x=725, w=703)` on a 1440pt display used pos-first, pushing `x` to `0.0`.
 - **Phase 2 Fix Verified**: `frameWriteOrder(shrinking:crossDisplay:)` always returns `.sizeFirst` when `shrinking == true`.
 - **Status**: **PROVED / FIXED**
+
+---
+
+## 6. Round 2 Universal Stranger-App Workspace Invariants (`formal/proof_universal.py`)
+
+### `INV-036a` & `INV-036b` — Universal Stranger-App Adaptive Slot Containment, Centering, Aspect Lock, Grid Snap & Column Degradation (`BUG-053`)
+- **Source**: `macos-app/Sources/WindowCapabilities.swift`, `WindowTilingEngine.swift:73,120,192,257,277-279`, `core/src/capability.rs`, `core/src/layout.rs:742`, `windows-app/src/engine/tiler.rs`
+- **Formal Specification**:
+  - For arbitrary finite slot $(s_x, s_y, s_w, s_h)$ ($s_w, s_h > 0$) and learned capabilities $(\text{minW}, \text{maxW}, \text{minH}, \text{maxH}, \text{fixedW}, \text{fixedH}, r, \text{stepW}, \text{stepH}, \text{resW}, \text{resH})$:
+    1. **Strict Containment & Zero Neighbor Overlap**: $\text{fit}(\text{slot}, \text{caps}) \subseteq \text{slot}$, and for any disjoint adjacent columns $C_i.\max_x \le C_j.\min_x$, $\text{fit}(C_i).\max_x \le \text{fit}(C_j).\min_x$.
+    2. **Centering Symmetry**: $0 \le \text{rightMargin} - \text{leftMargin} < 2$ (exact $\le 1\text{pt}$ on integers).
+    3. **Feasible Bounds & Aspect-Ratio Maximality**: Whenever constraints are feasible inside $\text{slot}$, fitted $(w, h)$ satisfies $[\text{minW}, \text{maxW}] \times [\text{minH}, \text{maxH}]$ and exact $w = r \cdot h$ (maximal inscribed aspect box).
+    4. **Character-Grid Snapping (`INV-036b`)**: Downward snap $w' = b + \lfloor(w - b)/\Delta\rfloor \Delta$ satisfies $b \le w' \le w$, $w - w' < \Delta$, and strict idempotence over all cell widths $\Delta \in \{6..24\}$ and arbitrary real $\Delta > 0$.
+    5. **Exact Idempotence & Float64 Safety**: $\text{fit}(\text{fit}(\text{slot}, \text{caps}), \text{caps}) = \text{fit}(\text{slot}, \text{caps})$; IEEE-754 `QF_FP` proves `NaN`/`Inf`/subnormal/negative capabilities never escape $[0, s_w]$.
+    6. **Column Degradation Completeness**: `plan_adaptive_columns` uses `effectiveMinWidth` (including `fixedW` and wide pro apps $> 860\text{pt}$) so $n$-col degrades whenever any window exceeds $\lfloor W/n \rfloor$.
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. Non-resizable fixed-size `600pt` stranger window (`sizeSettable = false`) in 3-col `1400pt` slot (`colW = 460pt`): `WindowTilingEngine` skips `recordVerifiedMinWidth`, never degrades, and overflows **+130pt** onto column 1.
+  2. Wide pro stranger app (`hardMinW = 900pt > 860pt` cap) in 2-col `1410pt` slot (`colW = 700pt`): rejected by both Swift & Rust `maxCredibleMinWidth = 860`, overflowing **+190pt** onto column 1.
+- **Proof Method**: Z3 SMT (`QF_LIRA` + `QF_NRA` + `QF_FP` IEEE-754 Float64, `SAT` witnesses + fixed `UNSAT`)
+- **Status**: `INV-036a` **PROVED / FIXED** (live Swift/Rust/Windows conformance verified); `INV-036b` **PROVED**.
+
+### `INV-037a` & `INV-037b` — Zero-Oscillation Resize Feedback Termination (Lyapunov Convergence $\le 3$ Steps, `BUG-053`)
+- **Source**: `macos-app/Sources/WindowTilingEngine.swift:119-137,245-270,333-340`, `WindowCapabilities.swift`, `core/src/capability.rs`, `core/src/layout.rs:733-788`
+- **Formal Specification**:
+  - Define nonnegative Lyapunov potential $V(S) = \mathbf{1}[\neg S.\text{converged}] \cdot \max(0, K - S.\text{consecutiveMismatches})$ with $K = 3$.
+  - On every resize observation $(\text{req}, \text{actual})$ for ANY adversarial OS response $\text{actual} \in \mathbb{R}^2$:
+    - $\neg S.\text{converged} \implies 0 \le V(S') \le V(S) - 1$;
+    - $S.\text{converged} \implies S'.\text{converged} \land V(S') = 0$ (absorbing, zero further resize writes);
+    - Monotonic lower bound: $S'.\text{minW} \ge S.\text{minW}$;
+    - **Universal $K$-Step Termination**: $\forall (\text{actual}_1, \text{actual}_2, \text{actual}_3)$, `converged == true` after $\le 3$ steps (`UNSAT` for $\neg \text{converged}$ at step 3).
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. `Calculator` (`232×322`) in `1400×800` slot: `t=0` centers to `x=596`, `t=0.28s` `settleFramesLater` compares `596` against top-left `targetQ.x=12` (`jump = 584pt > 8pt`) dragging back to `x=12`, then `t=1.10s` snaps back to `x=596` (visible 3-stage jump).
+  2. Same-bundle 2-window ping-pong: `w1` (`minW=540`) sets `verified[B]=540` (`changed=true`), `w2` (`actualW=480`) calls `heal_if_narrower` deleting `verified[B]` (`changed=true`) $\to$ infinite `syncStageLayout(forceRetile: true)` loop!
+  3. Alternating 5pt jitter (`500 <-> 505`) flips `changed=true` forever.
+- **Proof Method**: Z3 SMT (`QF_LIRA` Lyapunov induction + 3-step unrolled termination, `UNSAT`) + Exhaustive BMC (`INV-037b`: 28 runs across 7 stranger-app archetypes + per-entity `CapabilityRegistry` isolation)
+- **Status**: `INV-037a` **PROVED / FIXED** (live Swift/Rust conformance verified, incl. `#85`/`#86` absorbing-state clamp); `INV-037b` **PROVED**.
+
+### `INV-038a` — Universal Stranger Popup vs Main-Window Role Classification & 2D Safe-Zone Containment (`BUG-054`)
+- **Source**: `macos-app/Sources/PerimeterStageController.swift:86-89,332-334,373-404,436-439`, `WindowCapabilities.swift`, `core/src/capability.rs`, `windows-app/src/engine/tiler.rs:951-964`
+- **Formal Specification**:
+  - Total role partition `classifyWindowRole` $\to \{\text{Main}, \text{Sheet}, \text{Popup}, \text{Utility}\}$: main tiled candidates (including frameless Electron `AXUnknown`) NEVER classify as `Popup`; explicit `AXSheet` NEVER classifies as `Main`; dialogs/floating/owned non-main windows NEVER classify as `Main`.
+  - Quartz safe rect stays strictly within `[topBarBottom, bottomBarTop]` with positive height; 2D `isPopupOutOfSafeZone` checks both X and Y against `safeRect`, and `clampPopupRect` guarantees full 2D containment + idempotence.
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. `popupSafeQuartzRect` forces `max(topY + 200, ...)` $\to$ overflows **22pt** into bottom ribbon bar when `slotHeight = 180pt`.
+  2. `isPopupOutOfSafeZone` ignores horizontal `safe.minX/maxX` $\to$ allows **150pt** popup overlap into `rightDrawer`.
+  3. `isMainWindowCandidate` misclassifies full-rect `AXSheet` as `Main`, while `keepFrontTiledAppAboveBackdrop` hijacks a multi-window stranger app's 2nd document window as a `Popup`.
+  4. Windows `WinEventGuardian` emits `ClampPopup` on unrelated foreign foreground main windows.
+- **Proof Method**: Z3 SMT (`QF_LRA`, `SAT` witnesses + fixed `UNSAT`) + Exhaustive Role BMC (96 combinations)
+- **Status**: **PROVED / FIXED** (live Swift/Rust/Windows conformance verified).
+
+### `INV-039a` & `INV-039b` — Universal Fuzzy Quota Schema Normalization & Collision-Free Auto-Matching (`BUG-059`, `BUG-061`)
+- **Source**: `macos-app/Sources/AppQuota.swift:174-189,352-389`, `core/src/quota.rs:615-637,700-715,1353-1536`
+- **Formal Specification**:
+  - `INV-039a`: Across all schema variants (`used/limit`, `remaining/total`, `credits_used/credits_limit`, `usedPercent`, `remainingPercent`, `remainingFraction`, `windows[]`, `rate_limits`, `tok_s/tps`), pre-clamped ratio normalization guarantees $u, r \in [0, 100]$, $u + r = 100$, equivalence between $(u, L)$ and $(L - u, L)$, strict idempotence, and IEEE-754 `QF_FP` immunity to `0/0`, negative denominators, and `1e308 / 1e-308` overflow.
+  - `INV-039b`: Boundary-safe tiered matcher (`boundProvider > bundleIds > processNames > matchAliases > discrete normalized token equality`) prevents cross-app collisions (`VS Code` vs `opencode`/`zcode`/`codex`/`cursor`, `WeChat` vs `WeCom`/`WeChat DevTools`, `Wind` vs `Windsurf`), is permutation-invariant across all 24 orderings, and `normalizedToken` satisfies $f(f(x)) = f(x)$ over all punctuation/suffix strings.
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. `{"used": 350, "limit": 1000}` parsed as `usedPercent = 100.0%` (`0%` remaining instead of `65%`); `{"remaining": 750, "total": 1000}` parsed as `usedPercent = 0.0%` (`100%` remaining instead of `75%`).
+  2. Reverse substring `tok.contains(nName)` binds `VS Code` (`"Code"`) to BOTH `opencode` and `zcode`.
+  3. Rust `QuotaMatcher::normalized_token("acme-pass!") == "acmepass"` $\ne$ `"acme"` $= f(f(x))$ (non-idempotent).
+- **Proof Method**: Z3 SMT (`QF_NRA` + `QF_FP` + 169 extreme Float64 edge pairs) + Exhaustive Token/Alias BMC (288 idempotence cases, 9 collision pairs, 24 permutations)
+- **Status**: **PROVED / FIXED** (live Swift/Rust conformance verified).
+
+### `INV-040a` & `INV-040b` — Universal Multi-App Activity Marquee Fairness, Anti-Spam & Seamless Scroll Math (`BUG-064`, `BUG-065`, `BUG-066`)
+- **Source**: `macos-app/Sources/AgentActivityFeed.swift`, `StageViews.swift:17-23`, `ThemeAndBackground.swift:302,328`, `core/src/feed.rs:204,220-250`, `windows-app/src/ui/chrome.rs:155-191`
+- **Formal Specification**:
+  - `INV-040a`: Per-entity coalescing + 2-pass round-robin fairness guarantees `len(out) <= limit`, unique IDs, strict weak ordering on `(priority DESC, isLive DESC, at DESC, seq DESC, entityId ASC, id ASC)`, and **zero starvation** ($\forall M \le L$, every active app receives $\ge 1$ slot regardless of noisy burst size $B$).
+  - `INV-040b`: Dynamic `repeatCount = max(2, ceil(viewW / cycle) + 1)` guarantees `(repeatCount - 1) * cycle >= viewW` for all $W \in [640, 10000]$ and $\text{cycle} \ge 40$; tap hit-test uses identical continuous speed; IEEE-754 `QF_FP` proves sanitized scroll offset stays finite and $\ge 0$ for all `Float64` `(offset, speed, dt, cycle)`.
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. 1 noisy app bursting 12 events starves all 4 quiet apps (`0` quiet slots); Rust `ticker_items` emits duplicate `"claude-working"` IDs on duplicate input signals.
+  2. `marqueeRepeatCount(960, 184) == 4` leaves **408pt** blank cutoff even on 1440p; `HorizontalMarqueeView` clamps `duration = max(2.0, cycle/speed)` (20pt/s rendered vs 28pt/s tap speed on `cycle=40`); Windows `MarqueeState::new(NaN)` & `advance(dt=1e308)` poison `scroll_offset_px = NaN`.
+- **Proof Method**: Z3 SMT (`QF_LIA` fairness & SWO + `QF_LIRA`/`QF_NRA` repeat coverage + `QF_FP` scroll math) + Burst Storm BMC (80 cases)
+- **Status**: **PROVED / FIXED** (live Swift/Rust conformance verified).
+
+### `INV-041a`, `INV-041b` & `INV-041c` — Windows Universal Stranger-App Mixed-DPI, UIPI Journal & UWP Injectivity Safety
+- **Source**: `windows-app/src/platform/dpi.rs:155-178`, `windows-app/src/engine/tiler.rs:689-749`, `windows-app/src/platform/windows.rs:133-146`
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. `INV-041a`: Independent `round(ox + x*s)` & `round(w*s)` at **150% DPI** maps adjacent integer columns `col1=(429, 417)` & `col2=(846, 417)` to `phys_max_x1 = 1270 > 1269 = phys_x2` (**1px physical overlap**). Fixed endpoint rounding (`left = round(ox + min_x*s)`, `right = round(ox + max_x*s)`) proved `UNSAT` for overlap/seam-gap/containment across ALL 8 DPI scales (`100%..300%`) and arbitrary negative/positive origins, composing cleanly with DWM shadow compensation.
+  2. `INV-041b`: `StageTiler::execute_fitted_pass` inserts into `StageJournal` BEFORE `DeferWindowPos` fails with UIPI `ERROR_ACCESS_DENIED`, leaving unmoved elevated windows permanently orphaned in `journal.json`. Fixed pre-skip + rollback proved exact (`in_journal <=> actually_moved`) across 80 pair-tick states covering `{Normal, ElevatedKnown, ElevatedRuntimeDenied, FixedMinMax}`.
+  3. `INV-041c`: `canonical_bundle_id("ApplicationFrameHost", title)` strips all non-ASCII characters, colliding `"设置"` and `"计算器"` to identical `"uwp.app"`. Fixed FNV-1a-64 hash disambiguation proved injective across 16 ASCII/CJK UWP titles.
+- **Proof Method**: Z3 SMT (`QF_LIRA` across 8 DPI scales) + Exhaustive State-Machine & Unicode BMC
+- **Status**: **PROVED / FIXED** (live Swift/Rust conformance verified).
+
+### `INV-042a` & `INV-042b` — Multi-PID / Empty-`bundleId` Stranger-App Non-Dropping & Boundary-Safe Agent Discovery (`BUG-051`, `BUG-055`, `BUG-058`)
+- **Source**: `macos-app/Sources/SystemService.swift:34-46,119-121`, `EntityMerger.swift:22,81`, `WindowDigestService.swift:72`
+- **Pre-Fix (`ab88a7e`) Counterexamples**:
+  1. `INV-042a`: Two stranger apps `(pid: 101, bundleId: "")` and `(pid: 202, bundleId: "")` collide on `seenBundles.insert("")` -> 2nd app silently dropped; multi-PID instances overwrite `deduped[bid]`. Fixed PID-keyed fallback & multi-PID window merge proved zero-loss & ID-unique across 16 configurations.
+  2. `INV-042b`: Greedy `.contains("omp")` falsely matches `com.mongodb.compass` (MongoDB Compass) and `com.apple.Compressor`; `WindowDigestService.swift:72` regresses `BUG-005` (`name.contains("微信")` matching `企业微信`/`微信开发者工具`). Fixed token-boundary matcher & exact bundleId check proved 0 false positives.
+- **Proof Method**: Exhaustive Multi-PID & Boundary-Token BMC
+- **Status**: **PROVED / FIXED** (live Swift/Rust conformance verified).
+
+### `INV-043` — Narrow-Screen (`W ∈ [660, 840]`) Top-Ribbon Sub-Region Non-Overflow Partition (`BUG-070`)
+- **Source**: `macos-app/Sources/StageViews.swift:614-656`
+- **Pre-Fix (`ab88a7e`) Counterexample**: At `visible.width = 700pt` (`avail = 676pt`, admitted by `visible.width >= 660`), hardcoded minimum sub-widths sum to `870pt` (**194pt overflow**).
+- **Fixed Spec Proved**: `StageViewMath.topRibbonWidths` partitions available width monotonically with all sub-widths $\ge 0$, total $\le W$ for all $W \ge 0$, and guarantees $\ge 120\text{pt}$ ticker width on all $W \ge 660\text{pt}$.
+- **Proof Method**: Z3 SMT (`QF_LRA`, `SAT` witness + fixed `UNSAT`)
+- **Status**: **PROVED / FIXED** (live Swift/Rust/Windows conformance verified).
+
+### `INV-044` — Zero-Edge-Gap Flush Stage Layout (`outerPad = 0, gap = 0`) & Unified `44pt` Single Top Bar Across Stage, Spatial & Windows
+- **Source**: `macos-app/Sources/StageLayout.swift`, `AmbientHeaderView.swift`, `MacStageApp.swift`, `StageViews.swift`, `PerimeterStageController.swift`, `MissionStore.swift`, `DockAndDrawers.swift`, `core/src/layout.rs`, `windows-app/src/ui/chrome.rs`
+- **Pre-Fix (`ab88a7e`) Counterexample**: Hardcoded `margin = 12, gap = 10, ribbonScrollBarGap = 8, topBarHeight = 102` wastes **81,072 pt²** of dead outer-border & seam area on a `1440×900` display and sacrifices **+100pt** of vertical `stageSlot` height compared to the unified single `44pt` flush bar.
+- **Fixed Spec Proved**: Flush zero-edge-gap 1/2/3-column partition (`cw >= 220`, `0 <= W - n*cw < n`, zero outer/inner seam waste) + Z3 `QF_LRA` non-overlapping center partition of Quota & Marquee inside the unified single `44pt` bar across all 4 `(showQuota, showMarquee)` states (`(T,T)` side-by-side, `(T,F)` full Quota, `(F,T)` full Marquee, `(F,F)` clean Spacer; no clock, no PebbleDock, no redundant 2nd toolbar in Spatial mode, no duplicate top-bar 1/2/3-col switcher) + exact 2D area conservation (`INV-001d`).
+- **Proof Method**: Z3 SMT (`QF_LRA` + `QF_LIRA`, `SAT` witness + fixed `UNSAT`) + Exhaustive 4-State Center Partition BMC
+- **Status**: **PROVED / FIXED** (live Swift/Rust/Windows conformance verified).

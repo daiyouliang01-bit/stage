@@ -228,6 +228,89 @@ def prove_inv_001_stage_layout() -> list[ProofResult]:
         source_ref="macos-app/Sources/StageLayout.swift:21-49 & core/src/layout.rs:117-155",
     ))
 
+    # INV-001d: Round 2 Zero-Edge-Gap Flush Containment (outerPad=0, gap=0) & Exact Area Conservation
+    # with unified single-row 44pt topBarHeight across ALL 4 (showQuota, showMarquee) states in AppKit Y-up & Top-Down!
+    s4 = z3.SolverFor("QF_LRA")
+    vx4, vy4, vw4, vh4 = z3.Reals("vx4 vy4 vw4 vh4")
+    hr4, show_q, show_m = z3.Bools("hr4 show_q show_m")
+    s4.add(vw4 >= 0, vh4 >= 0)
+    # Unified single 44pt top bar across ALL 4 (showQuota, showMarquee) toggle states (#116)
+    eff_top_h = z3.If(z3.Or(show_q, show_m), z3.RealVal(44), z3.RealVal(44))
+
+    # AppKit Y-up (outerPad=0, gap=0, ribbonScrollBarGap=0)
+    b4_y = vy4
+    b4_h = z3_min(z3.RealVal(40), vh4)
+    t4_h = z3_min(eff_top_h, z3_max(z3.RealVal(0), vh4 - b4_h))
+    t4_y = vy4 + vh4 - t4_h
+    s4_y = b4_y + b4_h
+    s4_h = z3_max(z3.RealVal(0), t4_y - s4_y)
+    d4_w = z3.If(hr4, z3_min(z3.RealVal(266), vw4), z3.RealVal(0))
+    d4_x = vx4 + vw4 - d4_w
+    s4_x = vx4
+    s4_w = z3_max(z3.RealVal(0), d4_x - s4_x)
+
+    # Top-Down (Windows / core compute_top_down_with_top_bar: outerPad=0, gap=0)
+    td_t_y = vy4
+    td_t_h = z3_min(eff_top_h, vh4)
+    td_b_h = z3_min(z3.RealVal(40), z3_max(z3.RealVal(0), vh4 - td_t_h))
+    td_b_y = vy4 + vh4 - td_b_h
+    td_s_y = td_t_y + td_t_h
+    td_s_h = z3_max(z3.RealVal(0), td_b_y - td_s_y)
+
+    # Constant +40pt gain over 2-row 84pt top bar across ALL 4 toggle states (for vh4 >= 124)
+    slot_h_two_row = z3_max(z3.RealVal(0), vh4 - z3.RealVal(40) - z3.RealVal(84))
+
+    flush_good = z3.And(
+        # Non-negative dims
+        b4_h >= 0, t4_h >= 0, s4_h >= 0, s4_w >= 0, d4_w >= 0,
+        td_t_h >= 0, td_b_h >= 0, td_s_h >= 0,
+        # Exact zero outer edge gaps (AppKit Y-up)
+        b4_y == vy4, t4_y + t4_h == vy4 + vh4,
+        s4_x == vx4,
+        z3.Implies(z3.Not(hr4), s4_x + s4_w == vx4 + vw4),
+        z3.Implies(hr4, z3.And(s4_x + s4_w == d4_x, d4_x + d4_w == vx4 + vw4)),
+        # Exact zero vertical seams & total height conservation
+        b4_y + b4_h == s4_y,
+        s4_y + s4_h == t4_y,
+        b4_h + s4_h + t4_h == vh4,
+        # Exact horizontal width conservation
+        s4_w + d4_w == vw4,
+        # Exact Top-Down zero seams & height conservation
+        td_t_y == vy4,
+        td_t_y + td_t_h == td_s_y,
+        td_s_y + td_s_h == td_b_y,
+        td_b_y + td_b_h == vy4 + vh4,
+        td_t_h + td_s_h + td_b_h == vh4,
+        # Exact unified 44pt height & +40pt vertical gain over 2-row 84pt bar (for vh >= 124)
+        z3.Implies(vh4 >= 84, z3.And(t4_h == 44, td_t_h == 44, s4_h == vh4 - 84, td_s_h == vh4 - 84)),
+        z3.Implies(vh4 >= 124, s4_h - slot_h_two_row == 40),
+    )
+    s4.add(z3.Not(flush_good))
+    assert s4.check() == z3.unsat
+
+    # Exact 2D area conservation (QF_NRA): sum of disjoint panel areas == vw * vh for ALL vw >= 0, vh >= 0!
+    s4_area = z3.SolverFor("QF_NRA")
+    wa, ha, th_a, bh_a, sh_a, sw_a, dw_a = z3.Reals("wa ha th_a bh_a sh_a sw_a dw_a")
+    s4_area.add(wa >= 0, ha >= 0, th_a >= 0, bh_a >= 0, sh_a >= 0, sw_a >= 0, dw_a >= 0)
+    s4_area.add(th_a + bh_a + sh_a == ha, sw_a + dw_a == wa)
+    total_area = wa * th_a + wa * bh_a + sw_a * sh_a + dw_a * sh_a
+    s4_area.add(total_area != wa * ha)
+    assert s4_area.check() == z3.unsat
+
+    results.append(ProofResult(
+        inv_id="INV-001d",
+        title="Zero-edge-gap flush containment (outerPad=0, gap=0), exact area conservation & unified 44pt top bar",
+        module="StageLayout.swift + core/src/layout.rs + windows-app",
+        method="Z3 SMT (QF_LRA + QF_NRA, UNSAT across AppKit Y-up & Windows Top-Down)",
+        status="PROVED",
+        summary=(
+            "Proved unconditionally for ALL W >= 0, H >= 0, hasRightDrawer in {F,T}, and all 4 (showQuota, showMarquee) states "
+            "(unified single-row topBarHeight == 44pt): 0pt outer edge gaps, 0pt inner seams, exact 2D area conservation sum(areas)==W*H, "
+            "AppKit/Top-Down parity, and exact +40pt vertical stageSlot gain over 2-row 84pt chrome across all 4 toggle states."
+        ),
+        source_ref="macos-app/Sources/StageLayout.swift & core/src/layout.rs",
+    ))
+
     return results
 
 

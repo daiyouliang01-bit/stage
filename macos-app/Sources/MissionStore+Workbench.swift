@@ -4,39 +4,36 @@ import SwiftUI
 
 // 底座快捷方式、右侧工作台/待办抽屉与访达采集。
 extension MissionStore {
-  func seedInitialWorkbenches() {
-    workbenches = [
-      CompanionWorkbench(id: "wb-novel", name: "长文工作台", subtitle: "示例快捷指令 · 人工触发", items: [
-        CompanionItem(id: "nv-1", title: "章节草稿校对", subtitle: "保持人物设定与语境一致", tag: "示例", payloadText: "请对当前章节草稿进行病句与连贯性核对，保持原有角色设定不变。"),
-        CompanionItem(id: "nv-2", title: "大纲与伏笔台账同步", subtitle: "时间线核对", tag: "示例", payloadText: "检查当前大纲与时间线状态是否完整，列出待回收伏笔。"),
+  nonisolated static func universalInitialWorkbenches() -> [CompanionWorkbench] {
+    [
+      CompanionWorkbench(id: "wb-code", name: "开发工作台", subtitle: "通用工程快捷指令 · 手动触发", items: [
+        CompanionItem(id: "cd-1", title: "代码审查与边界检查", subtitle: "定位潜在缺陷、空值与并发隐患", tag: "审查", payloadText: "请审查当前改动，重点检查边界条件、错误处理、并发安全与性能回归，并给出最小可行修复建议。"),
+        CompanionItem(id: "cd-2", title: "补齐回归测试", subtitle: "围绕核心不变量编写自动化测试", tag: "测试", payloadText: "请为当前模块的关键路径与边界输入编写可重复执行的单元测试或属性测试。"),
       ]),
-      CompanionWorkbench(id: "wb-drama", name: "分镜工作台", subtitle: "竖屏分镜 · 示例流程", items: [
-        CompanionItem(id: "dr-1", title: "特写镜头动态运镜词", subtitle: "补充镜头运动与声轨", tag: "示例", payloadText: "请将当前分镜转写为英文动态运镜提示词，并附带环境声轨描述。"),
-        CompanionItem(id: "dr-2", title: "跨镜连戏状态核查", subtitle: "轴线与服装一致性", tag: "示例", payloadText: "核查相邻两镜之间的人物站位、持物与服装连戏状态。"),
+      CompanionWorkbench(id: "wb-writing", name: "写作与文档", subtitle: "通用文案与总结 · 手动触发", items: [
+        CompanionItem(id: "wr-1", title: "精炼润色", subtitle: "保留原意，提升结构清晰度", tag: "润色", payloadText: "请在不改变核心含义与事实的前提下，精炼以下内容的表达结构并消除冗余。"),
+        CompanionItem(id: "wr-2", title: "提炼行动清单", subtitle: "提炼结论、风险与下一步", tag: "摘要", payloadText: "请将当前上下文整理为简洁要点：核心结论、待确认风险与按优先级排列的下一步行动。"),
       ]),
-      CompanionWorkbench(id: "wb-prompts", name: "提示词库", subtitle: "Veo 运镜 / GPT-Image-2 模板", items: [
-        CompanionItem(id: "pr-1", title: "Veo 3.1 推近特写（含声轨）", subtitle: "50mm 物理光影", tag: "视频", payloadText: "Slow dolly-in on subject, 50mm lens, warm practical tungsten wall light rim on cheekbone, shallow depth of field. Audio: soft rain against window, quiet breath."),
-        CompanionItem(id: "pr-2", title: "GPT-Image-2 冷暖对冲首帧", subtitle: "9:16 竖屏参考", tag: "图像", payloadText: "Cinematic 9:16 vertical still, cool cyan rainlight contrasting warm amber desk lamp, realistic fabric weave, clean frame without text."),
+      CompanionWorkbench(id: "wb-research", name: "调研与拆解", subtitle: "通用方案比选 · 手动触发", items: [
+        CompanionItem(id: "rs-1", title: "多方案权衡矩阵", subtitle: "对比复杂度、成本与可维护性", tag: "分析", payloadText: "请针对当前问题列出 2–3 个可行方案，从实现复杂度、运行开销与长期维护成本做结构化对比。"),
+        CompanionItem(id: "rs-2", title: "分步拆解执行计划", subtitle: "拆分为可独立验证的小步骤", tag: "规划", payloadText: "请将当前目标拆解为顺序清晰、每步均有明确验收标准的执行计划。"),
       ]),
     ]
   }
 
-  func seedDefaultShortcuts() {
-    func installedPath(bundleId: String, fallback: String) -> String? {
-      if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) { return url.path }
-      return FileManager.default.fileExists(atPath: fallback) ? fallback : nil
-    }
-
+  nonisolated static func universalDefaultShortcuts(
+    installedLookup: (String, String) -> String?
+  ) -> [DockShortcutItem] {
     var items: [DockShortcutItem] = [
-      DockShortcutItem(id: "sc-finder", type: .app, label: "访达", expanded: false, appPath: "/System/Library/CoreServices/Finder.app", bundleId: "com.apple.finder"),
+      DockShortcutItem(id: "sc-finder", type: .app, label: "访达", expanded: false, appPath: "/System/Library/CoreServices/Finder.app", bundleId: BundleID.finder),
     ]
-    let optionalSpecs: [(id: String, type: DockShortcutItem.ItemType, label: String, expanded: Bool, bid: String, fallback: String, eid: String?)] = [
-      ("sc-chrome", .app, "Chrome", false, BundleID.chrome, "/Applications/Google Chrome.app", EntityID.chrome),
-      ("sc-magpie", .magpie, "Magpie 路由·额度", true, BundleID.magpie, "/Applications/magpie.app", nil),
-      ("sc-flclash", .flclash, "FlClash 节点", true, BundleID.flclash, "/Applications/FlClash.app", nil),
+    let optionalSpecs: [(id: String, type: DockShortcutItem.ItemType, label: String, expanded: Bool, bid: String, eid: String?)] = [
+      ("sc-chrome", .app, "Chrome", false, BundleID.chrome, EntityID.chrome),
+      ("sc-magpie", .magpie, "Magpie 路由·额度", true, BundleID.magpie, nil),
+      ("sc-flclash", .flclash, "FlClash 节点", true, BundleID.flclash, nil),
     ]
     for s in optionalSpecs {
-      if let path = installedPath(bundleId: s.bid, fallback: s.fallback) {
+      if let path = installedLookup(s.bid, "") {
         items.append(DockShortcutItem(id: s.id, type: s.type, label: s.label, expanded: s.expanded, appPath: path, bundleId: s.bid, entityId: s.eid))
       }
     }
@@ -44,11 +41,22 @@ extension MissionStore {
       DockShortcutItem(id: "sc-pulse", type: .systemPulse, label: "算力·内存", expanded: true),
       DockShortcutItem(id: "sc-downloads", type: .downloads, label: "下载", expanded: true, appPath: "/System/Library/CoreServices/Finder.app"),
     ])
-    shortcuts = items
+    return items
   }
 
-  func toggleWorkbench(_ id: String = "wb-novel") {
-    activeWorkbenchId = (activeWorkbenchId == nil) ? id : nil
+  func seedInitialWorkbenches() { workbenches = Self.universalInitialWorkbenches() }
+
+  func seedDefaultShortcuts(includeInstalledOptional: Bool = false) {
+    if includeInstalledOptional {
+      shortcuts = Self.universalDefaultShortcuts { bid, _ in AppBundleLocator.appPath(bundleId: bid) }
+    } else {
+      shortcuts = Self.universalDefaultShortcuts { _, _ in nil }
+    }
+  }
+
+  func toggleWorkbench(_ id: String? = nil) {
+    let targetId = id ?? workbenches.first?.id ?? "wb-code"
+    activeWorkbenchId = (activeWorkbenchId == nil) ? targetId : nil
     if activeWorkbenchId != nil { todosOpen = false }
   }
 

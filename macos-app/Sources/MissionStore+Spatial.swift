@@ -46,6 +46,11 @@ extension MissionStore {
     for e in entities where !seen.contains(e.id) && (e.windowCount > 0 || spatialCollapsedIds.contains(e.id)) {
       if list.count >= 16 { break }; seen.insert(e.id); list.append(e)
     }
+    if list.isEmpty {
+      for e in entities where !seen.contains(e.id) && e.isRunning {
+        if list.count >= 16 { break }; seen.insert(e.id); list.append(e)
+      }
+    }
     return list
   }
 
@@ -82,7 +87,7 @@ extension MissionStore {
     spatialDisplayStyle = (spatialDisplayStyle == .nativeDigest) ? .livePreview : .nativeDigest
     spatialLiveOverrideIds.removeAll(); spatialDigestOverrideIds.removeAll()
     syncCaptureTargets(); storage.saveSetting(key: "spatial_display_style", value: spatialDisplayStyle.rawValue)
-    showToast(spatialDisplayStyle == .nativeDigest ? "已切换为 OMP 式完整原生会话卡（低负载）" : "已切换为实时桌面画面预览")
+    showToast(spatialDisplayStyle == .nativeDigest ? "已切换为原生会话摘要卡（低负载）" : "已切换为实时桌面画面预览")
   }
 
   func toggleSingleCardLiveMode(_ entityId: String) {
@@ -158,10 +163,11 @@ extension MissionStore {
   func closeEntityWindow(_ entity: StageEntity) {
     guard entity.pid > 0, entity.windowCount > 0 else { return }
     guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能关闭窗口"); return }
-    let pid = pid_t(entity.pid), title = entity.windowTitle, name = entity.name
+    let pid = pid_t(entity.pid), title = entity.windowTitle, name = entity.name, wid = entity.windowId
+    let boundsHint = entity.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       var ok = false
-      if let win = AXWindowGateway.findWindow(pid: pid, windowTitle: title) {
+      if let win = AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: boundsHint, windowId: wid) {
         var btn: CFTypeRef?
         if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &btn) == .success, let el = AXWindowGateway.asAXElement(btn) {
           ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
@@ -177,9 +183,10 @@ extension MissionStore {
     if !spatialAutoArrange, var r = spatialRects[entity.id] { r.height = collapsing ? 30 : max(r.height, 360); spatialRects[entity.id] = r }
     syncCaptureTargets()
     guard entity.pid > 0, collapsing ? entity.windowCount > 0 : true, isAccessibilityAuthorized else { return }
-    let pid = pid_t(entity.pid), title = entity.windowTitle
+    let pid = pid_t(entity.pid), title = entity.windowTitle, wid = entity.windowId
+    let boundsHint = entity.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
     DispatchQueue.global(qos: .userInitiated).async {
-      if let win = AXWindowGateway.findWindow(pid: pid, windowTitle: title) { AXWindowGateway.setBool(win, attribute: kAXMinimizedAttribute as CFString, value: collapsing) }
+      if let win = AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: boundsHint, windowId: wid) { AXWindowGateway.setBool(win, attribute: kAXMinimizedAttribute as CFString, value: collapsing) }
     }
   }
 

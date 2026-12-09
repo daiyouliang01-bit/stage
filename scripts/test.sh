@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Stage (MacStage) Test & Property-Based Testing Suite
 # Runs:
-#   1. Pure Core Target (build/macstage-tests): 387+ legacy unit tests + PROP-BUG-001..016 (+ Prover invariants)
-#   2. Full-Module System PBT Target (build/macstage-system-tests): PROP-BUG-017..050 (+ Prover invariants)
+#   1. Pure Core Target (build/macstage-tests): 387+ legacy unit tests + Round 1 & Round 2 Core PBTs
+#   2. Full-Module System PBT Target (build/macstage-system-tests): Round 1 & Round 2 System PBTs
 #
 # Flags:
-#   --pure-only     Run only the fast pure-Swift suite (legacy + PROP-BUG-001..016)
-#   --system-only   Run only the full-module system PBT suite (PROP-BUG-017..050)
+#   --pure-only     Run only the fast pure-Swift suite (legacy + Core PBTs)
+#   --system-only   Run only the full-module system PBT suite
 #   --legacy-only   Pass through to macstage-tests to run only legacy unit assertions
 #
 # Environment:
@@ -135,7 +135,7 @@ if [[ "$RUN_PURE" -eq 1 ]]; then
     "$SRC/AppIdentity.swift"
     "$SRC/EntityMerger.swift"
   )
-  for extra in StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift SystemDockReader.swift StorageService.swift MarkdownLite.swift AppPaths.swift StageTiming.swift StageActivity.swift; do
+  for extra in WindowCapabilities.swift StageLayout.swift AppProfile.swift AppQuota.swift FocusRailOrder.swift AgentActivityFeed.swift RibbonSelection.swift FileTailReader.swift TranscriptIncrementalHelper.swift SystemDockReader.swift StorageService.swift MarkdownLite.swift AppPaths.swift StageTiming.swift StageActivity.swift; do
     [[ -f "$SRC/$extra" ]] && PURE_SOURCES+=("$SRC/$extra")
   done
 
