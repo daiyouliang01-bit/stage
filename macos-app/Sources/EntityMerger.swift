@@ -91,10 +91,24 @@ enum EntityMerger {
         h.mix(-1)
       }
     }
-    h.mix(input.messages.count)
-    for m in input.messages {
-      h.mix(m.entityId); h.mix(m.text); h.mix(m.status)
+    // O(entities) summary hash matching merge()'s exact message consumption (latest head + any streaming per entityId).
+    var msgStateByEntity: [String: (lastIdx: Int, hasStreaming: Bool)] = [:]
+    msgStateByEntity.reserveCapacity(min(input.messages.count, 32))
+    for (idx, m) in input.messages.enumerated() {
+      let prevStreaming = msgStateByEntity[m.entityId]?.hasStreaming ?? false
+      msgStateByEntity[m.entityId] = (idx, prevStreaming || m.status == "streaming")
     }
+    var msgXor: UInt64 = 0, msgSum: UInt64 = 0
+    for (eid, st) in msgStateByEntity {
+      let txt = input.messages[st.lastIdx].text
+      var d = DualHasher()
+      d.mix(eid); d.mix(st.hasStreaming)
+      d.mix(String(txt.prefix(46)))
+      let trimmedHead = String(txt.drop(while: \.isWhitespace).prefix(46))
+      d.mix(trimmedHead)
+      msgXor ^= d.h1; msgSum &+= d.h2
+    }
+    h.mix(msgStateByEntity.count); h.mix(msgXor); h.mix(msgSum)
     var runXor: UInt64 = 0, runSum: UInt64 = 0
     for id in input.runningAgentIds {
       let p = DualHasher.pairHash(id, nil)
@@ -177,7 +191,25 @@ enum EntityMerger {
 
     func emitGroup(_ baseId: String, _ pid: Int, _ name: String, _ kind: StageEntity.Kind, _ bid: String, _ path: String?, _ cli: String?, _ cwd: String?, _ mode: String, _ rawWins: [AppWindowInfo], _ fbWid: Int?, _ fbTitle: String, _ fbB: WindowBounds?, _ fbCnt: Int, _ isActive: Bool, _ isRun: Bool, _ isStrm: Bool, _ fbSum: String, _ proc: String?, _ dockB: String?) {
       let wins = filterManageableWindows(rawWins, bundleId: bid, appName: name)
-      if wins.count >= 2 {
+      var byPid: [Int: [AppWindowInfo]] = [:]
+      for w in wins { byPid[w.pid ?? pid, default: []].append(w) }
+      if byPid.count >= 2 {
+        let frontId = wins.first?.windowId
+        let orderedPids = byPid.keys.sorted { ($0 > 0) != ($1 > 0) ? ($0 > 0) : ($0 < $1) }
+        for (pIdx, p) in orderedPids.enumerated() {
+          let pidBase = pIdx == 0 ? baseId : "\(baseId)#pid-\(p)"
+          let pidWins = (byPid[p] ?? []).sorted { $0.windowId < $1.windowId }
+          let pidIsActiveOwner = isActive && (p == pid)
+          for (i, w) in pidWins.enumerated() {
+            let eid = i == 0 ? pidBase : "\(pidBase)#win-\(w.windowId)"; guard emittedIds.insert(eid).inserted else { continue }
+            let winIsActive = pidIsActiveOwner && (w.windowId == frontId)
+            if winIsActive { lastActive[eid] = nowSec }
+            let badge = windowBadge(title: w.title, fallbackIndex: i, alias: input.windowAliases[eid], totalWindows: max(pidWins.count, orderedPids.count), appName: name)
+            let title = w.title.isEmpty ? (kind == .agent ? mode : name) : w.title
+            result.append(StageEntity(id: eid, baseId: pidBase, pid: p, name: name, kind: kind, bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: kind == .agent ? mode : (badge ?? "多实例"), windowId: w.windowId, windowTitle: title, windowBounds: w.bounds, windowBadge: badge, windowCount: pidWins.count, isActive: winIsActive, lastActiveAt: lastActive[eid] ?? 0, isRunning: true, isStreaming: isStrm && winIsActive, unreadCount: 0, summary: kind == .agent ? (w.title.isEmpty ? fbSum : String(w.title.prefix(46))) : String(title.prefix(46)), activeSubId: "", processName: proc, dockBadgeLabel: dockB))
+          }
+        }
+      } else if wins.count >= 2 {
         let frontId = wins.first?.windowId
         for (i, w) in wins.sorted(by: { $0.windowId < $1.windowId }).enumerated() {
           let isFront = (w.windowId == frontId), eid = i == 0 ? baseId : "\(baseId)#win-\(w.windowId)"; guard emittedIds.insert(eid).inserted else { continue }

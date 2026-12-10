@@ -258,12 +258,36 @@ func classifyWindowRole(isMainCandidate: Bool, hasOwner: Bool, isDialogOrFloatin
 func clampRoleRect(role: WindowRole, rect: CGRect, safeRect: CGRect, stageBounds: CGRect) -> CGRect? { (role == .popup || role == .sheet) ? StageLayout.clampPopupRect(rect, into: safeRect, stageBounds: stageBounds) : nil }
 
 struct CapabilityRegistry: Equatable, Sendable {
-  private var byKey: [String: WindowCapabilities] = [:]; var count: Int { byKey.count }; var isEmpty: Bool { byKey.isEmpty }
+  static let defaultMaxEntries = 256
+  private var byKey: [String: WindowCapabilities] = [:]
+  private var lruByKey: [String: UInt64] = [:]
+  private var nextSeq: UInt64 = 1
+  let maxEntries: Int
+  init(maxEntries: Int = CapabilityRegistry.defaultMaxEntries) { self.maxEntries = max(1, maxEntries) }
+  static func == (lhs: CapabilityRegistry, rhs: CapabilityRegistry) -> Bool { lhs.byKey == rhs.byKey }
+  var count: Int { byKey.count }; var isEmpty: Bool { byKey.isEmpty }
   func get(_ key: String) -> WindowCapabilities? { byKey[key] }; func getOrDefault(_ key: String) -> WindowCapabilities { byKey[key] ?? WindowCapabilities() }
-  mutating func set(_ key: String, _ caps: WindowCapabilities) { byKey[key] = caps.sanitized() }
-  @discardableResult mutating func observe(key: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { var e = byKey[key] ?? WindowCapabilities(); let o = e.observeActualFrame(requested: requested, actual: actual, hint: hint); byKey[key] = e; return o }
+  private mutating func touch(_ key: String) {
+    if nextSeq == UInt64.max {
+      let ordered = lruByKey.sorted { $0.value < $1.value }.map(\.key)
+      lruByKey.removeAll(keepingCapacity: true)
+      var seq: UInt64 = 1
+      for k in ordered { lruByKey[k] = seq; seq &+= 1 }
+      nextSeq = seq
+    }
+    lruByKey[key] = nextSeq; nextSeq &+= 1
+  }
+  private mutating func enforceCap() {
+    guard byKey.count > maxEntries else { return }
+    let dropCount = byKey.count - maxEntries
+    let victims = byKey.keys.sorted { (lruByKey[$0] ?? 0) < (lruByKey[$1] ?? 0) }.prefix(dropCount)
+    for k in victims { byKey.removeValue(forKey: k); lruByKey.removeValue(forKey: k) }
+  }
+  mutating func set(_ key: String, _ caps: WindowCapabilities) { byKey[key] = caps.sanitized(); touch(key); enforceCap() }
+  @discardableResult mutating func observe(key: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { var e = byKey[key] ?? WindowCapabilities(); let o = e.observeActualFrame(requested: requested, actual: actual, hint: hint); byKey[key] = e; touch(key); enforceCap(); return o }
   func fit(key: String, in slot: CGRect) -> CGRect { fitWindowInSlot(slot: slot, capabilities: getOrDefault(key)) }
-  mutating func remove(_ key: String) { byKey.removeValue(forKey: key) }; mutating func removeAll() { byKey.removeAll() }
+  mutating func remove(_ key: String) { byKey.removeValue(forKey: key); lruByKey.removeValue(forKey: key) }
+  mutating func removeAll() { byKey.removeAll(); lruByKey.removeAll(); nextSeq = 1 }
 }
 
 // MARK: - Persistent Scale-Bucketed Capability Store (`BUG-085` / `INV-047`)
@@ -287,11 +311,17 @@ struct PersistedCapabilityRecord: Codable, Equatable, Sendable {
 }
 
 struct CapabilityStore: Codable, Equatable, Sendable {
-  static let maxEntries = 256, defaultTTLSeconds: Double = 30 * 86_400, storageKey = "window_capabilities_v3"
+  static let maxEntries = 256, defaultTTLSeconds: Double = 30 * 86_400, storageKey = "window_capabilities_v3", clockRollbackGraceSeconds: Double = 300
   private struct CacheKey: Hashable, Comparable, Sendable { let key: String; let scaleMilli: Int; static func < (l: Self, r: Self) -> Bool { l.key != r.key ? l.key < r.key : l.scaleMilli < r.scaleMilli } }
   private struct LossyRecord: Decodable { let value: PersistedCapabilityRecord?; init(from d: Decoder) { value = try? PersistedCapabilityRecord(from: d) } }
   private struct RecordsBox: Decodable { let records: [LossyRecord]? }
   let maxEntries: Int; let defaultTTLSeconds: Double; private var entries: [CacheKey: PersistedCapabilityRecord] = [:]; private var nextLruSeq: UInt64 = 1
+  static func isPersistableAppKey(_ key: String) -> Bool {
+    let t = key.trimmingCharacters(in: .whitespacesAndNewlines), l = t.lowercased()
+    guard !t.isEmpty else { return false }
+    if l.contains("#win-") || l.contains("#pid-") || l.hasPrefix("unknown.") || l.hasPrefix("app-unknown-") || l == "unknown" { return false }
+    return true
+  }
   static func scaleToMilli(_ s: CGFloat) -> Int { guard s.isFinite, s > 0 else { return 1000 }; let v = Double(s) * 1000; return v.isFinite ? Int(min(8000, max(500, v.rounded()))) : 8000 }
   static func isValidScaleMilli(_ scaleMilli: Int) -> Bool { (500...8000).contains(scaleMilli) }
   init(maxEntries: Int = CapabilityStore.maxEntries, defaultTTLSeconds: Double = CapabilityStore.defaultTTLSeconds) { self.maxEntries = max(1, maxEntries); self.defaultTTLSeconds = (defaultTTLSeconds.isFinite && defaultTTLSeconds > 0) ? defaultTTLSeconds : Self.defaultTTLSeconds }
@@ -306,32 +336,82 @@ struct CapabilityStore: Codable, Equatable, Sendable {
   var allRecords: [PersistedCapabilityRecord] { entries.values.filter(\.isValid).sorted { $0.key != $1.key ? $0.key < $1.key : $0.scaleMilli < $1.scaleMilli } }
   func lookup(key: String, scaleMilli: Int, now: Double) -> WindowCapabilities? { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), let rec = entries[CacheKey(key: t, scaleMilli: scaleMilli)], rec.isValid, !rec.isExpired(now: now, defaultTTL: defaultTTLSeconds) else { return nil }; return rec.capabilities.sanitized() }
   func warmFit(key: String, scaleMilli: Int, slot: CGRect, now: Double) -> (rect: CGRect, warmHit: Bool) { lookup(key: key, scaleMilli: scaleMilli, now: now).map { (fitWindowInSlot(slot: slot, capabilities: $0), true) } ?? (fitWindowInSlot(slot: slot, capabilities: WindowCapabilities()), false) }
-  mutating func upsert(key: String, scaleMilli: Int, capabilities: WindowCapabilities, now: Double, confidence: Int = 1, ttlSeconds: Double? = nil) {
-    let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), now.isFinite, now >= 0, capabilities.isPersistentlyValid else { return }
-    let effTTL = ttlSeconds.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? defaultTTLSeconds, seq = nextLruSeq; nextLruSeq &+= 1
-    entries[CacheKey(key: t, scaleMilli: scaleMilli)] = PersistedCapabilityRecord(key: t, scaleMilli: scaleMilli, capabilities: capabilities.sanitized(), updatedAt: now, confidence: max(0, confidence), ttlSeconds: effTTL, lruSeq: seq)
-    let ttl = defaultTTLSeconds; entries = entries.filter { $0.value.isValid && !$0.value.isExpired(now: now, defaultTTL: ttl) }; enforceLRUCap()
+  @discardableResult mutating func upsert(key: String, scaleMilli: Int, capabilities: WindowCapabilities, now: Double, confidence: Int = 1, ttlSeconds: Double? = nil) -> Bool {
+    let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli), now.isFinite, now >= 0, capabilities.isPersistentlyValid else { return false }
+    let effTTL = ttlSeconds.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? defaultTTLSeconds, cleanCaps = capabilities.sanitized(), ck = CacheKey(key: t, scaleMilli: scaleMilli)
+    let cleanConf = max(0, confidence)
+    let semanticallyUnchanged: Bool
+    if let existing = entries[ck], existing.capabilities == cleanCaps, existing.confidence == cleanConf, abs(existing.ttlSeconds - effTTL) < 1e-6, now >= existing.updatedAt, (now - existing.updatedAt) < min(effTTL * 0.25, 3600) {
+      semanticallyUnchanged = true
+    } else {
+      semanticallyUnchanged = false
+    }
+    if nextLruSeq >= UInt64.max - 1024 { compactLruSequences() }
+    let seq = nextLruSeq; nextLruSeq &+= 1
+    let storedUpdatedAt = semanticallyUnchanged ? (entries[ck]?.updatedAt ?? now) : now
+    entries[ck] = PersistedCapabilityRecord(key: t, scaleMilli: scaleMilli, capabilities: cleanCaps, updatedAt: storedUpdatedAt, confidence: cleanConf, ttlSeconds: effTTL, lruSeq: seq)
+    let ttl = defaultTTLSeconds, beforeCount = entries.count
+    entries = entries.filter { _, rec in
+      guard rec.isValid else { return false }
+      let eff = (rec.ttlSeconds.isFinite && rec.ttlSeconds > 0) ? rec.ttlSeconds : ttl
+      if now >= rec.updatedAt { return (now - rec.updatedAt) <= eff }
+      // Tolerate minor NTP clock rollback (<= 5 min) without wiping persisted capabilities on write.
+      return (rec.updatedAt - now) <= Self.clockRollbackGraceSeconds
+    }
+    enforceLRUCap()
+    return !semanticallyUnchanged || entries.count != beforeCount
+  }
+  @discardableResult mutating func pruneEphemeralKeys() -> Int {
+    let before = entries.count
+    entries = entries.filter { Self.isPersistableAppKey($0.key.key) }
+    return before - entries.count
   }
   @discardableResult mutating func resetKey(_ key: String) -> Int { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return 0 }; let before = entries.count; entries = entries.filter { $0.key.key != t }; return before - entries.count }
   mutating func reset(key: String) { _ = resetKey(key) }
   @discardableResult mutating func reset(key: String, scaleMilli: Int) -> Bool { let t = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, Self.isValidScaleMilli(scaleMilli) else { return false }; return entries.removeValue(forKey: CacheKey(key: t, scaleMilli: scaleMilli)) != nil }
-  mutating func removeAll() { entries.removeAll() }
+  mutating func removeAll() { entries.removeAll(); nextLruSeq = 1 }
   func encodeJSON() -> Data? { let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]; return try? enc.encode(self) }
   static func decodeJSON(_ data: Data, now: Double, maxEntries: Int = CapabilityStore.maxEntries, defaultTTLSeconds: Double = CapabilityStore.defaultTTLSeconds) -> CapabilityStore {
     var store = CapabilityStore(maxEntries: maxEntries, defaultTTLSeconds: defaultTTLSeconds); guard !data.isEmpty else { return store }
     let dec = JSONDecoder(), raw = (try? dec.decode(RecordsBox.self, from: data))?.records ?? (try? dec.decode([LossyRecord].self, from: data)) ?? (try? dec.decode([String: LossyRecord].self, from: data)).map { Array($0.values) }
     if let raw { store.ingestRawRecords(raw.compactMap(\.value), now: now) }; return store
   }
+  private mutating func compactLruSequences() {
+    let ordered = entries.sorted { a, b in
+      if a.value.lruSeq != b.value.lruSeq { return a.value.lruSeq < b.value.lruSeq }
+      if a.value.updatedAt != b.value.updatedAt { return a.value.updatedAt < b.value.updatedAt }
+      return a.key < b.key
+    }
+    var seq: UInt64 = 1
+    for (k, var rec) in ordered { rec.lruSeq = seq; entries[k] = rec; seq &+= 1 }
+    nextLruSeq = seq
+  }
   private mutating func ingestRawRecords(_ rawRecords: [PersistedCapabilityRecord], now: Double?) {
-    var maxSeq: UInt64 = 0
-    for var rec in rawRecords where rec.isValid && (now.map { !rec.isExpired(now: $0, defaultTTL: defaultTTLSeconds) } ?? true) {
+    let hardIngestCap = max(maxEntries * 8, 2048)
+    let bounded = rawRecords.count > hardIngestCap ? Array(rawRecords.suffix(hardIngestCap)) : rawRecords
+    var maxSeq: UInt64 = 0, needsCompact = false
+    for var rec in bounded where rec.isValid && (now.map { !rec.isExpired(now: $0, defaultTTL: defaultTTLSeconds) } ?? true) {
       rec.key = rec.key.trimmingCharacters(in: .whitespacesAndNewlines); rec.capabilities = rec.capabilities.sanitized()
-      if rec.lruSeq == 0 { maxSeq &+= 1; rec.lruSeq = maxSeq } else { maxSeq = max(maxSeq, rec.lruSeq) }
+      if rec.lruSeq == 0 || rec.lruSeq >= UInt64.max - 1024 {
+        if rec.lruSeq >= UInt64.max - 1024 { needsCompact = true }
+        maxSeq = maxSeq < UInt64.max - 1024 ? (maxSeq &+ 1) : maxSeq
+        rec.lruSeq = maxSeq
+      } else {
+        maxSeq = max(maxSeq, rec.lruSeq)
+      }
       let ck = CacheKey(key: rec.key, scaleMilli: rec.scaleMilli); if let ex = entries[ck], ex.updatedAt > rec.updatedAt { continue }; entries[ck] = rec
     }
-    nextLruSeq = max(nextLruSeq, maxSeq &+ 1); enforceLRUCap()
+    if needsCompact || maxSeq >= UInt64.max - 1024 { compactLruSequences() } else { nextLruSeq = max(nextLruSeq, maxSeq &+ 1) }
+    enforceLRUCap()
   }
-  private mutating func enforceLRUCap() { while entries.count > maxEntries, let v = entries.min(by: { a, b in a.value.lruSeq != b.value.lruSeq ? a.value.lruSeq < b.value.lruSeq : (a.value.updatedAt != b.value.updatedAt ? a.value.updatedAt < b.value.updatedAt : a.key < b.key) })?.key { entries.removeValue(forKey: v) } }
+  private mutating func enforceLRUCap() {
+    guard entries.count > maxEntries else { return }
+    let dropCount = entries.count - maxEntries
+    let victims = entries.sorted { a, b in
+      a.value.lruSeq != b.value.lruSeq ? a.value.lruSeq < b.value.lruSeq : (a.value.updatedAt != b.value.updatedAt ? a.value.updatedAt < b.value.updatedAt : a.key < b.key)
+    }.prefix(dropCount)
+    for (k, _) in victims { entries.removeValue(forKey: k) }
+  }
 }
 
 // MARK: - Auto-Adoption FSM, TilingWavePlanner & Z-Order (`INV-048/051/060/063`)
@@ -467,6 +547,14 @@ struct ActivationCoalescer<Event: Equatable & Sendable>: Equatable, Sendable {
     return ev
   }
 
+  func remainingDelay(now: Double) -> Double? {
+    guard pendingEvent != nil else { return nil }
+    guard now.isFinite, let last = lastExecutedAt, now >= last else { return 0 }
+    if isWindowElapsed(since: last, now: now) { return 0 }
+    let dl = last + windowSeconds
+    return dl.isFinite ? max(0, dl - now) : 0
+  }
+
   mutating func flushNow(now: Double) -> Event? {
     guard let ev = pendingEvent else { return nil }
     if now.isFinite { lastExecutedAt = now }
@@ -580,8 +668,12 @@ struct SlotReservationStore: Equatable, Sendable {
   }
 
   private static func matches(_ r: SlotReservation, entityId: String?, bundleId: String, pid: pid_t) -> Bool {
-    if let eid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty, r.entityId == eid { return true }
-    if pid > 0 && r.pid > 0 && r.pid == pid { return true }
+    let cleanEid = entityId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasQueryEid = (cleanEid?.isEmpty == false)
+    let hasRecEid = (r.entityId?.isEmpty == false)
+    if hasQueryEid && hasRecEid { return r.entityId == cleanEid }
+    if hasQueryEid, r.entityId == cleanEid { return true }
+    if pid > 0 && r.pid > 0 { return r.pid == pid }
     let bid = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if !bid.isEmpty && !bid.hasPrefix("unknown.") && !r.bundleId.isEmpty && r.bundleId.lowercased() == bid { return true }
     return false
@@ -623,7 +715,7 @@ struct SlotReservationStore: Equatable, Sendable {
     guard windowId > 0, now.isFinite else { return nil }
     let directKey = Self.canonicalKey(entityId: entityId, bundleId: bundleId, pid: pid)
     let matchedKey: String?
-    if let dk = directKey, reservations[dk] != nil {
+    if let dk = directKey, let directRec = reservations[dk], Self.matches(directRec, entityId: entityId, bundleId: bundleId, pid: pid) {
       matchedKey = dk
     } else {
       matchedKey = reservations.first(where: { Self.matches($0.value, entityId: entityId, bundleId: bundleId, pid: pid) })?.key

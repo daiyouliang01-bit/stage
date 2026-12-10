@@ -6,33 +6,49 @@ struct AgentRegistryModalView: View {
   @State private var name = ""; @State private var bundleId = ""; @State private var appPath = ""; @State private var cliCommand = ""; @State private var modeLabel = "自定义 Agent"; @State private var cwd = AppPaths.projectRoot
   var body: some View {
     let p = StagePalette(theme: store.theme)
-    ModalShell(title: "本机 Agent 自动发现与扩展登记", icon: "cpu", palette: p, width: 640, height: 470) { Button("关闭") { store.agentRegistryOpen = false } } content: {
-      ScrollView { LazyVStack(spacing: 8) { ForEach(store.discoveredAgents) { ag in
-        HStack(spacing: 10) {
-          RealAppIconView(appPath: ag.appPath, bundleId: ag.bundleId, fallbackName: ag.name, size: 28, cornerRadius: 7)
-          VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) { Text(ag.name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(p.textPrimary); Text(ag.modeLabel).stagePill(fg: p.accent, bg: p.accentSoft, size: 10, hPad: 6, vPad: 2) }
-            Text("\(ag.bundleId) · \(ag.cliCommand ?? ag.appPath ?? ag.source)").font(.system(size: 10.5, design: .monospaced)).foregroundColor(p.textSecondary).lineLimit(1)
-          }; Spacer(); Circle().fill(ag.running ? p.liveGreen : p.textMuted).frame(width: 8, height: 8)
-        }.padding(8).background(p.inputBg, in: RoundedRectangle(cornerRadius: 12))
-      } } }.frame(height: 220)
+    let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let hasTarget = !bundleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !appPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !cliCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let canRegister = hasName && hasTarget
+    ModalShell(title: "本机 Agent 自动发现与扩展登记", icon: "cpu", palette: p, width: 640, height: 470) { Button("关闭") { store.dismissModalIfActive(.agentRegistry) } } content: {
+      ScrollView {
+        if store.discoveredAgents.isEmpty {
+          Text("暂未自动发现本机 Agent，可在下方手动登记桌面 App 或本地 CLI 命令。").font(.system(size: 11.5)).foregroundColor(p.textMuted).frame(maxWidth: .infinity).padding(.vertical, 60)
+        } else {
+          LazyVStack(spacing: 8) { ForEach(store.discoveredAgents) { ag in
+            HStack(spacing: 10) {
+              RealAppIconView(appPath: ag.appPath, bundleId: ag.bundleId, fallbackName: ag.name, size: 28, cornerRadius: 7)
+              VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) { Text(ag.name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(p.textPrimary); Text(ag.modeLabel).stagePill(fg: p.accent, bg: p.accentSoft, size: 10, hPad: 6, vPad: 2) }
+                Text("\(ag.bundleId) · \(ag.cliCommand ?? ag.appPath ?? ag.source)").font(.system(size: 10.5, design: .monospaced)).foregroundColor(p.textSecondary).lineLimit(1)
+              }; Spacer(); Circle().fill(ag.running ? p.liveGreen : p.textMuted).frame(width: 8, height: 8)
+            }.padding(8).background(p.inputBg, in: RoundedRectangle(cornerRadius: 12))
+          } }
+        }
+      }.frame(height: 220)
       Divider().overlay(p.rimBorder); Text("新增自定义 Agent（支持任意桌面 App 或本地 CLI 命令）").font(.system(size: 12.5, weight: .semibold)).foregroundColor(p.textPrimary)
       HStack(spacing: 8) { TextField("名称 (如 OpenCode)", text: $name); TextField("CLI 命令 (可选, 如 omp/claude/codex)", text: $cliCommand) }.textFieldStyle(.roundedBorder)
       HStack(spacing: 8) { TextField("Bundle ID (可选)", text: $bundleId); TextField("App 路径 (可选, 如 /Applications/Cursor.app)", text: $appPath) }.textFieldStyle(.roundedBorder)
       HStack(spacing: 8) {
         TextField("默认工作目录", text: $cwd).textFieldStyle(.roundedBorder)
-        Button("登记并立即接入") { guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }; store.registerCustomAgent(name: name, bundleId: bundleId, appPath: appPath, cliCommand: cliCommand, modeLabel: modeLabel, cwd: cwd); (name, bundleId, appPath, cliCommand) = ("", "", "", "") }.buttonStyle(.borderedProminent)
+        Button("登记并立即接入") {
+          guard canRegister else { return }
+          store.registerCustomAgent(name: name, bundleId: bundleId, appPath: appPath, cliCommand: cliCommand, modeLabel: modeLabel, cwd: cwd)
+          (name, bundleId, appPath, cliCommand) = ("", "", "", "")
+        }.buttonStyle(.borderedProminent).disabled(!canRegister)
       }
-    }
+    }.onKeyPress(.escape) { store.dismissModalIfActive(.agentRegistry); return .handled }
   }
 }
 
 struct CommandPaletteModalView: View {
   @EnvironmentObject var store: MissionStore
-  @State private var query = ""; @State private var selectedIndex = 0; @FocusState private var searchFocused: Bool
-  private struct Entry: Identifiable { enum Kind { case command(icon: String, tint: Color, sub: String, key: String?, run: () -> Void); case entity(StageEntity, pinned: Bool) }; let id, section, title, keywords: String; let kind: Kind }
+  @State private var query = ""; @State private var selectedIndex = 0; @State private var keyScrollTrigger = 0; @FocusState private var searchFocused: Bool
+  private struct Entry: Identifiable { enum Kind { case command(icon: String, tint: Color, sub: String, key: String?, deferRun: Bool, run: () -> Void); case entity(StageEntity, pinned: Bool) }; let id, section, title, keywords: String; let kind: Kind }
   private static let quickIds: Set<String> = ["cmd-theme-system", "cmd-theme-light", "cmd-theme-dark", "cmd-settings", "cmd-notifications", "cmd-mode-spatial", "cmd-stage-1", "cmd-stage-2", "cmd-stage-3", "cmd-quota-refresh"]
-  private func cmd(_ id: String, _ t: String, _ kw: String, _ icon: String, _ tint: Color, _ sub: String, _ key: String? = nil, _ run: @escaping () -> Void) -> Entry { Entry(id: id, section: "快捷指令", title: t, keywords: kw, kind: .command(icon: icon, tint: tint, sub: sub, key: key, run: run)) }
+  private static let deferredModalCommandIds: Set<String> = ["cmd-settings", "cmd-agents", "cmd-notifications", "cmd-downloads"]
+  private func cmd(_ id: String, _ t: String, _ kw: String, _ icon: String, _ tint: Color, _ sub: String, _ key: String? = nil, _ run: @escaping () -> Void) -> Entry {
+    Entry(id: id, section: "快捷指令", title: t, keywords: kw, kind: .command(icon: icon, tint: tint, sub: sub, key: key, deferRun: Self.deferredModalCommandIds.contains(id), run: run))
+  }
   private func buildEntries(p: StagePalette, trimmed: String) -> [Entry] {
     let activeEnt = store.entities.first(where: { $0.id == store.activeEntityId }), pinned = activeEnt.map { store.ribbonPinnedIds.contains($0.id) } ?? false, syncDesc = store.syncAppsWithStageTheme ? "同步跟随系统外观的 App" : "仅 MacStage"
     let specs: [(String, String, String, String, Color, String, String?, () -> Void)] = [
@@ -54,7 +70,7 @@ struct CommandPaletteModalView: View {
       ("cmd-stage-next-screen", "舞台：切换下一块屏幕", "screen display 副屏 多屏", "display.2", p.accent, store.availableDisplays.count >= 2 ? "循环移动舞台屏幕" : "仅 1 块显示器", nil, { store.cycleStageDisplay() }),
       ("cmd-stage-screen-auto", "舞台屏幕：跟随空间主窗", "screen auto 跟随 主窗", "macwindow.on.rectangle", p.liveGreen, store.stageDisplayPreferenceKey.isEmpty ? "当前已开启" : "取消固定屏幕", nil, { store.setStageDisplayPreference(nil) }),
       ("cmd-restore-borrowed", "归还全部外部窗口", "restore undock 归还 恢复", "arrow.uturn.backward.square", p.urgentAmber, "还原舞台调整过的窗口", nil, { store.restoreAllBorrowedWindowsNow() }),
-      ("cmd-ribbon-pin", pinned ? "取消固定当前 App" : "固定当前 App 到左侧", "ribbon pin 固定 钉住", pinned ? "pin.slash" : "pin.fill", p.accent, activeEnt?.name ?? "当前激活应用", nil, { if let e = activeEnt { store.togglePinRibbonEntity(e.id) } }),
+      ("cmd-ribbon-pin", pinned ? "取消固定当前 App" : "固定当前 App 到左侧", "ribbon pin 固定 钉住", pinned ? "pin.slash" : "pin.fill", p.accent, activeEnt?.name ?? "当前激活应用", nil, { if let e = activeEnt { store.togglePinRibbonEntity(e.id) } else { store.showToast("当前没有可固定的活动窗口") } }),
       ("cmd-ribbon-left", "舞台：向左滚动", "ribbon left 左", "arrow.left.square", p.textSecondary, "查看左侧窗口", "⌃⌥←", { if store.viewMode == .stage { store.scrollRibbon(delta: -1) } }),
       ("cmd-ribbon-right", "舞台：向右滚动", "ribbon right 右", "arrow.right.square", p.textSecondary, "查看右侧窗口", "⌃⌥→", { if store.viewMode == .stage { store.scrollRibbon(delta: 1) } }),
       ("cmd-ribbon-front", "舞台：回到前排", "ribbon front 前排", "arrow.up.to.line", p.textSecondary, "偏移归零", "⌃⌥↑", { if store.viewMode == .stage { store.scrollRibbonToFront() } }),
@@ -78,10 +94,12 @@ struct CommandPaletteModalView: View {
     return cmds.filter(ok) + entities.filter(ok)
   }
   private func execute(_ e: Entry) {
-    store.commandPaletteOpen = false
+    store.dismissModalIfActive(.commandPalette)
     switch e.kind {
-    case .command(_, _, _, _, let run): run()
-    case .entity(let ent, _): if store.viewMode == .stage { store.focusRibbonEntity(ent.id) } else if ent.windowCount > 0 && ent.pid > 0 { store.openSpatialPeek(ent.id) } else { store.selectEntity(ent.id) }
+    case .command(_, _, _, _, let deferRun, let run):
+      if deferRun { DispatchQueue.main.async { run() } } else { run() }
+    case .entity(let ent, _):
+      if store.viewMode == .stage { store.focusRibbonEntity(ent.id) } else if ent.windowCount > 0 && ent.pid > 0 { store.openSpatialPeek(ent.id) } else { store.selectEntity(ent.id) }
     }
   }
   var body: some View {
@@ -91,7 +109,7 @@ struct CommandPaletteModalView: View {
         Image(systemName: "magnifyingglass").font(.system(size: 13.5, weight: .medium)).foregroundColor(p.accent)
         TextField("搜索指令、外观、模式或切换应用 / Agent…", text: $query).textFieldStyle(.plain).font(.system(size: 14)).foregroundColor(p.textPrimary).focused($searchFocused).onSubmit { if !entries.isEmpty { execute(entries[clamped]) } }
         if !query.isEmpty { StageIconBtn(icon: "xmark.circle.fill", help: "清空", palette: p, size: 18, fg: p.textMuted, fill: .clear) { query = "" } }
-        Button("Esc") { store.commandPaletteOpen = false }.buttonStyle(.plain).stageKeyBadge(palette: p)
+        Button("Esc") { store.dismissModalIfActive(.commandPalette) }.buttonStyle(.plain).stageKeyBadge(palette: p)
       }.padding(.horizontal, 12).padding(.vertical, 10).stageSurface(palette: p, radius: 12, fill: p.inputBg, lineWidth: 0.75)
       ScrollViewReader { proxy in
         ScrollView {
@@ -100,19 +118,26 @@ struct CommandPaletteModalView: View {
             if idx == 0 || entries[idx - 1].section != e.section { Text(e.section).font(.system(size: 10.5, weight: .semibold)).foregroundColor(p.textMuted).padding(.horizontal, 8).padding(.top, idx == 0 ? 2 : 8) }
             Button { execute(e) } label: { row(e, sel: idx == clamped, p: p) }.buttonStyle(.plain).id(e.id).onHover { if $0 { selectedIndex = idx } }
           } } }
-        }.onChange(of: selectedIndex) { _, v in if !entries.isEmpty { withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(entries[min(max(0, v), entries.count - 1)].id, anchor: .center) } } }
+        }.onChange(of: keyScrollTrigger) { _, _ in
+          if !entries.isEmpty {
+            let safeIdx = min(max(0, selectedIndex), entries.count - 1)
+            withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(entries[safeIdx].id, anchor: .center) }
+          }
+        }
       }.frame(maxHeight: .infinity)
       HStack(spacing: 12) { Label("↑↓ 选择", systemImage: "arrow.up.arrow.down"); Label("↵ 执行", systemImage: "return"); Spacer(); Text("全局呼出 ⌃⌥K · 快捷设置 ⌃⌥,").font(.system(size: 10.5, design: .monospaced)) }.font(.system(size: 10.5)).foregroundColor(p.textMuted).padding(.horizontal, 4)
     }.padding(14).frame(width: 560, height: 440).stageGlass(palette: p, radius: 22, elevated: true)
-      .onAppear { selectedIndex = 0; DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { searchFocused = true } }.onChange(of: query) { _, _ in selectedIndex = 0 }
-      .onKeyPress(.upArrow) { guard !entries.isEmpty else { return .ignored }; selectedIndex = (clamped - 1 + entries.count) % entries.count; return .handled }
-      .onKeyPress(.downArrow) { guard !entries.isEmpty else { return .ignored }; selectedIndex = (clamped + 1) % entries.count; return .handled }
-      .onKeyPress(.escape) { store.commandPaletteOpen = false; return .handled }
+      .onAppear { selectedIndex = 0 }
+      .task { try? await Task.sleep(nanoseconds: 40_000_000); if !Task.isCancelled { searchFocused = true } }
+      .onChange(of: query) { _, _ in selectedIndex = 0 }
+      .onKeyPress(.upArrow) { guard !entries.isEmpty else { return .ignored }; selectedIndex = (clamped - 1 + entries.count) % entries.count; keyScrollTrigger &+= 1; return .handled }
+      .onKeyPress(.downArrow) { guard !entries.isEmpty else { return .ignored }; selectedIndex = (clamped + 1) % entries.count; keyScrollTrigger &+= 1; return .handled }
+      .onKeyPress(.escape) { store.dismissModalIfActive(.commandPalette); return .handled }
   }
   private func row(_ e: Entry, sel: Bool, p: StagePalette) -> some View {
     HStack(spacing: 10) {
       switch e.kind {
-      case .command(let icon, let tint, let sub, let key, _):
+      case .command(let icon, let tint, let sub, let key, _, _):
         ZStack { RoundedRectangle(cornerRadius: 7, style: .continuous).fill(sel ? p.accent.opacity(0.22) : tint.opacity(0.14)).frame(width: 26, height: 26); Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundColor(sel ? p.accent : tint) }
         VStack(alignment: .leading, spacing: 1) { Text(e.title).font(.system(size: 13, weight: .medium)).foregroundColor(p.textPrimary).lineLimit(1); Text(sub).font(.system(size: 10.5)).foregroundColor(p.textSecondary).lineLimit(1) }
         Spacer(); if let key { Text(key).stageKeyBadge(palette: p) }
@@ -130,11 +155,13 @@ struct CommandPaletteModalView: View {
 
 struct QuickSettingsModalView: View {
   @EnvironmentObject var store: MissionStore
+  @State private var hasMagpie = AppBundleLocator.cachedIsInstalled(bundleId: BundleID.magpie)
+  @State private var refreshTask: Task<Void, Never>? = nil
   private func tog(_ t: String, _ sub: String? = nil, _ p: StagePalette, _ kp: KeyPath<MissionStore, Bool>, _ set: @escaping @MainActor @Sendable (Bool) -> Void) -> some View { SettingsToggleRow(title: t, subtitle: sub, palette: p, isOn: store.binding(kp, set: set)) }
   var body: some View {
     let p = StagePalette(theme: store.theme), summaries = QuotaMatcher.allProviderSummaries(in: store.quotaAccounts), validCount = store.quotaAccounts.filter(\.hasQuotaData).count
     ModalShell(title: "快捷设置", subtitle: "外观同步 · 舞台布局 · 通知接管 · 订阅额度 · 全局快捷键", icon: "slider.horizontal.3", palette: p, width: 500, height: 470) {
-      StagePillButton(title: "完成", active: true, palette: p) { store.setSettingsOpen(false) }
+      StagePillButton(title: "完成", active: true, palette: p) { store.dismissModalIfActive(.settings) }
     } content: {
       ScrollView { VStack(alignment: .leading, spacing: 11) {
         SettingsCard(title: "外观与 App 跟随", icon: "circle.lefthalf.filled", palette: p) {
@@ -169,7 +196,14 @@ struct QuickSettingsModalView: View {
         }
         SettingsCard(title: "订阅额度", icon: "chart.pie.fill", palette: p) {
           SettingRow(title: "已识别 \(summaries.count) 个服务商 · \(validCount) 个账号", subtitle: "开放目录 ~/.stage/quotas.d（\(store.customQuotaDropCount) 个自定义）", palette: p) {
-            HStack(spacing: 6) { StagePillButton(title: "刷新", icon: "arrow.clockwise", active: false, palette: p) { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已刷新本地订阅额度") } }; StagePillButton(title: "quotas.d", icon: "folder", active: false, palette: p) { store.openCustomQuotasDirectory() }; if AppBundleLocator.isInstalled(bundleId: BundleID.magpie) { StagePillButton(title: "Magpie", active: false, palette: p) { AppBundleLocator.openOrActivate(bundleId: BundleID.magpie) } } }
+            HStack(spacing: 6) {
+              StagePillButton(title: "刷新", icon: "arrow.clockwise", active: false, palette: p) {
+                refreshTask?.cancel()
+                refreshTask = Task { await store.refreshQuotaAccounts(force: true); if !Task.isCancelled { store.showToast("已刷新本地订阅额度") } }
+              }
+              StagePillButton(title: "quotas.d", icon: "folder", active: false, palette: p) { store.openCustomQuotasDirectory() }
+              if hasMagpie { StagePillButton(title: "Magpie", active: false, palette: p) { AppBundleLocator.openOrActivate(bundleId: BundleID.magpie) } }
+            }
           }
           tog("允许本机聚合器补全已打开 App 额度", nil, p, \.quotaAllowAggregatorFallback) { store.setQuotaAllowAggregatorFallback($0) }
         }
@@ -178,6 +212,9 @@ struct QuickSettingsModalView: View {
           LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) { ForEach(MissionStore.shortcutRegistry) { row in HStack(spacing: 6) { Text(row.label).font(.system(size: 11)).foregroundColor(p.textSecondary).lineLimit(1); Spacer(minLength: 2); Text(row.keys).stageKeyBadge(palette: p, radius: 4.5) }.padding(.horizontal, 7).padding(.vertical, 4).background(p.inputBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 7)) } }.opacity(store.globalShortcutsEnabled ? 1 : 0.48)
         }
       }.padding(.bottom, 4) }
-    }.onAppear { store.refreshSystemDockStatus() }.onKeyPress(.escape) { store.setSettingsOpen(false); return .handled }
+    }.onAppear { store.refreshSystemDockStatus() }
+      .task { hasMagpie = await AppBundleLocator.prewarmInstalledAsync(bundleId: BundleID.magpie) }
+      .onDisappear { refreshTask?.cancel(); refreshTask = nil }
+      .onKeyPress(.escape) { store.dismissModalIfActive(.settings); return .handled }
   }
 }

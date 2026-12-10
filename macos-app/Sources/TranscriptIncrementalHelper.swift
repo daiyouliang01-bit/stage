@@ -24,12 +24,21 @@ enum TranscriptIncrementalHelper {
       let b = raw.bindMemory(to: UInt8.self), n = b.count; var pos = 0
       while pos < n, let nl = b[pos..<n].firstIndex(of: 0x0A) {
         if discarding { discarding = false; pos = nl + 1; continue }
-        if nl - pos <= cap { let end = (nl > pos && b[nl - 1] == 0x0D) ? nl - 1 : nl; if end > pos { let s = String(decoding: b[pos..<end], as: UTF8.self); if !s.isEmpty { lines.append(s) } } }
+        if nl - pos <= cap {
+          var start = pos
+          let end = (nl > start && b[nl - 1] == 0x0D) ? nl - 1 : nl
+          if end - start >= 3 && b[start] == 0xEF && b[start + 1] == 0xBB && b[start + 2] == 0xBF { start += 3 }
+          if end > start {
+            let s = String(decoding: b[start..<end], as: UTF8.self)
+            if !s.isEmpty { lines.append(s) }
+          }
+        }
         pos = nl + 1
       }
       tailStart = pos
     }
-    if discarding { return (lines, Data(), true) }; if tailStart >= buf.count { return (lines, Data(), false) }
+    if discarding { return (lines, Data(), true) }
+    if tailStart >= buf.count { return (lines, Data(), false) }
     return (buf.count - tailStart) > cap ? (lines, Data(), true) : (lines, Data(buf[buf.index(buf.startIndex, offsetBy: tailStart)..<buf.endIndex]), false)
   }
   static func shouldDecodeLine(_ line: String, kind: AgentTranscriptKind, isHead: Bool) -> Bool {

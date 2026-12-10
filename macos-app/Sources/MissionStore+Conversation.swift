@@ -4,6 +4,8 @@ import os
 import SwiftUI
 
 extension MissionStore {
+  private static let maxInMemoryMessagesGlobal = 2000
+  private static let maxInMemoryMessagesPerEntity = 200
   private nonisolated static let uniqueIdSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
   nonisolated static func makeUniqueId(prefix: String, nowMs: Int64) -> String { "\(prefix)-\(nowMs)-\(uniqueIdSeq.withLock { $0 &+= 1; return $0 })" }
   func sendKeyStyle(for entityId: String) -> SendKeyStyle { sendKeyStyles[entityId] ?? .enter }
@@ -16,46 +18,92 @@ extension MissionStore {
   func seedDefaultShortcuts(includeInstalledOptional: Bool = false) { shortcuts = Self.universalDefaultShortcuts { bid, _ in includeInstalledOptional ? AppBundleLocator.appPath(bundleId: bid) : nil } }
   func toggleWorkbench(_ id: String? = nil) { activeWorkbenchId = (activeWorkbenchId == nil) ? (id ?? workbenches.first?.id ?? "wb-code") : nil; if activeWorkbenchId != nil { todosOpen = false } }
   func toggleTodosDrawer() { todosOpen.toggle(); if todosOpen { activeWorkbenchId = nil } }
-  func bindCompanionHost(_ entityId: String) { companionHostId = entityId; storage.saveSetting(key: "companion_host_id", value: entityId) }
-  private func appendAndPersist(_ msg: StoredMessage) { if let i = messages.firstIndex(where: { $0.id == msg.id }) { messages[i] = msg } else { messages.append(msg) }; storage.insertMessage(msg); recomputeEntities() }
+  func bindCompanionHost(_ entityId: String) { if companionHostId != entityId { companionHostId = entityId }; storage.saveSetting(key: "companion_host_id", value: entityId) }
+  private func pruneInMemoryMessagesIfNeeded(entityId: String, subId: String) {
+    var perCount = 0
+    for m in messages where m.entityId == entityId && m.subId == subId { perCount += 1 }
+    if perCount > Self.maxInMemoryMessagesPerEntity {
+      var toDrop = perCount - Self.maxInMemoryMessagesPerEntity
+      messages.removeAll { m in
+        guard toDrop > 0, m.entityId == entityId, m.subId == subId else { return false }
+        toDrop -= 1; return true
+      }
+    }
+    if messages.count > Self.maxInMemoryMessagesGlobal {
+      messages.removeFirst(messages.count - Self.maxInMemoryMessagesGlobal)
+    }
+  }
+  private func appendAndPersist(_ msg: StoredMessage) {
+    let capped = StoredMessage(id: msg.id, entityId: msg.entityId, subId: msg.subId, role: msg.role, author: msg.author, text: StorageService.capMessageText(msg.text), timeLabel: msg.timeLabel, status: msg.status, progress: msg.progress, attachments: msg.attachments, createdAt: msg.createdAt)
+    if let i = messages.firstIndex(where: { $0.id == capped.id }) { messages[i] = capped } else { messages.append(capped); pruneInMemoryMessagesIfNeeded(entityId: capped.entityId, subId: capped.subId) }
+    storage.insertMessage(capped); recomputeEntities()
+  }
 
-  func sendMessage(to entity: StageEntity, text: String, attachments: [String] = [], autoActivate: Bool = false) {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return }
+  @discardableResult
+  func sendMessage(to entity: StageEntity, text: String, attachments: [String] = [], autoActivate: Bool = false) -> Bool {
+    guard !hasShutDown else { return false }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return false }
     let nowMsInt = Int64(Date().timeIntervalSince1970 * 1000), nowMs = Double(nowMsInt)
     appendAndPersist(StoredMessage(id: Self.makeUniqueId(prefix: "msg", nowMs: nowMsInt), entityId: entity.id, subId: entity.activeSubId, role: entity.kind == .agent ? "user" : "me", author: "我", text: trimmed, timeLabel: nowHHMM(), status: "final", progress: nil, attachments: attachments.isEmpty ? nil : attachments, createdAt: nowMs))
     if entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner {
-      if let att = attachments.first { _ = systemService.copyFileToPasteboard(filePath: att, targetBundleId: entity.bundleId, autoActivate: autoActivate) }
+      if let att = attachments.first, systemService.copyFileToPasteboard(filePath: att, targetBundleId: entity.bundleId, autoActivate: autoActivate) {
+        shelfService.markInternalClipboardWrite()
+      }
       let prompt = attachments.isEmpty ? trimmed : "\(trimmed)\n\n[附件文件]: \(attachments.joined(separator: ", "))", replyId = Self.makeUniqueId(prefix: "msg", nowMs: nowMsInt)
       appendAndPersist(StoredMessage(id: replyId, entityId: entity.id, subId: entity.activeSubId, role: "assistant", author: entity.name, text: "正在本机执行 CLI 任务…", timeLabel: nowHHMM(), status: "streaming", progress: 12, attachments: nil, createdAt: nowMs + 2))
-      var done = false, lastPersist: CFAbsoluteTime = 0
+      var done = false, lastPersist: TimeInterval = 0, lastUIUpdate: TimeInterval = 0
       let started = agentRunner.runPrompt(
         entityId: entity.id, bundleId: entity.bundleId, cliCommand: entity.cliCommand, prompt: prompt, cwd: entity.cwd ?? projectRoot,
         onChunk: { [weak self] chunk in
-          guard let self, !done else { return }; let body = chunk.isEmpty ? "正在生成响应…" : (chunk.count > 1_000_000 ? String(chunk.suffix(1_000_000)) : chunk)
-          if let i = self.messages.firstIndex(where: { $0.id == replyId }) { self.messages[i].text = body; self.messages[i].status = "streaming"; self.messages[i].progress = 60 }
-          let now = CFAbsoluteTimeGetCurrent(); if now - lastPersist >= 1.5 { lastPersist = now; self.storage.updateMessage(id: replyId, text: body, status: "streaming", progress: 60) }
+          guard let self, !self.hasShutDown, !done else { return }
+          let now = ProcessInfo.processInfo.systemUptime
+          let body = chunk.isEmpty ? "正在生成响应…" : StorageService.capMessageText(chunk)
+          if now - lastUIUpdate >= 0.25 {
+            lastUIUpdate = now
+            if let i = self.messages.firstIndex(where: { $0.id == replyId }), self.messages[i].text != body {
+              self.messages[i].text = body; self.messages[i].status = "streaming"; self.messages[i].progress = 60
+            }
+          }
+          if now - lastPersist >= 1.5 { lastPersist = now; self.storage.updateMessage(id: replyId, text: body, status: "streaming", progress: 60) }
           if self.runningAgentIds != self.agentRunner.runningEntityIds { self.runningAgentIds = self.agentRunner.runningEntityIds }
         },
         onDone: { [weak self] finalTxt, ok, _ in
-          guard let self else { return }; done = true; let capped = finalTxt.count > 1_000_000 ? String(finalTxt.suffix(1_000_000)) : finalTxt, st = ok ? "final" : "error"
+          guard let self, !self.hasShutDown else { return }; done = true
+          let capped = StorageService.capMessageText(finalTxt), st = ok ? "final" : "error"
           if let i = self.messages.firstIndex(where: { $0.id == replyId }) { self.messages[i].text = capped; self.messages[i].status = st; self.messages[i].progress = 100 }
           self.storage.updateMessage(id: replyId, text: capped, status: st, progress: 100); self.runningAgentIds = self.agentRunner.runningEntityIds; self.recomputeEntities()
         }
       )
-      if started { runningAgentIds = agentRunner.runningEntityIds; recomputeEntities() } else { showToast("未找到可执行 CLI，请检查命令配置") }
-      return
+      if started {
+        runningAgentIds = agentRunner.runningEntityIds; recomputeEntities()
+        return true
+      } else {
+        done = true
+        let errText = "未找到可执行 CLI，请检查命令配置"
+        if let i = messages.firstIndex(where: { $0.id == replyId }) { messages[i].text = errText; messages[i].status = "error"; messages[i].progress = 100 }
+        storage.updateMessage(id: replyId, text: errText, status: "error", progress: 100)
+        runningAgentIds = agentRunner.runningEntityIds; recomputeEntities()
+        showToast(errText)
+        return false
+      }
     }
-    let style = sendKeyStyle(for: entity.id), onStage = perimeterStage.isActive
-    Task {
-      let res = await DirectInputInjector.injectAndSend(text: trimmed, bundleId: entity.bundleId, keyStyle: style, shelf: shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage)
-      if onStage { perimeterStage.keepFrontTiledAppAboveBackdrop() }
-      if res.needsAuth { showToast("已复制到剪贴板！请在系统设置 → 辅助功能勾选 MacStage 以启用无弹窗直发") }
+    let style = sendKeyStyle(for: entity.id), onStage = isPerimeterStageActive
+    let targetPid: Int? = entity.pid > 0 ? entity.pid : nil
+    Task { [weak self] in
+      guard let self, !self.hasShutDown else { return }
+      let res = await DirectInputInjector.injectAndSend(text: trimmed, bundleId: entity.bundleId, keyStyle: style, shelf: self.shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage, pid: targetPid, windowId: entity.windowId)
+      guard !self.hasShutDown else { return }
+      if onStage && self.isPerimeterStageActive { self.perimeterStage.keepFrontTiledAppAboveBackdrop() }
+      if res.needsAuth { self.showToast("已复制到剪贴板！请在系统设置 → 辅助功能勾选 MacStage 以启用无弹窗直发") }
       else if res.ok {
-        showToast(style == .pasteOnly ? "已自动填入 \(entity.name) 对话框" : "已直发到 \(entity.name) 对话框")
-        try? await Task.sleep(nanoseconds: 350_000_000); await captureService.captureImmediate(for: entity.id); digestService.refreshImmediate(for: entity.id)
-        try? await Task.sleep(nanoseconds: 850_000_000); digestService.refreshImmediate(for: entity.id)
-      } else { showToast("已写入剪贴板，正幕后发送至 \(entity.name)") }
+        self.showToast(style == .pasteOnly ? "已自动填入 \(entity.name) 对话框" : "已直发到 \(entity.name) 对话框")
+        try? await Task.sleep(nanoseconds: 350_000_000); guard !self.hasShutDown else { return }
+        await self.captureService.captureImmediate(for: entity.id); self.digestService.refreshImmediate(for: entity.id)
+        try? await Task.sleep(nanoseconds: 850_000_000); guard !self.hasShutDown else { return }
+        self.digestService.refreshImmediate(for: entity.id)
+      } else { self.showToast("已写入剪贴板，正幕后发送至 \(entity.name)") }
     }
+    return true
   }
 
   func addTodo(title: String, projectDir: String, assignee: StageEntity, dispatchNow: Bool) {
@@ -71,35 +119,40 @@ extension MissionStore {
   }
 
   func deliverPayloadToEntity(entity: StageEntity, filePath: String?, image: NSImage?, text: String?, note: String = "") {
+    guard !hasShutDown else { return }
     let style = sendKeyStyle(for: entity.id), noteText = note.trimmingCharacters(in: .whitespacesAndNewlines); lastSendTargetId = entity.id
     let withNote: (String) -> String = { noteText.isEmpty ? $0 : "\(noteText)\n\n\($0)" }
     if entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner {
       let prompt = filePath ?? text ?? ""; guard !prompt.isEmpty || !noteText.isEmpty else { return }
       sendMessage(to: entity, text: filePath != nil ? withNote("请处理文件：\(filePath!)") : withNote(prompt), attachments: filePath.map { [$0] } ?? []); return
     }
-    let onStage = perimeterStage.isActive
-    Task {
+    let onStage = isPerimeterStageActive
+    let targetPid: Int? = entity.pid > 0 ? entity.pid : nil
+    Task { [weak self] in
+      guard let self, !self.hasShutDown else { return }
       let sendImg: (NSImage, String, String) async -> Void = { img, authMsg, okMsg in
-        let res = await DirectInputInjector.sendImage(img, bundleId: entity.bundleId, keyStyle: style, shelf: self.shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage)
+        let res = await DirectInputInjector.sendImage(img, bundleId: entity.bundleId, keyStyle: style, shelf: self.shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage, pid: targetPid, windowId: entity.windowId)
         await self.finishDirectDelivery(entity, onStage, res, authMsg, okMsg, noteText)
       }
       if let img = image, filePath == nil || entity.kind == .desktopApp { await sendImg(img, "已复制图片到剪贴板！请先开启「辅助功能」权限以自动直发", "已将图片直发到 \(entity.name) 对话框") }
       else if let path = filePath {
-        if entity.kind == .agent { sendMessage(to: entity, text: withNote(path)) }
+        if entity.kind == .agent { self.sendMessage(to: entity, text: withNote(path)) }
         else if ["png", "jpg", "jpeg", "webp", "gif"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()), let loaded = NSImage(contentsOfFile: path) { await sendImg(loaded, "已复制图片！请先开启「辅助功能」权限以自动发出", "已向 \(entity.name) 对话框发送图片") }
         else {
-          let res = await DirectInputInjector.sendFileURL(URL(fileURLWithPath: path), bundleId: entity.bundleId, keyStyle: style, shelf: shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage)
-          await finishDirectDelivery(entity, onStage, res, "文件已进剪贴板！开启辅助功能即可自动发出", "已向 \(entity.name) 对话框发送文件", noteText)
+          let res = await DirectInputInjector.sendFileURL(URL(fileURLWithPath: path), bundleId: entity.bundleId, keyStyle: style, shelf: self.shelfService, windowTitle: entity.windowTitle, windowBounds: entity.windowBounds, returnFocusToMacStage: !onStage, elevateMacStage: !onStage, pid: targetPid, windowId: entity.windowId)
+          await self.finishDirectDelivery(entity, onStage, res, "文件已进剪贴板！开启辅助功能即可自动发出", "已向 \(entity.name) 对话框发送文件", noteText)
         }
-      } else if let txt = text, !txt.isEmpty { sendMessage(to: entity, text: withNote(txt)) } else if !noteText.isEmpty { sendMessage(to: entity, text: noteText) }
+      } else if let txt = text, !txt.isEmpty { self.sendMessage(to: entity, text: withNote(txt)) } else if !noteText.isEmpty { self.sendMessage(to: entity, text: noteText) }
     }
   }
 
   private func finishDirectDelivery(_ entity: StageEntity, _ onStage: Bool, _ res: (ok: Bool, needsAuth: Bool), _ authMsg: String, _ okMsg: String, _ note: String) async {
-    if onStage { perimeterStage.keepFrontTiledAppAboveBackdrop() }
+    guard !hasShutDown else { return }
+    if onStage && isPerimeterStageActive { perimeterStage.keepFrontTiledAppAboveBackdrop() }
     if res.needsAuth { showToast(authMsg); return }; guard res.ok else { return }
-    showToast(okMsg); if !note.isEmpty { try? await Task.sleep(nanoseconds: 450_000_000); sendMessage(to: entity, text: note) }
-    try? await Task.sleep(nanoseconds: 180_000_000); await captureService.captureImmediate(for: entity.id)
+    showToast(okMsg)
+    if !note.isEmpty { try? await Task.sleep(nanoseconds: 450_000_000); guard !hasShutDown else { return }; sendMessage(to: entity, text: note) }
+    try? await Task.sleep(nanoseconds: 180_000_000); guard !hasShutDown else { return }; await captureService.captureImmediate(for: entity.id)
   }
 
   nonisolated static func universalInitialWorkbenches() -> [CompanionWorkbench] {
@@ -126,6 +179,13 @@ extension MissionStore {
     return items + [.init(id: "sc-pulse", type: .systemPulse, label: "算力·内存", expanded: true), .init(id: "sc-downloads", type: .downloads, label: "下载", expanded: true, appPath: "/System/Library/CoreServices/Finder.app")]
   }
   func fetchFinderSelectionToShelf() {
-    let sys = systemService; Task { let ps = await Task.detached(priority: .utility) { sys.getFinderSelectionPaths() }.value; finderSelectedPaths = ps; ps.forEach { _ = shelfService.addFileToShelf(path: $0, pin: true) }; showToast(ps.isEmpty ? "当前访达未选中文件" : "已采集 \(ps.count) 个访达选中项至中转篮") }
+    let sys = systemService
+    Task { [weak self] in
+      let ps = await Task.detached(priority: .utility) { sys.getFinderSelectionPaths() }.value
+      guard let self, !self.hasShutDown else { return }
+      self.finderSelectedPaths = ps
+      ps.forEach { _ = self.shelfService.addFileToShelf(path: $0, pin: true) }
+      self.showToast(ps.isEmpty ? "当前访达未选中文件" : "已采集 \(ps.count) 个访达选中项至中转篮")
+    }
   }
 }

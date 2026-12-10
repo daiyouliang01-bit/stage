@@ -1145,16 +1145,16 @@ enum SystemRound6PropertyTests {
 
         if testCaptureAllSharing {
           // captureAll populates BOTH allWindowsPolicy and onScreenPolicy caches!
+          let tStart = ProcessInfo.processInfo.systemUptime
           _ = CGWindowSnapshot.captureAll(layerZeroOnly: true)
           let s1 = CGWindowSnapshot.snapshotCacheStats()
           if s1.allMisses < s0.allMisses + 1 {
             return "BUG-127-sys regression: captureAll after invalidate did not record a miss"
           }
-          // Immediate second captureAll & captureOnScreen within 24ms MUST hit cache (unless OS preempted >24ms; check tightly)
-          let tStart = CFAbsoluteTimeGetCurrent()
+          // Immediate second captureAll & captureOnScreen within 24ms from populate start MUST hit cache
           _ = CGWindowSnapshot.captureAll(layerZeroOnly: true)
           _ = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true)
-          let elapsed = CFAbsoluteTimeGetCurrent() - tStart
+          let elapsed = ProcessInfo.processInfo.systemUptime - tStart
           let s2 = CGWindowSnapshot.snapshotCacheStats()
           if elapsed < 0.020 {
             if s2.allHits <= s1.allHits || s2.onScreenHits <= s1.onScreenHits {
@@ -1162,15 +1162,15 @@ enum SystemRound6PropertyTests {
             }
           }
         } else {
+          let tStart = ProcessInfo.processInfo.systemUptime
           _ = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true)
           let s1 = CGWindowSnapshot.snapshotCacheStats()
           if s1.onScreenMisses < s0.onScreenMisses + 1 {
             return "BUG-127-sys regression: captureOnScreen after invalidate did not record a miss"
           }
-          let tStart = CFAbsoluteTimeGetCurrent()
           _ = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true)
           _ = CGWindowSnapshot.captureOnScreen(layerZeroOnly: false)
-          let elapsed = CFAbsoluteTimeGetCurrent() - tStart
+          let elapsed = ProcessInfo.processInfo.systemUptime - tStart
           let s2 = CGWindowSnapshot.snapshotCacheStats()
           if elapsed < 0.020 && s2.onScreenHits < s1.onScreenHits + 2 {
             return "BUG-127-sys regression: 2 rapid captureOnScreen calls within \(Int(elapsed * 1000))ms did not hit cache (s1=\(s1), s2=\(s2))"

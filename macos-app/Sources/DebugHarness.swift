@@ -24,18 +24,66 @@ extension MissionStore {
   private nonisolated static let debugTriggerRank = Dictionary(uniqueKeysWithValues: debugCommandTable.enumerated().map { ($0.element.name, $0.offset) })
   private nonisolated static let debugCommandByName = Dictionary(uniqueKeysWithValues: debugCommandTable.map { ($0.name, $0.run) })
 
+  private final class TriggerScanState: @unchecked Sendable {
+    var pendingWork: DispatchWorkItem?
+    var lastScanAt: TimeInterval = 0
+  }
+
   func startDebugCommandWatcher() {
     ipcWatcherTask?.cancel()
     ipcWatcherTask = Task { [weak self] in
       let stream = AsyncStream<[(String, String)]> { cont in
-        let q = DispatchQueue(label: "macstage.debug.trigger", qos: .utility), emit: @Sendable () -> Void = { let b = Self.drainDebugTriggersSync(); if !b.isEmpty { cont.yield(b) } }
-        q.async(execute: emit); let fd = open("/tmp", O_EVTONLY)
-        let fs: DispatchSourceFileSystemObject? = fd >= 0 ? { let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: q); s.setEventHandler(handler: emit); s.setCancelHandler { close(fd) }; s.resume(); return s }() : nil
-        let timer = DispatchSource.makeTimerSource(queue: q); timer.schedule(deadline: .now() + .seconds(1), repeating: .milliseconds(1200)); timer.setEventHandler(handler: emit); timer.resume()
-        cont.onTermination = { _ in timer.cancel(); fs?.cancel() }
+        let q = DispatchQueue(label: "macstage.debug.trigger", qos: .utility)
+        let state = TriggerScanState()
+        let scanNow: @Sendable () -> Void = {
+          state.lastScanAt = ProcessInfo.processInfo.systemUptime
+          let b = Self.drainDebugTriggersSync()
+          if !b.isEmpty { cont.yield(b) }
+        }
+        let scheduleScan: @Sendable () -> Void = {
+          let now = ProcessInfo.processInfo.systemUptime
+          if now - state.lastScanAt >= 0.12 {
+            state.pendingWork?.cancel(); state.pendingWork = nil
+            scanNow()
+          } else if state.pendingWork == nil {
+            let work = DispatchWorkItem { state.pendingWork = nil; scanNow() }
+            state.pendingWork = work
+            q.asyncAfter(deadline: .now() + 0.12, execute: work)
+          }
+        }
+        q.async(execute: scanNow)
+        let fd = open("/tmp", O_EVTONLY)
+        let fs: DispatchSourceFileSystemObject? = fd >= 0 ? {
+          let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: q)
+          s.setEventHandler(handler: scheduleScan)
+          s.setCancelHandler { close(fd) }
+          s.resume()
+          return s
+        }() : nil
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .milliseconds(1200))
+        timer.setEventHandler(handler: scanNow)
+        timer.resume()
+        cont.onTermination = { _ in q.async { state.pendingWork?.cancel(); state.pendingWork = nil }; timer.cancel(); fs?.cancel() }
       }
-      for await batch in stream { guard !Task.isCancelled, let self else { break }; for (n, r) in batch { Self.debugCommandByName[n]?(self, r.trimmingCharacters(in: .whitespacesAndNewlines), r) } }
+      for await batch in stream {
+        guard !Task.isCancelled, let self, !self.hasShutDown else { break }
+        for (n, r) in batch { Self.debugCommandByName[n]?(self, r.trimmingCharacters(in: .whitespacesAndNewlines), r) }
+      }
     }
+  }
+  private nonisolated static func readCappedTriggerFile(path: String, maxBytes: Int = 65_536) -> String {
+    let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+    guard fd >= 0 else { return "" }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return "" }
+    let toRead = min(maxBytes, max(0, Int(st.st_size)))
+    guard toRead > 0 else { return "" }
+    var buf = [UInt8](repeating: 0, count: toRead)
+    let n = read(fd, &buf, toRead)
+    guard n > 0 else { return "" }
+    return String(decoding: buf[0..<n], as: UTF8.self)
   }
   private nonisolated static func drainDebugTriggersSync() -> [(String, String)] {
     guard let dir = opendir("/tmp") else { return [] }; defer { closedir(dir) }; var matched: [(rank: Int, name: String)] = []
@@ -43,7 +91,11 @@ extension MissionStore {
       let name = withUnsafePointer(to: &e.pointee.d_name) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) } }
       if let rank = debugTriggerRank[name] { matched.append((rank, name)) }
     }
-    return matched.sorted { $0.rank < $1.rank }.map { let p = "/tmp/\($0.name)", c = (try? String(contentsOfFile: p, encoding: .utf8)) ?? ""; try? FileManager.default.removeItem(atPath: p); return ($0.name, c) }
+    return matched.sorted { $0.rank < $1.rank }.map {
+      let p = "/tmp/\($0.name)", c = readCappedTriggerFile(path: p)
+      try? FileManager.default.removeItem(atPath: p)
+      return ($0.name, c)
+    }
   }
 
   func exportSelfVerificationSnapshot(includeImage: Bool = true) {
@@ -58,7 +110,7 @@ extension MissionStore {
       let card: [String: Any] = [
         "id": ent.id, "name": ent.name, "windowCount": ent.windowCount, "headerTitle": hdr, "roi": roiDict, "roiAspect": effectiveROIAspect(for: ent),
         "winWidth": Double(winSz?.width ?? 0), "winHeight": Double(winSz?.height ?? 0), "cardWidth": rect?.width ?? 0, "cardHeight": rect?.height ?? 0,
-        "hasLiveFrame": captureService.layerHost(for: ent.id).latestContents != nil, "isLiveMode": isSpatialCardLive(ent.id), "transcriptTurnCount": txCount,
+        "hasLiveFrame": captureService.existingLayerHost(for: ent.id)?.latestContents != nil, "isLiveMode": isSpatialCardLive(ent.id), "transcriptTurnCount": txCount,
         "appCardFlavor": appSnap?.flavor.rawValue ?? "", "appCardItemsCount": appItems, "digestLineCount": digest?.items.count ?? 0,
         "incomingCount": digest?.items.filter { $0.role == .incoming }.count ?? 0, "outgoingCount": digest?.items.filter { $0.role == .outgoing }.count ?? 0,
       ]
@@ -114,17 +166,28 @@ extension MissionStore {
       flushState(); return
     }
     if CGPreflightScreenCaptureAccess() {
-      Task {
+      Task { [weak self] in
         var wrote = false
         do {
           let shareable = try await LiveWindowCaptureService.sharedShareableContent(maxAgeSeconds: 0.2)
-          if let mainWin = tilingEngine.mainMacStageWindow(), let selfWin = shareable.windows.first(where: { $0.windowID == UInt32(mainWin.windowNumber) }) {
-            let cfg = SCStreamConfiguration(); cfg.width = Int(selfWin.frame.width * 2); cfg.height = Int(selfWin.frame.height * 2); cfg.scalesToFit = true; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.showsCursor = false
+          guard let self, !self.hasShutDown else { return }
+          if let mainWin = self.tilingEngine.mainMacStageWindow(), let selfWin = shareable.windows.first(where: { $0.windowID == UInt32(mainWin.windowNumber) }) {
+            let fw = selfWin.frame.width.isFinite ? selfWin.frame.width : 1440
+            let fh = selfWin.frame.height.isFinite ? selfWin.frame.height : 900
+            let cfg = SCStreamConfiguration()
+            cfg.width = max(1, min(4096, Int((fw * 2).rounded())))
+            cfg.height = max(1, min(4096, Int((fh * 2).rounded())))
+            cfg.scalesToFit = true; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.showsCursor = false
             let cg = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: selfWin), configuration: cfg)
             if let jpg = NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.88]) { try jpg.write(to: imgURL); wrote = true }
           }
         } catch { try? "\(Date()): \(error.localizedDescription)\n".write(to: URL(fileURLWithPath: "/tmp/macstage-dump-error.txt"), atomically: true, encoding: .utf8) }
-        if !wrote { await MainActor.run { if let win = tilingEngine.mainMacStageWindow() { Self.fallbackCacheDisplayJPG(win: win, to: imgURL) } } }
+        if !wrote {
+          await MainActor.run { [weak self] in
+            guard let self, !self.hasShutDown else { return }
+            if let win = self.tilingEngine.mainMacStageWindow() { Self.fallbackCacheDisplayJPG(win: win, to: imgURL) }
+          }
+        }
         flushState()
       }
       return

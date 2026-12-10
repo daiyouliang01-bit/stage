@@ -5,10 +5,30 @@ import SwiftUI
 struct MissionControlRootView: View {
   @EnvironmentObject var store: MissionStore
   private enum ActiveSheet: String, Identifiable { case agentRegistry, commandPalette, settings, cropEditor; var id: String { rawValue } }
+  @State private var lastPresentedSheet: ActiveSheet? = nil
+  private var computedSheet: ActiveSheet? {
+    guard store.viewMode == .spatial else { return nil }
+    if let cid = store.cropEditorEntityId, store.entities.contains(where: { $0.id == cid }) { return .cropEditor }
+    if store.agentRegistryOpen { return .agentRegistry }
+    if store.commandPaletteOpen { return .commandPalette }
+    if store.settingsOpen { return .settings }
+    return nil
+  }
   private var activeSheet: Binding<ActiveSheet?> {
     Binding(
-      get: { guard store.viewMode == .spatial else { return nil }; return store.cropEditorEntityId != nil ? .cropEditor : (store.agentRegistryOpen ? .agentRegistry : (store.commandPaletteOpen ? .commandPalette : (store.settingsOpen ? .settings : nil))) },
-      set: { if $0 == nil { if store.cropEditorEntityId != nil { store.closeCropEditor() }; store.openExclusiveModal(nil) } }
+      get: { computedSheet },
+      set: { next in
+        if next == nil {
+          let dismissed = lastPresentedSheet ?? computedSheet
+          switch dismissed {
+          case .cropEditor: if store.cropEditorEntityId != nil { store.closeCropEditor() }
+          case .agentRegistry: store.dismissModalIfActive(.agentRegistry)
+          case .commandPalette: store.dismissModalIfActive(.commandPalette)
+          case .settings: store.dismissModalIfActive(.settings)
+          case nil: break
+          }
+        }
+      }
     )
   }
   var body: some View {
@@ -33,9 +53,13 @@ struct MissionControlRootView: View {
         VStack { HStack { Spacer(); NotificationBannerCardView(item: banner, palette: p, onTap: { store.focusNotificationSource(banner) }, onDismiss: { store.dismissActiveNotificationBanner() }, onHoverChanged: { store.setNotificationBannerHovered($0) }) }; Spacer() }
           .padding(.top, StageLayout.singleRowTopBarHeight + 8).padding(.trailing, 12).transition(.move(edge: .top).combined(with: .opacity))
       }
-      if let toast = store.toastMessage { VStack { Spacer(); Text(toast).font(.system(size: 12, weight: .medium)).foregroundColor(p.textPrimary).padding(.horizontal, 16).padding(.vertical, 9).stageCapsule(palette: p, material: true, border: p.accent.opacity(0.45)).shadow(radius: 14).padding(.bottom, 64) }.allowsHitTesting(false) }
+      if store.viewMode == .spatial, let toast = store.toastMessage { VStack { Spacer(); Text(toast).font(.system(size: 12, weight: .medium)).foregroundColor(p.textPrimary).padding(.horizontal, 16).padding(.vertical, 9).stageCapsule(palette: p, material: true, border: p.accent.opacity(0.45)).shadow(radius: 14).padding(.bottom, 64) }.allowsHitTesting(false) }
     }
-    .onChange(of: store.viewMode) { _, _ in store.syncNotificationBannerPanel() }.onChange(of: store.hasBlockingModal) { _, _ in store.syncNotificationBannerPanel() }.onChange(of: store.theme) { _, _ in store.syncNotificationBannerPanel() }
+    .onChange(of: computedSheet) { _, next in lastPresentedSheet = next }
+    .onChange(of: store.entities) { _, ents in
+      if let cid = store.cropEditorEntityId, !ents.contains(where: { $0.id == cid }) { store.closeCropEditor() }
+    }
+    .onChange(of: store.hasBlockingModal) { _, _ in store.syncNotificationBannerPanel() }
     .preferredColorScheme(store.theme == .dusk ? .dark : .light).background(SpatialWindowConfigurator())
     .sheet(item: activeSheet) { sheet in
       Group {
@@ -43,7 +67,15 @@ struct MissionControlRootView: View {
         case .agentRegistry: AgentRegistryModalView()
         case .commandPalette: CommandPaletteModalView()
         case .settings: QuickSettingsModalView()
-        case .cropEditor: if let cid = store.cropEditorEntityId, let ent = store.entities.first(where: { $0.id == cid }) { ROICropEditorSheet(entity: ent) }
+        case .cropEditor:
+          if let cid = store.cropEditorEntityId, let ent = store.entities.first(where: { $0.id == cid }) {
+            ROICropEditorSheet(entity: ent)
+          } else {
+            VStack(spacing: 10) {
+              Text("目标窗口已关闭").font(.system(size: 13, weight: .medium))
+              Button("关闭") { store.closeCropEditor() }.buttonStyle(.borderedProminent)
+            }.padding(24).onAppear { store.closeCropEditor() }
+          }
         }
       }.environmentObject(store)
     }
@@ -53,16 +85,30 @@ struct MissionControlRootView: View {
 private struct SpatialWindowConfigurator: NSViewRepresentable {
   final class AnchorView: NSView {
     private weak var configuredWindow: NSWindow?
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
-    override func layout() { super.layout(); apply() }
-    func apply() {
+    private var applyScheduled = false
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); scheduleApply() }
+    override func layout() { super.layout(); scheduleApply() }
+    func scheduleApply() {
+      guard window != nil, !applyScheduled else { return }
+      applyScheduled = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.applyScheduled = false
+        self.apply()
+      }
+    }
+    private func apply() {
       guard let win = window else { return }; let firstAttach = configuredWindow !== win
       if !firstAttach && win.titlebarSeparatorStyle == .none && win.titlebarAppearsTransparent && win.titleVisibility == .hidden { return }
-      configuredWindow = win; MainActor.assumeIsolated { AppDelegate.configureMainWindow(win); if firstAttach { AppDelegate.syncMainWindowToVisibleFrame(win) } }
+      configuredWindow = win
+      MainActor.assumeIsolated {
+        AppDelegate.configureMainWindow(win)
+        if firstAttach, AppDelegate.sharedStore?.viewMode != .stage { AppDelegate.syncMainWindowToVisibleFrame(win) }
+      }
     }
   }
   func makeNSView(context: Context) -> AnchorView { AnchorView() }
-  func updateNSView(_ nsView: AnchorView, context: Context) { nsView.apply() }
+  func updateNSView(_ nsView: AnchorView, context: Context) { nsView.scheduleApply() }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -98,15 +144,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); MainActor.assumeIsolated { Self.sharedStore?.start() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-      for win in NSApp.windows where !(win is NSPanel) && win.identifier?.rawValue != "MacStageMainBackdrop" {
-        MainActor.assumeIsolated { Self.configureMainWindow(win); if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }; Self.syncMainWindowToVisibleFrame(win) }
+      MainActor.assumeIsolated {
+        guard Self.sharedStore?.viewMode != .stage else { return }
+        for win in NSApp.windows where !(win is NSPanel) && win.identifier?.rawValue != "MacStageMainBackdrop" {
+          Self.configureMainWindow(win)
+          if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
+          Self.syncMainWindowToVisibleFrame(win)
+        }
       }
     }
   }
   func applicationWillTerminate(_ notification: Notification) { MainActor.assumeIsolated { Self.sharedStore?.shutdown() } }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if NSApp.windows.contains(where: { $0.identifier?.rawValue == "MacStageMainBackdrop" && $0.isVisible }) { return false }
+    if let backdrop = NSApp.windows.first(where: { $0.identifier?.rawValue == "MacStageMainBackdrop" && $0.isVisible }) {
+      backdrop.orderFront(nil)
+      return false
+    }
     if let mainWin = NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "MacStageMainBackdrop" && $0.frame.width > 400 }) {
       CATransaction.begin(); CATransaction.setDisableActions(true)
       MainActor.assumeIsolated { Self.configureMainWindow(mainWin); Self.syncMainWindowToVisibleFrame(mainWin) }
@@ -123,9 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   @MainActor init() { let c = MissionStore(); _store = StateObject(wrappedValue: c); AppDelegate.sharedStore = c }
   private func cmd(_ t: String, _ a: StageShortcutAction, key: KeyEquivalent) -> some View { Button(t) { _ = store.handleStageShortcut(a, fromMenuCommand: true) }.keyboardShortcut(key, modifiers: [.control, .option]).disabled(!store.globalShortcutsEnabled) }
   var body: some Scene {
-    WindowGroup { MissionControlRootView().environmentObject(store).frame(minWidth: 960, minHeight: 640).onAppear { store.start() } }
+    Window("MacStage", id: "main") { MissionControlRootView().environmentObject(store).frame(minWidth: 960, minHeight: 640).onAppear { store.start() } }
       .windowStyle(.hiddenTitleBar).defaultSize(width: 1480, height: 920)
       .commands {
+        CommandGroup(replacing: .newItem) {}
         CommandGroup(after: .toolbar) {
           Button("命令面板") { _ = store.handleStageShortcut(.toggleCommandPalette, fromMenuCommand: true) }.keyboardShortcut("k", modifiers: .command)
           Button("快捷设置") { _ = store.handleStageShortcut(.toggleSettings, fromMenuCommand: true) }.keyboardShortcut(",", modifiers: .command); Divider()

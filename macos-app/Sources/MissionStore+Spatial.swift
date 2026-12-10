@@ -1,6 +1,125 @@
 import Cocoa
+import Darwin
 import Foundation
+import os
 import SwiftUI
+
+private final class DarkModeScriptRunner: @unchecked Sendable {
+  static let shared = DarkModeScriptRunner()
+  private let queue = DispatchQueue(label: "macstage.appearance.osascript", qos: .userInitiated)
+  private let stateLock = NSLock()
+  private var activeProcess: Process?
+
+  private func cancelActiveProcess() {
+    let prev: Process? = stateLock.withLock { let p = activeProcess; activeProcess = nil; return p }
+    if let prev, prev.isRunning {
+      let pid = prev.processIdentifier
+      prev.terminate()
+      if pid > 0 {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+          if prev.isRunning { kill(pid, SIGKILL) }
+        }
+      }
+    }
+  }
+
+  func runAsync(dark: Bool, timeoutSeconds: TimeInterval, captureError: Bool, completion: @escaping @Sendable (Int32, String) -> Void) {
+    cancelActiveProcess()
+    queue.async { [self] in
+      let result = executeSyncOnSerialQueue(dark: dark, timeoutSeconds: timeoutSeconds, captureError: captureError)
+      completion(result.0, result.1)
+    }
+  }
+
+  func runExitRestoreBounded(dark: Bool, timeoutSeconds: TimeInterval = 0.5) {
+    cancelActiveProcess()
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to \(dark ? "true" : "false")"]
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    let sem = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in sem.signal() }
+    do {
+      try p.run()
+      let pid = p.processIdentifier
+      let clampedTimeout = max(0.1, min(0.5, timeoutSeconds))
+      if sem.wait(timeout: .now() + clampedTimeout) == .timedOut, p.isRunning {
+        p.terminate()
+        if pid > 0 {
+          usleep(120_000)
+          if p.isRunning { kill(pid, SIGKILL) }
+        }
+      }
+    } catch {}
+  }
+
+  private func executeSyncOnSerialQueue(dark: Bool, timeoutSeconds: TimeInterval, captureError: Bool) -> (Int32, String) {
+    let p = Process()
+    let pipe = captureError ? Pipe() : nil
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to \(dark ? "true" : "false")"]
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = pipe ?? FileHandle.nullDevice
+
+    let errBuf = OSAllocatedUnfairLock<Data>(initialState: Data())
+    let maxErrBytes = 65_536
+    let sem = DispatchSemaphore(value: 0)
+    let didSignal = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let signalOnce: @Sendable () -> Void = {
+      let should = didSignal.withLock { if $0 { return false }; $0 = true; return true }
+      if should { sem.signal() }
+    }
+    if let readHandle = pipe?.fileHandleForReading {
+      readHandle.readabilityHandler = { h in
+        let chunk = (try? h.read(upToCount: 4096)) ?? Data()
+        if chunk.isEmpty {
+          h.readabilityHandler = nil
+          return
+        }
+        errBuf.withLock { buf in
+          if buf.count < maxErrBytes {
+            buf.append(chunk.prefix(maxErrBytes - buf.count))
+          }
+        }
+      }
+    }
+    p.terminationHandler = { _ in signalOnce() }
+    stateLock.withLock { activeProcess = p }
+    defer {
+      stateLock.withLock { if activeProcess === p { activeProcess = nil } }
+      if let rh = pipe?.fileHandleForReading { rh.readabilityHandler = nil; try? rh.close() }
+      if let wh = pipe?.fileHandleForWriting { try? wh.close() }
+    }
+    do {
+      try p.run()
+      try? pipe?.fileHandleForWriting.close()
+      let pid = p.processIdentifier
+      let clampedTimeout = max(0.2, min(5.0, timeoutSeconds))
+      if sem.wait(timeout: .now() + clampedTimeout) == .timedOut, p.isRunning {
+        p.terminate()
+        if sem.wait(timeout: .now() + 0.2) == .timedOut, p.isRunning, pid > 0 {
+          kill(pid, SIGKILL)
+          _ = sem.wait(timeout: .now() + 0.15)
+        }
+      }
+      if let rh = pipe?.fileHandleForReading {
+        rh.readabilityHandler = nil
+        if let tail = try? rh.read(upToCount: 4096), !tail.isEmpty {
+          errBuf.withLock { buf in
+            if buf.count < maxErrBytes { buf.append(tail.prefix(maxErrBytes - buf.count)) }
+          }
+        }
+      }
+      let errStr = errBuf.withLock { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+      return (p.isRunning ? -1 : p.terminationStatus, errStr)
+    } catch {
+      return (-1, error.localizedDescription)
+    }
+  }
+}
 
 extension MissionStore {
   nonisolated static func clampedSpatialRect(_ rect: SpatialRect, containerWidth: Double, maxBottom: Double = 2400) -> SpatialRect {
@@ -34,7 +153,7 @@ extension MissionStore {
     customCropROIs[entityId] = roi?.clamped(); syncCaptureTargets(); storage.saveSetting(key: "crop_rois", value: customCropROIs)
     if let e = entities.first(where: { $0.id == entityId }) {
       if let ex = spatialRects[entityId] { updateSpatialRect(entityId, rect: SpatialRect(x: ex.x, y: ex.y, width: ex.width, height: min(740, max(190, (ex.width / effectiveROIAspect(for: e)).rounded())) + 64), persist: true) }
-      Task { await captureService.captureImmediate(for: e.id) }
+      Task { [weak self] in guard let self, !self.hasShutDown else { return }; await self.captureService.captureImmediate(for: e.id) }
     }
     showToast(roi == nil ? "已恢复智能完整景框" : "已保存自定义取景框并适配卡片比例")
   }
@@ -65,7 +184,12 @@ extension MissionStore {
   func updateSpatialRect(_ entityId: String, rect: SpatialRect, persist: Bool) {
     spatialRects[entityId] = Self.clampedSpatialRect(rect, containerWidth: spatialContainerWidth, maxBottom: (spatialRects.values.map { $0.y + $0.height }.max() ?? 1200) + 1200)
     guard persist else { return }; syncCaptureTargets(); spatialPersistTask?.cancel()
-    spatialPersistTask = Task { try? await Task.sleep(nanoseconds: 350_000_000); if !Task.isCancelled { storage.saveSetting(key: "spatial_geometries", value: spatialRects) } }
+    spatialPersistTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 350_000_000)
+      guard !Task.isCancelled, let self, !self.hasShutDown else { return }
+      self.storage.saveSetting(key: "spatial_geometries", value: self.spatialRects)
+      self.spatialPersistTask = nil
+    }
   }
   func autoLayoutRects(containerWidth: Double) -> [String: SpatialRect] {
     let pad = 20.0, gap = 18.0, minW = 380.0, usable = max(minW, (containerWidth.isFinite ? containerWidth : 1400) - pad * 2)
@@ -91,8 +215,44 @@ extension MissionStore {
     DispatchQueue.global(qos: .userInitiated).async { body(AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: hint, windowId: wid)) }
   }
   func closeEntityWindow(_ entity: StageEntity) {
-    guard entity.pid > 0, entity.windowCount > 0 else { return }; guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能关闭窗口"); return }; let name = entity.name
-    withEntityAXWindow(entity) { [weak self] win in var ok = false, btn: CFTypeRef?; if let win, AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &btn) == .success, let el = AXWindowGateway.asAXElement(btn) { ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success }; DispatchQueue.main.async { self?.showToast(ok ? "已关闭 \(name) 的窗口" : "\(name) 没有可关闭的窗口") } }
+    guard entity.pid > 0, entity.windowCount > 0 else { return }
+    guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能关闭窗口"); return }
+    let pid = pid_t(entity.pid)
+    guard Self.canSafelyQuit(pid: pid), let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
+      showToast("\(entity.name) 进程已结束"); return
+    }
+    let entBid = entity.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !entBid.isEmpty && !entBid.lowercased().hasPrefix("unknown."), let rBid = running.bundleIdentifier, rBid.caseInsensitiveCompare(entBid) != .orderedSame {
+      showToast("无法关闭 \(entity.name)（窗口进程已变更）"); return
+    }
+    let name = entity.windowBadge ?? entity.name, entityId = entity.id
+    withEntityAXWindow(entity) { [weak self] win in
+      var ok = false, btn: CFTypeRef?
+      if let win {
+        AXWindowGateway.applyTimeout(win, seconds: 0.4)
+        if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &btn) == .success, let el = AXWindowGateway.asAXElement(btn) {
+          AXWindowGateway.applyTimeout(el, seconds: 0.4)
+          ok = AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+        }
+      }
+      DispatchQueue.main.async {
+        guard let self, !self.hasShutDown else { return }
+        if ok {
+          if self.spatialPeekEntityId == entityId { self.closeSpatialPeek(restoreWindow: false) }
+          _ = self.tilingEngine.releaseBorrowedWindowForQuit(entityId: entityId, pid: pid)
+          _ = self.tilingEngine.releaseSlotReservation(entityId: entityId, bundleId: "", pid: pid)
+          self.showToast("已关闭「\(name)」的窗口")
+          Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !self.hasShutDown else { return }
+            await self.refreshEntities()
+            if self.viewMode == .stage && self.isPerimeterStageActive { self.perimeterStage.syncStageLayout(forceRetile: true) }
+          }
+        } else {
+          self.showToast("\(name) 没有可关闭的窗口")
+        }
+      }
+    }
   }
   func toggleCollapseEntityCard(_ entity: StageEntity) {
     let col = !spatialCollapsedIds.contains(entity.id); if col { spatialCollapsedIds.insert(entity.id) } else { spatialCollapsedIds.remove(entity.id) }
@@ -101,15 +261,15 @@ extension MissionStore {
     withEntityAXWindow(entity) { if let win = $0 { AXWindowGateway.setBool(win, attribute: kAXMinimizedAttribute as CFString, value: col) } }
   }
   func openCropEditor(_ entityId: String) { openExclusiveModal(nil); tilingEngine.undockAndRestore(reactivateMacStage: false, restoreWindows: false); cropEditorEntityId = entityId; syncCaptureTargets() }
-  func closeCropEditor() { cropEditorEntityId = nil; syncCaptureTargets() }
+  func closeCropEditor() { guard cropEditorEntityId != nil else { return }; cropEditorEntityId = nil; syncCaptureTargets() }
 
   func openSpatialPeek(_ entityId: String) {
-    guard viewMode == .spatial, !perimeterStage.isActive, let e = entities.first(where: { $0.id == entityId }) else { return }
+    guard viewMode == .spatial, !isPerimeterStageActive, let e = entities.first(where: { $0.id == entityId }) else { return }
     guard e.windowCount > 0, e.pid > 0 else { showToast("\(e.name) 没有可放大的窗口，双击可进入聚焦"); return }; guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能放大真实窗口"); return }
     guard let vf = (tilingEngine.mainMacStageWindow()?.screen ?? NSScreen.main)?.visibleFrame else { return }
     let w = min(vf.width * 0.78, 1500), h = min(vf.height * 0.86, 1000), rect = NSRect(x: vf.midX - w / 2, y: vf.midY - h / 2, width: w, height: h)
-    recordEntityUse(entityId); activeEntityId = entityId; bringToFront(entityId); spatialPeekEntityId = entityId; tilingEngine.isSpatialPeekActive = true
-    if spatialPeekActivateObserver == nil { spatialPeekActivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { guard let self, self.viewMode == .spatial, !self.perimeterStage.isActive else { return }; self.closeSpatialPeek() } } }
+    recordEntityUse(entityId); if activeEntityId != entityId { activeEntityId = entityId }; bringToFront(entityId); spatialPeekEntityId = entityId; tilingEngine.isSpatialPeekActive = true
+    if spatialPeekActivateObserver == nil { spatialPeekActivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { guard let self, !self.hasShutDown, self.viewMode == .spatial, !self.isPerimeterStageActive else { return }; self.closeSpatialPeek() } } }
     tilingEngine.tileRealWindows(slots: [(e, rect)], activeEntityId: entityId, activateTargetApp: true)
   }
   func closeSpatialPeek(restoreWindow: Bool = true) {
@@ -123,7 +283,11 @@ extension MissionStore {
   func installSystemAppearanceObserver() {
     guard systemThemeObserver == nil else { return }
     systemThemeObserver = DistributedNotificationCenter.default().addObserver(forName: .init("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { [weak self] _ in
-      Task { @MainActor [weak self] in guard let self, Date() >= self.suppressSystemThemeObserverUntil, self.themePreference == .system else { return }; let r: ThemeTone = self.isSystemCurrentlyDark() ? .dusk : .gallery; if self.theme != r { self.applyThemeTone(r) } }
+      MainActor.assumeIsolated {
+        guard let self, !self.hasShutDown, Date() >= self.suppressSystemThemeObserverUntil, self.themePreference == .system else { return }
+        let r: ThemeTone = self.isSystemCurrentlyDark() ? .dusk : .gallery
+        if self.theme != r { self.applyThemeTone(r) }
+      }
     }
   }
   func removeSystemAppearanceObserver() { if let o = systemThemeObserver { DistributedNotificationCenter.default().removeObserver(o); systemThemeObserver = nil } }
@@ -134,11 +298,14 @@ extension MissionStore {
   private func overrideSystemDark(_ dark: Bool, notify: Bool) { if originalSystemDarkMode == nil { originalSystemDarkMode = isSystemCurrentlyDark() }; didOverrideSystemAppearance = true; applySystemDarkMode(dark, notifyOnError: notify) }
 
   func setThemePreference(_ pref: ThemePreference, userInitiated: Bool = true) {
-    themePreference = pref; if userInitiated { hasExplicitThemePreference = true; storage.saveSetting(key: "theme_preference", value: pref.rawValue) }
+    if themePreference != pref { themePreference = pref }
+    if userInitiated { hasExplicitThemePreference = true; storage.saveSetting(key: "theme_preference", value: pref.rawValue) }
     if pref == .system {
       let restored = (didOverrideSystemAppearance && syncAppsWithStageTheme) ? originalSystemDarkMode : nil; didOverrideSystemAppearance = false; originalSystemDarkMode = nil
       if let orig = restored { applySystemDarkMode(orig, notifyOnError: false) }
-      let res: ThemeTone = (restored ?? isSystemCurrentlyDark()) ? .dusk : .gallery; lastAppearanceSyncError = nil; applyThemeTone(res)
+      let res: ThemeTone = (restored ?? isSystemCurrentlyDark()) ? .dusk : .gallery
+      if lastAppearanceSyncError != nil { lastAppearanceSyncError = nil }
+      applyThemeTone(res)
       if userInitiated { showToast("外观已设为跟随电脑（当前\(res == .dusk ? "黑夜" : "白天")）") }; return
     }
     let dark = pref == .dusk; applyThemeTone(dark ? .dusk : .gallery)
@@ -147,7 +314,7 @@ extension MissionStore {
   }
   func setSyncAppsWithStageTheme(_ enabled: Bool) {
     guard syncAppsWithStageTheme != enabled else { return }; syncAppsWithStageTheme = enabled; storage.saveSetting(key: "sync_apps_theme", value: enabled)
-    guard enabled else { lastAppearanceSyncError = nil; showToast("已关闭系统外观同步（仅切换 MacStage 自身）"); return }
+    guard enabled else { if lastAppearanceSyncError != nil { lastAppearanceSyncError = nil }; showToast("已关闭系统外观同步（仅切换 MacStage 自身）"); return }
     guard themePreference != .system else { showToast("已开启所有 App 跟随（切到白天/黑夜时生效）"); return }
     hasExplicitThemePreference = true; storage.saveSetting(key: "theme_preference", value: themePreference.rawValue); overrideSystemDark(themePreference == .dusk, notify: true); showToast("已开启所有 App 跟随 Stage 外观")
   }
@@ -157,23 +324,26 @@ extension MissionStore {
   }
   func restoreSystemAppearanceOnExitIfNeeded() {
     guard restoreSystemThemeOnExit, didOverrideSystemAppearance, let orig = originalSystemDarkMode else { return }
-    didOverrideSystemAppearance = false; originalSystemDarkMode = nil; if isSystemCurrentlyDark() != orig { _ = Self.runDarkModeScript(dark: orig, timeoutSeconds: 1.0, captureError: false) }
+    didOverrideSystemAppearance = false; originalSystemDarkMode = nil
+    if isSystemCurrentlyDark() != orig { DarkModeScriptRunner.shared.runExitRestoreBounded(dark: orig, timeoutSeconds: 0.5) }
   }
   func applySystemDarkMode(_ dark: Bool, notifyOnError: Bool) {
-    appearanceSyncGeneration &+= 1; let gen = appearanceSyncGeneration; if isSystemCurrentlyDark() == dark { lastAppearanceSyncError = nil; return }; suppressSystemThemeObserverUntil = Date().addingTimeInterval(1.8)
-    Task.detached(priority: .userInitiated) {
-      let (code, err) = Self.runDarkModeScript(dark: dark, timeoutSeconds: 5.0, captureError: true)
-      await MainActor.run { [weak self] in
-        guard let self, self.appearanceSyncGeneration == gen else { return }
-        if code == 0 { self.lastAppearanceSyncError = nil } else if err.contains("-1743") || err.localizedCaseInsensitiveContains("not authorized") { self.lastAppearanceSyncError = "缺少「自动化 → 系统事件」权限，无法同步其他 App 外观"; if notifyOnError { self.showToast("需授权控制「系统事件」才能同步所有 App 外观（按 ⌘, 打开设置前往授权）") } } else { self.lastAppearanceSyncError = "系统外观同步失败：\(err.isEmpty ? "osascript 退出码 \(code)" : String(err.prefix(90)))"; if notifyOnError { self.showToast("系统外观同步失败，请在快捷设置中查看权限") } }
+    appearanceSyncGeneration &+= 1; let gen = appearanceSyncGeneration
+    if isSystemCurrentlyDark() == dark { if lastAppearanceSyncError != nil { lastAppearanceSyncError = nil }; return }
+    suppressSystemThemeObserverUntil = Date().addingTimeInterval(1.8)
+    DarkModeScriptRunner.shared.runAsync(dark: dark, timeoutSeconds: 4.0, captureError: true) { [weak self] code, err in
+      Task { @MainActor [weak self] in
+        guard let self, !self.hasShutDown, self.appearanceSyncGeneration == gen else { return }
+        if code == 0 {
+          if self.lastAppearanceSyncError != nil { self.lastAppearanceSyncError = nil }
+        } else if err.contains("-1743") || err.localizedCaseInsensitiveContains("not authorized") {
+          self.lastAppearanceSyncError = "缺少「自动化 → 系统事件」权限，无法同步其他 App 外观"
+          if notifyOnError { self.showToast("需授权控制「系统事件」才能同步所有 App 外观（按 ⌘, 打开设置前往授权）") }
+        } else {
+          self.lastAppearanceSyncError = "系统外观同步失败：\(err.isEmpty ? "osascript 退出码 \(code)" : String(err.prefix(90)))"
+          if notifyOnError { self.showToast("系统外观同步失败，请在快捷设置中查看权限") }
+        }
       }
     }
-  }
-  private nonisolated static func runDarkModeScript(dark: Bool, timeoutSeconds: TimeInterval, captureError: Bool) -> (Int32, String) {
-    let p = Process(), pipe = captureError ? Pipe() : nil, sem = DispatchSemaphore(value: 0)
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); p.arguments = ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to \(dark ? "true" : "false")"]
-    p.standardOutput = FileHandle.nullDevice; p.standardError = pipe ?? FileHandle.nullDevice; p.terminationHandler = { _ in sem.signal() }
-    do { try p.run(); let to = DispatchWorkItem { [weak p] in if p?.isRunning == true { p?.terminate() } }; DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: to); let d = pipe?.fileHandleForReading.readDataToEndOfFile(); _ = sem.wait(timeout: .now() + timeoutSeconds); to.cancel(); try? pipe?.fileHandleForReading.close(); return (p.isRunning ? -1 : p.terminationStatus, d.map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "") }
-    catch { try? pipe?.fileHandleForReading.close(); return (-1, error.localizedDescription) }
   }
 }

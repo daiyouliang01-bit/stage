@@ -95,10 +95,22 @@ func formatByteSize(_ bytes: Int64) -> String {
 func formatByteSize(_ bytes: Int) -> String { formatByteSize(Int64(bytes)) }
 @MainActor enum StageActivity { static var isIdle = false; static func sleepNanos(_ base: UInt64) -> UInt64 { isIdle ? base * StageTiming.idleSlowdownFactor : base } }
 enum MarkdownLite {
+  private static let maxCachedTextBytes = 32_768
   private final class Box<T> { let value: T; init(_ v: T) { value = v } }
-  private static func makeCache<T>(_ n: Int) -> NSCache<NSString, Box<T>> { let c = NSCache<NSString, Box<T>>(); c.countLimit = n; return c }
-  private static let cache: NSCache<NSString, Box<AttributedString>> = makeCache(600), blocksCache: NSCache<NSString, Box<[(isCode: Bool, lang: String, content: String)]>> = makeCache(400)
-  private static func cached<T>(_ k: String, in s: NSCache<NSString, Box<T>>, _ build: () -> T) -> T { let ns = k as NSString; if let hit = s.object(forKey: ns) { return hit.value }; let v = build(); s.setObject(Box(v), forKey: ns); return v }
+  private static func makeCache<T>(_ n: Int, costLimit: Int) -> NSCache<NSString, Box<T>> {
+    let c = NSCache<NSString, Box<T>>(); c.countLimit = n; c.totalCostLimit = costLimit; return c
+  }
+  private static let cache: NSCache<NSString, Box<AttributedString>> = makeCache(400, costLimit: 8 * 1024 * 1024)
+  private static let blocksCache: NSCache<NSString, Box<[(isCode: Bool, lang: String, content: String)]>> = makeCache(300, costLimit: 8 * 1024 * 1024)
+  private static func cached<T>(_ k: String, in s: NSCache<NSString, Box<T>>, _ build: () -> T) -> T {
+    let byteLen = k.utf8.count
+    guard byteLen <= maxCachedTextBytes else { return build() }
+    let ns = k as NSString
+    if let hit = s.object(forKey: ns) { return hit.value }
+    let v = build()
+    s.setObject(Box(v), forKey: ns, cost: max(64, byteLen * 3))
+    return v
+  }
   static func render(_ text: String) -> AttributedString { cached(text, in: cache) { parse(text) } }
   static func parse(_ text: String) -> AttributedString {
     let src = text.split(separator: "\n", omittingEmptySubsequences: false).map { rewriteLinePrefix(String($0)) }.joined(separator: "\n")

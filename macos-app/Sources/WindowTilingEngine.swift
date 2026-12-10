@@ -6,12 +6,18 @@ import SwiftUI
 
 struct BorrowJournalEntry: Codable, Equatable, Sendable {
   let entityId: String; let pid: Int; let bundleId: String?; let windowTitle: String; let x, y, width, height: Double
-  var windowId: Int? = nil, wasMinimized: Bool? = nil, wasHidden: Bool? = nil
+  var windowId: Int? = nil, wasMinimized: Bool? = nil, wasHidden: Bool? = nil, processLaunchEpoch: Double? = nil
 }
 
 struct BorrowJournalStateMachine: Equatable, Sendable {
+  private static let maxRecentlyRestoredEntries = 128
   private(set) var activeJournals: [String: BorrowJournalEntry] = [:], recentlyRestoredJournals: [String: BorrowJournalEntry] = [:], diskSnapshot: [String: BorrowJournalEntry] = [:]
   private(set) var journalEpoch: UInt64 = 0, lastRestoreEpoch: UInt64 = 0, isBorrowingActive = false, lastUndockRestoredWindows = true
+  private mutating func capRecentlyRestored() {
+    guard recentlyRestoredJournals.count > Self.maxRecentlyRestoredEntries else { return }
+    let drop = recentlyRestoredJournals.keys.sorted().prefix(recentlyRestoredJournals.count - Self.maxRecentlyRestoredEntries)
+    for k in drop { recentlyRestoredJournals.removeValue(forKey: k) }
+  }
   mutating func beginBatch() -> UInt64 { isBorrowingActive = true; lastUndockRestoredWindows = false; return journalEpoch }
   @discardableResult mutating func recordBorrow(_ entry: BorrowJournalEntry) -> Bool { isBorrowingActive = true; lastUndockRestoredWindows = false; recentlyRestoredJournals.removeValue(forKey: entry.entityId); guard activeJournals[entry.entityId] == nil else { return false }; activeJournals[entry.entityId] = entry; journalEpoch &+= 1; return true }
   mutating func handleBatchOutcome(entityId: String, createdJournal: BorrowJournalEntry?, batchEpoch: UInt64, isCurrentIncoming: Bool = true) -> BorrowJournalEntry? {
@@ -21,9 +27,17 @@ struct BorrowJournalStateMachine: Equatable, Sendable {
     if isBorrowingActive { recentlyRestoredJournals.removeValue(forKey: entityId) }; return nil
   }
   mutating func completeDepartingRestore(entityIds: [String]) { if entityIds.reduce(false, { activeJournals.removeValue(forKey: $1) != nil || $0 }) { journalEpoch &+= 1 } }
-  @discardableResult mutating func popJournal(entityId: String) -> BorrowJournalEntry? { guard let e = activeJournals.removeValue(forKey: entityId) else { return nil }; recentlyRestoredJournals[entityId] = e; journalEpoch &+= 1; return e }
+  @discardableResult mutating func popJournal(entityId: String) -> BorrowJournalEntry? { guard let e = activeJournals.removeValue(forKey: entityId) else { return nil }; recentlyRestoredJournals[entityId] = e; capRecentlyRestored(); journalEpoch &+= 1; return e }
+  @discardableResult mutating func purgeTerminatedPid(_ pid: Int) -> [String] {
+    guard pid > 0 else { return [] }
+    let deadIds = activeJournals.values.filter { $0.pid == pid }.map(\.entityId)
+    for id in deadIds { activeJournals.removeValue(forKey: id) }
+    recentlyRestoredJournals = recentlyRestoredJournals.filter { $0.value.pid != pid }
+    if !deadIds.isEmpty { journalEpoch &+= 1 }
+    return deadIds
+  }
   mutating func lazyUndock() { isBorrowingActive = false; lastUndockRestoredWindows = false }
-  mutating func restoreUndock() -> (toRestore: [BorrowJournalEntry], epoch: UInt64) { isBorrowingActive = false; lastUndockRestoredWindows = true; let entries = Array(activeJournals.values); for (k, v) in activeJournals { recentlyRestoredJournals[k] = v }; activeJournals.removeAll(); journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return (entries, journalEpoch) }
+  mutating func restoreUndock() -> (toRestore: [BorrowJournalEntry], epoch: UInt64) { isBorrowingActive = false; lastUndockRestoredWindows = true; let entries = Array(activeJournals.values); for (k, v) in activeJournals { recentlyRestoredJournals[k] = v }; capRecentlyRestored(); activeJournals.removeAll(); journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return (entries, journalEpoch) }
   @discardableResult mutating func commitDiskSync(expectedEpoch: UInt64) -> Bool { guard expectedEpoch == journalEpoch else { return false }; diskSnapshot = activeJournals; return true }
   mutating func crashRecover() -> [BorrowJournalEntry] { let entries = Array(diskSnapshot.values); activeJournals.removeAll(); recentlyRestoredJournals.removeAll(); diskSnapshot.removeAll(); isBorrowingActive = false; lastUndockRestoredWindows = true; journalEpoch &+= 1; lastRestoreEpoch = journalEpoch; return entries }
 }
@@ -38,31 +52,94 @@ final class WindowTilingEngine: ObservableObject {
   var activeJournalCount: Int { journalState.activeJournals.count }; var persistedCapabilityCount: Int { capabilityStore.count }; var usesDedicatedRestoreQueue: Bool { true }
   var onNativeFullScreenSkipped: ((_ entityId: String, _ name: String) -> Void)?; nonisolated static let maxCredibleMinWidth: CGFloat = 3200; static let slowResizeThresholdMs = 800
 
+  private nonisolated static let log = Logger(subsystem: "local.macstage.desktop", category: "tiling")
   private var journalState = BorrowJournalStateMachine(), borrowedWindowRefs: [String: AXUIElement] = [:], latestIncomingIds: Set<String> = [], slowResizeEntityIds: Set<String> = [], positionReturnedIds: Set<String> = []
   private var settleWorkItems: [String: [DispatchWorkItem]] = [:], settleTargetKeys: [String: String] = [:]
-  private let journalPath = AppPaths.recoveryJournalPath, legacyJournalPath = "/tmp/macstage-viewport-journal.json"
+  private let journalPath = AppPaths.recoveryJournalPath, recoveringJournalPath = AppPaths.recoveryJournalPath.replacingOccurrences(of: "viewport-journal.json", with: "viewport-journal.recovering.json"), legacyJournalPath = "/tmp/macstage-viewport-journal.json"
   private let axTilerQueue = DispatchQueue(label: "macstage.ax.tiler", qos: .userInteractive), restoreQueue = DispatchQueue(label: "macstage.ax.restore", qos: .userInteractive)
   private let journalIOQueue = DispatchQueue(label: "macstage.journal.io", qos: .utility), prewarmQueue = DispatchQueue(label: "macstage.ax.prewarm", qos: .utility)
   private weak var capabilityStorage: StorageService?; private var capabilitySaveWorkItem: DispatchWorkItem?; private var tilingGeneration = 0
+  private var isInitialRecoveryInFlight = false, hasPendingRecoveryWaitingForAuth = false, pendingPostRecoveryActions: [@MainActor () -> Void] = []
+  private var initialRecoveryTimeoutWork: DispatchWorkItem?
   private nonisolated let generationLock = OSAllocatedUnfairLock(initialState: 0), journalEpochLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+  private nonisolated let entityEpochLock = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
   private struct TileJobSpec { let entityId, bundleId, windowTitle, appName: String; let pid: Int; let windowId: Int?; let appKitRect: NSRect; let sourceBoundsQuartz: CGRect?; let hasJournal: Bool; let cachedWin: AXUIElement?; let capabilities: WindowCapabilities }
   private struct TileJobOutcome { let job: TileJobSpec; let pid: pid_t; let createdJournal: BorrowJournalEntry?; let finalScreenRect, fittedAppKitRect: NSRect; let resolvedWinId: Int?; let timing: String; let winRef: AXUIElement; let setMs: Int; let completedPhase2, alreadySettled: Bool; let updatedCapabilities: WindowCapabilities }
+  private struct LossyJournalEntry: Decodable { let value: BorrowJournalEntry?; init(from decoder: Decoder) { value = try? BorrowJournalEntry(from: decoder) } }
 
   init() { scheduleJournalBackupRestoreIfNeeded() }
   nonisolated static func shouldRestoreWindow(expectedBundleId: String?, runningBundleId: String?) -> Bool { guard let exp = expectedBundleId, !exp.isEmpty, !exp.lowercased().hasPrefix("unknown.") else { return true }; guard let run = runningBundleId, !run.isEmpty else { return false }; return run.caseInsensitiveCompare(exp) == .orderedSame }
+  nonisolated static func canSafelyRestoreEntry(_ entry: BorrowJournalEntry, runningApp: NSRunningApplication?) -> Bool {
+    guard entry.pid > 0, let app = runningApp, !app.isTerminated else { return false }
+    guard shouldRestoreWindow(expectedBundleId: entry.bundleId, runningBundleId: app.bundleIdentifier) else { return false }
+    if let expectedLaunch = entry.processLaunchEpoch, expectedLaunch.isFinite, expectedLaunch > 0,
+       let actualLaunch = app.launchDate?.timeIntervalSince1970, actualLaunch.isFinite, actualLaunch > 0,
+       abs(actualLaunch - expectedLaunch) > 2.5 { return false }
+    return entry.x.isFinite && entry.y.isFinite && entry.width.isFinite && entry.height.isFinite
+      && entry.width >= StageLayout.minManageableWindowWidth && entry.height >= StageLayout.minManageableWindowHeight
+  }
+  nonisolated static func isJournalEligibleWindow(meta: AXWindowGateway.WindowAXMetadata, frame: CGRect, bundleId: String) -> Bool {
+    guard StageLayout.isFiniteRect(frame) else { return false }
+    let r = frame.standardized
+    guard StageLayout.isManageableWindowSize(width: r.width, height: r.height) else { return false }
+    if meta.isSheet || meta.isDialogOrFloating || meta.isUtilityPalette || meta.isModal || meta.hasParentWindow || meta.isFullScreen { return false }
+    if isTransientSystemOverlayBundleId(bundleId) || isQuickLookOrPiP(bundleId: bundleId, title: meta.title) || isMediaPreviewTitle(meta.title, bundleId: bundleId) { return false }
+    if meta.subrole == "AXStandardWindow" { return true }
+    if meta.isMainCandidate && (meta.hasMinimizeButton || meta.hasZoomButton || meta.hasFullScreenButton || (r.width >= 320 && r.height >= 220)) { return true }
+    return false
+  }
+  nonisolated static func clampRestoreFrame(_ frame: CGRect, availableQuartzScreens: [CGRect]) -> CGRect {
+    guard StageLayout.isFiniteRect(frame) else { return frame }
+    let r = frame.standardized
+    let validScreens = availableQuartzScreens.filter { StageLayout.isFiniteRect($0) && $0.width >= 200 && $0.height >= 160 }.map(\.standardized)
+    guard !validScreens.isEmpty else { return r }
+    let minVisW = min(r.width, 120), minVisH = min(r.height, 80)
+    if validScreens.contains(where: { let inter = $0.intersection(r); return !inter.isNull && inter.width >= minVisW && inter.height >= minVisH }) {
+      return r
+    }
+    let primary = validScreens[0]
+    let w = min(r.width, primary.width), h = min(r.height, primary.height)
+    let x = max(primary.minX, min(primary.maxX - w, r.minX))
+    let y = max(primary.minY, min(primary.maxY - h, r.minY))
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+  private func currentVisibleQuartzScreens() -> [CGRect] {
+    let screens = NSScreen.screens
+    guard let primaryH = screens.first?.frame.height, primaryH.isFinite, primaryH > 0 else { return [] }
+    return screens.map { let v = $0.visibleFrame; return CGRect(x: v.minX, y: primaryH - v.maxY, width: v.width, height: v.height) }
+  }
+  @discardableResult private func bumpEntityEpoch(_ entityId: String) -> UInt64 {
+    entityEpochLock.withLock { map in
+      if map.count >= 512 { map.removeAll() }
+      let next = (map[entityId] ?? 0) &+ 1
+      map[entityId] = next
+      return next
+    }
+  }
+  private nonisolated func currentEntityEpoch(_ entityId: String) -> UInt64 {
+    entityEpochLock.withLock { $0[entityId] ?? 0 }
+  }
   nonisolated static func restorePolicy(waitTimeoutSeconds: Double) -> (timeoutSeconds: Float, retryDelayMicros: useconds_t, boundedWait: Double) { let b = waitTimeoutSeconds.isFinite ? min(max(0, waitTimeoutSeconds), 0.8) : 0; return b > 0 ? (0.35, 0, b) : (0.6, 20_000, 0) }
   nonisolated static func screenScaleMilli(backingScaleFactor: CGFloat) -> Int { (backingScaleFactor.isFinite && backingScaleFactor > 0) ? max(500, min(8000, Int((backingScaleFactor * 1000.0).rounded()))) : 2000 }
   static func screenScaleMilli(_ screen: NSScreen?) -> Int { screenScaleMilli(backingScaleFactor: screen?.backingScaleFactor ?? 2.0) }
   func borrowedWindowAXRefs() -> [AXUIElement] { Array(borrowedWindowRefs.values) }
   func setCapabilityStorage(_ storage: StorageService) { capabilityStorage = storage }
-  func loadPersistedCapabilities(from data: Data?, currentScaleMilli: Int) { currentDisplayScaleMilli = max(500, min(8000, currentScaleMilli)); if let data, !data.isEmpty { capabilityStore = CapabilityStore.decodeJSON(data, now: Date().timeIntervalSince1970) } }
+  func loadPersistedCapabilities(from data: Data?, currentScaleMilli: Int) {
+    currentDisplayScaleMilli = max(500, min(8000, currentScaleMilli))
+    if let data, !data.isEmpty {
+      capabilityStore = CapabilityStore.decodeJSON(data, now: Date().timeIntervalSince1970)
+      if capabilityStore.pruneEphemeralKeys() > 0 { scheduleCapabilityStoreSave() }
+    }
+  }
   func updateDisplayScaleMilli(_ scaleMilli: Int) { let c = max(500, min(8000, scaleMilli)); guard c != currentDisplayScaleMilli else { return }; currentDisplayScaleMilli = c; clearKnownMinWidths() }
   func clearKnownMinWidths() { capabilityRegistry.removeAll() }
 
-  private func sharedBundleBucketKey(entityId: String, bundleId: String) -> String? { (!entityId.contains("#win-") && !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? bundleId : nil }
+  private func sharedBundleBucketKey(entityId: String, bundleId: String) -> String? { (!entityId.contains("#win-") && !entityId.contains("#pid-") && !bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? bundleId : nil }
   func capabilities(for entityId: String, bundleId: String = "") -> WindowCapabilities {
     if let ram = capabilityRegistry.get(entityId) { return ram }; let now = Date().timeIntervalSince1970
-    for key in [entityId] + (sharedBundleBucketKey(entityId: entityId, bundleId: bundleId).map { [$0] } ?? []) { if let warm = capabilityStore.lookup(key: key, scaleMilli: currentDisplayScaleMilli, now: now) { capabilityRegistry.set(entityId, warm); return warm } }
+    for key in [entityId] + (sharedBundleBucketKey(entityId: entityId, bundleId: bundleId).map { [$0] } ?? []) where CapabilityStore.isPersistableAppKey(key) {
+      if let warm = capabilityStore.lookup(key: key, scaleMilli: currentDisplayScaleMilli, now: now) { capabilityRegistry.set(entityId, warm); return warm }
+    }
     return WindowCapabilities()
   }
   func capabilityBadge(for entity: StageEntity) -> String? { capabilities(for: entity.id, bundleId: entity.bundleId).constraintBadgeText }
@@ -70,8 +147,14 @@ final class WindowTilingEngine: ObservableObject {
   func knownMinWidth(for entity: StageEntity) -> CGFloat { capabilities(for: entity.id, bundleId: entity.bundleId).effectiveMinWidth }
   private func persistCapability(_ caps: WindowCapabilities, entityId: String, bundleId: String) {
     guard !caps.accessDenied && (caps.converged || caps.observationCount > 0) else { return }; let now = Date().timeIntervalSince1970
-    capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now)
-    if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId) { capabilityStore.upsert(key: bKey, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now) }; scheduleCapabilityStoreSave()
+    var changed = false
+    if CapabilityStore.isPersistableAppKey(entityId) {
+      if capabilityStore.upsert(key: entityId, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now) { changed = true }
+    }
+    if let bKey = sharedBundleBucketKey(entityId: entityId, bundleId: bundleId), CapabilityStore.isPersistableAppKey(bKey) {
+      if capabilityStore.upsert(key: bKey, scaleMilli: currentDisplayScaleMilli, capabilities: caps, now: now) { changed = true }
+    }
+    if changed { scheduleCapabilityStoreSave() }
   }
   @discardableResult func observeCapability(entityId: String, requested: CGRect, actual: CGRect, hint: ResizableHint = .unknown) -> FrameObservationOutcome { let o = capabilityRegistry.observe(key: entityId, requested: requested, actual: actual, hint: hint); persistCapability(capabilityRegistry.getOrDefault(entityId), entityId: entityId, bundleId: ""); return o }
   func resetCapabilities(for entityId: String, bundleId: String) { capabilityRegistry.remove(entityId); slowResizeEntityIds.remove(entityId); capabilityStore.reset(key: entityId); if !bundleId.isEmpty { capabilityStore.reset(key: bundleId) }; scheduleCapabilityStoreSave(immediate: true) }
@@ -91,14 +174,58 @@ final class WindowTilingEngine: ObservableObject {
   }
 
   private func dropBorrowedState(entityId: String) -> AXUIElement? { positionReturnedIds.remove(entityId); parkedWindowScreenRects.removeValue(forKey: entityId); latestIncomingIds.remove(entityId); cancelSettleTasks(for: entityId); if tiledEntityId == entityId { tiledEntityId = nil }; return borrowedWindowRefs.removeValue(forKey: entityId) }
-  @discardableResult func reserveSlot(entityId: String?, bundleId: String, pid: pid_t = 0, slotIndex: Int, now: Double = CFAbsoluteTimeGetCurrent(), ttlSeconds: Double? = nil) -> SlotReservation? { slotReservations.reserve(entityId: entityId, bundleId: bundleId, pid: pid, slotIndex: slotIndex, now: now, ttlSeconds: ttlSeconds) }
-  @discardableResult func bindSlotReservation(entityId: String?, bundleId: String = "", pid: pid_t = 0, windowId: Int, now: Double = CFAbsoluteTimeGetCurrent()) -> SlotReservation? { slotReservations.bindWindow(entityId: entityId, bundleId: bundleId, pid: pid, windowId: windowId, now: now) }
+  @discardableResult func reserveSlot(entityId: String?, bundleId: String, pid: pid_t = 0, slotIndex: Int, now: Double = ProcessInfo.processInfo.systemUptime, ttlSeconds: Double? = nil) -> SlotReservation? { slotReservations.reserve(entityId: entityId, bundleId: bundleId, pid: pid, slotIndex: slotIndex, now: now, ttlSeconds: ttlSeconds) }
+  @discardableResult func bindSlotReservation(entityId: String?, bundleId: String = "", pid: pid_t = 0, windowId: Int, now: Double = ProcessInfo.processInfo.systemUptime) -> SlotReservation? { slotReservations.bindWindow(entityId: entityId, bundleId: bundleId, pid: pid, windowId: windowId, now: now) }
   @discardableResult func releaseSlotReservation(entityId: String?, bundleId: String = "", pid: pid_t = 0) -> Int { slotReservations.release(entityId: entityId, bundleId: bundleId, pid: pid) }
-  func isSlotReserved(entityId: String, bundleId: String = "", pid: pid_t = 0, now: Double = CFAbsoluteTimeGetCurrent()) -> Bool { slotReservations.isReserved(entityId: entityId, bundleId: bundleId, pid: pid, now: now) }
+  func isSlotReserved(entityId: String, bundleId: String = "", pid: pid_t = 0, now: Double = ProcessInfo.processInfo.systemUptime) -> Bool { slotReservations.isReserved(entityId: entityId, bundleId: bundleId, pid: pid, now: now) }
   private func cancelSettleTasks(for entityId: String) { settleWorkItems.removeValue(forKey: entityId)?.forEach { $0.cancel() }; settleTargetKeys.removeValue(forKey: entityId) }
   private func cancelAllSettleTasks() { for items in settleWorkItems.values { items.forEach { $0.cancel() } }; settleWorkItems.removeAll(); settleTargetKeys.removeAll() }
-  @discardableResult func returnSingleWindow(entityId: String) -> Bool { guard let entry = journalState.popJournal(entityId: entityId) else { return false }; let ref = dropBorrowedState(entityId: entityId), allowRehide = !journalState.activeJournals.values.contains { $0.pid == entry.pid }; syncJournalToDisk(); restoreQueue.async { Self.restoreWindow(entry, ref: ref, allowRehide: allowRehide) }; return true }
-  @discardableResult func releaseBorrowedWindowForQuit(entityId: String, pid: pid_t) -> Bool { let had = journalState.popJournal(entityId: entityId) != nil; _ = dropBorrowedState(entityId: entityId); _ = slotReservations.release(entityId: entityId, bundleId: "", pid: pid); if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }; if had { syncJournalToDisk() }; return had }
+  func waitOrScheduleAfterInitialRecovery(_ action: @escaping @MainActor () -> Void) {
+    if isInitialRecoveryInFlight {
+      pendingPostRecoveryActions.append(action)
+    } else {
+      action()
+    }
+  }
+  func retryPendingJournalRecoveryIfNeeded() {
+    guard hasPendingRecoveryWaitingForAuth, !isInitialRecoveryInFlight, AXIsProcessTrusted() else { return }
+    hasPendingRecoveryWaitingForAuth = false
+    scheduleJournalBackupRestoreIfNeeded()
+  }
+  func handleProcessTerminated(pid: pid_t) {
+    guard pid > 0 else { return }
+    AXWindowGateway.invalidateCache(forPid: pid)
+    _ = slotReservations.release(entityId: nil, bundleId: "", pid: pid)
+    let deadWids = Set(journalState.activeJournals.values.filter { $0.pid == Int(pid) }.compactMap(\.windowId))
+    let deadIds = journalState.purgeTerminatedPid(Int(pid))
+    for id in deadIds {
+      _ = bumpEntityEpoch(id)
+      _ = dropBorrowedState(entityId: id)
+      slowResizeEntityIds.remove(id)
+    }
+    for (eid, ref) in Array(borrowedWindowRefs) {
+      var refPid: pid_t = 0
+      if AXUIElementGetPid(ref, &refPid) == .success, refPid == pid {
+        _ = bumpEntityEpoch(eid)
+        _ = dropBorrowedState(entityId: eid)
+        slowResizeEntityIds.remove(eid)
+      }
+    }
+    if !deadWids.isEmpty { tiledWindowIds.removeAll { deadWids.contains($0) } }
+    if !deadIds.isEmpty { syncJournalToDisk() }
+  }
+  @discardableResult func returnSingleWindow(entityId: String) -> Bool {
+    guard let entry = journalState.popJournal(entityId: entityId) else { return false }
+    let ref = dropBorrowedState(entityId: entityId), allowRehide = !journalState.activeJournals.values.contains { $0.pid == entry.pid }
+    let expectedEpoch = bumpEntityEpoch(entityId), screens = currentVisibleQuartzScreens()
+    syncJournalToDisk()
+    restoreQueue.async { [weak self] in
+      guard let self, self.currentEntityEpoch(entityId) == expectedEpoch else { return }
+      Self.restoreWindow(entry, ref: ref, allowRehide: allowRehide, availableQuartzScreens: screens) { self.currentEntityEpoch(entityId) != expectedEpoch }
+    }
+    return true
+  }
+  @discardableResult func releaseBorrowedWindowForQuit(entityId: String, pid: pid_t) -> Bool { let had = journalState.popJournal(entityId: entityId) != nil; _ = bumpEntityEpoch(entityId); _ = dropBorrowedState(entityId: entityId); _ = slotReservations.release(entityId: entityId, bundleId: "", pid: pid); if pid > 0 { AXWindowGateway.invalidateCache(forPid: pid) }; if had { syncJournalToDisk() }; return had }
   func prewarmNeighbors(_ entities: [StageEntity]) {
     guard AXIsProcessTrusted(), isPerimeterModeActive, !entities.isEmpty else { return }; let gen = tilingGeneration, genLock = generationLock
     let specs: [(pid_t, Int?, String, CGRect?)] = entities.compactMap { $0.pid > 0 ? (pid_t($0.pid), $0.windowId, $0.windowTitle, $0.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }) : nil }; guard !specs.isEmpty else { return }
@@ -119,9 +246,11 @@ final class WindowTilingEngine: ObservableObject {
       return TileJobSpec(entityId: e.id, bundleId: e.bundleId, windowTitle: e.windowTitle, appName: e.windowBadge ?? e.name, pid: pid, windowId: e.windowId, appKitRect: rect, sourceBoundsQuartz: e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }, hasJournal: journalState.activeJournals[e.id] != nil, cachedWin: borrowedWindowRefs[e.id], capabilities: capabilities(for: e.id, bundleId: e.bundleId))
     }
     let incomingIds = Set(jobs.map(\.entityId)); latestIncomingIds = incomingIds; cancelAllSettleTasks()
+    for id in incomingIds { _ = bumpEntityEpoch(id) }
     let departing: [(entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool)] = returnWindowsOnLeave ? journalState.activeJournals.filter { !incomingIds.contains($0.key) && !positionReturnedIds.contains($0.key) }.map { ($0.value, borrowedWindowRefs[$0.key], slowResizeEntityIds.contains($0.key)) } : []
     let requestedAt = CFAbsoluteTimeGetCurrent(), batchEpoch = journalState.beginBatch(); inFlightTilingCount &+= 1
     let decInFlight: @MainActor () -> Void = { [weak self] in if let self, self.inFlightTilingCount > 0 { self.inFlightTilingCount -= 1 } }
+    let screensSnapshot = currentVisibleQuartzScreens()
 
     axTilerQueue.async { [weak self] in
       if isStale() {
@@ -139,18 +268,35 @@ final class WindowTilingEngine: ObservableObject {
         decInFlight(); guard let self else { return }; let prevEpoch = self.journalState.journalEpoch; var minWChanged = false
         for out in batch.outcomes {
           let eid = out.job.entityId
-          if let r = self.journalState.handleBatchOutcome(entityId: eid, createdJournal: out.createdJournal, batchEpoch: batchEpoch, isCurrentIncoming: self.latestIncomingIds.contains(eid)) { let ref = out.winRef; self.restoreQueue.async { Self.restoreWindow(r, ref: ref) }; continue }
+          if let r = self.journalState.handleBatchOutcome(entityId: eid, createdJournal: out.createdJournal, batchEpoch: batchEpoch, isCurrentIncoming: self.latestIncomingIds.contains(eid)) {
+            let ref = out.winRef, restoreEp = self.bumpEntityEpoch(eid)
+            self.restoreQueue.async { [weak self] in
+              guard let self, self.currentEntityEpoch(eid) == restoreEp else { return }
+              Self.restoreWindow(r, ref: ref, availableQuartzScreens: screensSnapshot) { self.currentEntityEpoch(eid) != restoreEp }
+            }
+            continue
+          }
           self.borrowedWindowRefs[eid] = out.winRef; guard self.isBorrowingActive else { continue }; self.positionReturnedIds.remove(eid)
-          if out.setMs > Self.slowResizeThresholdMs { self.slowResizeEntityIds.insert(eid) }
+          if out.setMs > Self.slowResizeThresholdMs {
+            if self.slowResizeEntityIds.count >= 128 { self.slowResizeEntityIds.removeFirst() }
+            self.slowResizeEntityIds.insert(eid)
+          }
           if out.completedPhase2, self.integrateCapabilities(entityId: eid, bundleId: out.job.bundleId, caps: out.updatedCapabilities, slotWidth: out.job.appKitRect.width, isRibbon: jobs.count > 1, persist: true) { minWChanged = true }
         }
         if self.journalState.journalEpoch != prevEpoch { self.syncJournalToDisk() }
-        let dispatchDeparting = {
-          guard self.isBorrowingActive, !departing.isEmpty else { return }
+        let dispatchDeparting = { [weak self] in
+          guard let self, self.isBorrowingActive, !departing.isEmpty else { return }
           let toRestore = departing.filter { !(self.tilingGeneration != gen && self.latestIncomingIds.contains($0.entry.entityId)) }; guard !toRestore.isEmpty else { return }
-          self.restoreQueue.async {
-            for item in toRestore { Self.restoreWindow(item.entry, ref: item.ref, positionOnly: item.positionOnly, allowRehide: false) }
-            DispatchQueue.main.async {
+          let epochsByEntity = Dictionary(toRestore.map { ($0.entry.entityId, self.bumpEntityEpoch($0.entry.entityId)) }, uniquingKeysWith: { a, _ in a })
+          self.restoreQueue.async { [weak self] in
+            guard let self else { return }
+            for item in toRestore {
+              let eid = item.entry.entityId, ep = epochsByEntity[eid] ?? 0
+              guard self.currentEntityEpoch(eid) == ep else { continue }
+              Self.restoreWindow(item.entry, ref: item.ref, positionOnly: item.positionOnly, allowRehide: false, availableQuartzScreens: screensSnapshot) { self.currentEntityEpoch(eid) != ep }
+            }
+            DispatchQueue.main.async { [weak self] in
+              guard let self else { return }
               var removed: [String] = []
               for item in toRestore { let eid = item.entry.entityId; if self.tilingGeneration != gen && self.latestIncomingIds.contains(eid) { continue }; if item.positionOnly { self.positionReturnedIds.insert(eid); continue }; removed.append(eid); self.borrowedWindowRefs.removeValue(forKey: eid) }
               if !removed.isEmpty { self.journalState.completeDepartingRestore(entityIds: removed); self.syncJournalToDisk() }
@@ -169,7 +315,7 @@ final class WindowTilingEngine: ObservableObject {
           self.parkedWindowScreenRects[out.job.entityId] = out.finalScreenRect
           if let wid = out.resolvedWinId, wid > 0 { finalIds.append(wid); resolvedByEntity[out.job.entityId] = wid }
         }
-        let nowTs = CFAbsoluteTimeGetCurrent(), completedIds = Set(completed.map(\.job.entityId)), fsSkippedIds = Set(skippedFS.map(\.0))
+        let nowTs = ProcessInfo.processInfo.systemUptime, completedIds = Set(completed.map(\.job.entityId)), fsSkippedIds = Set(skippedFS.map(\.0))
         _ = self.slotReservations.pruneExpired(now: nowTs)
         for (slotIdx, job) in jobs.enumerated() {
           if completedIds.contains(job.entityId) {
@@ -181,7 +327,7 @@ final class WindowTilingEngine: ObservableObject {
             _ = self.slotReservations.reserve(entityId: job.entityId, bundleId: job.bundleId, pid: pid_t(job.pid), slotIndex: slotIdx, now: nowTs)
           }
         }
-        if !finalIds.isEmpty { self.tiledWindowIds = finalIds }
+        self.tiledWindowIds = finalIds
         let totalMs = max(0, Int((CFAbsoluteTimeGetCurrent() - requestedAt) * 1000)); self.lastSwitchLatencyMs = totalMs
         self.lastTileTimingReport = "total=\(totalMs) queue=\(qWait) jobs=\(jobs.count) " + (completed.map(\.timing) + batch.missing).joined(separator: " ")
         onComplete?(finalIds, minWChanged); dispatchDeparting()
@@ -212,7 +358,10 @@ final class WindowTilingEngine: ObservableObject {
           guard let self, genLock.withLock({ $0 }) == gen else { return }
           var learned: [(String, String, WindowCapabilities, CGFloat)] = [], updated: [(String, NSRect)] = [], settledIds: [String] = []
           for out in activeOutcomes {
-            if genLock.withLock({ $0 }) != gen { return }; guard let cur = AXWindowGateway.readFrame(of: out.winRef) else { continue }
+            if genLock.withLock({ $0 }) != gen { return }
+            if AXWindowGateway.isPidCircuitOpen(out.pid) { continue }
+            AXWindowGateway.applyTimeout(out.winRef, seconds: 0.45)
+            guard let cur = AXWindowGateway.readFrame(of: out.winRef) else { continue }
             var caps = capsSnap[out.job.entityId] ?? out.updatedCapabilities, finalPos = cur.origin, finalSz = cur.size
             let rect = out.job.appKitRect, fitted = fitWindowInSlot(slot: rect, capabilities: caps), fittedQ = Self.appKitToQuartzOrigin(fitted, mainScreenH: mainScreenH), curAppKit = Self.quartzToAppKit(pos: cur.origin, size: cur.size, mainScreenH: mainScreenH)
             if caps.isSettledFor(current: curAppKit, target: fitted) { updated.append((out.job.entityId, curAppKit)); settledIds.append(out.job.entityId); continue }
@@ -239,7 +388,7 @@ final class WindowTilingEngine: ObservableObject {
 
   private nonisolated static func appKitToQuartzOrigin(_ rect: CGRect, mainScreenH: CGFloat) -> CGPoint { CGPoint(x: rect.minX, y: mainScreenH - rect.maxY) }
   private nonisolated static func quartzToAppKit(pos: CGPoint, size: CGSize, mainScreenH: CGFloat) -> CGRect { CGRect(x: pos.x, y: mainScreenH - pos.y - size.height, width: size.width, height: size.height) }
-  private nonisolated static func resizableHint(from a: AXWindowGateway.FrameApplyResult) -> ResizableHint { ResizableHint(resizableW: a.sizeSettable, resizableH: a.sizeSettable, accessDenied: (a.posErr == .apiDisabled || a.sizeErr == .apiDisabled) || (!a.positionSettable && !a.sizeSettable && a.posErr == .cannotComplete)) }
+  private nonisolated static func resizableHint(from a: AXWindowGateway.FrameApplyResult) -> ResizableHint { ResizableHint(resizableW: a.sizeSettable, resizableH: a.sizeSettable, accessDenied: (a.posErr == .apiDisabled || a.sizeErr == .apiDisabled)) }
   private nonisolated static func runGroups<T>(_ groups: [T], _ work: (T) -> Void) { if groups.count > 1 { DispatchQueue.concurrentPerform(iterations: groups.count) { work(groups[$0]) } } else if let only = groups.first { work(only) } }
   private nonisolated static func raiseWindow(_ winEl: AXUIElement, focus: Bool) { _ = AXWindowGateway.performRaise(of: winEl, makeMain: true, focus: focus) }
   private nonisolated static func setFrontmost(pid: pid_t, timeout: Float = 0.5) -> AXUIElement { let a = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(a, seconds: timeout); AXWindowGateway.setBool(a, attribute: kAXFrontmostAttribute as CFString, value: true); return a }
@@ -273,11 +422,21 @@ final class WindowTilingEngine: ObservableObject {
       var localPrepared: [Prepared] = [], localMissing: [(Int, String)] = [], claimed: [AXUIElement] = []
       for idx in groupIndices {
         if isStale() { return }
-        let job = jobs[idx], t0 = CFAbsoluteTimeGetCurrent(), pid = pid_t(job.pid), runApp = NSRunningApplication(processIdentifier: pid); var reopened = false; let wasHidden = (runApp?.isHidden == true)
-        if wasHidden { _ = runApp?.unhide(); pollUntil(maxMicros: StageTiming.unhideSettleMaxMicros, isStale: isStale) { runApp?.isHidden != true } }
-        let validCached: AXUIElement? = job.cachedWin.flatMap { el in guard !claimed.contains(where: { CFEqual($0, el) }), AXWindowGateway.size(of: el) != nil else { return nil }; if let wid = job.windowId, wid > 0, let a = AXWindowGateway.windowID(of: el), a != CGWindowID(wid) { return nil }; return el }
+        let job = jobs[idx], t0 = CFAbsoluteTimeGetCurrent(), pid = pid_t(job.pid)
+        if AXWindowGateway.isPidCircuitOpen(pid) { localMissing.append((idx, "[\(job.entityId) AX熔断跳过 pid=\(pid)]")); continue }
+        let runApp = NSRunningApplication(processIdentifier: pid)
+        guard runApp?.isTerminated != true else { localMissing.append((idx, "[\(job.entityId) 进程已退出 pid=\(pid)]")); continue }
+        var reopened = false; let wasHidden = (runApp?.isHidden == true)
+        if wasHidden && !isStale() { _ = runApp?.unhide(); pollUntil(maxMicros: StageTiming.unhideSettleMaxMicros, isStale: isStale) { runApp?.isHidden != true } }
+        let validCached: AXUIElement? = job.cachedWin.flatMap { el in
+          guard !claimed.contains(where: { CFEqual($0, el) }) else { return nil }
+          AXWindowGateway.applyTimeout(el, seconds: 0.4)
+          guard AXWindowGateway.size(of: el) != nil else { return nil }
+          if let wid = job.windowId, wid > 0, let a = AXWindowGateway.windowID(of: el), a != CGWindowID(wid) { return nil }
+          return el
+        }
         var found = validCached ?? AXWindowGateway.findWindow(pid: pid, windowTitle: job.windowTitle, boundsHint: job.sourceBoundsQuartz, windowId: job.windowId, excluding: claimed)
-        if found == nil, activateTargetApp {
+        if found == nil, activateTargetApp, !isStale(), !AXWindowGateway.isPidCircuitOpen(pid) {
           reopened = true
           bringAppToFront(pid: pid, bundleId: job.bundleId, winEl: nil, fast: true, forceOpen: true, isStale: isStale)
           pollUntil(maxMicros: min(StageTiming.windowReappearAfterActivateMicros, 120_000), isStale: isStale) {
@@ -288,13 +447,15 @@ final class WindowTilingEngine: ObservableObject {
         guard let winEl = found else { localMissing.append((idx, "[\(job.entityId) 无窗口 \(AXWindowGateway.windowsDiagnostic(pid: pid))]")); continue }; claimed.append(winEl)
         let meta = AXWindowGateway.batchInspect(winEl, pid: pid, includeSettable: false), isNativeFullScreen = meta.isFullScreen; if isNativeFullScreen { onFullScreenSkipped?(job.entityId, job.appName); continue }
         let wasMinimized = meta.isMinimized, preFrame = meta.frame; var f = preFrame
-        if wasMinimized {
+        if wasMinimized && !isStale() {
+          AXWindowGateway.applyTimeout(winEl, seconds: 0.45)
           AXWindowGateway.setBool(winEl, attribute: kAXMinimizedAttribute as CFString, value: false)
           pollUntil(maxMicros: StageTiming.unminimizeSettleMaxMicros, isStale: isStale) { if !AXWindowGateway.isMinimized(of: winEl), let cur = AXWindowGateway.readFrame(of: winEl), StageLayout.isManageableWindowSize(width: cur.width, height: cur.height) { f = cur; return true }; return false }
           if f == preFrame { f = AXWindowGateway.readFrame(of: winEl) ?? preFrame }
         }
         let axWid = meta.windowId.map(Int.init)
-        let journal = (!job.hasJournal && (f?.width ?? 0) >= StageLayout.minManageableWindowWidth && (f?.height ?? 0) >= StageLayout.minManageableWindowHeight) ? f.map { BorrowJournalEntry(entityId: job.entityId, pid: job.pid, bundleId: job.bundleId, windowTitle: job.windowTitle, x: Double($0.origin.x), y: Double($0.origin.y), width: Double($0.width), height: Double($0.height), windowId: job.windowId ?? axWid, wasMinimized: wasMinimized ? true : nil, wasHidden: wasHidden ? true : nil) } : nil
+        let launchEpoch = runApp?.launchDate?.timeIntervalSince1970
+        let journal: BorrowJournalEntry? = (!job.hasJournal && f.map { isJournalEligibleWindow(meta: meta, frame: $0, bundleId: job.bundleId) } == true) ? f.map { BorrowJournalEntry(entityId: job.entityId, pid: job.pid, bundleId: job.bundleId, windowTitle: job.windowTitle, x: Double($0.origin.x), y: Double($0.origin.y), width: Double($0.width), height: Double($0.height), windowId: job.windowId ?? axWid, wasMinimized: wasMinimized ? true : nil, wasHidden: wasHidden ? true : nil, processLaunchEpoch: launchEpoch) } : nil
         let liveCaps = f.map { job.capabilities.reconciledWithLiveWindowSize($0.size) } ?? job.capabilities, initFitted = fitWindowInSlot(slot: job.appKitRect, capabilities: liveCaps)
         let initAppKit = f.map { quartzToAppKit(pos: $0.origin, size: $0.size, mainScreenH: mainScreenH) }, tightPosHit = initAppKit.map { hypot($0.minX - initFitted.minX, $0.minY - initFitted.minY) <= 1.5 } ?? false
         let settled = !wasMinimized && !wasHidden && !reopened && liveCaps.converged && tightPosHit && (initAppKit.map { liveCaps.isSettledFor(current: $0, target: initFitted) } ?? false)
@@ -338,7 +499,9 @@ final class WindowTilingEngine: ObservableObject {
       let p = prepared[i], tAct = CFAbsoluteTimeGetCurrent(), isFocused = (i == prepared.count - 1), clean = prepared.count > 1 && (p.job.windowId.map { $0 > 0 && cleanTopWids.contains($0) } ?? false)
       if isFocused {
         if activateTargetApp {
-          bringAppToFront(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, fast: true, forceOpen: p.reopened, isStale: isStale)
+          let focusedWid = p.axWid ?? p.job.windowId
+          let isAlreadyCleanTop = isWindowCleanlyAtTopAboveBackdrop(wid: focusedWid, backdropWindowNumber: backdropWindowNumber, stageQuartzBounds: stageQuartzBounds)
+          bringAppToFront(pid: p.pid, bundleId: p.job.bundleId, winEl: p.winEl, fast: true, forceOpen: p.reopened || !isAlreadyCleanTop, isStale: isStale)
         } else {
           raiseWindow(p.winEl, focus: false)
         }
@@ -355,6 +518,19 @@ final class WindowTilingEngine: ObservableObject {
     return (buildOutcomes(cg: needsCG ? CGWindowSnapshot.captureOnScreen(layerZeroOnly: true) : nil), missing)
   }
 
+  private nonisolated static func isWindowCleanlyAtTopAboveBackdrop(wid: Int?, backdropWindowNumber: Int?, stageQuartzBounds: CGRect?) -> Bool {
+    guard let wid, wid > 0 else { return false }
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    let bdWid = backdropWindowNumber ?? 0
+    for w in CGWindowSnapshot.captureOnScreen(layerZeroOnly: true, forceRefresh: true) {
+      let curWid = Int(w.wid)
+      if curWid == wid { return true }
+      if bdWid > 0 && curWid == bdWid { return false }
+      guard w.alpha > 0.01, w.pid != selfPid, w.bounds.width >= 50, w.bounds.height >= 50 else { continue }
+      if StageLayout.isForeignWindowInStage(windowRect: w.bounds, stageBounds: stageQuartzBounds) { return false }
+    }
+    return false
+  }
   private nonisolated static func windowIdsCleanlyAboveBackdropSync(backdropWindowNumber: Int, incomingWindowIds: Set<Int>, stageQuartzBounds: CGRect?) -> Set<Int> {
     guard backdropWindowNumber > 0 else { return [] }; let selfPid = ProcessInfo.processInfo.processIdentifier; var clean: Set<Int> = [], seenBd = false
     for w in CGWindowSnapshot.captureOnScreen(layerZeroOnly: false) {
@@ -375,7 +551,14 @@ final class WindowTilingEngine: ObservableObject {
   }
   private nonisolated static func openOrActivateApp(pid: pid_t, bundleId: String, waitTimeoutMillis: Int) {
     let running = NSRunningApplication(processIdentifier: pid)
-    guard let url = running?.bundleURL ?? ((!bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) : nil) else { running?.activate(); return }
+    let resolvedBid = (running?.bundleIdentifier?.isEmpty == false ? running?.bundleIdentifier : nil) ?? ((!bundleId.isEmpty && !bundleId.lowercased().hasPrefix("unknown.")) ? bundleId : nil)
+    let multiInstance = resolvedBid.map { NSRunningApplication.runningApplications(withBundleIdentifier: $0).count > 1 } ?? false
+    if multiInstance, let running, !running.isTerminated {
+      _ = running.activate()
+      _ = setFrontmost(pid: pid, timeout: 0.4)
+      return
+    }
+    guard let url = running?.bundleURL ?? (resolvedBid.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }) else { running?.activate(); return }
     let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true; cfg.addsToRecentItems = false
     if waitTimeoutMillis <= 0 { NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, e in if e != nil { running?.activate() } }; return }
     let sem = DispatchSemaphore(value: 0), ok = OSAllocatedUnfairLock(initialState: false)
@@ -409,38 +592,191 @@ final class WindowTilingEngine: ObservableObject {
     tiledEntityId = nil; tiledWindowIds = []; parkedWindowScreenRects.removeAll(); _ = bumpGeneration()
     if restoreWindows {
       let refs = borrowedWindowRefs, (entries, restoreEpoch) = journalState.restoreUndock(); journalEpochLock.withLock { $0 = restoreEpoch }; borrowedWindowRefs.removeAll(); positionReturnedIds.removeAll()
-      let toRestore = entries.map { (entry: $0, ref: refs[$0.entityId]) }, path = journalPath, epochLock = journalEpochLock, ioQueue = journalIOQueue, policy = Self.restorePolicy(waitTimeoutSeconds: waitTimeoutSeconds)
+      let screens = currentVisibleQuartzScreens()
+      let toRestore = entries.map { (entry: $0, ref: refs[$0.entityId], expectedEpoch: bumpEntityEpoch($0.entityId)) }, path = journalPath, epochLock = journalEpochLock, ioQueue = journalIOQueue, policy = Self.restorePolicy(waitTimeoutSeconds: waitTimeoutSeconds)
       if !toRestore.isEmpty {
         let batchWait = policy.boundedWait > 0 ? (toRestore.count > 4 ? min(2.0, max(waitTimeoutSeconds.isFinite ? waitTimeoutSeconds : 0.8, 0.8 + Double(toRestore.count - 4) * 0.1)) : policy.boundedWait) : 0
         let doneSem: DispatchSemaphore? = batchWait > 0 ? DispatchSemaphore(value: 0) : nil
-        restoreQueue.async {
+        // Urgent shutdown restores run off-band so a stuck earlier item on serial `restoreQueue` cannot stall termination.
+        let targetQueue: DispatchQueue = batchWait > 0 ? DispatchQueue.global(qos: .userInteractive) : restoreQueue
+        targetQueue.async { [weak self] in
           defer { doneSem?.signal() }
           let groups = Array(Dictionary(grouping: toRestore, by: { $0.entry.pid }).values), failLock = NSLock(); var unrestored: [String: BorrowJournalEntry] = [:]
-          Self.runGroups(groups) { items in for (idx, x) in items.enumerated() where !Self.restoreWindow(x.entry, ref: x.ref, timeoutSeconds: policy.timeoutSeconds, retryDelayMicros: policy.retryDelayMicros, allowRehide: idx == items.count - 1) { failLock.withLock { unrestored[x.entry.entityId] = x.entry } } }
+          Self.runGroups(groups) { items in
+            for (idx, x) in items.enumerated() {
+              let cancelled: () -> Bool = { [weak self] in self.map { $0.currentEntityEpoch(x.entry.entityId) != x.expectedEpoch } ?? false }
+              if cancelled() { continue }
+              if !Self.restoreWindow(x.entry, ref: x.ref, timeoutSeconds: policy.timeoutSeconds, retryDelayMicros: policy.retryDelayMicros, allowRehide: idx == items.count - 1, availableQuartzScreens: screens, isCancelled: cancelled) {
+                failLock.withLock { unrestored[x.entry.entityId] = x.entry }
+              }
+            }
+          }
           let remaining = failLock.withLock { unrestored }
-          ioQueue.sync { guard epochLock.withLock({ $0 }) == restoreEpoch else { return }; if remaining.isEmpty { try? FileManager.default.removeItem(atPath: path) } else if let d = try? JSONEncoder().encode(remaining) { try? d.write(to: URL(fileURLWithPath: path), options: .atomic) } }
+          let writeBlock = {
+            guard epochLock.withLock({ $0 }) == restoreEpoch else { return }
+            if remaining.isEmpty { try? FileManager.default.removeItem(atPath: path) }
+            else { Self.writeJournalAtomically(remaining, to: path) }
+          }
+          if batchWait > 0 { ioQueue.sync(execute: writeBlock) } else { ioQueue.async(execute: writeBlock) }
         }
         if let doneSem { _ = doneSem.wait(timeout: .now() + batchWait) }
       } else { ioQueue.async { if epochLock.withLock({ $0 }) == restoreEpoch { try? FileManager.default.removeItem(atPath: path) } } }
     } else { journalState.lazyUndock() }
     if reactivateMacStage { NSApp.activate(ignoringOtherApps: true) }
   }
-  @discardableResult private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000, allowRehide: Bool = true) -> Bool {
-    let pid = pid_t(entry.pid); guard shouldRestoreWindow(expectedBundleId: entry.bundleId, runningBundleId: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) else { return true }
-    guard let axWin = ref.flatMap({ AXWindowGateway.size(of: $0) != nil ? $0 : nil }) ?? AXWindowGateway.findWindow(pid: pid, windowTitle: entry.windowTitle, windowId: entry.windowId) else { return true }
-    let pos = CGPoint(x: entry.x, y: entry.y)
+  @discardableResult private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000, allowRehide: Bool = true, availableQuartzScreens: [CGRect] = [], isCancelled: (() -> Bool)? = nil) -> Bool {
+    if isCancelled?() == true { return true }
+    let pid = pid_t(entry.pid), runApp = NSRunningApplication(processIdentifier: pid)
+    guard canSafelyRestoreEntry(entry, runningApp: runApp) else { return true }
+    if AXWindowGateway.isPidCircuitOpen(pid) { return false }
+    let axWin: AXUIElement? = ref.flatMap { el in
+      AXWindowGateway.applyTimeout(el, seconds: min(timeoutSeconds, 0.45))
+      return AXWindowGateway.size(of: el) != nil ? el : nil
+    } ?? AXWindowGateway.findWindow(pid: pid, windowTitle: entry.windowTitle, windowId: entry.windowId)
+    guard let axWin else { return true }
+    if isCancelled?() == true { return true }
+    let rawFrame = CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
+    let clamped = availableQuartzScreens.isEmpty ? rawFrame : clampRestoreFrame(rawFrame, availableQuartzScreens: availableQuartzScreens)
+    let pos = clamped.origin
     if positionOnly { AXWindowGateway.applyTimeout(axWin, seconds: timeoutSeconds); return AXWindowGateway.withEnhancedUIDisabled(pid: pid) { AXWindowGateway.setPosition(of: axWin, to: pos) } == .success }
-    let res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: CGSize(width: entry.width, height: entry.height), retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: retryDelayMicros > 0)
+    let res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: clamped.size, retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: retryDelayMicros > 0)
+    if isCancelled?() == true { return true }
     if entry.wasMinimized == true { AXWindowGateway.setBool(axWin, attribute: kAXMinimizedAttribute as CFString, value: true) }; if entry.wasHidden == true && allowRehide { _ = NSRunningApplication(processIdentifier: pid)?.hide() }
-    return res.posErr == .success || res.sizeErr == .success || (!res.positionSettable && !res.sizeSettable)
+    return res.posErr == .success || res.sizeErr == .success || (!res.positionSettable && !res.sizeSettable) || res.skippedFullScreen
+  }
+  private nonisolated static func writeJournalAtomically(_ entries: [String: BorrowJournalEntry], to path: String) {
+    let url = URL(fileURLWithPath: path), dir = url.deletingLastPathComponent()
+    do {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      let d = try JSONEncoder().encode(entries)
+      try d.write(to: url, options: .atomic)
+    } catch {
+      log.error("journal write failed at \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+    }
+  }
+  private nonisolated static func quarantineCorruptJournal(at path: String) {
+    let fm = FileManager.default, url = URL(fileURLWithPath: path), dir = url.deletingLastPathComponent()
+    let ts = Int(Date().timeIntervalSince1970)
+    let dest = dir.appendingPathComponent("viewport-journal.corrupt-\(ts).json")
+    try? fm.moveItem(at: url, to: dest)
+    if let names = try? fm.contentsOfDirectory(atPath: dir.path) {
+      let corrupts = names.filter { $0.hasPrefix("viewport-journal.corrupt-") && $0.hasSuffix(".json") }.sorted()
+      if corrupts.count > 3 {
+        for old in corrupts.prefix(corrupts.count - 3) { try? fm.removeItem(atPath: dir.appendingPathComponent(old).path) }
+      }
+    }
+  }
+  private nonisolated static func decodeJournalEntriesLossy(from data: Data) -> (entries: [BorrowJournalEntry], corrupt: Bool) {
+    let dec = JSONDecoder()
+    if let dict = try? dec.decode([String: BorrowJournalEntry].self, from: data) { return (Array(dict.values), false) }
+    if let lossy = try? dec.decode([String: LossyJournalEntry].self, from: data) {
+      let valid = lossy.values.compactMap(\.value)
+      return (valid, valid.isEmpty)
+    }
+    if let single = try? dec.decode(BorrowJournalEntry.self, from: data) { return ([single], false) }
+    return ([], true)
+  }
+  private func finishInitialRecoveryGate() {
+    initialRecoveryTimeoutWork?.cancel()
+    initialRecoveryTimeoutWork = nil
+    guard isInitialRecoveryInFlight else { return }
+    isInitialRecoveryInFlight = false
+    let actions = pendingPostRecoveryActions
+    pendingPostRecoveryActions.removeAll()
+    for fn in actions { fn() }
   }
   private func scheduleJournalBackupRestoreIfNeeded() {
-    guard AXIsProcessTrusted() else { return }; let paths = [journalPath, legacyJournalPath].filter { FileManager.default.fileExists(atPath: $0) }; guard !paths.isEmpty else { return }
-    restoreQueue.async { let dec = JSONDecoder(); for path in paths { guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { continue }; if let dict = try? dec.decode([String: BorrowJournalEntry].self, from: data) { for e in dict.values { Self.restoreWindow(e, ref: nil) } } else if let e = try? dec.decode(BorrowJournalEntry.self, from: data) { Self.restoreWindow(e, ref: nil) }; try? FileManager.default.removeItem(atPath: path) } }
+    let fm = FileManager.default
+    let candidates = [recoveringJournalPath, journalPath, legacyJournalPath].filter { fm.fileExists(atPath: $0) }
+    guard !candidates.isEmpty else { return }
+    guard AXIsProcessTrusted() else {
+      hasPendingRecoveryWaitingForAuth = true
+      return
+    }
+    hasPendingRecoveryWaitingForAuth = false
+    isInitialRecoveryInFlight = true
+    initialRecoveryTimeoutWork?.cancel()
+    let timeoutWork = DispatchWorkItem { [weak self] in self?.finishInitialRecoveryGate() }
+    initialRecoveryTimeoutWork = timeoutWork
+    DispatchQueue.main.asyncAfter(deadline: .now() + StageTiming.journalRecoveryMaxStartupWaitSeconds, execute: timeoutWork)
+
+    let jPath = journalPath, rPath = recoveringJournalPath, lPath = legacyJournalPath
+    let screens = currentVisibleQuartzScreens(), rQueue = restoreQueue, ioQueue = journalIOQueue
+    ioQueue.async { [weak self] in
+      let fm = FileManager.default
+      var stagedEntries: [String: BorrowJournalEntry] = [:]
+      if fm.fileExists(atPath: rPath), let data = try? Data(contentsOf: URL(fileURLWithPath: rPath)) {
+        let parsed = Self.decodeJournalEntriesLossy(from: data)
+        if parsed.corrupt { Self.quarantineCorruptJournal(at: rPath) }
+        else { for e in parsed.entries { stagedEntries[e.entityId] = e } }
+      }
+      if fm.fileExists(atPath: jPath) {
+        if fm.fileExists(atPath: rPath) {
+          if let data = try? Data(contentsOf: URL(fileURLWithPath: jPath)) {
+            let parsed = Self.decodeJournalEntriesLossy(from: data)
+            if parsed.corrupt { Self.quarantineCorruptJournal(at: jPath) }
+            else { for e in parsed.entries { stagedEntries[e.entityId] = e } }
+          }
+          try? fm.removeItem(atPath: jPath)
+        } else {
+          do {
+            try fm.moveItem(atPath: jPath, toPath: rPath)
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: rPath)) {
+              let parsed = Self.decodeJournalEntriesLossy(from: data)
+              if parsed.corrupt { Self.quarantineCorruptJournal(at: rPath) }
+              else { for e in parsed.entries { stagedEntries[e.entityId] = e } }
+            }
+          } catch {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: jPath)) {
+              let parsed = Self.decodeJournalEntriesLossy(from: data)
+              if parsed.corrupt { Self.quarantineCorruptJournal(at: jPath) }
+              else { for e in parsed.entries { stagedEntries[e.entityId] = e } }
+            }
+            try? fm.removeItem(atPath: jPath)
+          }
+        }
+      }
+      if fm.fileExists(atPath: lPath) {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: lPath)) {
+          let parsed = Self.decodeJournalEntriesLossy(from: data)
+          for e in parsed.entries where stagedEntries[e.entityId] == nil { stagedEntries[e.entityId] = e }
+        }
+        try? fm.removeItem(atPath: lPath)
+      }
+      let aliveEntries = stagedEntries.values.filter { Self.canSafelyRestoreEntry($0, runningApp: NSRunningApplication(processIdentifier: pid_t($0.pid))) }
+      guard !aliveEntries.isEmpty else {
+        try? fm.removeItem(atPath: rPath)
+        DispatchQueue.main.async { self?.finishInitialRecoveryGate() }
+        return
+      }
+      Self.writeJournalAtomically(Dictionary(uniqueKeysWithValues: aliveEntries.map { ($0.entityId, $0) }), to: rPath)
+      rQueue.async { [weak self] in
+        let groups = Array(Dictionary(grouping: aliveEntries, by: \.pid).values), failLock = NSLock()
+        var failed: [String: BorrowJournalEntry] = [:]
+        Self.runGroups(groups) { items in
+          for (idx, e) in items.enumerated() {
+            let ok = Self.restoreWindow(e, ref: nil, timeoutSeconds: 0.45, retryDelayMicros: 12_000, allowRehide: idx == items.count - 1, availableQuartzScreens: screens)
+            if !ok, Self.canSafelyRestoreEntry(e, runningApp: NSRunningApplication(processIdentifier: pid_t(e.pid))) {
+              failLock.withLock { failed[e.entityId] = e }
+            }
+          }
+        }
+        let remaining = failLock.withLock { failed }
+        ioQueue.async { [weak self] in
+          if remaining.isEmpty { try? FileManager.default.removeItem(atPath: rPath) }
+          else { Self.writeJournalAtomically(remaining, to: rPath) }
+          DispatchQueue.main.async { self?.finishInitialRecoveryGate() }
+        }
+      }
+    }
   }
   private func syncJournalToDisk() {
     let epoch = journalState.journalEpoch, snapshot = journalState.activeJournals, path = journalPath, epochLock = journalEpochLock
     journalState.commitDiskSync(expectedEpoch: epoch); journalEpochLock.withLock { $0 = epoch }
-    journalIOQueue.async { guard epochLock.withLock({ $0 }) == epoch else { return }; if snapshot.isEmpty { try? FileManager.default.removeItem(atPath: path) } else if let d = try? JSONEncoder().encode(snapshot) { try? d.write(to: URL(fileURLWithPath: path), options: .atomic) } }
+    journalIOQueue.async {
+      guard epochLock.withLock({ $0 }) == epoch else { return }
+      if snapshot.isEmpty { try? FileManager.default.removeItem(atPath: path) }
+      else { Self.writeJournalAtomically(snapshot, to: path) }
+    }
   }
 }

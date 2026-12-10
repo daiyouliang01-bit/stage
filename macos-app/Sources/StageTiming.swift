@@ -16,4 +16,10 @@ enum StageTiming {
   static let neighborPrewarmDelaySeconds: TimeInterval = 0.12, focusUsageSaveDebounceSeconds: TimeInterval = 1.5
   static let capabilityStoreSaveDebounceSeconds: TimeInterval = 0.6, backdropRecheckDelaySeconds: TimeInterval = 0.35
   static let backdropDirtyRecheckDelays: [TimeInterval] = [0.28, 0.75]
+  static let axSystemDefaultTimeoutSeconds: Float = 0.6, axNodeTimeoutSeconds: Float = 0.35
+  static let axWalkDefaultBudgetSeconds: TimeInterval = 0.45, axMenuSearchBudgetSeconds: TimeInterval = 0.50
+  static let axUnresponsiveFailureThreshold = 3
+  static let axUnresponsiveBaseBackoffSeconds: TimeInterval = 6.0, axUnresponsiveMaxBackoffSeconds: TimeInterval = 30.0
+  static let journalRecoveryMaxStartupWaitSeconds: TimeInterval = 2.0
+  static let displayHotplugRetryDelaySeconds: TimeInterval = 0.35, wakeRelayoutDelaySeconds: TimeInterval = 0.30
 }

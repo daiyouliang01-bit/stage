@@ -1297,16 +1297,18 @@ enum SystemRound4PropertyTests {
           return "releaseBorrowedWindowForQuit unexpectedly returned true for nonexistent entity"
         }
 
-        // 3. Source guards: bottom-rail .contextMenu wires destructive "退出 App" -> store.quitEntityApp(
+        // 3. Source guards: bottom-rail right-click uses exact-target native menu + destructive quit confirmation -> store.quitEntityApp(
         if !stageViewsSrc.contains("Button(role: .destructive)")
-            || !stageViewsSrc.contains("\"退出 App\"")
-            || !stageViewsSrc.contains("onQuitApp: { store.quitEntityApp($0) }") {
-          return "BUG-109 regression: StageViews.swift bottom-rail contextMenu missing Button(role: .destructive) / \"退出 App\" / store.quitEntityApp("
+            || !stageViewsSrc.contains("RibbonRightClickMenuOverlay")
+            || !stageViewsSrc.contains("quitConfirmPopover")
+            || !stageViewsSrc.contains("store.quitEntityApp(") {
+          return "BUG-109 regression: StageViews.swift bottom-rail right-click missing RibbonRightClickMenuOverlay / quitConfirmPopover / Button(role: .destructive) / store.quitEntityApp("
         }
         if !stageStoreSrc.contains("func quitEntityApp(")
-            || !stageStoreSrc.contains("Self.canSafelyQuit(pid: pid)")
+            || !stageStoreSrc.contains("canSafelyQuit(pid:")
+            || !stageStoreSrc.contains("resolveQuitTarget(")
             || !stageStoreSrc.contains("releaseBorrowedWindowForQuit(") {
-          return "BUG-109 regression: MissionStore+Stage.swift quitEntityApp missing canSafelyQuit or releaseBorrowedWindowForQuit"
+          return "BUG-109 regression: MissionStore+Stage.swift quitEntityApp missing canSafelyQuit / resolveQuitTarget / releaseBorrowedWindowForQuit"
         }
         return nil
       }

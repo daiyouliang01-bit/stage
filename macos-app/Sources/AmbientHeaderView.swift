@@ -4,6 +4,8 @@ import SwiftUI
 struct AmbientHeaderView: View {
   @EnvironmentObject var store: MissionStore
   @State private var aliasTarget: StageEntity? = nil; @State private var aliasDraft = ""; @State private var composerPopoverOpen = false
+  @State private var aliasPopoverToken = UUID(); @State private var composerPopoverToken = UUID()
+  @State private var quotaRefreshTask: Task<Void, Never>? = nil
   private static let downloadsURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
 
   var body: some View {
@@ -12,7 +14,9 @@ struct AmbientHeaderView: View {
     let showQuota = store.showQuotaStrip, showMarquee = store.showActivityMarquee, quotaItems = showQuota ? store.runningDirectQuotaChips() : []
     let isStage = store.viewMode == .stage, isOneCol = store.ribbonMaxColumns == 1, hasMultiDisplay = store.availableDisplays.count > 1
     GeometryReader { geo in
-      let part = StageViewMath.topBarPartition(totalWidth: Double(geo.size.width), isStage: isStage, isOneCol: isOneCol, showQuota: showQuota, showMarquee: showMarquee, quotaIsEmpty: quotaItems.isEmpty, hasMultiDisplay: hasMultiDisplay)
+      let safeGeoW = (geo.size.width.isFinite && geo.size.width > 0) ? geo.size.width : 0
+      let safeGeoH = (geo.size.height.isFinite && geo.size.height > 0) ? geo.size.height : StageLayout.singleRowTopBarHeight
+      let part = StageViewMath.topBarPartition(totalWidth: Double(safeGeoW), isStage: isStage, isOneCol: isOneCol, showQuota: showQuota, showMarquee: showMarquee, quotaIsEmpty: quotaItems.isEmpty, hasMultiDisplay: hasMultiDisplay)
       let tier = part.tier, leadGap = max(0, CGFloat(part.feedX - part.leftInfoMaxX)), trailGap = max(0, CGFloat(part.rightGroupX - part.feedMaxX))
       let ctxGap = max(0, CGFloat(part.utilityX - (part.rightGroupX + part.contextualActionsWidth))), dockGap = max(0, CGFloat(part.rightGroupMaxX - part.workspaceDockWidth - (part.utilityX + part.utilityWidth)))
       HStack(spacing: 0) {
@@ -35,11 +39,14 @@ struct AmbientHeaderView: View {
                   LiveAppQuotaStripView(items: quotaItems, layoutMode: store.quotaBarLayoutMode, availableWidth: max(1, CGFloat(cw.quotaWidth) - (showTog ? 26 : 0)), height: 34, palette: p,
                     onSelectEntity: { eid in if eid.hasPrefix("quota-standalone:") { store.openCustomQuotasDirectory() } else if store.viewMode == .spatial { store.openSpatialPeek(eid) } else { store.focusRibbonEntity(eid) } },
                     onEditAlias: { eid in if let t = store.entities.first(where: { $0.id == eid }) { aliasDraft = store.windowAliases[t.id] ?? t.windowBadge ?? ""; aliasTarget = t } },
-                    onRefresh: { Task { await store.refreshQuotaAccounts(force: true); store.showToast("已重读本机实时订阅与 quotas.d 额度") } })
+                    onRefresh: {
+                      quotaRefreshTask?.cancel()
+                      quotaRefreshTask = Task { await store.refreshQuotaAccounts(force: true); if !Task.isCancelled { store.showToast("已重读本机实时订阅与 quotas.d 额度") } }
+                    })
                 }
               }
               if canQ && canM { Rectangle().fill(p.rimBorder.opacity(0.5)).frame(width: 0.75, height: 18) }
-              if canM { AgentTickerView(fixedWidth: CGFloat(cw.marqueeWidth), height: 28, fontSize: part.isCompact ? 12 : 13) }
+              if canM { AgentTickerView(fixedWidth: CGFloat(cw.marqueeWidth), height: 28, fontSize: part.isCompact ? 12 : 13).frame(width: CGFloat(cw.marqueeWidth), height: 28, alignment: .leading).clipped() }
             }.frame(width: CGFloat(part.feedWidth), height: 34, alignment: .leading).clipped()
           } else { Color.clear.frame(width: CGFloat(part.feedWidth), height: 34) }
         }
@@ -51,8 +58,27 @@ struct AmbientHeaderView: View {
           if dockGap > 0 { Color.clear.frame(width: dockGap, height: 1) }
           if part.workspaceDockWidth >= 48 { workspaceDock(p: p, openTodos: openTodos, tier: tier, hasMultiDisplay: hasMultiDisplay).frame(width: CGFloat(part.workspaceDockWidth), height: 42, alignment: .trailing).clipped() }
         }.frame(width: CGFloat(part.rightGroupWidth), height: 42, alignment: .trailing).clipped()
-      }.padding(.horizontal, CGFloat(part.padX)).frame(width: geo.size.width, height: geo.size.height, alignment: .leading).clipped()
-    }.frame(height: 44).popover(item: $aliasTarget) { t in StageAliasPopover(name: t.name, draft: $aliasDraft, onCancel: { aliasTarget = nil }) { store.setWindowAlias(t.id, alias: aliasDraft); aliasTarget = nil } }
+      }.padding(.horizontal, CGFloat(part.padX)).frame(width: safeGeoW, height: safeGeoH, alignment: .leading).clipped()
+        .onChange(of: part.composerWidth > 0) { _, inlineShown in if inlineShown && composerPopoverOpen { composerPopoverOpen = false } }
+    }.frame(height: 44)
+      .onChange(of: composerPopoverOpen) { _, open in
+        if open { store.registerTransientPopover(composerPopoverToken) } else { store.unregisterTransientPopover(composerPopoverToken) }
+      }
+      .onChange(of: aliasTarget?.id) { _, id in
+        if id != nil { store.registerTransientPopover(aliasPopoverToken) } else { store.unregisterTransientPopover(aliasPopoverToken) }
+      }
+      .onChange(of: isStage) { _, stage in if !stage && composerPopoverOpen { composerPopoverOpen = false } }
+      .onChange(of: activeEnt?.id) { _, id in if id == nil && composerPopoverOpen { composerPopoverOpen = false } }
+      .onChange(of: store.entities) { _, ents in
+        if let t = aliasTarget, !ents.contains(where: { $0.id == t.id }) { aliasTarget = nil }
+      }
+      .onDisappear {
+        quotaRefreshTask?.cancel(); quotaRefreshTask = nil
+        composerPopoverOpen = false; aliasTarget = nil
+        store.unregisterTransientPopover(composerPopoverToken)
+        store.unregisterTransientPopover(aliasPopoverToken)
+      }
+      .popover(item: $aliasTarget) { t in StageAliasPopover(name: t.name, draft: $aliasDraft, onCancel: { aliasTarget = nil }) { store.setWindowAlias(t.id, alias: aliasDraft); aliasTarget = nil }.preferredColorScheme(store.theme == .dusk ? .dark : .light) }
   }
 
   private func folderUtilityPill(p: StagePalette, compact: Bool) -> some View {
@@ -82,7 +108,11 @@ struct AmbientHeaderView: View {
           if composerW > 0 { FloatingHUDComposer(entity: activeEnt, compact: true, shortPlaceholder: true).frame(width: composerW).clipShape(Capsule()) }
           else {
             Button { composerPopoverOpen.toggle() } label: { Image(systemName: "paperplane.fill").font(.system(size: 10, weight: .semibold)).foregroundColor(composerPopoverOpen ? p.onAccent : p.accent).stageIconCircle(palette: p, size: 24, fill: composerPopoverOpen ? p.accent : p.cardElevatedBg, border: !composerPopoverOpen) }.buttonStyle(.plain).help("快速发送消息到「\(activeEnt.name)」")
-              .popover(isPresented: $composerPopoverOpen, arrowEdge: .bottom) { FloatingHUDComposer(entity: activeEnt, compact: true, shortPlaceholder: false).frame(width: 340).padding(10) }
+              .popover(isPresented: $composerPopoverOpen, arrowEdge: .bottom) {
+                FloatingHUDComposer(entity: activeEnt, compact: true, shortPlaceholder: false, onDidSend: { composerPopoverOpen = false })
+                  .environmentObject(store).preferredColorScheme(store.theme == .dusk ? .dark : .light)
+                  .frame(width: 340).padding(10)
+              }
           }
         }
         if isOneCol {
@@ -157,7 +187,12 @@ private struct TopBarPopoverShell<Actions: View, Content: View>: View {
 }
 private struct DownloadsPopoverView: View {
   let files: [DownloadFile]; let palette: StagePalette; let onRefresh, onOpenFolder: () -> Void; let onOpenFile: (DownloadFile) -> Void; let onReveal, onAddShelf: (String) -> Void
-  @State private var hoveredId: String? = nil; private static let dateFmt: DateFormatter = { let d = DateFormatter(); d.dateFormat = "MM-dd HH:mm"; return d }()
+  @State private var hoveredId: String? = nil; @MainActor private static let dateFmt: DateFormatter = { let d = DateFormatter(); d.dateFormat = "MM-dd HH:mm"; return d }()
+  private func formattedModified(_ ms: Double) -> String {
+    guard ms.isFinite, ms > 0 else { return "--" }
+    let sec = max(0, min(4_102_444_800, ms / 1000))
+    return Self.dateFmt.string(from: Date(timeIntervalSince1970: sec))
+  }
   var body: some View {
     TopBarPopoverShell(icon: "arrow.down.circle.fill", title: "最近下载", badge: files.count, width: 340, palette: palette) {
       StageIconBtn(icon: "arrow.clockwise", help: "刷新下载列表", palette: palette, size: 22, fill: palette.inputBg, action: onRefresh)
@@ -168,19 +203,25 @@ private struct DownloadsPopoverView: View {
         ScrollView { LazyVStack(spacing: 5) { ForEach(files) { file in
           let hovered = hoveredId == file.id
           HStack(spacing: 8) {
-            Image(nsImage: FinderFileIconCache.icon(for: file.path, isDirectory: false)).resizable().frame(width: 22, height: 22)
-            VStack(alignment: .leading, spacing: 1.5) { Text(file.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary).lineLimit(1).truncationMode(.middle); Text("\(formatByteSize(file.sizeBytes)) · \(Self.dateFmt.string(from: Date(timeIntervalSince1970: file.modifiedMs / 1000)))").font(.system(size: 9.5, design: .monospaced)).foregroundColor(palette.textMuted).lineLimit(1) }
-            Spacer(minLength: 4)
-            if hovered { StageIconBtn(icon: "folder", help: "在访达中显示", palette: palette, size: 22, fill: palette.cardElevatedBg) { onReveal(file.path) }; StageIconBtn(icon: "tray.and.arrow.down", help: "加入中转篮", palette: palette, size: 22, fg: palette.accent, fill: palette.accentSoft) { onAddShelf(file.path) } }
-          }.padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle()).background(hovered ? palette.cardElevatedBg : palette.inputBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onHover { hoveredId = $0 ? file.id : (hoveredId == file.id ? nil : hoveredId) }.onTapGesture { onOpenFile(file) }
+            FinderFileIconView(path: file.path, isDirectory: false, size: 22)
+            VStack(alignment: .leading, spacing: 1.5) { Text(file.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary).lineLimit(1).truncationMode(.middle); Text("\(formatByteSize(file.sizeBytes)) · \(formattedModified(file.modifiedMs))").font(.system(size: 9.5, design: .monospaced)).foregroundColor(palette.textMuted).lineLimit(1) }
+              .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture { onOpenFile(file) }
+            HStack(spacing: 4) {
+              StageIconBtn(icon: "folder", help: "在访达中显示", palette: palette, size: 22, fill: palette.cardElevatedBg) { onReveal(file.path) }
+              StageIconBtn(icon: "tray.and.arrow.down", help: "加入中转篮", palette: palette, size: 22, fg: palette.accent, fill: palette.accentSoft) { onAddShelf(file.path) }
+            }.opacity(hovered ? 1 : 0).allowsHitTesting(hovered)
+          }.padding(.horizontal, 8).padding(.vertical, 6).background(hovered ? palette.cardElevatedBg : palette.inputBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .onHover { hoveredId = $0 ? file.id : (hoveredId == file.id ? nil : hoveredId) }
         } } }.frame(maxHeight: 320)
       }
     }
   }
 }
 private func notificationRelativeTime(_ ts: Double) -> String {
-  guard ts.isFinite, ts > 0 else { return "刚刚" }; let d = max(0, Int(Date().timeIntervalSince1970 - ts))
+  guard ts.isFinite, ts > 0 else { return "刚刚" }
+  let rawDelta = Date().timeIntervalSince1970 - ts
+  guard rawDelta.isFinite else { return "刚刚" }
+  let d = Int(max(0, min(Double(Int.max / 2), rawDelta)))
   return d < 60 ? "刚刚" : (d < 3600 ? "\(d / 60)分钟前" : (d < 86400 ? "\(d / 3600)小时前" : "\(d / 86400)天前"))
 }
 private struct NotificationsPopoverView: View {
@@ -204,10 +245,11 @@ private struct NotificationsPopoverView: View {
               HStack(spacing: 5) { if !it.isRead { Circle().fill(palette.urgentAmber).frame(width: 5.5, height: 5.5) }; Text(it.appName).font(.system(size: 11, weight: .semibold)).foregroundColor(palette.textPrimary).lineLimit(1); if it.repeatCount > 1 { Text("×\(it.repeatCount)").stagePill(fg: palette.accent, bg: palette.accentSoft, size: 9, design: .monospaced, hPad: 4.5, vPad: 0.5) }; Spacer(minLength: 4); Text(notificationRelativeTime(it.receivedAt)).font(.system(size: 9.5, design: .monospaced)).foregroundColor(palette.textMuted) }
               if showTitle { Text(it.title).font(.system(size: 11.5, weight: .medium)).foregroundColor(palette.textPrimary).lineLimit(1) }
               if !it.summaryText.isEmpty && (showTitle || it.summaryText != it.appName) { Text(it.summaryText).font(.system(size: 11)).foregroundColor(palette.textSecondary).lineLimit(2) }
-            }
-            if hovered { StageIconBtn(icon: "xmark", help: "移除通知", palette: palette, size: 20, fg: palette.textMuted, fill: palette.cardElevatedBg) { store.dismissNotification(it.id) } }
-          }.padding(.horizontal, 8).padding(.vertical, 7).contentShape(Rectangle()).background(hovered ? palette.cardElevatedBg : palette.inputBg.opacity(it.isRead ? 0.45 : 0.78), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .onHover { hoveredId = $0 ? it.id : (hoveredId == it.id ? nil : hoveredId) }.onTapGesture { store.focusNotificationSource(it) }
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture { store.focusNotificationSource(it) }
+            StageIconBtn(icon: "xmark", help: "移除通知", palette: palette, size: 20, fg: palette.textMuted, fill: palette.cardElevatedBg) { store.dismissNotification(it.id) }
+              .opacity(hovered ? 1 : 0).allowsHitTesting(hovered)
+          }.padding(.horizontal, 8).padding(.vertical, 7).background(hovered ? palette.cardElevatedBg : palette.inputBg.opacity(it.isRead ? 0.45 : 0.78), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .onHover { hoveredId = $0 ? it.id : (hoveredId == it.id ? nil : hoveredId) }
         } } }.frame(maxHeight: 380)
       }
     }
@@ -225,6 +267,6 @@ struct NotificationBannerCardView: View {
         if !item.summaryText.isEmpty && (showTitle || item.summaryText != item.appName) { Text(item.summaryText).font(.system(size: 11.5)).foregroundColor(palette.textSecondary).lineLimit(2) }
       }
       StageIconBtn(icon: "xmark", help: "关闭横幅", palette: palette, size: 20, fg: palette.textMuted, fill: palette.inputBg, action: onDismiss)
-    }.padding(.horizontal, 12).padding(.vertical, 10).frame(width: 344, alignment: .leading).contentShape(Rectangle()).stageGlass(palette: palette, radius: 18, elevated: true).onHover(perform: onHoverChanged).onTapGesture(perform: onTap)
+    }.padding(.horizontal, 12).padding(.vertical, 10).frame(width: 344, alignment: .leading).contentShape(Rectangle()).stageGlass(palette: palette, radius: 18, elevated: true).onHover(perform: onHoverChanged).onDisappear { onHoverChanged(false) }.onTapGesture(perform: onTap)
   }
 }

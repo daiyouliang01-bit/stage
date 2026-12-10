@@ -2078,8 +2078,11 @@ enum SystemStrangerAppTests {
               u > q && u > t && f > q && d > q else {
           return "BUG-082 regression: [访达|下载] folderUtilityPill (openFinderFolder + DownloadsPopoverView) must render AFTER LiveAppQuotaStripView & AgentTickerView in right group"
         }
-        if !headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .leading)")
-            || headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .center)") {
+        let hasLeadingOuterBar = headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .leading)")
+          || headerSrc.contains(".frame(width: safeGeoW, height: safeGeoH, alignment: .leading)")
+        if !hasLeadingOuterBar
+            || headerSrc.contains(".frame(width: geo.size.width, height: geo.size.height, alignment: .center)")
+            || headerSrc.contains(".frame(width: safeGeoW, height: safeGeoH, alignment: .center)") {
           return "BUG-082 regression: AmbientHeaderView outer bar must use alignment: .leading (not .center) to prevent left clipping!"
         }
         return nil

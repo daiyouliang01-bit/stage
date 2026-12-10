@@ -8,7 +8,7 @@ private struct UncheckedAXBox: @unchecked Sendable { let elem: AXUIElement }
 final class SystemNotificationMonitor: @unchecked Sendable {
   static let ncBundleId = "com.apple.notificationcenterui", axTimeoutSeconds: Float = 0.2, coalesceDelaySeconds: TimeInterval = 0.08, autoDismissDelaySeconds: TimeInterval = 0.22
   private let lock = NSLock(), workQueue = DispatchQueue(label: "macstage.notif.ax", qos: .utility)
-  private var isRunning = false, autoDismissBanner = true, attachedPid: pid_t = 0, generation: UInt64 = 0
+  private var isEnabled = false, isScreenAsleep = false, isRunning = false, autoDismissBanner = true, attachedPid: pid_t = 0, generation: UInt64 = 0
   private var observer: AXObserver?, runLoop: CFRunLoop?, runLoopSource: CFRunLoopSource?, coalesceWork: DispatchWorkItem?
   private var wsObservers: [NSObjectProtocol] = [], dismissedOrder: [String] = [], dismissedSet: Set<String> = []
   private var onBaseline: (@Sendable ([String]) -> Void)?, onDeliver: (@Sendable ([RawSystemNotification]) -> Void)?
@@ -23,21 +23,37 @@ final class SystemNotificationMonitor: @unchecked Sendable {
   private static let axCallback: AXObserverCallback = { _, _, _, refcon in
     guard let refcon else { return }; Unmanaged<SystemNotificationMonitor>.fromOpaque(refcon).takeUnretainedValue().scheduleCoalescedScan()
   }
+  private func isGenerationCurrent(_ gen: UInt64) -> Bool {
+    lock.withLock { isEnabled && !isScreenAsleep && isRunning && generation == gen }
+  }
   func configure(enabled: Bool, autoDismissBanner: Bool, isScreenAsleep: Bool, onBaseline: @escaping @Sendable ([String]) -> Void, onDeliver: @escaping @Sendable ([RawSystemNotification]) -> Void) {
-    lock.withLock { self.autoDismissBanner = autoDismissBanner; self.onBaseline = onBaseline; self.onDeliver = onDeliver }
+    lock.withLock {
+      self.isEnabled = enabled; self.isScreenAsleep = isScreenAsleep
+      self.autoDismissBanner = autoDismissBanner; self.onBaseline = onBaseline; self.onDeliver = onDeliver
+    }
     guard enabled && !isScreenAsleep && AXIsProcessTrusted() else { stop(); return }
     installWorkspaceObserversIfNeeded(); attachToNotificationCenterIfNeeded()
   }
   func stop() {
     let (obs, rl, src, ws, work) = lock.withLock { () -> (AXObserver?, CFRunLoop?, CFRunLoopSource?, [NSObjectProtocol], DispatchWorkItem?) in
-      generation &+= 1; isRunning = false; attachedPid = 0; let r = (observer, runLoop, runLoopSource, wsObservers, coalesceWork)
+      generation &+= 1; isEnabled = false; isRunning = false; attachedPid = 0
+      let r = (observer, runLoop, runLoopSource, wsObservers, coalesceWork)
       (observer, runLoop, runLoopSource, coalesceWork) = (nil, nil, nil, nil); wsObservers.removeAll(); return r
     }
     work?.cancel(); ws.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-    if let rl { if let src { CFRunLoopRemoveSource(rl, src, .defaultMode) }; CFRunLoopStop(rl) }; _ = obs
+    if let rl {
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
+        if let src { CFRunLoopRemoveSource(rl, src, .defaultMode) }
+        CFRunLoopStop(rl)
+      }
+      CFRunLoopWakeUp(rl)
+    }
+    _ = obs
   }
   func requestSnapshotCalibration() {
-    guard AXIsProcessTrusted() else { return }; let pid = lock.withLock { isRunning ? attachedPid : 0 }
+    guard AXIsProcessTrusted() else { return }
+    let (active, pid) = lock.withLock { (isEnabled && !isScreenAsleep, isRunning ? attachedPid : 0) }
+    guard active else { return }
     if pid > 0 { workQueue.async { [weak self] in self?.scanNotificationCenter(pid: pid, isBaseline: false) } } else { attachToNotificationCenterIfNeeded() }
   }
   private func installWorkspaceObserversIfNeeded() {
@@ -45,32 +61,60 @@ final class SystemNotificationMonitor: @unchecked Sendable {
     let obs = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { n in
       ws.addObserver(forName: n, object: nil, queue: nil) { [weak self] note in
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.bundleIdentifier?.caseInsensitiveCompare(Self.ncBundleId) == .orderedSame else { return }
-        self?.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.attachToNotificationCenterIfNeeded() }
+        self?.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+          guard let self, self.lock.withLock({ self.isEnabled && !self.isScreenAsleep }) else { return }
+          self.attachToNotificationCenterIfNeeded()
+        }
       }
     }
     lock.withLock { if wsObservers.isEmpty { wsObservers = obs } else { obs.forEach { ws.removeObserver($0) } } }
   }
   private func attachToNotificationCenterIfNeeded() {
-    guard AXIsProcessTrusted(), let pid = NSRunningApplication.runningApplications(withBundleIdentifier: Self.ncBundleId).first?.processIdentifier, pid > 0 else { return }
+    guard AXIsProcessTrusted(), lock.withLock({ isEnabled && !isScreenAsleep }) else { return }
+    guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: Self.ncBundleId).first?.processIdentifier, pid > 0 else { return }
     let (startGen, oldRL, oldSrc) = lock.withLock { () -> (UInt64?, CFRunLoop?, CFRunLoopSource?) in
+      guard isEnabled && !isScreenAsleep else { return (nil, nil, nil) }
       if isRunning && attachedPid == pid { return (nil, nil, nil) }
       generation &+= 1; let g = generation, prevRL = runLoop, prevSrc = runLoopSource; (observer, runLoop, runLoopSource) = (nil, nil, nil); isRunning = true; attachedPid = pid; return (g, prevRL, prevSrc)
     }
-    if let oldRL { if let oldSrc { CFRunLoopRemoveSource(oldRL, oldSrc, .defaultMode) }; CFRunLoopStop(oldRL) }
-    guard let gen = startGen else { return }; let t = Thread { [self] in self.runObserverLoop(pid: pid, gen: gen) }; t.name = "macstage.notif.ax.runloop"; t.qualityOfService = .utility; t.start()
+    if let oldRL {
+      CFRunLoopPerformBlock(oldRL, CFRunLoopMode.defaultMode.rawValue) {
+        if let oldSrc { CFRunLoopRemoveSource(oldRL, oldSrc, .defaultMode) }
+        CFRunLoopStop(oldRL)
+      }
+      CFRunLoopWakeUp(oldRL)
+    }
+    guard let gen = startGen else { return }
+    let t = Thread { [weak self] in self?.runObserverLoop(pid: pid, gen: gen) }
+    t.name = "macstage.notif.ax.runloop"; t.qualityOfService = .utility; t.start()
   }
   private func runObserverLoop(pid: pid_t, gen: UInt64) {
     var obs: AXObserver?; guard AXObserverCreate(pid, Self.axCallback, &obs) == .success, let obs else { lock.withLock { if generation == gen { isRunning = false; attachedPid = 0 } }; return }
     let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: Self.axTimeoutSeconds)
     let notes = [kAXLayoutChangedNotification, kAXWindowCreatedNotification, kAXCreatedNotification].map { $0 as CFString }, ctx = Unmanaged.passUnretained(self).toOpaque()
     for n in notes { _ = AXObserverAddNotification(obs, appEl, n, ctx) }; let src = AXObserverGetRunLoopSource(obs), rl = CFRunLoopGetCurrent()
-    guard lock.withLock({ guard generation == gen else { return false }; observer = obs; runLoop = rl; runLoopSource = src; return true }) else { for n in notes { _ = AXObserverRemoveNotification(obs, appEl, n) }; return }
-    CFRunLoopAddSource(rl, src, .defaultMode); workQueue.async { [weak self] in self?.scanNotificationCenter(pid: pid, isBaseline: true) }; CFRunLoopRun()
-    for n in notes { _ = AXObserverRemoveNotification(obs, appEl, n) }; CFRunLoopRemoveSource(rl, src, .defaultMode)
+    guard lock.withLock({ guard isEnabled && !isScreenAsleep && generation == gen else { return false }; observer = obs; runLoop = rl; runLoopSource = src; return true }) else {
+      for n in notes { _ = AXObserverRemoveNotification(obs, appEl, n) }
+      CFRunLoopSourceInvalidate(src)
+      return
+    }
+    CFRunLoopAddSource(rl, src, .defaultMode)
+    workQueue.async { [weak self] in self?.scanNotificationCenter(pid: pid, isBaseline: true) }
+    // Bounded RunLoop slices eliminate CFRunLoopStop TOCTOU permanent thread leaks while sleeping idly in kernel mach_msg.
+    while isGenerationCurrent(gen) {
+      autoreleasepool { _ = CFRunLoopRunInMode(.defaultMode, 2.0, false) }
+    }
+    for n in notes { _ = AXObserverRemoveNotification(obs, appEl, n) }
+    CFRunLoopRemoveSource(rl, src, .defaultMode)
+    CFRunLoopSourceInvalidate(src)
     lock.withLock { if generation == gen { isRunning = false; attachedPid = 0; (observer, runLoop, runLoopSource) = (nil, nil, nil) } }
   }
   private func scheduleCoalescedScan() {
-    let item = DispatchWorkItem { [weak self] in guard let self else { return }; let pid = self.lock.withLock { self.isRunning ? self.attachedPid : 0 }; if pid > 0 { self.scanNotificationCenter(pid: pid, isBaseline: false) } }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      let pid = self.lock.withLock { (self.isEnabled && !self.isScreenAsleep && self.isRunning) ? self.attachedPid : 0 }
+      if pid > 0 { self.scanNotificationCenter(pid: pid, isBaseline: false) }
+    }
     lock.withLock { coalesceWork?.cancel(); coalesceWork = item }; workQueue.asyncAfter(deadline: .now() + Self.coalesceDelaySeconds, execute: item)
   }
   private static func copyBatch(_ el: AXUIElement, _ attrs: [CFString]) -> [CFString: AnyObject] {
@@ -96,7 +140,8 @@ final class SystemNotificationMonitor: @unchecked Sendable {
     lock.withLock { guard dismissedSet.insert(key).inserted else { return false }; dismissedOrder.append(key); while dismissedOrder.count > NotificationInbox.maxUUIDHistory { dismissedSet.remove(dismissedOrder.removeFirst()) }; return true }
   }
   private func scanNotificationCenter(pid: pid_t, isBaseline: Bool) {
-    guard AXIsProcessTrusted() else { return }; let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: Self.axTimeoutSeconds)
+    guard AXIsProcessTrusted(), lock.withLock({ isEnabled && !isScreenAsleep }) else { return }
+    let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: Self.axTimeoutSeconds)
     var winRef: CFTypeRef?; guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success, let wins = winRef as? [AXUIElement], !wins.isEmpty else { return }
     let attrs: [CFString] = [kAXRoleAttribute as CFString, kAXSubroleAttribute as CFString, kAXIdentifierAttribute as CFString, kAXDescriptionAttribute as CFString, kAXChildrenAttribute as CFString]
     var found: [(RawSystemNotification, AXUIElement)] = []
@@ -128,7 +173,7 @@ private final class NonActivatingBannerPanel: NSPanel { override var canBecomeKe
   private var panel: NonActivatingBannerPanel?, hosting: NSHostingView<AnyView>?
   func sync(store: MissionStore) {
     guard store.viewMode == .stage, let item = store.activeNotificationBanner, NotificationInbox.shouldPresentBanner(dndEnabled: store.notificationDndEnabled, hasBlockingModal: store.hasBlockingModal) else { hide(); return }
-    let root = AnyView(NotificationBannerCardView(item: item, palette: StagePalette(theme: store.theme), onTap: { store.focusNotificationSource(item) }, onDismiss: { store.dismissActiveNotificationBanner() }, onHoverChanged: { store.setNotificationBannerHovered($0) }).preferredColorScheme(store.theme == .dusk ? .dark : .light))
+    let root = AnyView(NotificationBannerCardView(item: item, palette: StagePalette(theme: store.theme), onTap: { [weak store] in store?.focusNotificationSource(item) }, onDismiss: { [weak store] in store?.dismissActiveNotificationBanner() }, onHoverChanged: { [weak store] in store?.setNotificationBannerHovered($0) }).preferredColorScheme(store.theme == .dusk ? .dark : .light))
     let p = panel ?? { let w = NonActivatingBannerPanel(contentRect: NSRect(x: 0, y: 0, width: 344, height: 86), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false); w.level = .floating; w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = false; w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false; w.ignoresMouseEvents = false; w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; panel = w; return w }()
     if let h = hosting { h.rootView = root } else { let h = NSHostingView(rootView: root); hosting = h; p.contentView = h }
     hosting?.layoutSubtreeIfNeeded(); let h = max(72, min(124, ceil(hosting?.fittingSize.height ?? 86))), matchId = store.activeStageDisplayID ?? store.preferredStageDisplayMatch()?.id
@@ -136,7 +181,7 @@ private final class NonActivatingBannerPanel: NSPanel { override var canBecomeKe
     let vis = scr?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900), topBarMinY = vis.maxY - StageLayout.singleRowTopBarHeight
     p.setFrame(NSRect(x: vis.maxX - 344 - 12, y: topBarMinY - 8 - h, width: 344, height: h), display: true); p.orderFrontRegardless()
   }
-  func hide() { panel?.orderOut(nil) }
+  func hide() { panel?.orderOut(nil); hosting?.rootView = AnyView(EmptyView()) }
   func close() { panel?.orderOut(nil); panel?.contentView = nil; hosting = nil; panel = nil }
 }
 
@@ -144,9 +189,9 @@ private final class DockBadgeCache: @unchecked Sendable {
   private let lock = NSLock(), queue = DispatchQueue(label: "macstage.dock.badges", qos: .utility)
   private var badges: [String: String] = [:], lastAt: TimeInterval = 0, inFlight = false
   func badge(for e: StageEntity) -> String? { lock.withLock { badges[e.name.lowercased()] ?? e.processName.flatMap { badges[$0.lowercased()] } } }
-  func refreshIfNeeded() {
+  func refreshIfNeeded(minInterval: TimeInterval = 3) {
     guard AXIsProcessTrusted() else { return }; let now = ProcessInfo.processInfo.systemUptime
-    guard lock.withLock({ guard !inFlight, now - lastAt >= 3 else { return false }; inFlight = true; lastAt = now; return true }) else { return }
+    guard lock.withLock({ guard !inFlight, now - lastAt >= minInterval else { return false }; inFlight = true; lastAt = now; return true }) else { return }
     queue.async { [self] in let next = Self.readDockBadges(); lock.withLock { badges = next; inFlight = false } }
   }
   private static func readDockBadges() -> [String: String] {
@@ -176,7 +221,8 @@ extension MissionStore {
   }
   static func tickerPreview(_ text: String) -> String { String((text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty && !$0.hasPrefix("```") } ?? "").drop { "#>*-` ".contains($0) }.prefix(36)) }
   func refreshAgentTicker() {
-    guard showActivityMarquee else { return }; Self.dockBadgeCache.refreshIfNeeded()
+    guard showActivityMarquee else { return }
+    if !isScreenAsleep && !StageActivity.isIdle { Self.dockBadgeCache.refreshIfNeeded(minInterval: 3) }
     let signals = universalAppSignals(), now = Date().timeIntervalSince1970; agentFeed.ingestUniversal(signals, now: now); var items = agentFeed.universalTickerItems(signals, now: now)
     if notificationMergeToMarquee { let nItems = notificationInbox.marqueeItems(now: now, ttl: 120.0, limit: 4); if !nItems.isEmpty { var seen = Set<String>(); items = Array((nItems + items).filter { seen.insert($0.id).inserted }.sorted(by: AgentActivityFeed.compareItems).prefix(8)) } }
     if items != agentTickerItems { agentTickerItems = items }
@@ -191,21 +237,21 @@ extension MissionStore {
   func setNotificationDndEnabled(_ enabled: Bool) { guard notificationDndEnabled != enabled else { return }; notificationDndEnabled = enabled; storage.saveSetting(key: "notif_dnd_enabled", value: enabled); if enabled { dismissActiveNotificationBanner() } }
   func setNotificationMergeToMarquee(_ enabled: Bool) { guard notificationMergeToMarquee != enabled else { return }; notificationMergeToMarquee = enabled; storage.saveSetting(key: "notif_merge_marquee", value: enabled); refreshAgentTicker() }
   func startNotificationTakeoverIfNeeded() {
-    if notificationSleepObservers.isEmpty {
-      let ws = NSWorkspace.shared.notificationCenter
-      notificationSleepObservers = [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)].map { n, asleep in ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.isScreenAsleep = asleep; self?.syncNotificationMonitorState() } } }
-    }
+    installSystemSleepObservers()
     syncNotificationMonitorState()
   }
   func syncNotificationMonitorState() {
-    notificationMonitor.configure(enabled: notificationTakeoverEnabled, autoDismissBanner: notificationAutoDismissNativeBanner, isScreenAsleep: isScreenAsleep,
-      onBaseline: { [weak self] ids in Task { @MainActor [weak self] in self?.notificationInbox.seedBaseline(axIdentifiers: ids) } },
+    notificationMonitor.configure(enabled: !hasShutDown && notificationTakeoverEnabled, autoDismissBanner: notificationAutoDismissNativeBanner, isScreenAsleep: isScreenAsleep,
+      onBaseline: { [weak self] ids in Task { @MainActor [weak self] in guard let self, !self.hasShutDown else { return }; self.notificationInbox.seedBaseline(axIdentifiers: ids) } },
       onDeliver: { [weak self] batch in Task { @MainActor [weak self] in guard let self, !self.hasShutDown else { return }; let now = Date().timeIntervalSince1970; for r in batch { self.receiveSystemNotification(r, now: now) } } })
   }
   func stopNotificationTakeoverAndPurge() {
     notificationSleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; notificationSleepObservers.removeAll()
     notificationBannerDismissTask?.cancel(); notificationBannerDismissTask = nil; notificationMonitor.stop(); notificationBannerPanel.close()
-    notificationInbox.clearAll(resetHistory: true); notificationItems = []; activeNotificationBanner = nil; isNotificationBannerHovered = false
+    notificationInbox.clearAll(resetHistory: true)
+    if !notificationItems.isEmpty { notificationItems = [] }
+    if activeNotificationBanner != nil { activeNotificationBanner = nil }
+    isNotificationBannerHovered = false
   }
   private func resolveNotificationApp(appName: String) -> (bundleId: String?, appPath: String?) {
     let q = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !q.isEmpty else { return (nil, nil) }
@@ -229,16 +275,16 @@ extension MissionStore {
   func dismissActiveNotificationBanner() { notificationBannerDismissTask?.cancel(); notificationBannerDismissTask = nil; isNotificationBannerHovered = false; if activeNotificationBanner != nil { activeNotificationBanner = nil } else { notificationBannerPanel.hide() } }
   func setNotificationBannerHovered(_ hovered: Bool) { isNotificationBannerHovered = hovered; if hovered { notificationBannerDismissTask?.cancel(); notificationBannerDismissTask = nil } else if activeNotificationBanner != nil { scheduleNotificationBannerDismiss() } }
   func syncNotificationBannerPanel() { notificationBannerPanel.sync(store: self) }
-  private func scheduleNotificationBannerDismiss() { notificationBannerDismissTask?.cancel(); notificationBannerDismissTask = Task { @MainActor [weak self] in try? await Task.sleep(nanoseconds: 4_500_000_000); guard !Task.isCancelled, let self, !self.isNotificationBannerHovered else { return }; self.dismissActiveNotificationBanner() } }
-  func markNotificationRead(_ id: String) { notificationInbox.markRead(id); notificationItems = notificationInbox.items; if notificationMergeToMarquee { refreshAgentTicker() } }
-  func markAllNotificationsRead() { notificationInbox.markAllRead(); notificationItems = notificationInbox.items; if notificationMergeToMarquee { refreshAgentTicker() } }
-  func dismissNotification(_ id: String) { notificationInbox.dismiss(id); notificationItems = notificationInbox.items; if activeNotificationBanner?.id == id { dismissActiveNotificationBanner() }; if notificationMergeToMarquee { refreshAgentTicker() } }
-  func clearAllNotifications() { notificationInbox.clearAll(); notificationItems = []; dismissActiveNotificationBanner(); if notificationMergeToMarquee { refreshAgentTicker() } }
+  private func scheduleNotificationBannerDismiss() { notificationBannerDismissTask?.cancel(); notificationBannerDismissTask = Task { @MainActor [weak self] in try? await Task.sleep(nanoseconds: 4_500_000_000); guard !Task.isCancelled, let self, !self.hasShutDown, !self.isNotificationBannerHovered else { return }; self.dismissActiveNotificationBanner() } }
+  func markNotificationRead(_ id: String) { notificationInbox.markRead(id); if notificationItems != notificationInbox.items { notificationItems = notificationInbox.items }; if notificationMergeToMarquee { refreshAgentTicker() } }
+  func markAllNotificationsRead() { notificationInbox.markAllRead(); if notificationItems != notificationInbox.items { notificationItems = notificationInbox.items }; if notificationMergeToMarquee { refreshAgentTicker() } }
+  func dismissNotification(_ id: String) { notificationInbox.dismiss(id); if notificationItems != notificationInbox.items { notificationItems = notificationInbox.items }; if activeNotificationBanner?.id == id { dismissActiveNotificationBanner() }; if notificationMergeToMarquee { refreshAgentTicker() } }
+  func clearAllNotifications() { notificationInbox.clearAll(); if !notificationItems.isEmpty { notificationItems = [] }; dismissActiveNotificationBanner(); if notificationMergeToMarquee { refreshAgentTicker() } }
   func focusNotificationSource(_ item: SystemNotificationItem) {
     markNotificationRead(item.id); if notificationsPopoverOpen { notificationsPopoverOpen = false }; dismissActiveNotificationBanner()
     let bid = item.bundleId?.lowercased() ?? "", name = item.appName.lowercased()
     let match = entities.first(where: { (!bid.isEmpty && $0.bundleId.lowercased() == bid && $0.windowCount > 0) || (item.appPath != nil && $0.appPath == item.appPath && $0.windowCount > 0) }) ?? entities.first(where: { (!name.isEmpty && ($0.name.lowercased() == name || $0.processName?.lowercased() == name) && $0.windowCount > 0) }) ?? entities.first(where: { (!bid.isEmpty && $0.bundleId.lowercased() == bid) || (!name.isEmpty && $0.name.lowercased() == name) })
-    if let e = match { if viewMode == .stage { focusRibbonEntity(e.id) } else if e.windowCount > 0 && e.pid > 0 { openSpatialPeek(e.id) } else { selectEntity(e.id); if !e.bundleId.isEmpty { systemService.activateApp(bundleId: e.bundleId) } }; return }
+    if let e = match { if viewMode == .stage { focusRibbonEntity(e.id) } else if e.windowCount > 0 && e.pid > 0 { openSpatialPeek(e.id) } else { selectEntity(e.id); if !e.bundleId.isEmpty || e.pid > 0 { systemService.activateApp(bundleId: e.bundleId, pid: e.pid > 0 ? e.pid : nil) } }; return }
     if !bid.isEmpty, let r = NSRunningApplication.runningApplications(withBundleIdentifier: item.bundleId ?? "").first { r.activate(options: []); return }
     if let p = item.appPath ?? item.bundleId.flatMap({ AppBundleLocator.appPath(bundleId: $0) }), !p.isEmpty { NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: p), configuration: .init()); return }
     if !name.isEmpty, let r = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName?.lowercased() == name }) { r.activate(options: []) }
@@ -270,7 +316,7 @@ private struct AgentTickerContentView: View {
     let p = StagePalette(theme: theme), items = liveFeed.agentTickerItems, fb = liveFeed.latestTickerText
     let sig = "\(Int(fontSize))|" + (items.isEmpty ? "empty|\(fb)" : items.map { "\($0.id):\($0.text):\($0.repeatCount)" }.joined(separator: "|"))
     let needsMeasure = !items.isEmpty && measuredSignature != sig
-    HorizontalMarqueeView(width: max(120, fixedWidth), height: height, gap: 64, speed: 28, signature: sig, isSpatialMode: isSpatialMode, alwaysMarquee: true, pauseOnHover: false, onTapTrackX: { x in if let eid = itemRanges.first(where: { x >= $0.minX - 6 && x <= $0.maxX + 6 })?.entityId ?? items.first?.entityId { onSelectEntity(eid) } }) { isPrimary in
+    HorizontalMarqueeView(width: max(48, fixedWidth), height: height, gap: 64, speed: 28, signature: sig, isSpatialMode: isSpatialMode, alwaysMarquee: true, pauseOnHover: false, onTapTrackX: { x in if let eid = itemRanges.first(where: { x >= $0.minX - 6 && x <= $0.maxX + 6 })?.entityId ?? items.first?.entityId { onSelectEntity(eid) } }) { isPrimary in
       let measureThisCopy = isPrimary && needsMeasure
       HStack(spacing: 26) {
         if items.isEmpty { Text(fb).font(.system(size: fontSize)).foregroundColor(p.textSecondary).lineLimit(1) } else {

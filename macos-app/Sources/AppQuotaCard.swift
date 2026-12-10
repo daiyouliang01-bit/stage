@@ -9,13 +9,18 @@ struct AppQuotaCardView: View {
 private struct AppQuotaCardContent: View {
   @EnvironmentObject var store: MissionStore; let entity: StageEntity; @ObservedObject var transcriptService: SessionTranscriptService
   @State private var selectedAccountId: String? = nil; @State private var showAll = false
-  private func refreshAll(_ msg: String) { Task { await store.refreshQuotaAccounts(force: true); store.showToast(msg) } }
+  @State private var magpieInstalled = AppBundleLocator.cachedIsInstalled(bundleId: BundleID.magpie)
+  @State private var refreshTask: Task<Void, Never>? = nil
+  private func refreshAll(_ msg: String) {
+    refreshTask?.cancel()
+    refreshTask = Task { await store.refreshQuotaAccounts(force: true); if !Task.isCancelled { store.showToast(msg) } }
+  }
 
   var body: some View {
     let p = StagePalette(theme: store.theme), bound = store.quotaProviderBindings[entity.baseId]
     let accounts = QuotaMatcher.matchEntityToQuota(QuotaEntityQuery(bundleId: entity.bundleId, processName: entity.processName, appName: entity.name, windowTitle: entity.windowTitle, boundProvider: bound), in: store.quotaAccounts)
     let account = accounts.first(where: { $0.id == selectedAccountId }) ?? accounts.first, summaries = QuotaMatcher.allProviderSummaries(in: store.quotaAccounts)
-    let hasMagpie = AppBundleLocator.isInstalled(bundleId: BundleID.magpie) || store.quotaAccounts.contains { $0.source == "Magpie" }
+    let hasMagpie = magpieInstalled || store.quotaAccounts.contains { $0.source == "Magpie" }
     let session = transcriptService.snapshot(for: entity.id), hasSession = session?.turns.isEmpty == false
     if account != nil || hasSession || !summaries.isEmpty {
       VStack(alignment: .leading, spacing: 7) {
@@ -43,14 +48,17 @@ private struct AppQuotaCardContent: View {
             HStack(spacing: 5) { Image(systemName: "gauge.with.dots.needle.33percent").font(.system(size: 9.5, weight: .semibold)).foregroundColor(p.accent); Text(txt).font(.system(size: 9.5, weight: .medium, design: .monospaced)).foregroundColor(p.textSecondary).lineLimit(1); Spacer(minLength: 2); Image(systemName: "chevron.up").font(.system(size: 8.5, weight: .semibold)).foregroundColor(p.textMuted) }.contentShape(Rectangle())
           }.buttonStyle(.plain).help("展开全部 \(summaries.count) 个订阅额度")
         }
-      }.padding(.horizontal, 9).padding(.vertical, (account == nil && !hasSession && !showAll) ? 6 : 8).stageSurface(palette: p, radius: 14, fill: p.cardBg, material: true).onChange(of: entity.id) { _, _ in selectedAccountId = nil; showAll = false }
+      }.padding(.horizontal, 9).padding(.vertical, (account == nil && !hasSession && !showAll) ? 6 : 8).stageSurface(palette: p, radius: 14, fill: p.cardBg, material: true)
+        .onChange(of: entity.id) { _, _ in selectedAccountId = nil; showAll = false }
+        .task { magpieInstalled = await AppBundleLocator.prewarmInstalledAsync(bundleId: BundleID.magpie) }
+        .onDisappear { refreshTask?.cancel(); refreshTask = nil }
     }
   }
 
   private func header(account: QuotaAccountInfo?, accounts: [QuotaAccountInfo], summaries: [QuotaAccountInfo], bound: String?, hasMagpie: Bool, session: EntitySessionSnapshot?, p: StagePalette) -> some View {
     HStack(spacing: 4.5) {
       RealAppIconView(appPath: entity.appPath, bundleId: entity.bundleId, fallbackName: entity.name, size: 15, cornerRadius: 4)
-      Text(bound != nil && account != nil ? QuotaMatcher.providerShortName(for: account!) : entity.name).font(.system(size: 11, weight: .semibold)).foregroundColor(p.textPrimary).lineLimit(1).layoutPriority(2)
+      Text(bound != nil ? (account.map { QuotaMatcher.providerShortName(for: $0) } ?? entity.name) : entity.name).font(.system(size: 11, weight: .semibold)).foregroundColor(p.textPrimary).lineLimit(1).layoutPriority(2)
       if let plan = account?.plan, !plan.isEmpty { Text((plan.split(separator: " ").last.map(String.init) ?? plan).capitalized).stagePill(fg: p.accent, bg: p.accentSoft, size: 8, weight: .bold, hPad: 4, vPad: 0.5).lineLimit(1).frame(maxWidth: 50, alignment: .leading).help(plan) }
       else if let account, account.source != "Magpie" { Text(account.source.contains("实时") ? "实时" : "本地").stagePill(fg: p.liveGreen, bg: p.liveGreen.opacity(0.14), size: 8, weight: .bold, hPad: 4, vPad: 0.5).help("直接读取：\(account.source)") }
       if let account { accountMenu(account, accounts: accounts, summaries: summaries, bound: bound, p: p) }
@@ -64,15 +72,21 @@ private struct AppQuotaCardContent: View {
     }
   }
 
+  @ViewBuilder
   private func accountMenu(_ account: QuotaAccountInfo, accounts: [QuotaAccountInfo], summaries: [QuotaAccountInfo], bound: String?, p: StagePalette) -> some View {
     let stale = QuotaFormat.isStale(account.updatedAt), who = QuotaFormat.maskedUser(account.user.isEmpty ? account.name : account.user)
-    return Menu {
-      if accounts.count > 1 { Section("切换账号") { ForEach(accounts) { a in Button("\(a.isActiveAccount ? "✓ 当前 · " : "")\(QuotaFormat.maskedUser(a.user.isEmpty ? a.name : a.user)) · \(a.source)") { selectedAccountId = a.id } } } }
-      if !summaries.isEmpty { Menu("绑定其它订阅到 \(entity.name)") {
-        if bound != nil { Button("恢复自动匹配") { selectedAccountId = nil; store.setQuotaProviderBinding(for: entity.baseId, provider: nil) }; Divider() }
-        ForEach(summaries) { s in Button("\(bound?.caseInsensitiveCompare(s.provider) == .orderedSame ? "✓ " : "")\(QuotaMatcher.providerDisplayName(for: s))（\(QuotaMatcher.headlineMetric(for: s))）") { selectedAccountId = nil; store.setQuotaProviderBinding(for: entity.baseId, provider: s.provider) } }
-      } }
-    } label: { Text(QuotaFormat.ageShort(account.updatedAt) + " ▾").font(.system(size: 9)).foregroundColor(stale ? p.urgentAmber : (account.source == "Magpie" ? p.textMuted : p.liveGreen)).lineLimit(1) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().layoutPriority(1).help("\(who) · \(account.source) · \(QuotaFormat.ageText(account.updatedAt))")
+    let hasItems = accounts.count > 1 || !summaries.isEmpty
+    if hasItems {
+      Menu {
+        if accounts.count > 1 { Section("切换账号") { ForEach(accounts) { a in Button("\(a.isActiveAccount ? "✓ 当前 · " : "")\(QuotaFormat.maskedUser(a.user.isEmpty ? a.name : a.user)) · \(a.source)") { selectedAccountId = a.id } } } }
+        if !summaries.isEmpty { Menu("绑定其它订阅到 \(entity.name)") {
+          if bound != nil { Button("恢复自动匹配") { selectedAccountId = nil; store.setQuotaProviderBinding(for: entity.baseId, provider: nil) }; Divider() }
+          ForEach(summaries) { s in Button("\(bound?.caseInsensitiveCompare(s.provider) == .orderedSame ? "✓ " : "")\(QuotaMatcher.providerDisplayName(for: s))（\(QuotaMatcher.headlineMetric(for: s))）") { selectedAccountId = nil; store.setQuotaProviderBinding(for: entity.baseId, provider: s.provider) } }
+        } }
+      } label: { Text(QuotaFormat.ageShort(account.updatedAt) + " ▾").font(.system(size: 9)).foregroundColor(stale ? p.urgentAmber : (account.source == "Magpie" ? p.textMuted : p.liveGreen)).lineLimit(1) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().layoutPriority(1).help("\(who) · \(account.source) · \(QuotaFormat.ageText(account.updatedAt))")
+    } else {
+      Text(QuotaFormat.ageShort(account.updatedAt)).font(.system(size: 9)).foregroundColor(stale ? p.urgentAmber : (account.source == "Magpie" ? p.textMuted : p.liveGreen)).lineLimit(1).fixedSize().layoutPriority(1).help("\(who) · \(account.source) · \(QuotaFormat.ageText(account.updatedAt))")
+    }
   }
 
   private func allSubscriptionsView(_ summaries: [QuotaAccountInfo], bound: String?, hasMagpie: Bool, p: StagePalette) -> some View {
@@ -88,9 +102,20 @@ private struct AppQuotaCardContent: View {
       ScrollView(.vertical, showsIndicators: false) { VStack(spacing: 3.5) { ForEach(summaries) { acc in
         let stale = QuotaFormat.isStale(acc.updatedAt, now: now), metric = QuotaMatcher.headlineMetric(for: acc, now: now), isBound = bound?.caseInsensitiveCompare(acc.provider) == .orderedSame
         let mc: Color = acc.windows.first(where: { !$0.isExpired(updatedAt: acc.updatedAt, now: now) }).map { $0.remainingPercent < 15 ? p.dangerRed : ($0.remainingPercent < 40 ? p.urgentAmber : p.liveGreen) } ?? (metric.contains("-") ? p.dangerRed : p.textMuted)
-        Button { store.setQuotaProviderBinding(for: entity.baseId, provider: isBound ? nil : acc.provider); selectedAccountId = nil; withAnimation(StageMotion.quick) { showAll = false } } label: {
-          HStack(spacing: 5) { Circle().fill(stale ? p.urgentAmber.opacity(0.6) : p.liveGreen).frame(width: 5, height: 5); Text(QuotaMatcher.providerDisplayName(for: acc)).font(.system(size: 10, weight: (acc.isActiveAccount || isBound) ? .semibold : .medium)).foregroundColor(p.textPrimary).lineLimit(1); if isBound { Image(systemName: "link").font(.system(size: 7.5, weight: .bold)).foregroundColor(p.accent) }; Spacer(minLength: 2); Text(metric).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(mc); Text(QuotaFormat.ageShort(acc.updatedAt, now: now)).font(.system(size: 8, design: .monospaced)).foregroundColor(p.textMuted).frame(width: 26, alignment: .trailing) }.padding(.horizontal, 6).padding(.vertical, 3.5).background(isBound ? p.accentSoft : p.cardBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }.buttonStyle(.plain)
+        HStack(spacing: 5) {
+          Circle().fill(stale ? p.urgentAmber.opacity(0.6) : p.liveGreen).frame(width: 5, height: 5)
+          Text(QuotaMatcher.providerDisplayName(for: acc)).font(.system(size: 10, weight: (acc.isActiveAccount || isBound) ? .semibold : .medium)).foregroundColor(p.textPrimary).lineLimit(1)
+          Spacer(minLength: 2)
+          Text(metric).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundColor(mc)
+          Text(QuotaFormat.ageShort(acc.updatedAt, now: now)).font(.system(size: 8, design: .monospaced)).foregroundColor(p.textMuted).frame(width: 26, alignment: .trailing)
+          Button {
+            store.setQuotaProviderBinding(for: entity.baseId, provider: isBound ? nil : acc.provider)
+            selectedAccountId = nil
+            withAnimation(StageMotion.quick) { showAll = false }
+          } label: {
+            Text(isBound ? "已绑" : "绑定").stagePill(fg: isBound ? p.onAccent : p.accent, bg: isBound ? p.accent : p.accentSoft, size: 8, weight: .semibold, hPad: 5, vPad: 1.5)
+          }.buttonStyle(.plain).help(isBound ? "解除与「\(entity.name)」的绑定" : "将此订阅绑定到「\(entity.name)」")
+        }.padding(.horizontal, 6).padding(.vertical, 3.5).background(isBound ? p.accentSoft : p.cardBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
       } } }.frame(maxHeight: 168)
     }
   }

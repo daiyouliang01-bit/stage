@@ -118,7 +118,11 @@ struct AgentActivityFeed {
   @discardableResult mutating func ingestUniversal(_ signals: [UniversalAppSignal], now: Double) -> Bool {
     let safeNow = now.isFinite ? now : 0; events.removeAll { !$0.at.isFinite || (safeNow - $0.at) > Self.eventTTL }
     var seen = Set<String>(); let unique = signals.filter { seen.insert($0.entityId).inserted }
-    defer { lastUniversal = Dictionary(unique.map { ($0.entityId, $0) }, uniquingKeysWith: { a, _ in a }); hasUniversalBaseline = true }
+    defer {
+      lastUniversal = Dictionary(unique.map { ($0.entityId, $0) }, uniquingKeysWith: { a, _ in a })
+      if !lastExtracted.isEmpty { lastExtracted = lastExtracted.filter { seen.contains($0.key) } }
+      hasUniversalBaseline = true
+    }
     guard hasUniversalBaseline else { for s in unique { if let ex = TitleSignalParser.extract(prevTitle: nil, currTitle: s.windowTitle, badgeLabel: s.badgeLabel, progressPct: s.progressPct, isBusy: s.isBusy) { lastExtracted[s.entityId] = (ex.kind, ex.summary) } }; return false }
     var changed = false
     func record(_ s: UniversalAppSignal, _ k: AgentFeedItem.Kind, _ txt: String, _ p: ActivityPriority? = nil) {
