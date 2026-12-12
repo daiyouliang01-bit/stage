@@ -42,11 +42,16 @@ private enum ProcessGroupSpawner {
     posix_spawn_file_actions_addclose(&fa, errFDs[0])
     posix_spawn_file_actions_addclose(&fa, errFDs[1])
     if let cwd, !cwd.isEmpty {
+      // Xcode 16's SDK has only the _np spelling, even inside #available.
+      #if compiler(>=6.2)
       if #available(macOS 26.0, *) {
         _ = posix_spawn_file_actions_addchdir(&fa, cwd)
       } else {
         _ = posix_spawn_file_actions_addchdir_np(&fa, cwd)
       }
+      #else
+      _ = posix_spawn_file_actions_addchdir_np(&fa, cwd)
+      #endif
     }
 
     var attr: posix_spawnattr_t?
@@ -195,10 +200,14 @@ final class SystemService: @unchecked Sendable {
     if items.isEmpty, let best = (off[pid] ?? []).compactMap({ parseCGWindowInfo($0, pid: Int(pid), minW: minW, minH: minH, trim: true, bundleId: bundleId, isOnscreen: false, hasMainSibling: false) }).max(by: { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }) { items.append(best) }; return items
   }
   private static func makeApp(pid: Int32, name: String, bid: String, path: String, active: Bool, items: [AppWindowInfo], proc: String?) -> RunningApp { let p = items.first; return RunningApp(pid: Int(pid), name: name, bundleId: bid, appPath: path, isActive: active, windowCount: items.count, primaryWindowId: p?.windowId, windowTitle: p?.title ?? "", bounds: p?.bounds, windows: items, processName: proc) }
-  func listRunningApps() -> [RunningApp] {
+  func listRunningApps(stageWindows: [StageWindowKey: StageWindowStatus] = [:]) -> [RunningApp] {
     var on: [Int32: [CGWindowSnapshot]] = [:], off: [Int32: [CGWindowSnapshot]] = [:], raw: [RunningApp] = [], seen = Set<Int32>(), ghost: [String: NSRunningApplication] = [:]
     for s in CGWindowSnapshot.captureAll(layerZeroOnly: true) where s.pid > 0 {
-      if s.isOnscreen { on[s.pid, default: []].append(s) } else { off[s.pid, default: []].append(s) }
+      let status = stageWindows[StageWindowKey(pid: Int(s.pid), window: Int(s.wid))]
+      // Keep a minimized document selectable even when its sibling is visible.
+      // A retained, closed NSWindow must never become the offscreen fallback.
+      if s.isOnscreen || status == .minimized { on[s.pid, default: []].append(s) }
+      else if status != .closed { off[s.pid, default: []].append(s) }
     }
     let minW = Double(StageLayout.minManageableWindowWidth), minH = Double(StageLayout.minManageableWindowHeight)
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {

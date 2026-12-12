@@ -70,6 +70,30 @@ struct WindowCapabilities: Codable, Equatable, Sendable {
     let ok: (CGFloat?, CGFloat, CGFloat, Bool) -> Bool = { v, lo, hi, s in v.map { $0.isFinite && (s ? $0 > lo : $0 >= lo) && $0 <= hi } ?? true }
     return [minW, minH, maxW, maxH, fixedW, fixedH].allSatisfy { ok($0, 0, Self.maxSaneDimension, true) } && ok(aspectRatio, 0.05, 20, false) && ok(gridStepW, 2, 64, false) && ok(gridStepH, 2, 64, false) && ok(gridBaseW, 0, 4096, false) && ok(gridBaseH, 0, 4096, false)
   }
+  // A resizable window's old upper bound can be the height of a *different*
+  // screen or a previous animation frame. Re-probe on a fresh placement, while
+  // keeping fixed axes, minima, aspect and terminal grid constraints intact.
+  func recheckingResizableLimits() -> WindowCapabilities {
+    var caps = self
+    if resizableW && fixedW == nil { caps.maxW = nil }
+    if resizableH && fixedH == nil { caps.maxH = nil }
+    guard maxW != caps.maxW || maxH != caps.maxH else { return self }
+    caps.converged = false
+    caps.consecutiveMismatches = 0
+    caps.lastRequestedW = nil
+    caps.lastRequestedH = nil
+    caps.lastActualW = nil
+    caps.lastActualH = nil
+    return caps
+  }
+
+  // AX can acknowledge a resize before the application has drawn its final frame.
+  // The caller only defers the first read, never the bounded settle pass itself.
+  func pendingGrowth(target: CGSize, actual: CGSize) -> Bool {
+    (resizableW && fixedW == nil && target.width - actual.width > effectiveToleranceW) ||
+    (resizableH && fixedH == nil && target.height - actual.height > effectiveToleranceH)
+  }
+
   func reconciledWithLiveWindowSize(_ liveSize: CGSize) -> WindowCapabilities {
     guard liveSize.width.isFinite, liveSize.height.isFinite, liveSize.width >= StageLayout.minManageableWindowWidth, liveSize.height >= StageLayout.minManageableWindowHeight else { return self }
     if accessDenied { return WindowCapabilities() }

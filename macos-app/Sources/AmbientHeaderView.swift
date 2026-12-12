@@ -1,6 +1,54 @@
 import AppKit
 import SwiftUI
 
+// The pointer and NSScreen.frame are in the same AppKit point space, including
+// screens above or to the left of the primary. Do not apply AX's Y inversion.
+enum StageDisplayDrag {
+  static let minimumDistance: CGFloat = 6
+
+  static func target(at point: CGPoint, translation: CGSize, source: Int, frames: [CGRect]) -> Int? {
+    guard frames.indices.contains(source), point.x.isFinite, point.y.isFinite,
+          translation.width.isFinite, translation.height.isFinite,
+          hypot(translation.width, translation.height) >= minimumDistance,
+          !frames[source].contains(point) else { return nil }
+    return frames.firstIndex { $0.contains(point) }
+  }
+}
+
+private struct StageDragArea: ViewModifier {
+  @EnvironmentObject var store: MissionStore
+  @GestureState private var dragging = false
+  let enabled: Bool
+
+  func body(content: Content) -> some View {
+    if enabled {
+      let sourceID = store.activeStageDisplayID
+      content.contentShape(Rectangle())
+        .background(dragging ? Color.accentColor.opacity(0.18) : Color.clear, in: Capsule())
+        .simultaneousGesture(DragGesture(minimumDistance: StageDisplayDrag.minimumDistance)
+          .updating($dragging) { _, active, _ in active = true }
+          .onEnded { gesture in
+            guard store.viewMode == .stage, store.isPerimeterStageActive,
+                  let sourceID, store.activeStageDisplayID == sourceID else { return }
+            // Use a single, current screen list in case a display was unplugged during the drag.
+            let screens = NSScreen.screens
+            let displays = PerimeterStageController.currentDisplayDescriptors(from: screens)
+            // Use the release event. The global cursor may already have moved
+            // by the time SwiftUI calls onEnded.
+            let dropPoint = NSApp.currentEvent.flatMap { event in
+              event.window?.convertPoint(toScreen: event.locationInWindow)
+            } ?? NSEvent.mouseLocation
+            guard let source = displays.firstIndex(where: { $0.id == sourceID }),
+                  let destination = StageDisplayDrag.target(at: dropPoint, translation: gesture.translation,
+                                                           source: source, frames: screens.map(\.frame)) else { return }
+            store.setStageDisplayPreference(displays[destination])
+          })
+    } else {
+      content
+    }
+  }
+}
+
 struct AmbientHeaderView: View {
   @EnvironmentObject var store: MissionStore
   @State private var aliasTarget: StageEntity? = nil; @State private var aliasDraft = ""; @State private var composerPopoverOpen = false
@@ -13,6 +61,7 @@ struct AmbientHeaderView: View {
     let activeEnt = store.entities.first(where: { $0.id == store.activeEntityId }) ?? store.ribbonDisplayedIds.first.flatMap { fid in store.entities.first { $0.id == fid } } ?? store.entities.first(where: { $0.windowCount > 0 && $0.pid > 0 })
     let showQuota = store.showQuotaStrip, showMarquee = store.showActivityMarquee, quotaItems = showQuota ? store.runningDirectQuotaChips() : []
     let isStage = store.viewMode == .stage, isOneCol = store.ribbonMaxColumns == 1, hasMultiDisplay = store.availableDisplays.count > 1
+    let canMoveStage = isStage && hasMultiDisplay
     GeometryReader { geo in
       let safeGeoW = (geo.size.width.isFinite && geo.size.width > 0) ? geo.size.width : 0
       let safeGeoH = (geo.size.height.isFinite && geo.size.height > 0) ? geo.size.height : StageLayout.singleRowTopBarHeight
@@ -25,7 +74,26 @@ struct AmbientHeaderView: View {
           if isStage {
             TrafficLightsView(closeHelp: "关闭舞台窗口（归还全部外部窗口，点 Dock 可重开）", minimizeHelp: "最小化到 Dock（还原时恢复当前模式）", zoomHelp: "退出舞台，返回空间窗口", onClose: { store.closeStageWindow() }, onMinimize: { store.minimizeStageWindow() }, onZoom: { store.zoomOrExitStage() }).padding(.leading, max(2, 14 - CGFloat(part.padX))).frame(width: tlSlotW, alignment: .leading)
           } else { Color.clear.frame(width: tlSlotW, height: 1) }
-          HStack(spacing: 4) { Circle().fill(p.liveGreen).frame(width: 6.5, height: 6.5); Text(tier < 2 ? "\(activeCount)" : "\(activeCount) 在线").font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundColor(p.textSecondary).lineLimit(1) }
+          HStack(spacing: 4) {
+            if canMoveStage {
+              VStack(spacing: 2) {
+                ForEach(0..<3, id: \.self) { _ in
+                  HStack(spacing: 2) {
+                    Circle().frame(width: 2.5, height: 2.5)
+                    Circle().frame(width: 2.5, height: 2.5)
+                  }
+                }
+              }.foregroundColor(p.liveGreen).accessibilityHidden(true)
+            } else { Circle().fill(p.liveGreen).frame(width: 6.5, height: 6.5) }
+            Text(tier < 2 ? "\(activeCount)" : "\(activeCount) 在线")
+              .font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundColor(p.textSecondary)
+              .lineLimit(1).minimumScaleFactor(0.8)
+          }
+          .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+          .accessibilityElement(children: .combine)
+          .accessibilityLabel(canMoveStage ? "\(activeCount) 在线，拖动舞台" : "\(activeCount) 在线")
+          .help(canMoveStage ? "按住此处或顶栏跑马灯，拖到目标屏幕后松开" : "\(activeCount) 在线")
+          .modifier(StageDragArea(enabled: canMoveStage))
         }.frame(width: CGFloat(part.leftInfoWidth), height: 42, alignment: .leading).clipped()
         if leadGap > 0 { Color.clear.frame(width: leadGap, height: 1) }
         Group {
@@ -46,9 +114,9 @@ struct AmbientHeaderView: View {
                 }
               }
               if canQ && canM { Rectangle().fill(p.rimBorder.opacity(0.5)).frame(width: 0.75, height: 18) }
-              if canM { AgentTickerView(fixedWidth: CGFloat(cw.marqueeWidth), height: 28, fontSize: part.isCompact ? 12 : 13).frame(width: CGFloat(cw.marqueeWidth), height: 28, alignment: .leading).clipped() }
+              if canM { AgentTickerView(fixedWidth: CGFloat(cw.marqueeWidth), height: 28, fontSize: part.isCompact ? 12 : 13).frame(width: CGFloat(cw.marqueeWidth), height: 28, alignment: .leading).clipped().modifier(StageDragArea(enabled: canMoveStage)) }
             }.frame(width: CGFloat(part.feedWidth), height: 34, alignment: .leading).clipped()
-          } else { Color.clear.frame(width: CGFloat(part.feedWidth), height: 34) }
+          } else { Color.clear.frame(width: CGFloat(part.feedWidth), height: 34).modifier(StageDragArea(enabled: canMoveStage)) }
         }
         if trailGap > 0 { Color.clear.frame(width: trailGap, height: 1) }
         HStack(spacing: 0) {

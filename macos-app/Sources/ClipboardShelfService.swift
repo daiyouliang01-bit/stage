@@ -13,15 +13,42 @@ struct ShelfEntry: Identifiable, Equatable {
   }
 }
 
+// Actor-isolated callers own the slots. A late completion may only consume its own slot.
+struct ShelfJobs {
+  private var slots: [String: (UUID, Task<Void, Never>?)] = [:]
+  func contains(_ key: String) -> Bool { slots[key] != nil }
+  mutating func begin(_ key: String) -> UUID {
+    cancel(key)
+    let id = UUID()
+    slots[key] = (id, nil)
+    return id
+  }
+  mutating func attach(_ task: Task<Void, Never>, key: String, ticket: UUID) {
+    guard slots[key]?.0 == ticket else { task.cancel(); return }
+    slots[key]?.1 = task
+  }
+  mutating func finish(_ key: String, _ ticket: UUID) -> Bool {
+    guard slots[key]?.0 == ticket else { return false }
+    slots[key] = nil
+    return true
+  }
+  mutating func cancel(_ key: String) { slots.removeValue(forKey: key)?.1?.cancel() }
+  mutating func cancelAll() { slots.values.forEach { $0.1?.cancel() }; slots.removeAll() }
+}
+
 @MainActor
 final class ClipboardShelfService: ObservableObject {
   @Published var items: [ShelfEntry] = []
   var pinnedItems: [ShelfEntry] { items.filter(\.isPinned) }
   var historyItems: [ShelfEntry] { items.filter { !$0.isPinned } }
 
+  #if MACSTAGE_TESTING
+  private let shelfDir = StageTestPaths.root.appendingPathComponent("shelf").path
+  #else
   private let shelfDir = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")).appendingPathComponent("MacStage/shelf", isDirectory: true).path
-  private var lastChangeCount = NSPasteboard.general.changeCount, pollTask: Task<Void, Never>?, isSystemSuspended = false
-  private var inflightTasks: [String: Task<Void, Never>] = [:]
+  #endif
+  private var lastChangeCount = 0, pollTask: Task<Void, Never>?, isSystemSuspended = false
+  private var jobs = ShelfJobs()
   nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
 
   private static let maxHistoryItems = 24
@@ -55,13 +82,13 @@ final class ClipboardShelfService: ObservableObject {
       let suspendNames: [NSNotification.Name] = [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification]
       let resumeNames: [NSNotification.Name] = [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification]
       workspaceObservers = suspendNames.map { n in
-        ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.isSystemSuspended = true } }
+        ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.suspendCaptures() } }
       } + resumeNames.map { n in
-        ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.isSystemSuspended = false } }
+        ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.resumeCaptures() } }
       }
     }
     guard pollTask == nil else { return }
-    lastChangeCount = NSPasteboard.general.changeCount
+    resumeCaptures()
     pollTask = Task { [weak self] in
       while !Task.isCancelled {
         if let self, !self.isSystemSuspended { self.checkPasteboard() }
@@ -72,35 +99,38 @@ final class ClipboardShelfService: ObservableObject {
 
   func stop() {
     pollTask?.cancel(); pollTask = nil
-    inflightTasks.values.forEach { $0.cancel() }; inflightTasks.removeAll()
+    suspendCaptures()
     workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; workspaceObservers.removeAll()
   }
 
-  func markInternalClipboardWrite() { lastChangeCount = NSPasteboard.general.changeCount }
+  func markInternalClipboardWrite(expected: Int? = nil) { lastChangeCount = expected ?? NSPasteboard.general.changeCount }
 
   func togglePin(_ id: String) {
     if let i = items.firstIndex(where: { $0.id == id }) {
-      items[i].isPinned.toggle()
+      var updated = items.remove(at: i)
+      updated.isPinned.toggle()
+      items.insert(updated, at: 0)
       enforceCaps()
     }
   }
 
   func remove(_ id: String) {
-    inflightTasks.removeValue(forKey: id)?.cancel()
-    items.filter { $0.id == id }.forEach { deleteManaged($0.filePath) }
+    jobs.cancel(id)
+    items.filter { $0.id == id }.forEach { deleteManaged($0.filePath, id: $0.id) }
     items.removeAll { $0.id == id }
   }
 
   func clearHistory() {
+    jobs.cancel("capture")
     for it in items where !it.isPinned {
-      inflightTasks.removeValue(forKey: it.id)?.cancel()
-      deleteManaged(it.filePath)
+      jobs.cancel(it.id)
+      deleteManaged(it.filePath, id: it.id)
     }
     items.removeAll { !$0.isPinned }
   }
 
-  private func deleteManaged(_ p: String?) {
-    guard let p, p.hasPrefix(shelfDir + "/") else { return }
+  private func deleteManaged(_ p: String?, id: String) {
+    guard let p, id.hasPrefix("clip-img-"), p == "\(shelfDir)/clip_\(id).png" else { return }
     Task.detached(priority: .utility) { try? FileManager.default.removeItem(atPath: p) }
   }
 
@@ -110,16 +140,16 @@ final class ClipboardShelfService: ObservableObject {
       if entry.isPinned {
         pinnedCount += 1
         if pinnedCount > Self.maxPinnedItems {
-          inflightTasks.removeValue(forKey: entry.id)?.cancel()
-          deleteManaged(entry.filePath)
+          jobs.cancel(entry.id)
+          deleteManaged(entry.filePath, id: entry.id)
           return true
         }
         return false
       } else {
         historyCount += 1
         if historyCount > Self.maxHistoryItems {
-          inflightTasks.removeValue(forKey: entry.id)?.cancel()
-          deleteManaged(entry.filePath)
+          jobs.cancel(entry.id)
+          deleteManaged(entry.filePath, id: entry.id)
           return true
         }
         return false
@@ -154,129 +184,119 @@ final class ClipboardShelfService: ObservableObject {
   @discardableResult
   private func addValidatedFileToShelf(path: String, pin: Bool) -> ShelfEntry {
     if let i = items.firstIndex(where: { $0.filePath == path }) {
-      items[i].isPinned = items[i].isPinned || pin
-      enforceCaps()
-      return items[i]
+      guard pin, !items[i].isPinned else { return items[i] }
+      let id = items[i].id
+      togglePin(id)
+      return items[0]
     }
     let u = URL(fileURLWithPath: path), isImg = Self.imageExts.contains(u.pathExtension.lowercased())
     let entry = pushEntry(prefix: "shelf", kind: isImg ? .image : .file, title: u.lastPathComponent, subtitle: path, path: path, text: path, pin: pin)
     if isImg {
       let eid = entry.id
-      let task = Task.detached(priority: .utility) { [weak self] in
+      launch(eid, work: { () -> CGImage? in
         guard let sz = Self.regularFileSize(path), sz > 0, sz <= UInt64(Self.maxImageBytes),
-              let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              Self.isValidImageDimensions(s),
-              let cg = Self.makeThumbCG(s) else { return }
-        guard !Task.isCancelled else { return }
-        await MainActor.run { [weak self] in
-          guard let self else { return }
-          self.inflightTasks.removeValue(forKey: eid)
-          if let i = self.items.firstIndex(where: { $0.id == eid }) {
-            self.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-          }
+              let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              Self.isValidImageDimensions(source), !Task.isCancelled else { return nil }
+        return Self.makeThumbCG(source)
+      }) { shelf, cg in
+        if let cg, let i = shelf.items.firstIndex(where: { $0.id == eid }) {
+          shelf.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
       }
-      inflightTasks[eid] = task
     }
     return entry
+  }
+
+  private func launch<Result: Sendable>(_ key: String, work: @escaping @Sendable () -> Result,
+                                        discard: @escaping @Sendable () -> Void = {},
+                                        completion: @escaping @MainActor (ClipboardShelfService, Result) -> Void) {
+    let ticket = jobs.begin(key)
+    let task = Task.detached(priority: .utility) { [weak self] in
+      guard !Task.isCancelled else { return }
+      let result = work()
+      let accepted = await MainActor.run { [weak self] in
+        guard let self, self.jobs.finish(key, ticket), !Task.isCancelled else { return false }
+        completion(self, result)
+        return true
+      }
+      if !accepted { discard() }
+    }
+    jobs.attach(task, key: key, ticket: ticket)
+  }
+
+  private func suspendCaptures() {
+    isSystemSuspended = true
+    let incomplete = Set(items.filter { $0.id.hasPrefix("clip-img-") && jobs.contains($0.id) }.map(\.id))
+    jobs.cancelAll()
+    items.removeAll { incomplete.contains($0.id) }
+  }
+
+  private func resumeCaptures() {
+    lastChangeCount = NSPasteboard.general.changeCount
+    isSystemSuspended = false
   }
 
   private func checkPasteboard() {
     let pb = NSPasteboard.general, cur = pb.changeCount
     guard cur != lastChangeCount else { return }
     lastChangeCount = cur
-    guard let types = pb.types, !types.isEmpty, Self.concealed.isDisjoint(with: types) else { return }
+    jobs.cancel("capture")
+    guard let types = pb.types, !types.isEmpty, Self.concealed.isDisjoint(with: types), pb.changeCount == cur else { return }
 
-    // 1. File URL (lightweight string read on MainActor; filesystem stat offloaded to detached task)
-    if types.contains(.fileURL), let rawURLStr = pb.string(forType: .fileURL),
-       let u = URL(string: rawURLStr), u.isFileURL {
-      let filePath = u.path
-      guard !filePath.isEmpty, !Self.isSlowOrNetworkPath(filePath), items.first?.filePath != filePath else { return }
-      let taskKey = "file-\(cur)"
-      let task = Task.detached(priority: .utility) { [weak self] in
-        guard Self.regularFileSize(filePath) != nil else { return }
-        guard !Task.isCancelled else { return }
-        await MainActor.run { [weak self] in
-          guard let self else { return }
-          self.inflightTasks.removeValue(forKey: taskKey)
-          if self.items.first?.filePath != filePath { _ = self.addValidatedFileToShelf(path: filePath, pin: false) }
-        }
+    if types.contains(.fileURL), let raw = pb.string(forType: .fileURL),
+       let u = URL(string: raw), u.isFileURL {
+      let path = u.path
+      guard !path.isEmpty, !Self.isSlowOrNetworkPath(path), items.first?.filePath != path, pb.changeCount == cur else { return }
+      launch("capture", work: { Self.regularFileSize(path) != nil }) { shelf, exists in
+        guard exists, shelf.lastChangeCount == cur, NSPasteboard.general.changeCount == cur else { return }
+        _ = shelf.addValidatedFileToShelf(path: path, pin: false)
       }
-      inflightTasks[taskKey] = task
       return
     }
 
-    // 2. Image (.png / .tiff) — offload raw pasteboard data fetch + validation + thumbnailing off @MainActor!
     let hasPng = types.contains(.png), hasTiff = types.contains(.tiff)
     if hasPng || hasTiff {
       let id = MissionStore.makeUniqueId(prefix: "clip-img", nowMs: Int64(Date().timeIntervalSince1970 * 1000))
       let path = "\(shelfDir)/clip_\(id).png"
       pushEntry(id: id, prefix: "clip-img", kind: .image, title: "剪贴板图片", subtitle: "处理中…", path: path, text: path)
-      let task = Task.detached(priority: .utility) { [weak self] in
+      launch(id, work: { () -> (CGImage?, String?, Bool) in
         let bgPB = NSPasteboard.general
-        guard bgPB.changeCount == cur else {
-          await MainActor.run { [weak self] in self?.removeOrphanedEntry(id: id, filePath: path) }
-          return
-        }
+        guard bgPB.changeCount == cur else { return (nil, nil, false) }
         let rawPng = hasPng ? bgPB.data(forType: .png) : nil
         let data = rawPng ?? (hasTiff ? bgPB.data(forType: .tiff) : nil)
-        guard !Task.isCancelled, let data, !data.isEmpty, data.count <= Self.maxImageBytes else {
-          await MainActor.run { [weak self] in self?.removeOrphanedEntry(id: id, filePath: path) }
+        guard !Task.isCancelled, bgPB.changeCount == cur, let data, !data.isEmpty, data.count <= Self.maxImageBytes else { return (nil, nil, false) }
+        return Self.saveClipboardImage(data: data, isPng: rawPng != nil, to: path)
+      }, discard: { try? FileManager.default.removeItem(atPath: path) }) { shelf, result in
+        let (cg, sz, ok) = result
+        guard ok, let i = shelf.items.firstIndex(where: { $0.id == id }) else {
+          shelf.items.removeAll { $0.id == id }
+          shelf.deleteManaged(path, id: id)
           return
         }
-        let (cg, sz, ok) = Self.saveClipboardImage(data: data, isPng: rawPng != nil, to: path)
-        await MainActor.run { [weak self] in
-          guard let self else {
-            try? FileManager.default.removeItem(atPath: path)
-            return
-          }
-          self.inflightTasks.removeValue(forKey: id)
-          guard let i = self.items.firstIndex(where: { $0.id == id }) else {
-            // Entry was evicted or removed before image save completed: delete orphan PNG on disk.
-            if ok { Task.detached(priority: .utility) { try? FileManager.default.removeItem(atPath: path) } }
-            return
-          }
-          if !ok {
-            self.items.remove(at: i)
-            Task.detached(priority: .utility) { try? FileManager.default.removeItem(atPath: path) }
-          } else {
-            if let cg { self.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)) }
-            if let sz { self.items[i].subtitle = sz }
-          }
-        }
+        if let cg { shelf.items[i].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)) }
+        if let sz { shelf.items[i].subtitle = sz }
       }
-      inflightTasks[id] = task
       return
     }
 
-    // 3. String — offload large clipboard string read & path stat off @MainActor!
     if types.contains(.string) {
-      let taskKey = "txt-\(cur)"
-      let task = Task.detached(priority: .utility) { [weak self] in
+      launch("capture", work: { () -> (String, Bool)? in
         let bgPB = NSPasteboard.general
-        guard bgPB.changeCount == cur, let s = bgPB.string(forType: .string), !Task.isCancelled else { return }
-        let trimmed = (s.count > 262_144 ? String(s.prefix(262_144)) : s).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let isLocalRegularFile = trimmed.count <= 1024 && trimmed.hasPrefix("/") && !Self.isSlowOrNetworkPath(trimmed) && Self.regularFileSize(trimmed) != nil
-        await MainActor.run { [weak self] in
-          guard let self else { return }
-          self.inflightTasks.removeValue(forKey: taskKey)
-          if isLocalRegularFile {
-            if self.items.first?.filePath != trimmed { _ = self.addValidatedFileToShelf(path: trimmed, pin: false) }
-            return
-          }
-          guard self.items.first?.textPayload != trimmed else { return }
-          self.pushEntry(prefix: "clip-txt", kind: .text, title: String(trimmed.prefix(36)), subtitle: "\(trimmed.count) 字符", text: trimmed)
+        guard bgPB.changeCount == cur, let s = bgPB.string(forType: .string),
+              bgPB.changeCount == cur, !Task.isCancelled else { return nil }
+        let trimmed = String(s.prefix(262_144)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let isFile = trimmed.count <= 1024 && trimmed.hasPrefix("/") && !Self.isSlowOrNetworkPath(trimmed) && Self.regularFileSize(trimmed) != nil
+        return (trimmed, isFile)
+      }) { shelf, result in
+        guard let (trimmed, isFile) = result, shelf.lastChangeCount == cur, NSPasteboard.general.changeCount == cur else { return }
+        if isFile {
+          _ = shelf.addValidatedFileToShelf(path: trimmed, pin: false)
+        } else if shelf.items.first?.textPayload != trimmed {
+          shelf.pushEntry(prefix: "clip-txt", kind: .text, title: String(trimmed.prefix(36)), subtitle: "\(trimmed.count) 字符", text: trimmed)
         }
       }
-      inflightTasks[taskKey] = task
     }
-  }
-
-  private func removeOrphanedEntry(id: String, filePath: String) {
-    inflightTasks.removeValue(forKey: id)
-    items.removeAll { $0.id == id }
-    deleteManaged(filePath)
   }
 
   private nonisolated static func isValidImageDimensions(_ src: CGImageSource) -> Bool {

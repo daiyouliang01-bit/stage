@@ -22,9 +22,17 @@ final class StorageService: @unchecked Sendable {
   let appSupportDir: URL; let dbPath, agentsConfigPath: String
   private let queue = DispatchQueue(label: "macstage.sqlite.serial")
   private var db: OpaquePointer?, stmtCache: [String: OpaquePointer] = [:], cachedTodos: [TodoTask]?
-  private var lastWrittenKV: [String: String] = [:], isClosed = false, _isDegradedInMemory = false
+  private var lastWrittenKV: [Data: Data] = [:], isClosed = false, _isDegradedInMemory = false
   private var writesSinceCheckpoint = 0, insertsSincePrune = 0, lastIOErrorLogAt: TimeInterval = 0, recoveringCorruption = false
   private enum SqlVal { case text(String), optText(String?), int(Int), optInt(Int?), int64(Double) }
+  struct SQLiteCalls {
+    var prepare: (OpaquePointer, String, inout OpaquePointer?) -> Int32 = { sqlite3_prepare_v2($0, $1, -1, &$2, nil) }
+    var step: (OpaquePointer) -> Int32 = { sqlite3_step($0) }
+    var reset: (OpaquePointer) -> Int32 = { sqlite3_reset($0) }
+    var clear: (OpaquePointer) -> Int32 = { sqlite3_clear_bindings($0) }
+    var finalize: (OpaquePointer) -> Void = { sqlite3_finalize($0) }
+  }
+  private let calls: SQLiteCalls
 
   static func clampInt32(_ value: Int) -> Int32 { Int32(max(Int(Int32.min), min(Int(Int32.max), value))) }
   static func clampInt64(_ value: Double) -> Int64 { !value.isFinite ? 0 : (value >= Double(Int64.max) ? Int64.max : (value <= Double(Int64.min) ? Int64.min : Int64(value))) }
@@ -35,19 +43,20 @@ final class StorageService: @unchecked Sendable {
     while start < utf8.endIndex, (utf8[start] & 0xC0) == 0x80 { start = utf8.index(after: start) }
     return String(decoding: utf8[start..<utf8.endIndex], as: UTF8.self)
   }
-  private static func isCorruptCode(_ rc: Int32) -> Bool { rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB }
+  private static func isCorruptCode(_ rc: Int32) -> Bool { (rc & 0xff) == SQLITE_CORRUPT || (rc & 0xff) == SQLITE_NOTADB }
   private static func isIOOrFullCode(_ rc: Int32) -> Bool { rc == SQLITE_FULL || rc == SQLITE_IOERR || rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN }
 
   convenience init(directory: URL? = nil) {
     let fm = FileManager.default, dir = directory ?? ((fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")).appendingPathComponent("MacStage", isDirectory: true))
     self.init(dir: dir, dbPath: dir.appendingPathComponent("macstage.db").path, agentsPath: dir.appendingPathComponent("agents.json").path, migrate: directory == nil)
   }
-  convenience init(dbPath: String, agentsConfigPath: String? = nil) {
+  convenience init(dbPath: String, agentsConfigPath: String? = nil, calls: SQLiteCalls = .init()) {
     let dir = URL(fileURLWithPath: dbPath).deletingLastPathComponent()
-    self.init(dir: dir, dbPath: dbPath, agentsPath: agentsConfigPath ?? dir.appendingPathComponent("agents.json").path, migrate: false)
+    self.init(dir: dir, dbPath: dbPath, agentsPath: agentsConfigPath ?? dir.appendingPathComponent("agents.json").path, migrate: false, calls: calls)
   }
-  private init(dir: URL, dbPath: String, agentsPath: String, migrate: Bool) {
+  private init(dir: URL, dbPath: String, agentsPath: String, migrate: Bool, calls: SQLiteCalls = .init()) {
     self.appSupportDir = dir; self.dbPath = dbPath; self.agentsConfigPath = agentsPath
+    self.calls = calls
     queue.async { [weak self] in
       guard let self, !self.isClosed else { return }
       let fm = FileManager.default
@@ -80,7 +89,7 @@ final class StorageService: @unchecked Sendable {
       lastWrittenKV.removeAll()
     }
   }
-  private func finalizeStatements() { stmtCache.values.forEach { sqlite3_finalize($0) }; stmtCache.removeAll() }
+  private func finalizeStatements() { stmtCache.values.forEach(calls.finalize); stmtCache.removeAll() }
 
   private func migrateLegacy(fm: FileManager) {
     let root = AppPaths.projectRoot, legacyDB = "\(root)/data/macstage.db", legacyAgents = "\(root)/config/agents.json"
@@ -116,13 +125,15 @@ final class StorageService: @unchecked Sendable {
 
   private func runQuickCheck(_ handle: OpaquePointer) -> (ok: Bool, rc: Int32, detail: String) {
     var stmt: OpaquePointer?
-    let prepRc = sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &stmt, nil)
+    let prepRc = calls.prepare(handle, "PRAGMA quick_check(1);", &stmt)
     guard prepRc == SQLITE_OK, let stmt else { return (false, prepRc, "prepare_failed") }
-    defer { sqlite3_finalize(stmt) }
-    let stepRc = sqlite3_step(stmt)
+    defer { calls.finalize(stmt) }
+    let stepRc = calls.step(stmt)
     guard stepRc == SQLITE_ROW else { return (false, stepRc, "step_failed") }
-    let res = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
-    return (res.lowercased() == "ok", SQLITE_OK, res)
+    guard let text = sqlite3_column_text(stmt, 0) else { return (false, sqlite3_errcode(handle), "missing_result") }
+    let res = String(cString: text)
+    if res.lowercased() == "ok" { return (true, SQLITE_OK, res) }
+    return (false, res.isEmpty ? SQLITE_ERROR : SQLITE_CORRUPT, res)
   }
 
   private func openAndMigrateDB(allowRecovery: Bool) {
@@ -133,7 +144,7 @@ final class StorageService: @unchecked Sendable {
     guard openRc == SQLITE_OK, let handle else {
       if let handle { sqlite3_close_v2(handle) }
       Self.log.error("sqlite3_open_v2 failed rc=\(openRc)")
-      if allowRecovery && (Self.isCorruptCode(openRc) || FileManager.default.fileExists(atPath: dbPath)) {
+      if allowRecovery && Self.isCorruptCode(openRc) {
         quarantineCorruptDBAndReopen(reason: "open_rc_\(openRc)")
       } else {
         openInMemoryFallback()
@@ -145,16 +156,17 @@ final class StorageService: @unchecked Sendable {
     if !qc.ok {
       Self.log.error("sqlite quick_check failed rc=\(qc.rc) detail=\(qc.detail, privacy: .public)")
       sqlite3_close_v2(handle)
-      if allowRecovery { quarantineCorruptDBAndReopen(reason: "quick_check_\(qc.detail)") }
+      // A completed quick_check can report integrity failures as rows. BUSY and I/O errors are inconclusive.
+      if allowRecovery && Self.isCorruptCode(qc.rc) { quarantineCorruptDBAndReopen(reason: "quick_check_\(qc.detail)") }
       else { openInMemoryFallback() }
       return
     }
     let pragmas = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=1048576; PRAGMA wal_autocheckpoint=200; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA temp_store=MEMORY;"
     let pragmaRc = execRaw(handle, pragmas)
-    let schemaRc = (pragmaRc == SQLITE_OK || !Self.isCorruptCode(pragmaRc)) ? execRaw(handle, Self.schemaSQL) : pragmaRc
+    let schemaRc = pragmaRc == SQLITE_OK ? execRaw(handle, Self.schemaSQL) : pragmaRc
     if schemaRc != SQLITE_OK {
       sqlite3_close_v2(handle)
-      if allowRecovery && (Self.isCorruptCode(schemaRc) || Self.isCorruptCode(pragmaRc) || schemaRc == SQLITE_CANTOPEN) {
+      if allowRecovery && Self.isCorruptCode(schemaRc) {
         quarantineCorruptDBAndReopen(reason: "schema_rc_\(schemaRc)")
       } else {
         openInMemoryFallback()
@@ -168,10 +180,13 @@ final class StorageService: @unchecked Sendable {
 
   private func runStartupHygiene() {
     guard let db else { return }
-    _ = execRaw(db, "UPDATE messages SET status = 'error', progress = 100 WHERE status = 'streaming';")
-    _ = execRaw(db, "UPDATE kv_store SET updated_at = updated_at * 1000 WHERE updated_at > 0 AND updated_at < 100000000000;")
     let keyList = Self.obsoleteMigrationKeys.map { "'\($0)'" }.joined(separator: ",")
-    _ = execRaw(db, "DELETE FROM kv_store WHERE key IN (\(keyList));")
+    let rc = execRaw(db, """
+      UPDATE messages SET status = 'error', progress = 100 WHERE status = 'streaming';
+      UPDATE kv_store SET updated_at = updated_at * 1000 WHERE updated_at > 0 AND updated_at < 100000000000;
+      DELETE FROM kv_store WHERE key IN (\(keyList));
+      """)
+    guard rc == SQLITE_OK else { handleRuntimeSQLiteError(rc, context: "startup"); return }
     pruneMessagesIfNeeded(force: true)
     checkpointWALIfNeeded(forceTruncate: false)
     cachedTodos = loadTodosSync()
@@ -187,32 +202,54 @@ final class StorageService: @unchecked Sendable {
     let fm = FileManager.default
     let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
     let backupBase = "\(dbPath).corrupt-\(stamp)"
-    for suffix in ["", "-wal", "-shm"] {
-      let src = dbPath + suffix
-      guard fm.fileExists(atPath: src) else { continue }
-      let dst = backupBase + suffix
-      if (try? fm.moveItem(atPath: src, toPath: dst)) == nil {
-        try? fm.removeItem(atPath: src)
-      }
+    do {
+      try Self.quarantineFiles(at: dbPath, to: backupBase)
+    } catch {
+      Self.log.error("SQLite quarantine failed: \(error.localizedDescription, privacy: .public); refusing to replace original")
+      openInMemoryFallback()
+      return
     }
-    pruneOldCorruptBackups(fm: fm)
+    pruneOldCorruptBackups(fm: fm, keeping: URL(fileURLWithPath: backupBase).lastPathComponent)
     Self.log.error("quarantined corrupt sqlite db (\(reason, privacy: .public)) -> \(backupBase, privacy: .public)")
     openAndMigrateDB(allowRecovery: false)
   }
 
-  private func pruneOldCorruptBackups(fm: FileManager) {
+  static func quarantineFiles(at path: String, to backup: String) throws {
+    let fm = FileManager.default
+    var moved: [String] = []
+    do {
+      // Move the required main file last. A failed sidecar move must never permit a fresh DB.
+      for suffix in ["-wal", "-shm", "-journal", ""] {
+        do {
+          let attributes = try fm.attributesOfItem(atPath: path + suffix)
+          guard attributes[.type] as? FileAttributeType == .typeRegular else { throw POSIXError(.EINVAL) }
+        } catch CocoaError.fileReadNoSuchFile where !suffix.isEmpty { continue }
+        try fm.moveItem(atPath: path + suffix, toPath: backup + suffix)
+        moved.append(suffix)
+      }
+    } catch {
+      for suffix in moved.reversed() {
+        do { try fm.moveItem(atPath: backup + suffix, toPath: path + suffix) }
+        catch { log.error("SQLite sidecar retained at \(backup + suffix, privacy: .public): \(error.localizedDescription, privacy: .public)") }
+      }
+      throw error
+    }
+  }
+
+  private func pruneOldCorruptBackups(fm: FileManager, keeping latest: String) {
     let dir = URL(fileURLWithPath: dbPath).deletingLastPathComponent()
     let prefix = URL(fileURLWithPath: dbPath).lastPathComponent + ".corrupt-"
     guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
-    let bases = Set(names.compactMap { n -> String? in
-      guard n.hasPrefix(prefix) else { return nil }
-      if n.hasSuffix("-wal") { return String(n.dropLast(4)) }
-      if n.hasSuffix("-shm") { return String(n.dropLast(4)) }
-      return n
-    }).sorted(by: >)
-    for oldBase in bases.dropFirst(Self.maxCorruptBackups) {
-      for suffix in ["", "-wal", "-shm"] {
-        try? fm.removeItem(atPath: dir.appendingPathComponent(oldBase + suffix).path)
+    let bases = names.filter { name in
+      guard name.hasPrefix(prefix), name != latest else { return false }
+      let stamp = name.dropFirst(prefix.count).split(separator: "-")
+      return stamp.count == 2 && Int(stamp[0]) != nil && stamp[1].count == 6 && stamp[1].allSatisfy(\.isHexDigit)
+    }.sorted(by: >)
+    for oldBase in bases.dropFirst(Self.maxCorruptBackups - 1) {
+      for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = dir.appendingPathComponent(oldBase + suffix).path
+        guard (try? fm.attributesOfItem(atPath: path)[.type]) as? FileAttributeType == .typeRegular else { continue }
+        try? fm.removeItem(atPath: path)
       }
     }
   }
@@ -222,14 +259,15 @@ final class StorageService: @unchecked Sendable {
     finalizeStatements()
     if let cur = db { sqlite3_close_v2(cur); db = nil }
     lastWrittenKV.removeAll(); cachedTodos = nil
+    _isDegradedInMemory = true
     var handle: OpaquePointer?
     guard sqlite3_open_v2(":memory:", &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let handle else {
       if let handle { sqlite3_close_v2(handle) }
+      Self.log.error("in-memory SQLite fallback could not be opened")
       return
     }
-    _ = execRaw(handle, Self.schemaSQL)
+    guard execRaw(handle, Self.schemaSQL) == SQLITE_OK else { sqlite3_close_v2(handle); return }
     db = handle
-    _isDegradedInMemory = true
     cachedTodos = []
     Self.log.error("storage degraded to in-memory SQLite fallback")
   }
@@ -248,88 +286,97 @@ final class StorageService: @unchecked Sendable {
     }
   }
 
-  private func checkpointWALIfNeeded(forceTruncate: Bool) {
-    guard !isClosed, !_isDegradedInMemory, let db else { return }
+  @discardableResult private func checkpointWALIfNeeded(forceTruncate: Bool) -> Bool {
+    guard !isClosed, !_isDegradedInMemory, let db else { return true }
     var logFrames: Int32 = 0, ckptFrames: Int32 = 0
     let mode = forceTruncate ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE
-    let rc = sqlite3_wal_checkpoint_v2(db, nil, mode, &logFrames, &ckptFrames)
+    var rc = sqlite3_wal_checkpoint_v2(db, nil, mode, &logFrames, &ckptFrames)
     if rc == SQLITE_OK, !forceTruncate, logFrames > 256 {
-      _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &ckptFrames)
-    } else if Self.isCorruptCode(rc) {
-      handleRuntimeSQLiteError(rc, context: "checkpoint")
+      rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &ckptFrames)
     }
+    if rc != SQLITE_OK { handleRuntimeSQLiteError(rc, context: "checkpoint") }
+    return !Self.isCorruptCode(rc)
   }
 
-  private func recordWriteAndMaintain() {
+  private func recordWriteAndMaintain() -> Bool {
     writesSinceCheckpoint &+= 1
     if writesSinceCheckpoint >= Self.checkpointWriteThreshold {
       writesSinceCheckpoint = 0
-      checkpointWALIfNeeded(forceTruncate: false)
+      return checkpointWALIfNeeded(forceTruncate: false)
     }
+    return true
   }
 
   private func pruneMessagesIfNeeded(force: Bool) {
-    guard !isClosed, let db else { return }
+    guard !isClosed else { return }
     guard force || insertsSincePrune >= Self.pruneInsertThreshold else { return }
     insertsSincePrune = 0
     let sql = "DELETE FROM messages WHERE rowid IN (SELECT _rid FROM (SELECT rowid AS _rid, ROW_NUMBER() OVER (PARTITION BY entity_id, sub_id ORDER BY created_at DESC, rowid DESC) AS rn_ent, ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS rn_all FROM messages) WHERE rn_ent > ? OR rn_all > ?);"
-    _ = withStatement(sql: sql, bind: [.int(Self.maxStoredMessagesPerEntity), .int(Self.maxStoredMessagesGlobal)]) { stmt in
-      let rc = sqlite3_step(stmt)
-      if rc != SQLITE_DONE { handleRuntimeSQLiteError(rc, context: "prune_messages") }
-    }
+    guard runStatement(sql, [.int(Self.maxStoredMessagesPerEntity), .int(Self.maxStoredMessagesGlobal)], context: "prune_messages"),
+          let db else { return }
     if sqlite3_changes(db) > 0 {
-      _ = execRaw(db, "PRAGMA incremental_vacuum(64);")
+      let rc = execRaw(db, "PRAGMA incremental_vacuum(64);")
+      if rc != SQLITE_OK { handleRuntimeSQLiteError(rc, context: "vacuum") }
     }
   }
 
-  @discardableResult private func withStatement<T>(sql: String, bind values: [SqlVal] = [], step: (OpaquePointer) -> T) -> T? {
-    guard !isClosed, let db else { return nil }
+  private func runStatement(_ sql: String, _ values: [SqlVal], context: String, row: (OpaquePointer) -> Void = { _ in }) -> Bool {
+    guard !isClosed, let db else { return false }
     let stmt: OpaquePointer
     if let c = stmtCache[sql] {
-      sqlite3_reset(c); sqlite3_clear_bindings(c); stmt = c
+      stmt = c
     } else {
       var s: OpaquePointer?
-      let rc = sqlite3_prepare_v2(db, sql, -1, &s, nil)
+      let rc = calls.prepare(db, sql, &s)
       guard rc == SQLITE_OK, let s else {
         handleRuntimeSQLiteError(rc, context: "prepare")
-        return nil
+        return false
       }
       stmtCache[sql] = s; stmt = s
     }
-    defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
+    // Error handling can finalize every cached statement and close db. Release this borrow first.
+    let rc = bindAndStep(stmt, values, row: row)
+    let reset = calls.reset(stmt)
+    let clear = calls.clear(stmt)
+    guard rc == SQLITE_DONE, reset == SQLITE_OK, clear == SQLITE_OK else {
+      let failure = rc != SQLITE_DONE ? rc : (reset != SQLITE_OK ? reset : clear)
+      handleRuntimeSQLiteError(failure, context: context)
+      return false
+    }
+    return true
+  }
+
+  private func bindAndStep(_ stmt: OpaquePointer, _ values: [SqlVal], row: (OpaquePointer) -> Void) -> Int32 {
+    func bindText(_ text: String, at index: Int32) -> Int32 {
+      guard let count = Int32(exactly: text.utf8.count) else { return SQLITE_TOOBIG }
+      return text.withCString { sqlite3_bind_text(stmt, index, $0, count, SQLITE_TRANSIENT_VALUE) }
+    }
     for (idx, val) in values.enumerated() {
       let i = Int32(idx + 1)
+      let rc: Int32
       switch val {
-      case .text(let s): sqlite3_bind_text(stmt, i, s, -1, SQLITE_TRANSIENT_VALUE)
-      case .optText(let s): if let s { sqlite3_bind_text(stmt, i, s, -1, SQLITE_TRANSIENT_VALUE) } else { sqlite3_bind_null(stmt, i) }
-      case .int(let n): sqlite3_bind_int(stmt, i, Self.clampInt32(n))
-      case .optInt(let n): if let n { sqlite3_bind_int(stmt, i, Self.clampInt32(n)) } else { sqlite3_bind_null(stmt, i) }
-      case .int64(let d): sqlite3_bind_int64(stmt, i, Self.clampInt64(d))
+      case .text(let s), .optText(.some(let s)): rc = bindText(s, at: i)
+      case .int(let n), .optInt(.some(let n)): rc = sqlite3_bind_int(stmt, i, Self.clampInt32(n))
+      case .optText(nil), .optInt(nil): rc = sqlite3_bind_null(stmt, i)
+      case .int64(let d): rc = sqlite3_bind_int64(stmt, i, Self.clampInt64(d))
       }
+      guard rc == SQLITE_OK else { return rc }
     }
-    return step(stmt)
+    while true {
+      let rc = calls.step(stmt)
+      guard rc == SQLITE_ROW else { return rc }
+      row(stmt)
+    }
   }
 
   @discardableResult private func exec(_ sql: String, _ vals: [SqlVal] = []) -> Bool {
-    let ok = withStatement(sql: sql, bind: vals) { stmt -> Bool in
-      let rc = sqlite3_step(stmt)
-      if rc != SQLITE_DONE { handleRuntimeSQLiteError(rc, context: "exec"); return false }
-      return true
-    } ?? false
-    if ok { recordWriteAndMaintain() }
-    return ok
+    runStatement(sql, vals, context: "exec") && recordWriteAndMaintain()
   }
 
   private func query<T>(_ sql: String, _ vals: [SqlVal] = [], _ map: (OpaquePointer) -> T) -> [T] {
-    withStatement(sql: sql, bind: vals) { s in
-      var out: [T] = []
-      while true {
-        let rc = sqlite3_step(s)
-        if rc == SQLITE_ROW { out.append(map(s)) }
-        else { if rc != SQLITE_DONE { handleRuntimeSQLiteError(rc, context: "query") }; break }
-      }
-      return out
-    } ?? []
+    var out: [T] = []
+    let ok = runStatement(sql, vals, context: "query") { out.append(map($0)) }
+    return ok ? out : []
   }
 
   func loadMessages(limit: Int = 2000, perEntityLimit: Int = 200) -> [StoredMessage] {
@@ -423,11 +470,9 @@ final class StorageService: @unchecked Sendable {
   func loadAllRawSettings() -> [String: Data] {
     queue.sync {
       guard !isClosed else { return [:] }
-      return Dictionary(query("SELECT key, value_json FROM kv_store;") {
-        let k = colText($0, 0), v = colText($0, 1)
-        lastWrittenKV[k] = v
-        return (k, Data(v.utf8))
-      }, uniquingKeysWith: { _, b in b })
+      let rows = query("SELECT key, value_json FROM kv_store;") { (colText($0, 0), Data(colText($0, 1).utf8)) }
+      for (key, value) in rows { lastWrittenKV[Data(key.utf8)] = value }
+      return Dictionary(rows, uniquingKeysWith: { _, b in b })
     }
   }
   func loadRawJSON(key: String) -> Data? {
@@ -445,16 +490,16 @@ final class StorageService: @unchecked Sendable {
     let nowMs = Double(Self.clampInt64(Date().timeIntervalSince1970 * 1000))
     queue.async { [weak self] in
       guard let self, !self.isClosed else { return }
-      if self.lastWrittenKV[key] == raw { return }
+      if self.lastWrittenKV[Data(key.utf8)] == data { return }
       if self.exec("INSERT OR REPLACE INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?);", [.text(key), .text(raw), .int64(nowMs)]) {
-        self.lastWrittenKV[key] = raw
+        self.lastWrittenKV[Data(key.utf8)] = data
       }
     }
   }
   func deleteSetting(key: String) {
     queue.async { [weak self] in
       guard let self, !self.isClosed else { return }
-      self.lastWrittenKV.removeValue(forKey: key)
+      self.lastWrittenKV.removeValue(forKey: Data(key.utf8))
       self.exec("DELETE FROM kv_store WHERE key = ?;", [.text(key)])
     }
   }
@@ -468,7 +513,11 @@ final class StorageService: @unchecked Sendable {
     (loadMessages(limit: messageLimit, perEntityLimit: perEntityLimit), loadTodos(), loadAllRawSettings())
   }
   private func colText(_ s: OpaquePointer, _ i: Int32) -> String { colOptText(s, i) ?? "" }
-  private func colOptText(_ s: OpaquePointer, _ i: Int32) -> String? { sqlite3_column_text(s, i).map { String(cString: $0) } }
+  private func colOptText(_ s: OpaquePointer, _ i: Int32) -> String? {
+    guard let bytes = sqlite3_column_text(s, i) else { return nil }
+    let count = Int(sqlite3_column_bytes(s, i))
+    return String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
+  }
 
   private static let defaultAgentsJSON = """
   {"patterns":[{"id":"claude","name":"Claude","bundleMatch":["com.anthropic.claudefordesktop","claude"],"modeLabel":"Desktop & Code","cliCommand":"claude"},{"id":"codex","name":"Codex","bundleMatch":["local.cli.codex","codex"],"modeLabel":"CLI / Workspace","cliCommand":"codex"},{"id":"antigravity","name":"Antigravity","bundleMatch":["com.google.antigravity","antigravity"],"modeLabel":"Workspace Agent"},{"id":"cursor","name":"Cursor","bundleMatch":["com.todesktop.230313mzl4w4u92","cursor"],"modeLabel":"AI IDE"},{"id":"windsurf","name":"Windsurf","bundleMatch":["com.exafunction.windsurf","windsurf"],"modeLabel":"AI IDE"},{"id":"vscode","name":"VS Code","bundleMatch":["com.microsoft.vscode","com.microsoft.vscodeinsiders","visual studio code"],"modeLabel":"Code Editor"},{"id":"zed","name":"Zed","bundleMatch":["dev.zed.zed","zed"],"modeLabel":"Code Editor"},{"id":"aider","name":"Aider","bundleMatch":["local.cli.aider","aider"],"modeLabel":"CLI Coding","cliCommand":"aider"},{"id":"opencode","name":"OpenCode","bundleMatch":["local.cli.opencode","opencode"],"modeLabel":"AI Coding","cliCommand":"opencode"},{"id":"gemini-cli","name":"Gemini CLI","bundleMatch":["local.cli.gemini","gemini-cli"],"modeLabel":"CLI Agent","cliCommand":"gemini"},{"id":"kimi","name":"Kimi","bundleMatch":["com.moonshot.kimi","kimi"],"modeLabel":"AI Assistant"},{"id":"deepseek","name":"DeepSeek","bundleMatch":["com.deepseek.chat","deepseek"],"modeLabel":"AI Assistant"},{"id":"ollama","name":"Ollama","bundleMatch":["com.electron.ollama","ollama"],"modeLabel":"Local LLM","cliCommand":"ollama"},{"id":"lmstudio","name":"LM Studio","bundleMatch":["ai.elementlabs.lmstudio","lmstudio","lm studio"],"modeLabel":"Local LLM"},{"id":"chatgpt","name":"ChatGPT","bundleMatch":["com.openai.chat","chatgpt"],"modeLabel":"Desktop Assistant"},{"id":"trae","name":"Trae","bundleMatch":["com.trae.app","trae"],"modeLabel":"AI IDE"},{"id":"zcode","name":"ZCode","bundleMatch":["local.cli.zcode","zcode"],"modeLabel":"AI Coding","cliCommand":"zcode"},{"id":"omp","name":"OMP","bundleMatch":["local.cli.omp","omp"],"modeLabel":"CLI RPC","cliCommand":"omp"},{"id":"doubao","name":"Doubao","bundleMatch":["com.bytedance.doubao","doubao"],"modeLabel":"Desktop Assistant"},{"id":"workbuddy","name":"WorkBuddy","bundleMatch":["workbuddy"],"modeLabel":"AI Companion"}],"customAgents":[]}

@@ -280,6 +280,10 @@ fn json_str<'a>(v: Option<&'a Value>) -> Option<&'a str> {
     v?.as_str()
 }
 
+fn nonempty_text(value: Option<&Value>) -> Option<&str> {
+    json_str(value).map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn compare_opt_ts_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
     let va = a.filter(|x| x.is_finite()).unwrap_or(f64::NEG_INFINITY);
     let vb = b.filter(|x| x.is_finite()).unwrap_or(f64::NEG_INFINITY);
@@ -1323,54 +1327,22 @@ impl LocalQuotaParser {
         google_accounts_data: Option<&[u8]>,
         accounts_data: Option<&[u8]>,
     ) -> Option<String> {
-        if let Some(data) = timeline_data {
-            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(data) {
-                for item in arr.iter().rev() {
-                    if let Some(email) = item
-                        .get("email")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(email.to_string());
-                    }
-                }
+        if let Some(Value::Array(items)) = timeline_data.and_then(|data| serde_json::from_slice(data).ok()) {
+            if let Some(email) = items.iter().rev().find_map(|item| nonempty_text(item.get("email"))) {
+                return Some(email.to_owned());
             }
         }
-        if let Some(data) = google_accounts_data {
-            if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(data) {
-                if let Some(active) = obj
-                    .get("active")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(active.to_string());
-                }
+        if let Some(Value::Object(obj)) = google_accounts_data.and_then(|data| serde_json::from_slice(data).ok()) {
+            if let Some(active) = nonempty_text(obj.get("active")) {
+                return Some(active.to_owned());
             }
         }
-        if let Some(data) = accounts_data {
-            if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(data) {
-                if let (Some(active_id), Some(Value::Array(list))) = (
-                    obj.get("activeId").and_then(|v| v.as_str()),
-                    obj.get("accounts"),
-                ) {
-                    for item in list {
-                        if item.get("id").and_then(|v| v.as_str()) == Some(active_id) {
-                            if let Some(email) = item
-                                .get("email")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                return Some(email.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        let obj: Value = serde_json::from_slice(accounts_data?).ok()?;
+        let active_id = json_str(obj.get("activeId"))?;
+        obj.get("accounts")?.as_array()?.iter()
+            .filter(|item| json_str(item.get("id")) == Some(active_id))
+            .find_map(|item| nonempty_text(item.get("email")))
+            .map(str::to_owned)
     }
 
     pub fn parse_antigravity_tiers(accounts_data: Option<&[u8]>) -> HashMap<String, String> {
@@ -1383,24 +1355,10 @@ impl LocalQuotaParser {
             return out;
         };
         for item in list {
-            let Some(email) = item
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(name) = item
-                .get("tier")
-                .and_then(|t| t.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            out.insert(email, name.to_string());
+            let Some(email) = nonempty_text(item.get("email")) else { continue };
+            if let Some(name) = nonempty_text(item.get("tier").and_then(|tier| tier.get("name"))) {
+                out.insert(email.to_lowercase(), name.to_owned());
+            }
         }
         out
     }
@@ -1553,21 +1511,9 @@ impl LocalQuotaParser {
         };
         let mut out = Vec::new();
         for item in list {
-            let Some(email) = item
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let tier_name = item
-                .get("tier")
-                .and_then(|t| t.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let Some(email) = nonempty_text(item.get("email")) else { continue };
+            let tier_name = nonempty_text(item.get("tier").and_then(|tier| tier.get("name")))
+                .map(str::to_owned);
             let synced_ms = json_f64(item.get("syncedAtMs")).unwrap_or(0.0);
             let mut windows = Vec::new();
             if let Some(groups) = item.get("groups").and_then(|v| v.as_array()) {
@@ -1648,13 +1594,8 @@ impl LocalQuotaParser {
         let Some(oa) = obj.get("oauthAccount").and_then(|v| v.as_object()) else {
             return (None, None);
         };
-        let email = json_str(oa.get("emailAddress"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let sub = json_str(oa.get("subscriptionType"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let email = nonempty_text(oa.get("emailAddress")).map(str::to_owned);
+        let sub = nonempty_text(oa.get("subscriptionType"));
         let billing = json_str(oa.get("billingType")).map(str::trim);
         let plan = if let Some(s) = sub {
             Some(s.to_string())
@@ -1801,10 +1742,7 @@ impl LocalQuotaParser {
                 .and_then(|v| v.as_str())
                 .and_then(QuotaParser::parse_iso8601_timestamp)
                 .or(fallback_updated_at);
-            let plan = json_str(rl.get("plan_type"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let plan = nonempty_text(rl.get("plan_type")).map(str::to_owned);
             let user_id = if user.is_empty() {
                 "active".to_string()
             } else {
@@ -1888,12 +1826,7 @@ fn has_any_key(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
 }
 
 fn first_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    for &k in keys {
-        if let Some(s) = json_str(obj.get(k)).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s);
-        }
-    }
-    None
+    keys.iter().find_map(|&key| nonempty_text(obj.get(key)))
 }
 
 fn json_string_list(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Vec<String> {
@@ -3145,12 +3078,7 @@ impl LocalTokenSpeedParser {
                 .and_then(|v| v.as_str())
                 .and_then(QuotaParser::parse_iso8601_timestamp);
             let out_tok = json_usize(obj.get("output_tokens")).unwrap_or(0);
-            let model = obj
-                .get("model")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let model = nonempty_text(obj.get("model")).map(str::to_owned);
             rows.push(Row {
                 kind: kind.to_string(),
                 created_at: ts,

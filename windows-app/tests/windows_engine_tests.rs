@@ -985,17 +985,29 @@ fn integration_cli_self_test_version_and_restore_windows() {
         br#"{"app-test":{"entityId":"app-test","pid":123,"bundleId":"win32.test","windowHandle":999,"windowTitle":"Test","x":10.0,"y":20.0,"width":800.0,"height":600.0}}"#,
     )
     .unwrap();
+    let before = std::fs::read(&jpath).unwrap();
     let res = std::process::Command::new(bin)
         .arg("--restore-windows")
         .arg("--journal")
         .arg(&jpath)
         .output()
         .expect("failed to execute Stage --restore-windows");
-    assert!(res.status.success());
-    assert!(
-        !jpath.exists(),
-        "--restore-windows must clear recovered journal.json"
-    );
+    if cfg!(windows) {
+        assert!(res.status.success());
+        assert!(
+            !jpath.exists(),
+            "--restore-windows must clear recovered journal.json"
+        );
+    } else {
+        // A non-Win32 process cannot establish that HWND 999 is gone on Windows.
+        assert!(!res.status.success());
+        assert!(String::from_utf8_lossy(&res.stderr).contains("requires Windows"));
+        assert_eq!(std::fs::read(&jpath).unwrap(), before);
+        let mut ops = MockWin32Ops::default();
+        let result = StageTiler::recover_with_ops(&mut ops, &jpath).unwrap();
+        assert_eq!((result.gone, result.restored, result.pending), (1, 0, 0));
+        assert!(!jpath.exists());
+    }
 
     // Also verify combined `--self-test --bench` CLI invocation!
     let sb = std::process::Command::new(bin)
@@ -1233,7 +1245,23 @@ fn prop_adaptive_stranger_tiling_centering_and_zero_oscillation() {
             );
         }
 
-        let _ = app.tiler.restore_all_borrowed();
+        // The original 16:9 rectangle is impossible while the video player
+        // enforces 4:3. Require an outstanding original until that constraint lifts.
+        let video_id = app.entities.iter().find(|e| e.window_id == Some(9101)).unwrap().id.clone();
+        let video = app.tiler.journal.get(&video_id).cloned();
+        let count = app.tiler.journal.len();
+        let pending = usize::from(trial % 2 == 1 && video.is_some());
+        assert_eq!(app.tiler.restore_all_borrowed(), count - pending);
+        assert_eq!(app.tiler.journal.len(), pending);
+        if pending == 1 {
+            let disk = stage_win::engine::journal::StageJournal::open_or_new(jpath.clone()).unwrap();
+            assert_eq!(disk.get(&video_id), video.as_ref());
+            app.tiler.ops.windows.get_mut(&9101).unwrap().aspect_ratio = None;
+            assert_eq!(app.tiler.restore_all_borrowed(), 1);
+        }
+        if let Some(original) = video {
+            assert_eq!(app.tiler.ops.windows[&9101].outer_rect, original.bounds());
+        }
         assert!(!jpath.exists());
     }
 }

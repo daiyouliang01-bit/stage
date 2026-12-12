@@ -3,13 +3,89 @@ import Foundation
 
 /// Pure O(N + M) merger combining discovered Agents and running desktop Apps into unique StageEntities.
 enum EntityMerger {
+  /// One observation of process groups. The group name can survive after its
+  /// original window closes, but the bare name must not transfer to a sibling.
+  struct WindowOwners: Equatable {
+    private struct Group: Equatable {
+      let base: String
+      let primary: Int?
+    }
+    private var groups: [String: [Int: Group]] = [:]
+
+    init(_ previous: [StageEntity] = []) {
+      for e in previous where e.pid > 0 {
+        guard let wid = e.windowId, wid > 0 else { continue }
+        let suffix = "#pid-\(e.pid)"
+        let root = e.baseId.hasSuffix(suffix) ? String(e.baseId.dropLast(suffix.count)) : e.baseId
+        if groups[root]?[e.pid] == nil || e.id == e.baseId {
+          groups[root, default: [:]][e.pid] = Group(base: e.baseId, primary: e.id == e.baseId ? wid : nil)
+        }
+      }
+    }
+
+    /// A missing poll is not a termination event. Retain just group identities,
+    /// never window titles or frames. Bound inactive history independently of live groups.
+    mutating func observe(_ previous: [StageEntity]) {
+      let current = WindowOwners(previous)
+      var retained = 0
+      for (root, rows) in groups {
+        for pid in rows.keys where current.groups[root]?[pid] == nil {
+          retained += 1
+          if retained > 512 { groups[root]?[pid] = nil }
+        }
+        if groups[root]?.isEmpty == true { groups[root] = nil }
+      }
+      for (root, rows) in current.groups {
+        groups[root, default: [:]].merge(rows) { old, _ in old }
+      }
+    }
+    mutating func forget(pid: Int) {
+      for root in Array(groups.keys) where groups[root]?[pid] != nil {
+        groups[root]?[pid] = nil
+        if groups[root]?.isEmpty == true { groups[root] = nil }
+      }
+    }
+
+    struct Assignment {
+      let base: String
+      let primary: Int?
+      func id(for window: Int) -> String {
+        primary == window ? base : "\(base)#win-\(window)"
+      }
+    }
+    func assign(root: String, pid: Int, firstWindow: Int, firstProcess: Bool) -> Assignment {
+      if let previous = groups[root]?[pid] {
+        return Assignment(base: previous.base, primary: previous.primary)
+      }
+      // Do not hand a surviving group’s ID to a newly observed lower PID.
+      let continuing = groups[root]?.isEmpty == false
+      let base = firstProcess && !continuing ? root : "\(root)#pid-\(pid)"
+      return Assignment(base: base, primary: firstWindow)
+    }
+  }
+
+  /// One card per live process, including groups whose original leader closed.
+  static func runningRepresentatives(_ entities: [StageEntity]) -> [StageEntity] {
+    var index: [String: Int] = [:], result: [StageEntity] = []
+    for e in entities where e.isRunning || e.windowCount > 0 {
+      if let i = index[e.baseId] {
+        if e.id == e.baseId { result[i] = e }
+      } else {
+        index[e.baseId] = result.count
+        result.append(e)
+      }
+    }
+    return result
+  }
+
   struct Input {
     var agents: [DiscoveredAgent]; var runningApps: [RunningApp]; var messages: [StoredMessage]
     var runningAgentIds: Set<String>; var windowAliases: [String: String]; var lastActiveAtById: [String: Double]; var projectRoot: String; var now: Double
+    var windowOwners: WindowOwners = .init()
   }
   struct Output: Equatable { var entities: [StageEntity]; var lastActiveAtById: [String: Double] }
 
-  /// Allocation-free 128-bit structural input fingerprint for O(1) incremental short-circuiting (`BUG-126`, `BUG-128`).
+  /// Structural fingerprint to skip rebuilding entities on a cache hit (`BUG-126`, `BUG-128`).
   struct InputFingerprint: Equatable, Hashable, Sendable {
     let agentCount: Int
     let runningAppCount: Int
@@ -21,15 +97,17 @@ enum EntityMerger {
     let hash2: UInt64
   }
 
-  /// Explicit caller-owned memo for bit-exact O(1) incremental merging without global mutable state.
+  /// Explicit caller-owned memo for incremental merging without global mutable state.
   struct MergeCache: Equatable {
     fileprivate(set) var fingerprint: InputFingerprint? = nil
+    fileprivate var owners = WindowOwners()
     fileprivate(set) var output: Output? = nil
     fileprivate(set) var activeIndices: [Int] = []
     fileprivate(set) var cacheHits: Int = 0
     fileprivate(set) var cacheMisses: Int = 0
 
     mutating func reset() {
+      owners = WindowOwners()
       fingerprint = nil
       output = nil
       activeIndices = []
@@ -67,6 +145,10 @@ enum EntityMerger {
     }
   }
 
+  private static func agentPreview(_ text: String) -> String {
+    String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(46))
+  }
+
   static func computeInputFingerprint(_ input: Input) -> InputFingerprint {
     var h = DualHasher()
     h.mix(input.projectRoot)
@@ -91,7 +173,7 @@ enum EntityMerger {
         h.mix(-1)
       }
     }
-    // O(entities) summary hash matching merge()'s exact message consumption (latest head + any streaming per entityId).
+    // One scan of the messages, retaining one summary per entity matching merge()'s exact message consumption (latest head + any streaming per entityId).
     var msgStateByEntity: [String: (lastIdx: Int, hasStreaming: Bool)] = [:]
     msgStateByEntity.reserveCapacity(min(input.messages.count, 32))
     for (idx, m) in input.messages.enumerated() {
@@ -104,8 +186,7 @@ enum EntityMerger {
       var d = DualHasher()
       d.mix(eid); d.mix(st.hasStreaming)
       d.mix(String(txt.prefix(46)))
-      let trimmedHead = String(txt.drop(while: \.isWhitespace).prefix(46))
-      d.mix(trimmedHead)
+      d.mix(agentPreview(txt))
       msgXor ^= d.h1; msgSum &+= d.h2
     }
     h.mix(msgStateByEntity.count); h.mix(msgXor); h.mix(msgSum)
@@ -133,10 +214,10 @@ enum EntityMerger {
     )
   }
 
-  /// Bit-exact incremental merge: O(1) short-circuit when inputs & prior `lastActiveAtById` are unchanged.
+  /// Reuse the cached result when inputs & prior `lastActiveAtById` are unchanged.
   static func mergeIncremental(_ input: Input, cache: inout MergeCache) -> (output: Output, cacheHit: Bool) {
     let fp = computeInputFingerprint(input)
-    if cache.fingerprint == fp, var cached = cache.output, cached.lastActiveAtById == input.lastActiveAtById {
+    if cache.fingerprint == fp, cache.owners == input.windowOwners, var cached = cache.output, cached.lastActiveAtById == input.lastActiveAtById {
       for idx in cache.activeIndices where idx < cached.entities.count {
         let eid = cached.entities[idx].id
         cached.entities[idx].lastActiveAt = input.now
@@ -147,6 +228,7 @@ enum EntityMerger {
       return (cached, true)
     }
     let fresh = merge(input)
+    cache.owners = input.windowOwners
     cache.fingerprint = fp
     cache.output = fresh
     cache.activeIndices = fresh.entities.indices.filter { fresh.entities[$0].isActive }
@@ -193,39 +275,61 @@ enum EntityMerger {
       let wins = filterManageableWindows(rawWins, bundleId: bid, appName: name)
       var byPid: [Int: [AppWindowInfo]] = [:]
       for w in wins { byPid[w.pid ?? pid, default: []].append(w) }
-      if byPid.count >= 2 {
-        let frontId = wins.first?.windowId
-        let orderedPids = byPid.keys.sorted { ($0 > 0) != ($1 > 0) ? ($0 > 0) : ($0 < $1) }
-        for (pIdx, p) in orderedPids.enumerated() {
-          let pidBase = pIdx == 0 ? baseId : "\(baseId)#pid-\(p)"
-          let pidWins = (byPid[p] ?? []).sorted { $0.windowId < $1.windowId }
-          let pidIsActiveOwner = isActive && (p == pid)
-          for (i, w) in pidWins.enumerated() {
-            let eid = i == 0 ? pidBase : "\(pidBase)#win-\(w.windowId)"; guard emittedIds.insert(eid).inserted else { continue }
-            let winIsActive = pidIsActiveOwner && (w.windowId == frontId)
-            if winIsActive { lastActive[eid] = nowSec }
-            let badge = windowBadge(title: w.title, fallbackIndex: i, alias: input.windowAliases[eid], totalWindows: max(pidWins.count, orderedPids.count), appName: name)
-            let title = w.title.isEmpty ? (kind == .agent ? mode : name) : w.title
-            result.append(StageEntity(id: eid, baseId: pidBase, pid: p, name: name, kind: kind, bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: kind == .agent ? mode : (badge ?? "多实例"), windowId: w.windowId, windowTitle: title, windowBounds: w.bounds, windowBadge: badge, windowCount: pidWins.count, isActive: winIsActive, lastActiveAt: lastActive[eid] ?? 0, isRunning: true, isStreaming: isStrm && winIsActive, unreadCount: 0, summary: kind == .agent ? (w.title.isEmpty ? fbSum : String(w.title.prefix(46))) : String(title.prefix(46)), activeSubId: "", processName: proc, dockBadgeLabel: dockB))
-          }
+      let livePids = Set(byPid.keys)
+      if wins.count < 2 {
+        let sw = wins.first, owner = sw?.pid ?? pid, window = sw?.windowId ?? fbWid
+        let group: String, eid: String
+        if let wid = window, wid > 0, owner > 0 {
+          let binding = input.windowOwners.assign(root: baseId, pid: owner, firstWindow: wid,
+            firstProcess: true)
+          group = binding.base
+          eid = binding.id(for: wid)
+        } else {
+          group = baseId
+          eid = baseId
         }
-      } else if wins.count >= 2 {
-        let frontId = wins.first?.windowId
-        for (i, w) in wins.sorted(by: { $0.windowId < $1.windowId }).enumerated() {
-          let isFront = (w.windowId == frontId), eid = i == 0 ? baseId : "\(baseId)#win-\(w.windowId)"; guard emittedIds.insert(eid).inserted else { continue }
-          if isActive && isFront { lastActive[eid] = nowSec }
-          let badge = windowBadge(title: w.title, fallbackIndex: i, alias: input.windowAliases[eid], totalWindows: wins.count, appName: name), title = w.title.isEmpty ? (kind == .agent ? mode : name) : w.title
-          result.append(StageEntity(id: eid, baseId: baseId, pid: w.pid ?? pid, name: name, kind: kind, bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: kind == .agent ? mode : (badge ?? "多窗口"), windowId: w.windowId, windowTitle: title, windowBounds: w.bounds, windowBadge: badge, windowCount: wins.count, isActive: isActive && isFront, lastActiveAt: lastActive[eid] ?? 0, isRunning: true, isStreaming: isStrm && isFront, unreadCount: 0, summary: kind == .agent ? (w.title.isEmpty ? fbSum : String(w.title.prefix(46))) : String(title.prefix(46)), activeSubId: "", processName: proc, dockBadgeLabel: dockB))
+        guard emittedIds.insert(eid).inserted else { return }
+        if isActive { lastActive[eid] = nowSec }
+        result.append(StageEntity(id: eid, baseId: group, pid: owner, name: name, kind: kind,
+          bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: mode, windowId: window,
+          windowTitle: sw?.title ?? fbTitle, windowBounds: sw?.bounds ?? fbB, windowBadge: input.windowAliases[eid],
+          windowCount: wins.isEmpty ? fbCnt : wins.count, isActive: isActive, lastActiveAt: lastActive[eid] ?? 0,
+          isRunning: isRun, isStreaming: isStrm, unreadCount: 0, summary: String(fbSum.prefix(46)),
+          activeSubId: "", processName: proc, dockBadgeLabel: dockB))
+        return
+      }
+      let frontId = wins.first?.windowId
+      let orderedPids = livePids.sorted { ($0 > 0) != ($1 > 0) ? ($0 > 0) : ($0 < $1) }
+      let multipleProcesses = orderedPids.count > 1
+      for (pIdx, p) in orderedPids.enumerated() {
+        let pidWins = (byPid[p] ?? []).sorted { $0.windowId < $1.windowId }
+        guard let first = pidWins.first else { continue }
+        let binding = input.windowOwners.assign(root: baseId, pid: p, firstWindow: first.windowId,
+          firstProcess: pIdx == 0)
+        for (i,w) in pidWins.enumerated() {
+          let eid = binding.id(for: w.windowId)
+          guard emittedIds.insert(eid).inserted else { continue }
+          let isFront = w.windowId == frontId
+          let active = isActive && isFront && (!multipleProcesses || p == pid)
+          if active { lastActive[eid] = nowSec }
+          let badge = windowBadge(title: w.title, fallbackIndex: i, alias: input.windowAliases[eid],
+            totalWindows: max(pidWins.count, orderedPids.count), appName: name)
+          let title = w.title.isEmpty ? (kind == .agent ? mode : name) : w.title
+          let label = kind == .agent ? mode : (badge ?? (multipleProcesses ? "多实例" : "多窗口"))
+          let summary = kind == .agent && w.title.isEmpty ? fbSum : String(title.prefix(46))
+          result.append(StageEntity(id: eid, baseId: binding.base, pid: p, name: name, kind: kind,
+            bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: label, windowId: w.windowId,
+            windowTitle: title, windowBounds: w.bounds, windowBadge: badge, windowCount: pidWins.count,
+            isActive: active, lastActiveAt: lastActive[eid] ?? 0, isRunning: true,
+            isStreaming: isStrm && (multipleProcesses ? active : isFront), unreadCount: 0, summary: summary,
+            activeSubId: "", processName: proc, dockBadgeLabel: dockB))
         }
-      } else {
-        guard emittedIds.insert(baseId).inserted else { return }; if isActive { lastActive[baseId] = nowSec }; let sw = wins.first
-        result.append(StageEntity(id: baseId, baseId: baseId, pid: sw?.pid ?? pid, name: name, kind: kind, bundleId: bid, appPath: path, cliCommand: cli, cwd: cwd, modeLabel: mode, windowId: sw?.windowId ?? fbWid, windowTitle: sw?.title ?? fbTitle, windowBounds: sw?.bounds ?? fbB, windowBadge: input.windowAliases[baseId], windowCount: wins.isEmpty ? fbCnt : wins.count, isActive: isActive, lastActiveAt: lastActive[baseId] ?? 0, isRunning: isRun, isStreaming: isStrm, unreadCount: 0, summary: String(fbSum.prefix(46)), activeSubId: "", processName: proc, dockBadgeLabel: dockB))
       }
     }
 
     for a in input.agents where !asciiEquals(a.bundleId, BundleID.macStage) && !isTransientSystemOverlayBundleId(a.bundleId) {
       let low = a.bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !emittedIds.contains(a.id), (low.isEmpty || seenBundles.insert(low).inserted) else { continue }
-      let run = low.isEmpty ? nil : runningByBundle[low], msg = msgByEntity[a.id], strm = input.runningAgentIds.contains(a.id) || (msg?.1 ?? false), tm = msg?.0.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let run = low.isEmpty ? nil : runningByBundle[low], msg = msgByEntity[a.id], strm = input.runningAgentIds.contains(a.id) || (msg?.1 ?? false), tm = agentPreview(msg?.0 ?? "")
       let sum = !tm.isEmpty ? tm : (!(run?.windowTitle.isEmpty ?? true) ? run!.windowTitle : "\(a.modeLabel) · 待命中")
       emitGroup(a.id, run?.pid ?? 0, a.name, .agent, a.bundleId, run?.appPath ?? a.appPath, a.cliCommand, a.cwd ?? input.projectRoot, a.modeLabel, dedupWindows(run?.windows), run?.primaryWindowId, run?.windowTitle ?? a.modeLabel, run?.bounds, run?.windowCount ?? 0, run?.isActive ?? false, a.running || run != nil || strm, strm, sum, run?.processName, run?.dockBadgeLabel)
     }

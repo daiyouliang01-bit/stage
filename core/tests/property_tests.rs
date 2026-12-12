@@ -921,6 +921,7 @@ fn prop_bug_017_021_window_journal_state_machine() {
                         let entry = JournalEntry {
                             entity_id: eid.clone(),
                             pid: 100 + (*id as u32),
+                            process_started_at: None,
                             bundle_id: Some(format!("com.test.app{}", id)),
                             window_handle: Some(*id as u64),
                             window_title: "Win".to_string(),

@@ -25,7 +25,7 @@ use macstage_core::model::{Rect, StageEntity};
 use macstage_core::ribbon::{FittedViewport, RibbonStrip};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::journal::StageJournal;
+use crate::engine::journal::{RecoveryReport, StageJournal};
 use crate::platform::dpi::DpiScale;
 use crate::platform::monitors::WinMonitor;
 use crate::platform::windows::{
@@ -273,10 +273,28 @@ pub enum WinEventAction {
     PruneDestroyed { hwnd: RawHwnd },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowOwner {
+    Verified(u64),
+    Gone,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreOutcome {
+    Restored,
+    Gone,
+    Retry,
+}
+
 /// Pure Win32 window-operation abstraction enabling BOTH zero-overhead native Win32 calls AND
 /// deterministic cross-platform simulation/property tests on macOS/Linux/Windows.
 pub trait Win32WindowOps {
     fn is_window(&self, hwnd: RawHwnd) -> bool;
+    /// A denied owner lookup must not be confused with destruction.
+    fn window_owner(&self, hwnd: RawHwnd, _pid: u32, _bundle: Option<&str>) -> WindowOwner {
+        if self.is_window(hwnd) { WindowOwner::Unknown } else { WindowOwner::Gone }
+    }
     fn is_iconic(&self, hwnd: RawHwnd) -> bool;
     fn is_zoomed(&self, hwnd: RawHwnd) -> bool;
     /// Returns true if `DWMWA_CLOAKED != 0` (e.g. another Virtual Desktop or suspended UWP).
@@ -345,6 +363,21 @@ impl RealWin32Ops {
 
 #[cfg(windows)]
 impl Win32WindowOps for RealWin32Ops {
+    fn window_owner(&self, hwnd: RawHwnd, pid: u32, bundle: Option<&str>) -> WindowOwner {
+        use crate::platform::windows::current_window_owner;
+        if !self.is_window(hwnd) { return WindowOwner::Gone; }
+        let Some((actual_pid, started, actual_bundle)) = current_window_owner(hwnd) else {
+            return WindowOwner::Unknown;
+        };
+        if pid != actual_pid {
+            WindowOwner::Gone
+        } else if !macstage_core::journal::WindowJournal::should_allow_restore(bundle, Some(&actual_bundle)) {
+            WindowOwner::Unknown
+        } else {
+            WindowOwner::Verified(started)
+        }
+    }
+
     fn is_window(&self, hwnd: RawHwnd) -> bool {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -882,6 +915,12 @@ pub struct MockWin32Ops {
     pub minimize_calls: usize,
     pub style_probe_calls: usize,
     pub closed_hwnds: Vec<RawHwnd>,
+    /// Simulate an accepted WM_CLOSE while the target still displays a save prompt.
+    pub defer_close: bool,
+    pub close_requests: Vec<RawHwnd>,
+    /// Explicit PID and creation time for handle-reuse/restart tests.
+    pub owners: HashMap<RawHwnd, (u32, u64)>,
+    pub owner_unavailable: HashSet<RawHwnd>,
     pub explorer_opens: usize,
     pub downloads_opens: usize,
 }
@@ -989,6 +1028,16 @@ impl MockWin32Ops {
 }
 
 impl Win32WindowOps for MockWin32Ops {
+    fn window_owner(&self, hwnd: RawHwnd, pid: u32, _bundle: Option<&str>) -> WindowOwner {
+        if !self.is_window(hwnd) { return WindowOwner::Gone; }
+        if self.owner_unavailable.contains(&hwnd) { return WindowOwner::Unknown; }
+        match self.owners.get(&hwnd) {
+            Some(&(actual, _)) if pid != actual => WindowOwner::Gone,
+            Some(&(_, start)) => WindowOwner::Verified(start),
+            None => WindowOwner::Verified(1),
+        }
+    }
+
     fn is_window(&self, hwnd: RawHwnd) -> bool {
         self.windows.contains_key(&hwnd)
     }
@@ -1223,6 +1272,10 @@ impl Win32WindowOps for MockWin32Ops {
             if w.is_elevated {
                 return false;
             }
+            self.close_requests.push(hwnd);
+            if self.defer_close {
+                return true;
+            }
             self.windows.remove(&hwnd);
             self.closed_hwnds.push(hwnd);
             self.sunk_hwnds.remove(&hwnd);
@@ -1353,7 +1406,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         if foreground_hwnd != 0
             && self.active_tiled_hwnds.contains(&foreground_hwnd)
             && !self.uipi_blocked_hwnds.contains(&foreground_hwnd)
-            && self.ops.is_window(foreground_hwnd)
+            && self.live_borrow(foreground_hwnd)
         {
             ordered.push(foreground_hwnd);
         }
@@ -1361,7 +1414,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             if h != 0
                 && !ordered.contains(&h)
                 && !self.uipi_blocked_hwnds.contains(&h)
-                && self.ops.is_window(h)
+                && self.live_borrow(h)
             {
                 ordered.push(h);
             }
@@ -1483,7 +1536,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let Some(hwnd) = entity.window_id else {
             return false;
         };
-        if !self.ops.is_window(hwnd)
+        if !self.can_target(entity)
             || self.uipi_blocked_hwnds.contains(&hwnd)
             || self.ops.is_cloaked(hwnd)
         {
@@ -1491,37 +1544,67 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
         let was_iconic = self.ops.is_iconic(hwnd);
         let was_maximized = self.ops.is_zoomed(hwnd);
+        let normal = if was_iconic || was_maximized {
+            self.ops.get_normal_window_rect(hwnd)
+        } else {
+            self.ops.get_window_rect(hwnd)
+        };
+        let Some(normal) = normal else { return false; };
+        let scale = monitor.map(|m| m.dpi.factor()).unwrap_or(1.0);
+        // A focus request can precede the next layout pass. Invalidate older returns now.
+        self.journal.bump_generation();
+        let Some(inserted) = self.borrow_before_move(entity, hwnd, normal, scale, was_maximized, was_iconic)
+        else { return false; };
+        if !self.can_target(entity) { return false; }
         if !was_iconic && !was_maximized {
             return true;
         }
-        let normal_before = self.ops.get_normal_window_rect(hwnd);
         if !self.ops.restore_window(hwnd) {
+            if inserted {
+                let generation = self.journal.current_generation();
+                let _ = self.journal.rollback_unmoved_borrow(&entity.id, generation);
+            }
             self.uipi_blocked_hwnds.insert(hwnd);
             return false;
         }
-        let post_restore_outer = self.ops.get_window_rect(hwnd);
-        let borrow_outer = normal_before
-            .filter(|r| !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0)
-            .or_else(|| {
-                post_restore_outer.filter(|r| {
-                    !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0
-                })
-            });
-        if let Some(outer) = borrow_outer {
-            let dpi_factor = monitor.map(|m| m.dpi.factor()).unwrap_or(1.0);
-            let _ = self.journal.record_borrow_window_with_state(
-                entity.id.clone(),
-                entity.pid,
-                Some(entity.bundle_id.clone()),
-                hwnd,
-                entity.window_title.clone(),
-                outer,
-                dpi_factor,
-                was_maximized,
-                was_iconic,
-            );
-        }
         true
+    }
+
+    /// A display ID alone is never authority to touch a different native window.
+    pub fn can_target(&self, entity: &StageEntity) -> bool {
+        let Some(hwnd) = entity.window_id.filter(|&h| h != 0) else { return false; };
+        if entity.pid == 0 || self.journal.by_handle(hwnd).is_some_and(|e| e.entity_id != entity.id) {
+            return false;
+        }
+        let WindowOwner::Verified(start) = self.ops.window_owner(hwnd, entity.pid, Some(&entity.bundle_id))
+        else { return false; };
+        self.journal.get(&entity.id).is_none_or(|e| {
+            e.window_handle == Some(hwnd) && e.pid == entity.pid
+                && e.process_started_at.is_none_or(|old| old == start)
+                && macstage_core::journal::WindowJournal::should_allow_restore(
+                    e.bundle_id.as_deref(), Some(&entity.bundle_id),
+                )
+        })
+    }
+
+    // None rejects the operation. Some(false) reuses a previously saved original.
+    fn borrow_before_move(
+        &mut self, entity: &StageEntity, hwnd: RawHwnd, original: Rect, scale: f64,
+        maximized: bool, minimized: bool,
+    ) -> Option<bool> {
+        let WindowOwner::Verified(start) = self.ops.window_owner(hwnd, entity.pid, Some(&entity.bundle_id))
+        else { return None; };
+        if !original.is_finite() || original.width <= 0. || original.height <= 0.
+            || JournalEntry::is_win32_minimized_sentinel(original)
+        {
+            return None;
+        }
+        let inserted = self.journal.record_verified_borrow(
+            entity.id.clone(), entity.pid, Some(entity.bundle_id.clone()), hwnd,
+            entity.window_title.clone(), original, scale, maximized, minimized, Some(start),
+        ).ok()?;
+        let entry = self.journal.get(&entity.id)?;
+        (entry.window_handle == Some(hwnd) && entry.pid == entity.pid).then_some(inserted)
     }
 
     fn lookup_warm_capabilities(
@@ -1845,7 +1928,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
         }
 
-        self.active_tiled_entity_ids = fitted.viewport.visible_ids.clone();
+        self.active_tiled_entity_ids = plans.iter()
+            .filter(|p| !p.skipped_elevated)
+            .map(|p| p.entity_id.clone())
+            .collect();
         self.active_tiled_hwnds = plans
             .iter()
             .filter(|p| !p.skipped_elevated)
@@ -2055,16 +2141,22 @@ impl<O: Win32WindowOps> StageTiler<O> {
 
             // Capture pre-stage normal bounds BEFORE restoring iconic/maximized windows so Win32's
             // synthetic `(-32000, -32000, 160, 28)` iconic rect NEVER corrupts `journal.json` (`INV-048`)!
-            let mut borrow_outer = outer_before;
+            let original = if was_iconic || was_maximized {
+                let Some(normal) = self.ops.get_normal_window_rect(hwnd) else { continue; };
+                normal
+            } else { outer_before };
+            let Some(inserted) = self.borrow_before_move(
+                entity, hwnd, original, monitor.dpi.factor(), was_maximized, was_iconic,
+            ) else { continue; };
             if was_iconic || was_maximized {
-                let normal_before = self.ops.get_normal_window_rect(hwnd);
+                if !self.can_target(entity) { continue; }
                 if !self.ops.restore_window(hwnd) {
                     self.handle_uipi_move_failure(
                         entity_id,
                         hwnd,
                         logical_col,
                         current_logical,
-                        false,
+                        inserted,
                         generation,
                     );
                     skipped_elevated.push(hwnd);
@@ -2089,19 +2181,6 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 let post_visible = self
                     .ops
                     .get_dwm_extended_frame_bounds(hwnd)
-                    .unwrap_or(post_outer);
-                borrow_outer = normal_before
-                    .filter(|r| !JournalEntry::is_win32_minimized_sentinel(*r) && r.width > 0.0 && r.height > 0.0)
-                    .or_else(|| {
-                        if !JournalEntry::is_win32_minimized_sentinel(post_outer)
-                            && post_outer.width > 0.0
-                            && post_outer.height > 0.0
-                        {
-                            Some(post_outer)
-                        } else {
-                            None
-                        }
-                    })
                     .unwrap_or(post_outer);
                 outer_before = post_outer;
                 visible_before = post_visible;
@@ -2172,19 +2251,6 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
 
             if already_settled_in_slot {
-                // Keep borrow generation current in journal (zero disk I/O if already borrowed)
-                // so a stale return from an older generation can NEVER drop a live settled window!
-                let _ = self.journal.record_borrow_window_with_state(
-                    entity.id.clone(),
-                    entity.pid,
-                    Some(entity.bundle_id.clone()),
-                    hwnd,
-                    entity.window_title.clone(),
-                    borrow_outer,
-                    monitor.dpi.factor(),
-                    was_maximized,
-                    was_iconic,
-                );
                 self.last_settled_slot.insert(hwnd, logical_col);
                 let _ = self.slot_reservations.complete_and_release(entity_id);
                 let _ = self.slot_reservations.release_by_window_id(hwnd);
@@ -2206,22 +2272,9 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 continue;
             }
 
-            // Borrow-once journal record persisted atomically before moving window.
-            let newly_borrowed = self
-                .journal
-                .record_borrow_window_with_state(
-                    entity.id.clone(),
-                    entity.pid,
-                    Some(entity.bundle_id.clone()),
-                    hwnd,
-                    entity.window_title.clone(),
-                    borrow_outer,
-                    monitor.dpi.factor(),
-                    was_maximized,
-                    was_iconic,
-                )
-                .unwrap_or(false);
-
+            // A successful SW_RESTORE already changed window state even if the
+            // subsequent move fails. Its original must remain recoverable.
+            let newly_borrowed = inserted && !was_iconic && !was_maximized;
             moving_by_hwnd.insert(hwnd, (physical_outer, physical_visible));
             pending.push(PendingWindow {
                 slot_idx,
@@ -2255,7 +2308,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     && old_hwnd != bg
                     && !target_hwnd_set.contains(&old_hwnd)
                     && !self.uipi_blocked_hwnds.contains(&old_hwnd)
-                    && self.ops.is_window(old_hwnd)
+                    && self.live_borrow(old_hwnd)
                     && disp_seen.insert(old_hwnd)
                 {
                     displaced_candidates.push(old_hwnd);
@@ -2267,7 +2320,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                         && h != bg
                         && !target_hwnd_set.contains(&h)
                         && !self.uipi_blocked_hwnds.contains(&h)
-                        && self.ops.is_window(h)
+                        && self.live_borrow(h)
                         && disp_seen.insert(h)
                     {
                         displaced_candidates.push(h);
@@ -2367,6 +2420,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
         }
 
+        commands.retain(|cmd| cmd.role == DeferPosRole::Backdrop || self.live_borrow(cmd.hwnd));
         let succeeded: HashSet<RawHwnd> = if commands.is_empty() {
             HashSet::new()
         } else {
@@ -2608,6 +2662,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
 
         // Execute atomic centering batch if any unfamiliar window snapped smaller than its slot.
         if !recenter_cmds.is_empty() {
+            recenter_cmds.retain(|cmd| self.live_borrow(cmd.hwnd));
             let centered_ok: HashSet<RawHwnd> = self
                 .ops
                 .apply_defer_window_pos_batch(&recenter_cmds)
@@ -2885,23 +2940,64 @@ impl<O: Win32WindowOps> StageTiler<O> {
         })
     }
 
-    /// Returns a single borrowed window to its pre-stage coordinates if not re-borrowed by a newer generation.
-    pub fn return_single_window(&mut self, entity_id: &str, expected_generation: u64) -> bool {
-        let Some(entry) = self.journal.get(entity_id).cloned() else {
-            return false;
-        };
-        if let Some(hwnd) = entry.window_handle {
-            self.last_settled_slot.remove(&hwnd);
+    fn owner_for(ops: &O, entry: &JournalEntry) -> WindowOwner {
+        let Some(hwnd) = entry.window_handle else { return WindowOwner::Unknown; };
+        if hwnd == 0 || !ops.is_window(hwnd) { return WindowOwner::Gone; }
+        if entry.pid == 0 { return WindowOwner::Unknown; }
+        match ops.window_owner(hwnd, entry.pid, entry.bundle_id.as_deref()) {
+            WindowOwner::Verified(start) if entry.process_started_at.is_some_and(|s| s != start) => {
+                WindowOwner::Gone
+            }
+            state => state,
         }
-        let ok = self.apply_journal_entry_restore(&entry);
-        let _ = self
-            .journal
-            .mark_returned_if_generation(entity_id, expected_generation);
-        ok
     }
 
-    /// Safely quits an external app window via `WM_CLOSE` with strict own-PID guard, cleanly
-    /// popping its borrow-journal entry and active tiling state so Stage never restores a closed HWND.
+    fn live_borrow(&self, hwnd: RawHwnd) -> bool {
+        self.journal.by_handle(hwnd).is_some_and(|e| {
+            matches!(Self::owner_for(&self.ops, e), WindowOwner::Verified(_))
+        })
+    }
+
+    fn forget_window(&mut self, entity_id: &str, hwnd: RawHwnd) {
+        self.active_tiled_hwnds.retain(|&h| h != hwnd);
+        self.active_tiled_entity_ids.retain(|id| id != entity_id);
+        self.last_settled_slot.remove(&hwnd);
+        self.uipi_blocked_hwnds.remove(&hwnd);
+        self.prewarmed_dwm_insets.remove(&hwnd);
+    }
+
+    /// Discovery may temporarily omit live windows. Require native evidence of
+    /// destruction or replacement, even after an accepted WM_CLOSE.
+    pub fn reconcile_destroyed(&mut self) {
+        let gone: Vec<_> = self.journal.pending().into_iter()
+            .filter(|e| Self::owner_for(&self.ops, e) == WindowOwner::Gone)
+            .collect();
+        let ids: Vec<_> = gone.iter().map(|e| e.entity_id.clone()).collect();
+        if self.journal.acknowledge(&ids, self.journal.current_generation()).is_ok() {
+            for e in gone {
+                if let Some(hwnd) = e.window_handle { self.forget_window(&e.entity_id, hwnd); }
+            }
+        }
+    }
+
+    /// Returns a single borrowed window only after matching its generation and physical owner.
+    pub fn return_single_window(&mut self, entity_id: &str, expected_generation: u64) -> bool {
+        let Some(entry) = self.journal.return_candidate(entity_id, expected_generation).cloned() else {
+            return false;
+        };
+        if self.journal.verify_snapshot().is_err() { return false; }
+        let outcome = Self::apply_journal_entry_restore(&mut self.ops, &entry);
+        if outcome == RestoreOutcome::Retry
+            || !matches!(self.journal.mark_returned_if_generation(entity_id, expected_generation), Ok(Some(_)))
+        {
+            return false;
+        }
+        if let Some(hwnd) = entry.window_handle { self.forget_window(entity_id, hwnd); }
+        outcome == RestoreOutcome::Restored
+    }
+
+    /// A successful PostMessageW only queues a request. Return true only on
+    /// observed destruction so the caller retains the card if the user cancels.
     pub fn quit_entity_window(
         &mut self,
         entity_id: &str,
@@ -2909,33 +3005,54 @@ impl<O: Win32WindowOps> StageTiler<O> {
         self_pid: u32,
         hwnd: RawHwnd,
     ) -> bool {
-        if pid == 0 || pid == self_pid || hwnd == 0 {
+        if pid == 0 || pid == self_pid || hwnd == 0 { return false; }
+        let entry = self.journal.get(entity_id);
+        if entry.is_some_and(|e| e.window_handle != Some(hwnd) || e.pid != pid)
+            || self.journal.by_handle(hwnd).is_some_and(|e| e.entity_id != entity_id)
+        {
             return false;
         }
-        let closed = self.ops.close_window(hwnd);
-        if !closed && self.ops.is_window(hwnd) {
+        let owner = entry.map(|e| Self::owner_for(&self.ops, e))
+            .unwrap_or_else(|| self.ops.window_owner(hwnd, pid, None));
+        if !matches!(owner, WindowOwner::Verified(_)) { return false; }
+        if !self.ops.close_window(hwnd) || self.ops.is_window(hwnd) {
             return false;
         }
-        let _ = self.journal.pop_for_quit(entity_id);
-        self.active_tiled_hwnds.retain(|&h| h != hwnd);
-        self.active_tiled_entity_ids.retain(|id| id != entity_id);
-        self.last_settled_slot.remove(&hwnd);
-        closed
+        self.reconcile_destroyed();
+        self.forget_window(entity_id, hwnd);
+        true
     }
 
-    /// Restores EVERY borrowed window currently tracked by the journal (and clears the journal file).
-    /// Idempotent: calling twice restores 0 windows on the second call.
-    pub fn restore_all_borrowed(&mut self) -> usize {
-        let entries = match self.journal.take_all_and_clear() {
-            Ok(e) => e,
-            Err(_) => return 0,
-        };
-        let mut count = 0usize;
-        for entry in &entries {
-            if self.apply_journal_entry_restore(entry) {
-                count += 1;
+    /// Applied by the normal, crash, CLI and emergency paths. Nothing is removed
+    /// until the batch's successful subset is atomically committed.
+    fn restore_pending(ops: &mut O, journal: &mut StageJournal) -> std::io::Result<RecoveryReport> {
+        journal.verify_snapshot()?;
+        let generation = journal.current_generation();
+        let mut acknowledged = Vec::new();
+        let mut report = RecoveryReport::default();
+        for entry in journal.pending() {
+            match Self::apply_journal_entry_restore(ops, &entry) {
+                RestoreOutcome::Restored => report.restored += 1,
+                RestoreOutcome::Gone => report.gone += 1,
+                RestoreOutcome::Retry => {
+                    report.pending += 1;
+                    continue;
+                }
             }
+            acknowledged.push(entry.entity_id);
         }
+        journal.acknowledge(&acknowledged, generation)?;
+        Ok(report)
+    }
+
+    pub fn recover_with_ops(ops: &mut O, path: &std::path::Path) -> std::io::Result<RecoveryReport> {
+        let mut journal = StageJournal::open_or_new(path.to_owned())?;
+        Self::restore_pending(ops, &mut journal)
+    }
+
+    pub fn restore_all_borrowed(&mut self) -> usize {
+        let count = Self::restore_pending(&mut self.ops, &mut self.journal)
+            .map(|report| report.restored).unwrap_or(0);
         self.active_tiled_hwnds.clear();
         self.active_tiled_entity_ids.clear();
         self.last_settled_slot.clear();
@@ -2946,40 +3063,50 @@ impl<O: Win32WindowOps> StageTiler<O> {
         count
     }
 
-    /// Recovers and restores any leftover windows from a crashed session on disk.
-    pub fn recover_crashed_session(&mut self) -> usize {
-        let entries = match StageJournal::recover_from_disk(self.journal.path()) {
-            Ok(e) => e,
-            Err(_) => return 0,
-        };
-        let mut count = 0usize;
-        for entry in &entries {
-            if self.apply_journal_entry_restore(entry) {
-                count += 1;
-            }
+    pub fn try_recover_crashed_session(&mut self) -> std::io::Result<RecoveryReport> {
+        if self.journal.is_empty() {
+            self.journal = StageJournal::open_or_new(self.journal.path().to_owned())?;
         }
         self.last_settled_slot.clear();
-        count
+        Self::restore_pending(&mut self.ops, &mut self.journal)
     }
 
-    fn apply_journal_entry_restore(&mut self, entry: &JournalEntry) -> bool {
-        let Some(hwnd) = entry.window_handle else {
-            return false;
-        };
-        if !self.ops.is_window(hwnd)
-            || !entry.is_valid()
-            || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
+    pub fn recover_crashed_session(&mut self) -> usize {
+        self.try_recover_crashed_session().map(|report| report.restored).unwrap_or(0)
+    }
+
+    fn apply_journal_entry_restore(ops: &mut O, entry: &JournalEntry) -> RestoreOutcome {
+        let owner = Self::owner_for(ops, entry);
+        match owner {
+            WindowOwner::Gone => return RestoreOutcome::Gone,
+            WindowOwner::Unknown => return RestoreOutcome::Retry,
+            WindowOwner::Verified(_) => {}
+        }
+        let Some(hwnd) = entry.window_handle else { return RestoreOutcome::Retry; };
+        if !entry.is_valid() || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
+            || ops.is_cloaked(hwnd)
+            || !ops.restore_window(hwnd)
+            || Self::owner_for(ops, entry) != owner
+            || !ops.set_window_rect_single(hwnd, entry.bounds(), true)
+            || Self::owner_for(ops, entry) != owner
         {
-            return false;
+            return RestoreOutcome::Retry;
         }
-        let _ = self.ops.restore_window(hwnd);
-        let ok = self.ops.set_window_rect_single(hwnd, entry.bounds(), true);
-        if entry.was_maximized == Some(true) {
-            let _ = self.ops.maximize_window(hwnd);
+        let geometry_ok = ops.get_window_rect(hwnd)
+            .is_some_and(|actual| Self::rects_close(actual, entry.bounds(), 0.5));
+        // Restore the original show state even when the application clamped its size.
+        let state_ok = if entry.was_maximized == Some(true) {
+            ops.maximize_window(hwnd) && ops.is_zoomed(hwnd)
         } else if entry.was_minimized == Some(true) {
-            let _ = self.ops.minimize_window(hwnd);
+            ops.minimize_window(hwnd) && ops.is_iconic(hwnd)
+        } else {
+            !ops.is_iconic(hwnd) && !ops.is_zoomed(hwnd)
+        };
+        if geometry_ok && state_ok && Self::owner_for(ops, entry) == owner {
+            RestoreOutcome::Restored
+        } else {
+            RestoreOutcome::Retry
         }
-        ok
     }
 }
 

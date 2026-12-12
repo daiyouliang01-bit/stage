@@ -95,6 +95,12 @@ pub struct StageLayout {
     pub shows_ribbon_scroll_bar: bool,
 }
 
+#[derive(Clone, Copy)]
+enum YAxis {
+    Up,
+    Down,
+}
+
 impl StageLayout {
     /// Zero outer padding for flush edge-to-edge Stage geometry (`#76`, `INV-001d`, `INV-045`).
     pub const OUTER_PAD: f64 = 0.0;
@@ -149,82 +155,7 @@ impl StageLayout {
     /// [`Self::effective_top_bar_height`]), guaranteeing exact 2D area conservation and strict
     /// pairwise disjointness across all screen sizes (`BUG-002`, `INV-001d`, `INV-044`).
     pub fn compute_with_top_bar(visible: Rect, has_right_drawer: bool, top_bar_height: f64) -> Self {
-        let vis = visible.sanitized();
-        let eff_w = (vis.max_x() - vis.min_x()).max(0.0);
-        let eff_h = (vis.max_y() - vis.min_y()).max(0.0);
-        let bar_w = (eff_w - Self::OUTER_PAD * 2.0).max(0.0);
-        let inner_h = (eff_h - Self::OUTER_PAD * 2.0).max(0.0);
-        let req_top_h = if top_bar_height.is_finite() && top_bar_height >= 0.0 {
-            top_bar_height
-        } else {
-            Self::TOP_BAR_HEIGHT
-        };
-        let top_h = req_top_h.min(inner_h);
-        let top_y = vis.max_y() - Self::OUTER_PAD - top_h;
-        let bot_y = vis.min_y() + Self::OUTER_PAD;
-        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT
-            .min((inner_h - top_h).max(0.0))
-            .min((top_y - bot_y).max(0.0));
-
-        let top_bar = Rect::new(
-            vis.min_x() + Self::OUTER_PAD,
-            top_y,
-            bar_w,
-            top_h,
-        );
-        let ribbon_scroll_bar = Rect::new(
-            vis.min_x() + Self::OUTER_PAD,
-            bot_y,
-            bar_w,
-            bot_h,
-        );
-        let slot_y = ribbon_scroll_bar.max_y() + Self::RIBBON_SCROLL_BAR_GAP;
-        let slot_h = (top_bar.min_y() - Self::BAR_GAP - slot_y).max(0.0);
-
-        let can_show_drawer = has_right_drawer
-            && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::DRAWER_GAP;
-        let drawer_w = if can_show_drawer {
-            Self::RIGHT_DRAWER_WIDTH
-        } else {
-            Self::RIGHT_DRAWER_WIDTH.min(bar_w)
-        };
-        let right_drawer = Rect::new(
-            vis.max_x() - Self::OUTER_PAD - drawer_w,
-            slot_y,
-            drawer_w,
-            slot_h,
-        );
-
-        let slot_x = vis.min_x() + Self::OUTER_PAD;
-        let mut slot_w = if can_show_drawer {
-            (right_drawer.min_x() - Self::DRAWER_GAP - slot_x).max(0.0)
-        } else {
-            bar_w
-        };
-        if can_show_drawer {
-            for _ in 0..4 {
-                if slot_w <= 0.0 || right_drawer.min_x() - (slot_x + slot_w) >= Self::DRAWER_GAP {
-                    break;
-                }
-                let dec = slot_w.abs().max(slot_x.abs()).max(1.0) * f64::EPSILON;
-                slot_w = (slot_w - dec.max(Self::DRAWER_GAP * 1e-12)).max(0.0);
-            }
-            if slot_w > 0.0 && right_drawer.min_x() - (slot_x + slot_w) < Self::DRAWER_GAP {
-                slot_w = 0.0;
-            }
-        }
-        let stage_slot = Rect::new(slot_x, slot_y, slot_w, slot_h);
-
-        Self {
-            top_bar,
-            left_rail: Rect::ZERO,
-            right_drawer,
-            ribbon_scroll_bar,
-            stage_slot,
-            shows_left_rail: false,
-            shows_right_drawer: can_show_drawer,
-            shows_ribbon_scroll_bar: true,
-        }
+        Self::compute_layout(visible, has_right_drawer, top_bar_height, YAxis::Up)
     }
 
     /// Computes identical flush stage geometry in top-left Y-down coordinates (Windows Win32 / Quartz)
@@ -242,6 +173,10 @@ impl StageLayout {
         has_right_drawer: bool,
         top_bar_height: f64,
     ) -> Self {
+        Self::compute_layout(visible, has_right_drawer, top_bar_height, YAxis::Down)
+    }
+
+    fn compute_layout(visible: Rect, has_right_drawer: bool, top_bar_height: f64, axis: YAxis) -> Self {
         let vis = visible.sanitized();
         let eff_w = (vis.max_x() - vis.min_x()).max(0.0);
         let eff_h = (vis.max_y() - vis.min_y()).max(0.0);
@@ -253,28 +188,36 @@ impl StageLayout {
             Self::TOP_BAR_HEIGHT
         };
         let top_h = req_top_h.min(inner_h);
-        let top_y = vis.min_y() + Self::OUTER_PAD;
-        let top_max_y = top_y + top_h;
-        let bot_h = Self::RIBBON_SCROLL_BAR_HEIGHT
-            .min((inner_h - top_h).max(0.0))
-            .min((vis.max_y() - Self::OUTER_PAD - top_max_y).max(0.0));
-        let bot_y = (vis.max_y() - Self::OUTER_PAD - bot_h).max(top_max_y);
-
-        let top_bar = Rect::new(
-            vis.min_x() + Self::OUTER_PAD,
-            top_y,
-            bar_w,
-            top_h,
-        );
-        let ribbon_scroll_bar = Rect::new(
-            vis.min_x() + Self::OUTER_PAD,
-            bot_y,
-            bar_w,
-            bot_h,
-        );
-        let slot_y = top_bar.max_y() + Self::BAR_GAP;
-        let slot_bottom = ribbon_scroll_bar.min_y() - Self::RIBBON_SCROLL_BAR_GAP;
-        let slot_h = (slot_bottom - slot_y).max(0.0);
+        let max_bottom = Self::RIBBON_SCROLL_BAR_HEIGHT.min((inner_h - top_h).max(0.0));
+        let lo = vis.min_y() + Self::OUTER_PAD;
+        let hi = vis.max_y() - Self::OUTER_PAD;
+        // Keep rounding relative to the original screen edges. Reflecting a
+        // finished rect can lose precision on large, offset displays.
+        let (top_y, bot_y, bot_h) = match axis {
+            YAxis::Up => {
+                let top_y = hi - top_h;
+                (top_y, lo, max_bottom.min((top_y - lo).max(0.0)))
+            }
+            YAxis::Down => {
+                let top_max_y = lo + top_h;
+                let bot_h = max_bottom.min((hi - top_max_y).max(0.0));
+                (lo, (hi - bot_h).max(top_max_y), bot_h)
+            }
+        };
+        let slot_x = vis.min_x() + Self::OUTER_PAD;
+        let top_bar = Rect::new(slot_x, top_y, bar_w, top_h);
+        let ribbon_scroll_bar = Rect::new(slot_x, bot_y, bar_w, bot_h);
+        let (slot_y, slot_end) = match axis {
+            YAxis::Up => (
+                ribbon_scroll_bar.max_y() + Self::RIBBON_SCROLL_BAR_GAP,
+                top_bar.min_y() - Self::BAR_GAP,
+            ),
+            YAxis::Down => (
+                top_bar.max_y() + Self::BAR_GAP,
+                ribbon_scroll_bar.min_y() - Self::RIBBON_SCROLL_BAR_GAP,
+            ),
+        };
+        let slot_h = (slot_end - slot_y).max(0.0);
 
         let can_show_drawer = has_right_drawer
             && eff_w >= Self::OUTER_PAD * 2.0 + Self::RIGHT_DRAWER_WIDTH + Self::DRAWER_GAP;
@@ -290,7 +233,6 @@ impl StageLayout {
             slot_h,
         );
 
-        let slot_x = vis.min_x() + Self::OUTER_PAD;
         let mut slot_w = if can_show_drawer {
             (right_drawer.min_x() - Self::DRAWER_GAP - slot_x).max(0.0)
         } else {

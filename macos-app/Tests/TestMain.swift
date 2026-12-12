@@ -55,6 +55,8 @@ enum TestMain {
       Round6CorePropertyTests.run()
       print("")
       Round7CentennialCoreTests.run()
+      DataIntegrityProperties.run()
+      WindowIdentityProperties.run()
       print("\nCore PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
       for f in PBT.failures { print("  FAIL \(f)") }
     }

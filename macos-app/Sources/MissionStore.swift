@@ -45,7 +45,13 @@ final class MissionStore: ObservableObject {
   @Published var spatialAutoArrange = true; @Published var spatialCollapsedIds: Set<String> = []; @Published var spatialLiveOverrideIds: Set<String> = []; @Published var spatialDigestOverrideIds: Set<String> = []
   @Published var toastMessage: String? = nil { didSet { schedulePerimeterSync() } }; @Published var isAccessibilityAuthorized = DirectInputInjector.isAccessibilityTrusted(prompt: false); @Published var spatialPeekEntityId: String? = nil
 
-  let telemetryState = TelemetryStoreState(), liveFeed = LiveFeedState(), storage = StorageService(), agentRunner = AgentRunner(), telemetryService = TelemetryService()
+  let delivery = DeliveryCoordinator()
+  let telemetryState = TelemetryStoreState(), liveFeed = LiveFeedState(), agentRunner = AgentRunner(), telemetryService = TelemetryService()
+  #if MACSTAGE_TESTING
+  let storage = StorageService(directory: StageTestPaths.root.appendingPathComponent(UUID().uuidString))
+  #else
+  let storage = StorageService()
+  #endif
   let captureService = LiveWindowCaptureService(), digestService = WindowDigestService(), transcriptService = SessionTranscriptService(), appCardService = AppCardService(), shelfService = ClipboardShelfService(), tilingEngine = WindowTilingEngine()
   let notificationMonitor = SystemNotificationMonitor(), notificationBannerPanel = NotificationBannerPanelController()
   let frontmostWindowCreatedWatcher = FrontmostAXWindowCreatedWatcher()
@@ -69,7 +75,7 @@ final class MissionStore: ObservableObject {
   var lastSendTargetId = "", clockText = "", runningAgentIds: Set<String> = [], finderSelectedPaths: [String] = [], hoveredStageEntityId: String? = nil
   var hasExplicitThemePreference = false, quotaRefreshInFlight = false, quotaRefreshPending = false, didOverrideSystemAppearance = false, hasShutDown = false
   var ribbonAnchorEntityId: String? = nil, ribbonBaseOrderIds: [String] = [], frozenFocusOrderIds: [String] = []
-  var focusUsage: [String: FocusUsageStat] = MissionStore.loadFocusUsage(), cachedRunningQuotaChips: (fingerprint: String, items: [LiveAppQuotaChipItem])? = nil
+  var focusUsage: [String: FocusUsageStat] = MissionStore.loadFocusUsage()
   var spatialContainerWidth: Double = 1400, agentFeed = AgentActivityFeed(), notificationInbox = NotificationInbox(), configuredGatewayPort = 7890, appearanceSyncGeneration = 0
   var isNotificationBannerHovered = false, isScreenAsleep = false, notificationBannerDismissTask: Task<Void, Never>?, notificationSleepObservers: [NSObjectProtocol] = []
   var lastManualFocusSelectAt: Date = .distantPast, lastFocusOrderRefreshAt: Date = .distantPast, suppressSystemThemeObserverUntil: Date = .distantPast
@@ -85,6 +91,17 @@ final class MissionStore: ObservableObject {
   private var monitorWakeCoalescer = ActivationCoalescer<UInt8>(windowSeconds: 0.060), monitorWakeDeferredWork: DispatchWorkItem?
   private var windowCreatedFollowUpWork: DispatchWorkItem?
   private var entityMergeCache = EntityMerger.MergeCache()
+  private var windowOwners = EntityMerger.WindowOwners()
+  private var observedWindows: [String: StageEntity]?
+
+  func latestWindow(for entity: StageEntity) -> StageEntity? {
+    let candidate: StageEntity?
+    if let observedWindows { candidate = observedWindows[entity.id] }
+    else { candidate = entities.first { $0.id == entity.id } }
+    guard let candidate, candidate.pid == entity.pid, candidate.windowId == entity.windowId,
+          candidate.bundleId == entity.bundleId else { return nil }
+    return candidate
+  }
   private var monitorWakeWorkspaceObservers: [NSObjectProtocol] = [], monitorWakeDefaultObservers: [NSObjectProtocol] = []
   private var systemSleepWorkspaceObservers: [NSObjectProtocol] = [], systemSleepDistributedObservers: [NSObjectProtocol] = []
   private var screenParamsObserver: NSObjectProtocol?; private var terminateObserver: NSObjectProtocol?, deminiaturizeObserver: NSObjectProtocol?
@@ -100,7 +117,12 @@ final class MissionStore: ObservableObject {
     id.contains("#win-") || id.contains("#pid-") || id.hasPrefix("app-pid-") || id.hasPrefix("app-unknown-")
   }
 
-  init() { tilingEngine.setCapabilityStorage(storage); seedInitialWorkbenches(); seedDefaultShortcuts(includeInstalledOptional: false) }
+  init() {
+    tilingEngine.setCapabilityStorage(storage)
+    tilingEngine.onRecoveryProblem = { [weak self] text in self?.showToast(text) }
+    seedInitialWorkbenches()
+    seedDefaultShortcuts(includeInstalledOptional: false)
+  }
 
   func registerTransientPopover(_ id: UUID) {
     let hadBlocking = hasBlockingModal
@@ -220,7 +242,7 @@ final class MissionStore: ObservableObject {
   private func handleSystemSleepStateChanged(asleep: Bool) {
     guard !hasShutDown else { return }
     if isScreenAsleep != asleep { isScreenAsleep = asleep }
-    if asleep { detachFrontmostWindowCreatedWatcher() }
+    if asleep { delivery.cancelAll(); detachFrontmostWindowCreatedWatcher() }
     else { syncFrontmostWindowCreatedWatcher(); requestCoalescedMonitorWake() }
     syncNotificationMonitorState()
   }
@@ -238,7 +260,11 @@ final class MissionStore: ObservableObject {
     initialLoadTask?.cancel(); initialLoadTask = Task { [weak self] in await self?.loadInitialNativeStateAsync() }
   }
   func shutdown() {
-    guard !hasShutDown else { return }; hasShutDown = true; hasStarted = false; coldLaunchAdoptPid = 0
+    guard !hasShutDown else { return }
+    delivery.cancelAll()
+    hasShutDown = true; hasStarted = false; coldLaunchAdoptPid = 0
+    observedWindows = nil
+    windowOwners = .init()
     if spatialPersistTask != nil { storage.saveSetting(key: "spatial_geometries", value: spatialRects) }
     if focusUsageSaveTask != nil, let d = try? JSONEncoder().encode(focusUsage) { UserDefaults.standard.set(d, forKey: Self.focusUsageDefaultsKey) }
     [initialLoadTask, pollTask, monitorSleepTask, ipcWatcherTask, spatialPersistTask, toastClearTask, focusUsageSaveTask, coldLaunchAdoptTask, windowReplacementTask].forEach { $0?.cancel() }
@@ -285,6 +311,7 @@ final class MissionStore: ObservableObject {
       spatialDisplayStyle = .nativeDigest; customCropROIs.removeAll(); spatialRects.removeAll()
       storage.saveSetting(key: "spatial_display_style", value: spatialDisplayStyle.rawValue); storage.saveSetting(key: "crop_rois", value: customCropROIs); resetSpatialLayout(silent: true); storage.saveSetting(key: "spatial_v8_bento_two_rows", value: true)
     }
+    if storage.isDegradedInMemoryMode() { showToast("数据库暂时不可写，当前更改仅保存在内存中") }
     applyInitialAppearanceOnLaunch(); startNativeMonitorLoop()
     if viewMode == .stage {
       tilingEngine.waitOrScheduleAfterInitialRecovery { [weak self] in
@@ -354,7 +381,10 @@ final class MissionStore: ObservableObject {
         guard let self, !self.hasShutDown else { return }
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
           let deadPid = app.processIdentifier
-          if deadPid > 0 { self.tilingEngine.handleProcessTerminated(pid: deadPid) }
+          if deadPid > 0 {
+            self.windowOwners.forget(pid: Int(deadPid))
+            self.tilingEngine.handleProcessTerminated(pid: deadPid)
+          }
           if deadPid == self.frontmostWindowCreatedWatcher.currentObservedPid {
             self.detachFrontmostWindowCreatedWatcher()
           }
@@ -391,10 +421,11 @@ final class MissionStore: ObservableObject {
           if becameAuthorized { self.tilingEngine.retryPendingJournalRecoveryIfNeeded() }
         }
         self.tilingEngine.hasBlockingModalOrSheet = self.hasBlockingModal; let sys = self.systemService
+        let stageWindows = self.tilingEngine.windowStatuses
         let prevApps = self.runningApps, shouldScanSecondary = (self.telemetryTickCounter % 3 == 0) || self.discoveredAgents.isEmpty
         self.entityRefreshGeneration &+= 1; let gen = self.entityRefreshGeneration
         let snap = await Task.detached(priority: .utility) { () -> ([RunningApp], [DiscoveredAgent]?, [DownloadFile]?) in
-          let a = sys.listRunningApps()
+          let a = sys.listRunningApps(stageWindows: stageWindows)
           let ag: [DiscoveredAgent]? = (shouldScanSecondary || a != prevApps) ? sys.discoverAllAgents(runningApps: a) : nil
           let dl: [DownloadFile]? = shouldScanSecondary ? sys.listDownloads() : nil
           return (a, ag, dl)
@@ -420,7 +451,8 @@ final class MissionStore: ObservableObject {
     AXWindowGateway.invalidateSnapshotCache()
     entityRefreshGeneration &+= 1; let gen = entityRefreshGeneration
     let sys = systemService
-    let (a, g) = await Task.detached(priority: .userInitiated) { let a = sys.listRunningApps(); return (a, sys.discoverAllAgents(runningApps: a)) }.value
+    let stageWindows = tilingEngine.windowStatuses
+    let (a, g) = await Task.detached(priority: .userInitiated) { let a = sys.listRunningApps(stageWindows: stageWindows); return (a, sys.discoverAllAgents(runningApps: a)) }.value
     guard !Task.isCancelled, !hasShutDown, gen == entityRefreshGeneration else { return }
     if runningApps != a { runningApps = a; syncRunningAppBundleIds() }
     if discoveredAgents != g { discoveredAgents = g }
@@ -473,8 +505,12 @@ final class MissionStore: ObservableObject {
     }
   }
   func recomputeEntities() {
-    let (merged, cacheHit) = EntityMerger.mergeIncremental(.init(agents: discoveredAgents, runningApps: runningApps, messages: messages, runningAgentIds: runningAgentIds, windowAliases: windowAliases, lastActiveAtById: lastActiveAtById, projectRoot: projectRoot, now: Date().timeIntervalSince1970), cache: &entityMergeCache)
+    let (merged, cacheHit) = EntityMerger.mergeIncremental(.init(agents: discoveredAgents, runningApps: runningApps, messages: messages, runningAgentIds: runningAgentIds, windowAliases: windowAliases, lastActiveAtById: lastActiveAtById, projectRoot: projectRoot, now: Date().timeIntervalSince1970, windowOwners: windowOwners), cache: &entityMergeCache)
     lastActiveAtById = merged.lastActiveAtById; let result = merged.entities
+    if !cacheHit || observedWindows == nil {
+      windowOwners.observe(result)
+      observedWindows = Dictionary(result.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
     let changed = cacheHit ? (entities.count != result.count) : !entities.elementsEqual(result, by: { $0.isVisuallyEquivalent(to: $1) })
     if changed { entities = result }
     if !cacheHit || changed || runningEntityCount == 0 { runningEntityCount = result.filter(\.isRunning).count }

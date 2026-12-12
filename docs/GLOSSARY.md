@@ -7,8 +7,8 @@
 | 代码中的词 | 含义 |
 | :--- | :--- |
 | `ViewMode.spatial` / 空间 | 主窗口内的卡片墙 |
-| `ViewMode.focus` / 聚焦 | 一个真实 App 窗口放在舞台中央 |
-| `ViewMode.ribbon` / 连排 | 2–3 个真实窗口并排（旧文档写作“联排”） |
+| `ViewMode.stage` / 舞台 | `ribbonMaxColumns` 表示偏好栏数。单栏称为聚焦，多栏称为连排 |
+| `focus` / `ribbon` | 旧持久化值，由 `ViewMode.fromPersisted` 读成舞台。旧 focus 还会设置单栏偏好 |
 | perimeter / 环绕舞台 | 聚焦 + 连排共用的运行时：主窗口隐藏，背景窗 + 四周浮动面板围住真实窗口。入口 `PerimeterStageController`，几何计算 `StageLayout` |
 | backdrop / 背景窗 | `StageBackdropWindow`，全屏，压住非目标窗口 |
 | slot / 槽位 | 真实窗口被放置的矩形区域（`StageLayout.stageSlot`、`ribbonColumns`） |
@@ -20,15 +20,15 @@
 | 代码中的词 | 含义 |
 | :--- | :--- |
 | `StageEntity` | 舞台上的一项：一个 App 或 Agent（多窗口时每个窗口一项），由 `EntityMerger` 生成 |
-| `entity.id` / `baseId` | `id` 对应单个窗口（多窗口时形如 `agent-claude#win-27906`），`baseId` 对应整个 App。规则见 `AppIdentity.swift` |
+| `entity.id` / `baseId` | `id` 对应单个窗口（多窗口时形如 `agent-claude#win-27906`），`baseId` 标识同一进程的分组，可能包含 PID。规则见 `EntityMerger.WindowOwners`。操作前仍要核实原生窗口身份 |
 | `WindowTilingEngine` | 用 AX 移动、缩放、置顶真实窗口，并记录恢复日志（原名 `StageViewportDocker`） |
 | `tiledEntityId` | 当前被平铺到舞台上的实体（原名 `dockedEntityId`） |
 | `RibbonStrip` | 全量可滚动连排视口与左侧冻结固定列纯逻辑（见 `RibbonSelection.swift`） |
-| `openSpatialPeek` | 空间卡片单击放大：借用真窗到屏幕中央，点回 MacStage 归还（`MissionStore+Peek.swift`） |
+| `openSpatialPeek` | 空间卡片单击放大：借用真窗到屏幕中央，点回 MacStage 归还（`MissionStore+Spatial.swift`） |
 | dock | 仅指顶栏小组件栏：`PebbleDockView` |
 | `AXWindowGateway` | 全项目唯一的 AX 窗口读写封装 |
 | journal | 平铺前记下的原始窗口位置/尺寸，退出时恢复（`/tmp/macstage-viewport-journal.json`） |
-| curtain / park / tombstone | 已移除（空间放大已迁至 `MissionStore+Peek` 真窗借还，不再停放幕后或后台强行拉起关闭的窗口） |
+| curtain / park / tombstone | 已移除（空间放大已迁至 `MissionStore+Spatial` 真窗借还，不再停放幕后或后台强行拉起关闭的窗口） |
 
 ## 卡片内容
 

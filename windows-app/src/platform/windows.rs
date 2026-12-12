@@ -824,6 +824,114 @@ pub fn windows_to_running_apps(
     apps
 }
 
+#[cfg(windows)]
+mod owner {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetClassNameW, GetWindowThreadProcessId,
+    };
+
+    struct UwpChildCtx {
+        host_pid: u32,
+        has_core_window: bool,
+        child_pid: Option<u32>,
+    }
+
+    unsafe extern "system" fn uwp_child_callback(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut UwpChildCtx);
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(child, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
+            if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+                ctx.has_core_window = true;
+                let mut cpid: u32 = 0;
+                GetWindowThreadProcessId(child, &mut cpid);
+                if cpid != 0 && cpid != ctx.host_pid {
+                    ctx.child_pid = Some(cpid);
+                    return 0; // Found live CoreWindow with real UWP PID; stop scan.
+                }
+            }
+        }
+        1
+    }
+
+    pub(super) unsafe fn probe_uwp_core_window(frame_hwnd: HWND, host_pid: u32) -> (bool, Option<u32>) {
+        let mut ctx = UwpChildCtx {
+            host_pid,
+            has_core_window: false,
+            child_pid: None,
+        };
+        EnumChildWindows(
+            frame_hwnd,
+            Some(uwp_child_callback),
+            &mut ctx as *mut UwpChildCtx as LPARAM,
+        );
+        (ctx.has_core_window, ctx.child_pid)
+    }
+}
+
+#[cfg(windows)]
+use owner::probe_uwp_core_window;
+
+/// Reuse discovery's effective UWP child identity. A missing child or a denied
+/// process query is inconclusive and cannot authorize a change to a live HWND.
+#[cfg(windows)]
+pub(crate) fn current_window_owner(hwnd: RawHwnd) -> Option<(u32, u64, String)> {
+    use std::mem::zeroed;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+
+    let handle = hwnd as usize as HWND;
+    let mut host_pid = 0;
+    let mut class = [0u16; 128];
+    unsafe {
+        if GetWindowThreadProcessId(handle, &mut host_pid) == 0
+            || host_pid == 0 || host_pid == GetCurrentProcessId()
+        {
+            return None;
+        }
+        let n = GetClassNameW(handle, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 { return None; }
+        let uwp = String::from_utf16_lossy(&class[..n as usize])
+            .eq_ignore_ascii_case("ApplicationFrameWindow");
+        let pid = if uwp { probe_uwp_core_window(handle, host_pid).1? } else { host_pid };
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return None; }
+        let mut created: FILETIME = zeroed();
+        let mut exited = zeroed();
+        let mut kernel = zeroed();
+        let mut user = zeroed();
+        let mut image = [0u16; 1024];
+        let mut len = image.len() as u32;
+        let ok = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        let mut current = 0;
+        if !ok || len == 0 || GetWindowThreadProcessId(handle, &mut current) == 0 || current != host_pid {
+            return None;
+        }
+        let started = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        let name = process_stem_from_path(&String::from_utf16_lossy(&image[..len as usize]));
+        Some((pid, started, discovered_bundle_id(&name, "", uwp)))
+    }
+}
+
+#[cfg(windows)]
+fn discovered_bundle_id(name: &str, title: &str, uwp: bool) -> String {
+    let base = canonical_bundle_id(name, title);
+    if uwp && !name.is_empty() && !name.eq_ignore_ascii_case("ApplicationFrameHost") {
+        if let Some(stem) = base.strip_prefix("win32.") {
+            return format!("uwp.{}", stem);
+        }
+    }
+    base
+}
+
 /// Enumerates all top-level Windows windows via `EnumWindows`, probing `GWL_STYLE`,
 /// `GWL_EXSTYLE`, `GW_OWNER`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS`, UWP
 /// `ApplicationFrameWindow` child `Windows.UI.Core.CoreWindow` PIDs, and
@@ -841,7 +949,7 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW,
+            EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW,
             GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
             IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
         };
@@ -851,45 +959,6 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
         struct EnumCtx {
             self_pid: u32,
             out: Vec<DiscoveredWindow>,
-        }
-
-        struct UwpChildCtx {
-            host_pid: u32,
-            has_core_window: bool,
-            child_pid: Option<u32>,
-        }
-
-        unsafe extern "system" fn uwp_child_callback(child: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam as *mut UwpChildCtx);
-            let mut cbuf = [0u16; 128];
-            let clen = GetClassNameW(child, cbuf.as_mut_ptr(), cbuf.len() as i32);
-            if clen > 0 {
-                let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
-                if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
-                    ctx.has_core_window = true;
-                    let mut cpid: u32 = 0;
-                    GetWindowThreadProcessId(child, &mut cpid);
-                    if cpid != 0 && cpid != ctx.host_pid {
-                        ctx.child_pid = Some(cpid);
-                        return 0; // Found live CoreWindow with real UWP PID; stop scan.
-                    }
-                }
-            }
-            1
-        }
-
-        unsafe fn probe_uwp_core_window(frame_hwnd: HWND, host_pid: u32) -> (bool, Option<u32>) {
-            let mut ctx = UwpChildCtx {
-                host_pid,
-                has_core_window: false,
-                child_pid: None,
-            };
-            EnumChildWindows(
-                frame_hwnd,
-                Some(uwp_child_callback),
-                &mut ctx as *mut UwpChildCtx as LPARAM,
-            );
-            (ctx.has_core_window, ctx.child_pid)
         }
 
         unsafe fn rect_from_win32(r: RECT) -> Rect {
@@ -1011,18 +1080,7 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             } else {
                 process_stem_from_path(&process_path)
             };
-            let bundle_id = if is_uwp_frame && !process_name.is_empty()
-                && !process_name.eq_ignore_ascii_case("ApplicationFrameHost")
-            {
-                let base = canonical_bundle_id(&process_name, &title);
-                if let Some(stem) = base.strip_prefix("win32.") {
-                    format!("uwp.{}", stem)
-                } else {
-                    base
-                }
-            } else {
-                canonical_bundle_id(&process_name, &title)
-            };
+            let bundle_id = discovered_bundle_id(&process_name, &title, is_uwp_frame);
             let runtime_kind = if is_uwp_frame && !is_elevated {
                 WindowRuntimeKind::Uwp
             } else {

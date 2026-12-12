@@ -11,8 +11,8 @@
 [![Shared Core](https://img.shields.io/badge/Core-Rust%20%2B%20C11%20ABI-DEA584?logo=rust&logoColor=black)](core)
 [![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
-[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC%20Proofs-99%2F99%20Proved-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
-[![Property Tests](https://img.shields.io/badge/Shrinking%20PBTs-122%20Swift%20%2B%2080%20Rust%2FWin-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
+[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC-models-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
+[![Property Tests](https://img.shields.io/badge/Property%20Tests-Swift%20%2B%20Rust-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
 [![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-d97706)](LICENSE)
 
 <br />
@@ -29,7 +29,19 @@
 
 ---
 
-> **English Summary**: **Stage (MacStage)** is a native desktop & AI Agent workspace for **macOS 14+** (SwiftUI + AppKit) and **Windows 10/11** (Rust + Win32/DWM), powered by a shared Rust `core/`. Instead of juggling overlapping windows with `⌘Tab` / `Alt+Tab`, Stage tiles **real OS windows** into strictly equal-width `1 / 2 / 3` columns (`0pt` flush outer edges, `6pt` inter-column breathing gutters, `4pt` right-drawer gap, zero colored app-edge lines) framed by symmetric **`44pt ↔ 44pt` Apple Liquid Glass** top & bottom bars (Dawn/Dusk WCAG 2.1 AA/AAA palette). Spatial Wall & Stage share a unified **`[⊞ | 1 | 2 | 3]`** bottom rail (widened strictly-monotonic App track + right-click **`Quit App`**) paired with a right-grouped **`[Finder/Explorer | Downloads]`** top-bar folder utility pill, 4-state Quota + Activity Marquee toggles, batched `AXUIElementCopyMultipleAttributeValues` IPC, instant **External-Launch Auto-Adoption** (including bounded login/splash-to-main window replacement), cross-restart SQLite `CapabilityStore`, and lossless Borrow-and-Return window restoration. Verified by **98/98 Z3 & BMC formal proofs** (**62/62** live conformance guards), **121 Swift shrinking PBTs + 80 Rust/Windows tests**, **-51.0% zero-regression Swift codebase slimming (`15,228 -> 7,462 LOC`)**, and live CI on macOS & Windows.
+> **Stage** arranges real application windows on macOS and Windows. The macOS implementation uses SwiftUI and AppKit. The Windows client uses Rust, Win32, DWM and the Rust core. See the [development guide](docs/agents/commands.md) for verification commands.
+
+第一次接手请看 [AGENTS.md](AGENTS.md) 和 [借用与归还协议](docs/decisions/0006-borrow-and-return-windows.md)。
+
+### macOS 舞台窗口操作
+
+首次启动默认进入舞台，老用户保留已选模式和列数。舞台底栏列出可管理的普通窗口，只有当前显示的 1 至 3 栏参与排版。请先授予辅助功能权限。
+
+- 按住底栏图标拖出应用栏后松开即可释放该窗口。栏内拖动仍可排序。相同应用的其他窗口互不影响。
+- 有多块屏幕时优先送到松手所在的其他屏幕，否则选择另一块可用屏幕。单屏时窗口放回舞台后方。带箭头的图标可点回。
+- 点击 macOS Dock 只激活已释放的窗口。点击 Stage 底栏图标可重新接管。双屏也可从另一屏按住窗口标题栏，将窗口完整拖进舞台所在屏幕后松开。放不下的窗口可直接点回。释放状态只保留在当前会话中。
+- 在底栏双指滑动可滚动未固定的栏位。在舞台模式下三指左右滑动可切换窗口。系统手势可能优先处理滑动，MacStage 只响应系统传来的事件，不修改触控板设置。
+
 
 ---
 
@@ -135,14 +147,19 @@ Stage **不是只为作者电脑定制的玩具**，而是面向所有用户、�
 
 ## 实测性能与形式化验证
 
-Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带最小反例收缩的属性测试（PBT）**；**每一条关键几何、并发与状态机不变量都经过 Z3 SMT 求解器或有界模型检验（BMC）形式化证明**。
+每次验证以当前提交的运行日志为准。[命令与副作用](docs/agents/commands.md) 列出了所需环境。属性测试、源码守卫、有限模型和真机交互分别记录。
 
-| 验证维度 | 实测结果 | 覆盖范围与细节 |
+| 路径 | 验证入口 | 范围 |
 | :--- | :--- | :--- |
-| **macOS Swift 测试套件** | **`407` 单元 + `122` 收缩属性测试全绿（0 警告）** | 全覆盖 `BUG-001`–`BUG-110`（`44` 核心 PBT + `78` 全模块系统 PBT，多随机种子 500 轮零失败，详见 [BUG_TO_PROPERTY_LEDGER.md](docs/BUG_TO_PROPERTY_LEDGER.md)） |
-| **Z3 / BMC 形式化证明** | **`99 / 99 PROVED`（0 未解决反例）** | 覆盖 `44pt` 8 档 DPI 精确像素、空间⇄舞台外壳与上下栏零跳变、单调加宽底栏、4 态模式双射、652 对跨端 WCAG 2.1 sRGB 对比度、有界自愈终止、`realpath` 防逃逸与 **63/63 源码一致性守卫**（见 [INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)） |
-| **Rust 核心 & Windows 端** | **核心 `50/50` + Win `30/30` + 自检 `22/22` 全绿** | `RUSTFLAGS="-D warnings"` 零警告；GitHub Actions `windows-latest` 真机执行 MSVC 编译、自检、基准测试与 Win32 GUI 4 阶段冒烟测试 |
-| **极简源码 & 运行时优化** | **Swift 核心源码净减 `51.0%`（`15,228 -> 7,462 LOC`）** | `53 -> 41` 文件零功能回归；多属性批量 AX IPC（单窗 `7-8 -> 1`）、消除双路 `1.5s` 轮询、有界 `128/30s` 异步图标缓存、空闲零唤醒捕获与跑马灯 |
+| Swift | `./scripts/test.sh` | 传统断言、纯逻辑、系统属性。部分历史检查只验证静态结构 |
+| Mac 原生双窗 | `./scripts/test.sh --native-windows` | 同名窗口、跨屏排布、拒绝缩放、部分归还与失败重试 |
+| 模型与源码 | `formal/verify_invariants.py`、`verify_handoff.py`、`test_handoff_guards.py` | 模型约束、预期反例及关键实现的负对照 |
+| Rust 与 Win32 | `cargo test --release`、`.github/workflows/windows.yml` | 核心与模拟操作可跨平台测试。Win32 桌面行为需要 Windows |
+
+以下性能数值来自历史记录，当前版本需要在相同场景重新测量。
+
+| 项目 | 历史结果 | 环境与范围 |
+| :--- | :--- | :--- |
 | **macOS 27 真机响应实测** | **热切 `21–74ms` · 多栏中位 `187ms`（最快 `27ms`）** | 外部冷启自动接管：系统设置 `1.58s`、计算器 `0.69s`、预览 `0.52s`；`verify_stage.py --stranger-apps` 与默认 E2E 双套 `EXIT 0` |
 | **资源占用与泄漏实测** | **后台静默 CPU `0.1%–1.7%` · 内存 `~76–107 MB` · `0` 泄漏** | 失焦自动停流/卸载动画；5 秒连续遥测 `FDs 228/228/228`、线程与端口零增长 |
 
@@ -159,8 +176,9 @@ Stage 坚持两条工程铁律：**修复的每一个真实漏洞都固化为带
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
 
-# 2. 运行全量单元测试 + 121 条收缩属性测试（覆盖 BUG-001..109，0 警告）
+# 2. 运行单元和属性测试，然后构建独立调试版本
 ./scripts/test.sh
+swift build
 
 # 3. 首次构建安装到 /Applications/MacStage.app 并启动
 ./scripts/build.sh --bootstrap
@@ -180,7 +198,7 @@ cd stage
 > [!NOTE]
 > **增量构建与自动化验证**：
 > ```bash
-> # 运行 Z3 / BMC 98 条形式化证明（要求 0 未解决反例）
+> # 运行 Z3 和有限模型检查
 > formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
 >
 > # 运行真机端到端多栏与陌生 App 验收

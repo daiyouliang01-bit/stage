@@ -1393,7 +1393,10 @@ def prove_inv_071_constrained_out_of_slot_coexistence() -> list[ProofResult]:
     # Exact encoding of fixed `detectOutOfSlotMainWindow` (`PerimeterStageController.swift:103-122`):
     esc_stage = z3.And(rw <= sw + m, rh <= sh + m, _escaped(rx, ry, rw, rh, sx, sy, sw, sh, m))
     esc_col = _escaped(rx, ry, rw, rh, cx, cy, cw, ch, m)
-    too_small = z3.Or(rw < cw * z3.RealVal("0.55"), rh < ch * z3.RealVal("0.50"))
+    # The exact-window map supports smaller gaps, including the observed 962 -> 904.
+    has_window_slot = z3.Bool("has_window_slot")
+    threshold_shrink = z3.Or(rw < cw * z3.RealVal("0.55"), rh < ch * z3.RealVal("0.50"))
+    too_small = z3.Or(threshold_shrink, z3.And(has_window_slot, z3.Or(cw - rw > tol, ch - rh > tol)))
     matches_settled_fit = z3.And(
         has_settled_fit,
         _abs_r(rx - fx) <= tol,
@@ -1438,6 +1441,9 @@ def prove_inv_071_constrained_out_of_slot_coexistence() -> list[ProofResult]:
     )
 
     spec_071 = z3.And(
+        z3.Implies(z3.And(has_window_slot, z3.Not(has_settled_fit),
+                          z3.Or(rw + tol < cw, rh + tol < ch)), flagged),
+        z3.Implies(z3.And(z3.Not(has_settled_fit), threshold_shrink), flagged),
         z3.Implies(is_settled_constrained, z3.Not(flagged)),
         z3.Implies(is_drifted_constrained, flagged),
         z3.Implies(is_free_out_of_slot, flagged),

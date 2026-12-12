@@ -7,6 +7,14 @@ import SwiftUI
 // MARK: - Round 7 Centennial Robustness System Adversarial Tests (PROP-CENT-06 .. PROP-CENT-09)
 
 enum SystemRound7CentennialTests {
+  // CI may lack a GUI session. Keep the positive launch-time witness deterministic.
+  private final class RestoreProcess: NSRunningApplication, @unchecked Sendable {
+    override var processIdentifier: pid_t { 1234 }
+    override var bundleIdentifier: String? { "test.stage.document" }
+    override var launchDate: Date? { Date(timeIntervalSince1970: 1_700_000_000) }
+    override var isTerminated: Bool { false }
+  }
+
   private static let repoRoot: String = {
     URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -330,9 +338,9 @@ enum SystemRound7CentennialTests {
         }
       }
 
-      // canSafelyRestoreEntry checks PID, runningApp, bundleId, and launchDate epoch drift (>2.5s)
-      let liveApp = NSWorkspace.shared.runningApplications.first { !$0.isTerminated && $0.bundleIdentifier != nil && $0.launchDate != nil } ?? NSRunningApplication.current
-      let appLaunch = liveApp.launchDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+      // canSafelyRestoreEntry checks PID, runningApp, bundleId, and launchDate epoch drift (1 ms or more)
+      let liveApp = RestoreProcess()
+      let appLaunch = 1_700_000_000.0
       let goodEntry = BorrowJournalEntry(entityId: "self", pid: Int(liveApp.processIdentifier), bundleId: liveApp.bundleIdentifier ?? "", windowTitle: "T", x: 100, y: 100, width: 800, height: 600, windowId: 1, processLaunchEpoch: appLaunch)
       if !WindowTilingEngine.canSafelyRestoreEntry(goodEntry, runningApp: liveApp) {
         return "valid live-process entry failed canSafelyRestoreEntry"
@@ -340,12 +348,22 @@ enum SystemRound7CentennialTests {
       if WindowTilingEngine.canSafelyRestoreEntry(goodEntry, runningApp: nil) {
         return "nil runningApp passed canSafelyRestoreEntry"
       }
-      if liveApp.launchDate != nil {
+      for drift in [-60.0, -0.002, 0.002, 60.0] {
         var drifted = goodEntry
-        drifted.processLaunchEpoch = appLaunch - 60.0
+        drifted.processLaunchEpoch = appLaunch + drift
         if WindowTilingEngine.canSafelyRestoreEntry(drifted, runningApp: liveApp) {
-          return "PID-reused entry with 60s launchEpoch drift passed canSafelyRestoreEntry"
+          return "PID-reused entry with \(drift)s launchEpoch drift passed canSafelyRestoreEntry"
         }
+      }
+      if goodEntry.matchesLaunch(nil) { return "missing process launch accepted for timestamped entry" }
+      // Headless AppKit can report the running test executable as terminated
+      // with PID -1. Such a handle must not authorize a restore.
+      let current = NSRunningApplication.current
+      let actual = BorrowJournalEntry(entityId: "current", pid: Int(ProcessInfo.processInfo.processIdentifier),
+        bundleId: current.bundleIdentifier, windowTitle: "T", x: 100, y: 100, width: 800, height: 600,
+        windowId: 1, processLaunchEpoch: current.launchDate?.timeIntervalSince1970)
+      if WindowTilingEngine.canSafelyRestoreEntry(actual, runningApp: current) == current.isTerminated {
+        return "test runner restore disagreed with its AppKit lifecycle"
       }
       let wrongBundle = BorrowJournalEntry(entityId: "self", pid: Int(liveApp.processIdentifier), bundleId: "com.some.other.app", windowTitle: "T", x: 100, y: 100, width: 800, height: 600, windowId: 1, processLaunchEpoch: appLaunch)
       if WindowTilingEngine.canSafelyRestoreEntry(wrongBundle, runningApp: liveApp) {

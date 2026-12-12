@@ -2,8 +2,7 @@
 Live Source-Conformance Verification against `macos-app/Sources/`, `core/src/`, and `windows-app/src/`.
 
 For every Round 1..6 counterexample and structural guard (`INV-001b`..`INV-073`),
-checks that the live production source files actually implement the proved fixed specification (and do not
-contain the pre-fix defect pattern). All paths reference strictly surviving post-Round-6 source files.
+checks selected structural markers. A passing marker is not a refinement proof or a runtime check.
 """
 from __future__ import annotations
 
@@ -139,7 +138,11 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
 
     # INV-018: EntityMerger updates lastActive only inside emitGroup when isActive && isFront (multi) or isActive (single)
     ok_018 = (
-        ("if isActive && isFront { lastActive[eid] = nowSec }" in em)
+        ("if isActive { lastActive[eid] = nowSec }" in em)
+        and ("let isFront = w.windowId == frontId" in em)
+        and ("let active = isActive && isFront && (!multipleProcesses || p == pid)" in em)
+        and ("if active { lastActive[eid] = nowSec }" in em)
+        and (em.count("lastActive[eid] = nowSec") == 2)
         and ("if isAct { lastActive[agent.id] = nowSec }" not in em)
     )
     record("INV-018", ok_018, "EntityMerger stamps lastActiveAt only when the specific window entity isActive")
@@ -164,7 +167,9 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     # INV-021b: FileTailReader peeks prevIsLF on byte boundary, strips 0x0D/0x0A at byte level, guards maxBytes > 0
     ok_021b = (
         ("peekPrev: Bool" in ft)
-        and ("raw.first == 0x0A" in ft)
+        and ("guard let firstByte = raw.first" in ft and "firstByte == 0x0A" in ft)
+        and ("let readOffset = peek ? (start - 1) : start" in ft)
+        and ("peekPrev: true" in ft and "r.truncated && !r.prevIsLF" in ft)
         and ("guard maxBytes > 0" in ft)
         and ("0x0D" in ft)
         and ('components(separatedBy: "\\n")' not in ft)
@@ -209,15 +214,29 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     )
     record("INV-026b", ok_026b, "AgentActivityFeed uses monotonic nextSeq, finite safeNow, limit > 0, workingIds-scoped suppression & thinking clock guard")
 
-    # INV-027b: WindowTilingEngine BorrowJournalStateMachine, stale-abort returns moved journals, applyFrame restore, epoch-guarded unlink
+    # INV-027b: require a durable batch before any visible change, and exact acknowledgement.
+    ledger = _read(repo, "macos-app/Sources/WindowRecoveryJournal.swift")
+    batch = wt.partition("func performAXTilingBatch(")[2].partition("private nonisolated static func ")[0]
+    prepare = batch.find(r"try recovery.prepare(prepared.map(\.newJournal)")
+    restore = wt.partition("func restoreWindow(")[2].partition("func matchesRestoredFrame")[0]
+    ordered = ["entry.matches(pid:", "AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: clamped.size",
+               "readBackAfterWrite: true", "guard restoreWritesSucceeded(", "Self.matchesRestoredFrame(",
+               "return recovery.acknowledge(entry, restored: true)"]
+    steps = [restore.find(token) for token in ordered]
+    undock = wt.partition("mutating func requestUndock()")[2].partition("mutating func restoreUndock()")[0]
+    ack = ledger.partition("func acknowledge(")[2]
     ok_027b = (
-        ("struct BorrowJournalStateMachine" in wt)
-        and ("if isStale() { return (buildOutcomes(cg: nil), missing) }" in wt)
-        and ("batchEpoch < lastRestoreEpoch" in wt)
-        and ("AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: CGSize(width: entry.width, height: entry.height)" in wt)
-        and ("if epochLock.withLock({ $0 }) == restoreEpoch" in wt)
+        "struct BorrowJournalStateMachine" in wt and "batchEpoch < lastRestoreEpoch" in wt
+        and "if isStale() { return (buildOutcomes(cg: nil), missing) }" in batch
+        and prepare >= 0 and all(batch.find(t) > prepare for t in
+            [".unhide()", "AXWindowGateway.setBool(", "applyAndObserveFrame(", "bringAppToFront("])
+        and 0 <= steps[0] and steps == sorted(steps)
+        and "options: .atomic" in ledger and "if changed { try commit(records) }" in ledger
+        and "return Array(activeJournals.values)" in undock and "removeAll" not in undock
+        and 0 <= ack.find("guard current(), records[entry.entityId] == entry") <
+            ack.find("records[entry.entityId] = nil") < ack.find("try commit(records)")
     )
-    record("INV-027b", ok_027b, "WindowTilingEngine uses BorrowJournalStateMachine with epoch-guarded unlink, preserves moved journals on stale abort, and restores via applyFrame")
+    record("INV-027b", ok_027b, "Prepare before mutation, verify native identity and geometry, then retire only the restored record")
 
     # INV-028b: PerimeterStageController.backdropAnchorWindowID picks lowest Z-index (never above lowestMainWid)
     ok_028b = (
@@ -674,7 +693,8 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         [
             ("swift.selectUnifiedMode_closes_peek", "if spatialPeekEntityId != nil { closeSpatialPeek(restoreWindow: false) }" in ms_stage),
             ("swift.setViewMode_closes_peek", "if mode != .spatial { closeSpatialPeek(restoreWindow: false) }" in ms_stage),
-            ("swift.openSpatialPeek_guards_spatial", "guard viewMode == .spatial, !perimeterStage.isActive" in ms_spatial),
+            ("swift.openSpatialPeek_guards_spatial", "guard viewMode == .spatial, !isPerimeterStageActive" in ms_spatial.partition("func openSpatialPeek(")[2].partition("func closeSpatialPeek(")[0]
+             and "var isPerimeterStageActive: Bool { _perimeterStage?.isActive ?? false }" in ms),
         ],
         "MissionStore closes spatialPeek on every Stage transition and guards openSpatialPeek strictly on viewMode == .spatial",
     )
@@ -729,7 +749,8 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         [
             ("swift.isPathContainedInDirectory", "static func isPathContainedInDirectory(" in ss),
             ("swift.resolvingSymlinksInPath", "resolvingSymlinksInPath()" in ss and 'r + "/"' in ss),
-            ("swift.listDownloads_checks_containment", "Self.isPathContainedInDirectory(" in ss),
+            ("swift.listDownloads_checks_containment", "if v.isSymbolicLink == true, !Self.isPathContainedInResolvedRoot(u.path, resolvedRoot: resolvedRoot) { return nil }" in ss.partition("func listDownloads(")[2]
+             and "let resolvedRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path" in ss),
         ],
         "SystemService.isPathContainedInDirectory resolves symlinks & enforces strict boundary slash prefix inside listDownloads",
     )
@@ -748,8 +769,14 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
     ok_057c, det_057c = _fmt(
         [
             ("swift.canSafelyQuit", "static func canSafelyQuit(pid: pid_t" in ms_stage and "pid > 0 && pid != ownPid" in ms_stage),
-            ("swift.quitEntityApp_guarded", "guard Self.canSafelyQuit(pid: pid)" in ms_stage and "releaseBorrowedWindowForQuit(" in ms_stage),
-            ("swift.bottom_rail_quit_menu", '"退出 App"' in sv),
+            ("swift.quitEntityApp_guarded", "guard canSafelyQuit(pid: targetPid, ownPid: ownPid)" in ms_stage
+             and "guard matchesQuitIdentity(entity: entity, candidate: cand)" in ms_stage
+             and "filter { canSafelyQuit(pid: $0.pid, ownPid: ownPid)" in ms_stage
+             and "if matches.count == 1" in ms_stage
+             and "journalState.mayReleaseAfterQuit(" in wt and "self.tilingEngine.handleProcessTerminated(pid: deadPid)" in ms
+             and re.search(r"func quitEntityApp\(.*?let resolution = Self\.resolveQuitTarget\(.*?switch resolution.*?case \.resolved.*?let ok = target\.terminate\(\).*?if target\.isTerminated \{\s*_ = tilingEngine\.releaseBorrowedWindowForQuit\(", ms_stage, re.S) is not None),
+            ("swift.bottom_rail_quit_menu", "onRequestQuitApp(target, winCount)" in sv and "pendingQuitTarget = QuitConfirmTarget(" in sv
+             and "store.quitEntityApp(ent)" in sv and "Button(role: .destructive)" in sv),
             ("win.QuitEntity", "QuitEntity(String)" in win_chrome),
         ],
         "MissionStore+Stage.canSafelyQuit rejects pid <= 0 / ownPid before releasing borrowed window & terminating, wired to bottom-rail '退出 App' & Windows QuitEntity",
@@ -1068,7 +1095,11 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         [
             ("swift.detectOutOfSlot_settledFittedRects", "settledFittedRects: [pid_t: CGRect] = [:]" in ps and "let fit = rawFit.standardized, tol = max(m, 12)" in ps),
             ("swift.detectOutOfSlot_preserves_55_50_free_catch", "col.width * 0.55" in ps and "col.height * 0.50" in ps and "margin.isFinite" in ps),
-            ("swift.controller_populates_settledFittedQ_only_for_constrained", "settledFittedQ[pid] = Self.toQuartz(fittedAppKit, primaryH: primaryH)" in ps and "caps.converged && (caps.fixedW != nil" in ps),
+            ("swift.controller_populates_settledFittedQ_only_for_constrained", "let isConstrained = caps.converged && (caps.fixedW != nil" in ps
+             and "let fittedQ: CGRect? = isConstrained ? Self.toQuartz(fitWindowInSlot(slot: rect, capabilities: caps), primaryH: primaryH) : nil" in ps
+             and "if let fittedQ { settledFittedQ[pid] = fittedQ }" in ps
+             and "if let fittedQ { winFittedQ[wid] = fittedQ }" in ps
+             and "settledFittedQ.removeValue(forKey: dp)" in ps),
         ],
         "PerimeterStageController.detectOutOfSlotMainWindow exempts converged constrained windows at fitWindowInSlot(col, caps) while keeping 100% free-window 0.55W/0.50H detection & NaN margin safety",
     )
@@ -1079,7 +1110,7 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
         [
             ("swift.SnapshotCachePolicy", "struct SnapshotCachePolicy:" in wc and "static let defaultTTLSeconds: Double = 0.024" in wc and "if now < at { return false }" in wc and "mutating func invalidate()" in wc),
             ("swift.CGWindowSnapshot_shared_cache_and_gen_guard", "onScreenPolicy = SnapshotCachePolicy(" in ax and "allWindowsPolicy = SnapshotCachePolicy(" in ax and "if onScreenPolicy.generation == cachedResult.gen" in ax and "static func captureAll(" in ax),
-            ("swift.AXGateway_post_write_invalidation", "setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { let err = setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt); invalidateSnapshotCache()" in ax and "setSize(of win: AXUIElement, to size: CGSize) -> AXError { let err = setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size); invalidateSnapshotCache()" in ax and "invalidateSnapshotCache()" in ax.split("performRaise(")[-1][:400]),
+            ("swift.AXGateway_post_write_invalidation", "setPosition(of win: AXUIElement, to pt: CGPoint) -> AXError { let err = setAXValue(win, kAXPositionAttribute as CFString, .cgPoint, pt); invalidateSnapshotCache()" in ax and "setSize(of win: AXUIElement, to size: CGSize) -> AXError { let err = setAXValue(win, kAXSizeAttribute as CFString, .cgSize, size); invalidateSnapshotCache()" in ax and re.search(r"AXUIElementPerformAction\(win, kAXRaiseAction.*?invalidateSnapshotCache\(\)\s+return err", ax.partition("static func performRaise(")[2].partition("static func setBool(")[0], re.S) is not None),
             ("swift.SystemService_shares_captureAll", "CGWindowSnapshot.captureAll(layerZeroOnly: true)" in ss),
             ("core.SnapshotCachePolicy", "pub struct SnapshotCachePolicy" in core_cap and "pub fn is_timestamp_valid(" in core_cap and "pub fn invalidate(&mut self)" in core_cap and "pub struct SnapshotCache<T>" in core_cap),
             ("win.app_snapshot_policy_and_write_invalidate", "pub discovery_snapshot_policy: SnapshotCachePolicy" in win_app and "self.discovery_snapshot_policy.invalidate();" in win_app),
@@ -1094,6 +1125,7 @@ def check_all_fixes(repo: Path) -> dict[str, ConformanceCheck]:
             ("swift.EntityMerger_InputFingerprint_and_MergeCache", "struct InputFingerprint:" in em and "struct MergeCache:" in em and "static func computeInputFingerprint(" in em and "static func mergeIncremental(" in em),
             ("swift.EntityMerger_lastActive_guard_and_activeIndices", "cached.lastActiveAtById == input.lastActiveAtById" in em and "for idx in cache.activeIndices where idx < cached.entities.count" in em),
             ("swift.MissionStore_uses_mergeIncremental", "EntityMerger.mergeIncremental(" in ms),
+            ("swift.ownership_context", "cache.owners == input.windowOwners" in em and "cache.owners = input.windowOwners" in em and "windowOwners: windowOwners" in ms and "windowOwners.observe(result)" in ms and "windowOwners.forget(pid:" in ms and "let continuing = groups[root]?.isEmpty == false" in em),
         ],
         "Swift EntityMerger.mergeIncremental & MissionStore enforce 128-bit structural InputFingerprint short-circuit with exact lastActiveAtById check & activeIndices timestamp update",
     )

@@ -69,14 +69,8 @@ extension MissionStore {
 
   func runningDirectQuotaChips(now: Date = Date()) -> [LiveAppQuotaChipItem] {
     guard showQuotaStrip else { return [] }
-    let running = entities.filter { $0.id == $0.baseId && ($0.isRunning || $0.windowCount > 0) }
-    let hasTitles = directQuotaAccounts.contains { !$0.titleKeywords.isEmpty } || (quotaAllowAggregatorFallback && quotaAccounts.contains { !$0.titleKeywords.isEmpty })
-    var fp = ["m=\(Int(now.timeIntervalSince1970 / 60))", "fb=\(quotaAllowAggregatorFallback ? 1 : 0)"]
-    fp += running.map { "\($0.id):\($0.bundleId):\($0.processName ?? ""):\($0.windowBadge ?? ""):\(quotaProviderBindings[$0.baseId] ?? ""):\(hasTitles ? $0.windowTitle : "")" }
-    fp += directQuotaAccounts.map { "d:\($0.id):\(Int($0.updatedAt?.timeIntervalSince1970 ?? 0)):\($0.isActiveAccount ? 1 : 0)" }
-    if quotaAllowAggregatorFallback { fp += quotaAccounts.map { "m:\($0.id):\(Int($0.updatedAt?.timeIntervalSince1970 ?? 0))" } }
-    fp += tokenSpeedByProvider.sorted { $0.key < $1.key }.map { "s:\($0.key):\(Int($0.value.tokensPerSecond)):\(Int($0.value.sampledAt.timeIntervalSince1970))" }
-    let key = fp.joined(separator: "|"); if let c = cachedRunningQuotaChips, c.fingerprint == key { return c.items }
+    let running = EntityMerger.runningRepresentatives(entities)
+    // updatedAt may be absent or shared by revisions. Expiry also changes between polls.
     var chips: [LiveAppQuotaChipItem] = [], matched = Set<String>()
     func addChips(_ acc: QuotaAccountInfo, _ eid: String, _ base: String, _ path: String?, _ bid: String?, _ standalone: Bool) {
       let wins = !acc.windows.isEmpty ? acc.windows : (acc.balance?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : [QuotaWindowInfo(id: "\(acc.id)#balance", label: "余额", pool: nil, usedPercent: 0, display: $0, resetsAt: nil)] } ?? []
@@ -100,7 +94,7 @@ extension MissionStore {
       if standalone[pk].map({ (acc.updatedAt ?? .distantPast) > ($0.updatedAt ?? .distantPast) }) ?? true { standalone[pk] = acc }
     }
     for pk in standalone.keys.sorted() { if let acc = standalone[pk] { addChips(acc, "quota-standalone:\(acc.provider)", QuotaMatcher.providerDisplayName(for: acc), nil, acc.bundleIds.first, true) } }
-    cachedRunningQuotaChips = (key, chips); return chips
+    return chips
   }
 
   func applyTelemetry(_ tel: WidgetsTelemetry) {
