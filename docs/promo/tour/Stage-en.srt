@@ -1,0 +1,47 @@
+1
+00:00:00,200 --> 00:00:05,800
+Look up a route and write your itinerary. Keep both windows in view.
+
+2
+00:00:06,200 --> 00:00:11,800
+In System Settings, open Privacy and Security. Allow MacStage under Accessibility.
+
+3
+00:00:12,200 --> 00:00:17,800
+Open Maps and Notes. Click two on the bottom bar to work side by side.
+
+4
+00:00:18,200 --> 00:00:23,800
+Drag an icon along the bar to reorder it. Double-click Notes to pin it first.
+
+5
+00:00:24,200 --> 00:00:29,800
+Scroll the bar with two fingers. Swipe sideways with three to switch windows.
+
+6
+00:00:30,200 --> 00:00:35,800
+Drag Maps out of the bar and release. On one display, it sits behind Stage.
+
+7
+00:00:36,200 --> 00:00:41,800
+The Mac Dock brings Maps forward. Click the Stage bar to bring it back into the layout.
+
+8
+00:00:42,200 --> 00:00:47,800
+With two displays, drag the same icon off the bar. Maps moves to the other screen.
+
+9
+00:00:48,200 --> 00:00:53,800
+Drag Maps by its title bar. Release when the entire window is on the Stage display.
+
+10
+00:00:54,200 --> 00:00:59,800
+Click yellow to minimize. Press Command K, then search for the window and select it.
+
+11
+00:01:00,200 --> 00:01:05,800
+Switch to one column. Open the shelf and pin the address you just copied.
+
+12
+00:01:06,200 --> 00:01:11,800
+Click the grid to see all windows. Double-click a card to return to Stage.

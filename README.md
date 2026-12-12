@@ -1,291 +1,99 @@
 <div align="center">
 
-# Stage（MacStage）
+<img src="docs/images/stage.png" width="76" alt="" />
 
-**纯原生 macOS & Windows 桌面与 AI Agent 统一工作台**
+# Stage
 
-*把散落在屏幕各处的真实桌面应用与 AI Agent 收进同一个零重叠舞台——开箱即用、不挑 App、丝滑切窗、100% 本地运行。*
+**固定一扇窗口，随时切换旁边的内容。**
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B%20SwiftUI%20%2B%20AppKit-000000?logo=apple&logoColor=white)](macos-app)
-[![Windows](https://img.shields.io/badge/Windows-10%2F11%20Rust%20%2B%20Win32%2FDWM-0078D6?logo=windows&logoColor=white)](windows-app)
-[![Shared Core](https://img.shields.io/badge/Core-Rust%20%2B%20C11%20ABI-DEA584?logo=rust&logoColor=black)](core)
-[![macOS CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/ci.yml)
-[![Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml/badge.svg)](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml)
-[![Formal Proofs](https://img.shields.io/badge/Z3%20%2F%20BMC-models-16a34a)](docs/INVARIANTS_AND_PROOFS.md)
-[![Property Tests](https://img.shields.io/badge/Property%20Tests-Swift%20%2B%20Rust-2563eb)](docs/BUG_TO_PROPERTY_LEDGER.md)
-[![License](https://img.shields.io/badge/License-PolyForm--NC--1.0%20%7C%20Commercial-d97706)](LICENSE)
+Stage 把桌面应用排成一至三栏。左边写代码，右边切换 AI 对话、文档和终端。
 
-<br />
+**简体中文** · [繁體中文](README.zh-Hant.md) · [English](README.en.md) · [日本語](README.ja.md)
 
-<img src="docs/images/hero-stage-workflow.gif" alt="Stage 第 4 轮实机工作流演示：Apple Liquid Glass 晨光/暗夜双主题、1/2/3 栏严格等宽与空间墙 0.0pt 零漂移切换" width="92%" />
+[**安装与更新**](#install)　·　[图文教程](docs/promo/tour/zh-Hans.md)　·　[构建与测试](docs/agents/commands.md)　·　[反馈问题](https://github.com/daiyouliang01-bit/stage/issues)
 
-<sub>▲ <b>macOS 27 第 4 轮实机实拍（已脱敏）</b>：Apple Liquid Glass <code>Dawn 1 栏聚焦 + 中转篮</code> → <code>2 栏 / 3 栏严格等宽（双 6pt 缝隙、无边缘彩线）</code> → <code>Dusk 暗夜 3 栏</code> → <code>空间卡片墙（44pt 顶/底栏 0.0pt 零漂移锁定）</code></sub>
+<sub>macOS 14+　·　Windows 10 / 11 x64</sub>
 
-<br />
+<img src="docs/images/tour-zh-Hans.webp" alt="在两栏间切换、移出地图窗口，再从副屏拖回" width="800" />
 
-[为什么做 Stage](#为什么做-stage) · [真实界面与动图演示](#真实界面与动图演示) · [陌生 App 自适应引擎](#陌生-app-零配置自适应引擎) · [实测性能与工程质量](#实测性能与形式化验证) · [快速安装与构建](#快速安装与构建) · [跨平台架构](#跨平台架构macos--rust-共享核心--windows-原生客户端) · [隐私承诺](#隐私与安全承诺) · [授权协议](#开源与授权协议个人免费--商用收费)
+<sub>Mac 操作示意 · 从底栏拖出窗口，再把它接回来</sub>
 
 </div>
 
----
+## 看看真实界面
 
-> **Stage** arranges real application windows on macOS and Windows. The macOS implementation uses SwiftUI and AppKit. The Windows client uses Rust, Win32, DWM and the Rust core. See the [development guide](docs/agents/commands.md) for verification commands.
+写代码时，双击底栏里的编辑器图标，把它固定在首位。等 AI 修改代码时，点浏览器查文档。等它完成后，点回 AI 对话，编辑器仍留在左边。
 
-第一次接手请看 [AGENTS.md](AGENTS.md) 和 [借用与归还协议](docs/decisions/0006-borrow-and-return-windows.md)。
+![MacStage 实机画面，展示分栏、明暗外观和空间模式](docs/images/hero-stage-workflow.gif)
 
-### macOS 舞台窗口操作
+## 用地图和备忘录试一次
 
-首次启动默认进入舞台，老用户保留已选模式和列数。舞台底栏列出可管理的普通窗口，只有当前显示的 1 至 3 栏参与排版。请先授予辅助功能权限。
+1. 打开 MacStage，在「系统设置 → 隐私与安全性 → 辅助功能」里允许它调整窗口。需要实景预览时，再开启屏幕录制权限。
+2. 打开地图和备忘录。首次使用默认进入舞台，已有用户沿用上次的模式。若看到卡片墙，双击一张卡片回到舞台。
+3. 点击底栏 **2**，把两个窗口图标拖到栏内最前面。双击备忘录图标把它固定在首位，再点地图。此时可以边查路线边写行程。
+4. 只想写作时点 **1**。需要同时看第三份资料时点 **3**。遇到不能缩小的应用，Stage 可能减少显示的栏数。
 
-- 按住底栏图标拖出应用栏后松开即可释放该窗口。栏内拖动仍可排序。相同应用的其他窗口互不影响。
-- 有多块屏幕时优先送到松手所在的其他屏幕，否则选择另一块可用屏幕。单屏时窗口放回舞台后方。带箭头的图标可点回。
-- 点击 macOS Dock 只激活已释放的窗口。点击 Stage 底栏图标可重新接管。双屏也可从另一屏按住窗口标题栏，将窗口完整拖进舞台所在屏幕后松开。放不下的窗口可直接点回。释放状态只保留在当前会话中。
-- 在底栏双指滑动可滚动未固定的栏位。在舞台模式下三指左右滑动可切换窗口。系统手势可能优先处理滑动，MacStage 只响应系统传来的事件，不修改触控板设置。
+**找不到窗口？** 在 MacStage 内按 `⌘ K`，或从其他应用按 `⌃ ⌥ K`，输入应用名或窗口标题并选择。下文的触控板操作和拖出接回适用于 macOS。
 
+## 决定哪些窗口留在舞台
 
----
+符合条件的普通窗口默认出现在底栏，只有当前可见的栏位参与排版。你可以单独释放一份文稿，同一应用里的其他文稿仍由 Stage 管理。
 
-## 为什么做 Stage？
+| 想做什么 | 操作 |
+| --- | --- |
+| 切换或固定 | 单击图标切换，双击固定到首位，再双击取消。按住图标在栏内拖动可排序。 |
+| 临时移出 | 按住底栏图标，向上或向其他方向拖出图标区再松手。图标保留并带箭头。单屏时窗口退到舞台后方，多屏时优先移到松手所在的另一块屏幕。 |
+| 继续独立使用 | 在 **macOS 程序坞**中打开已释放的窗口。Stage 不会因这次激活把它排回来。 |
+| 重新接管 | 点 **Stage 底栏**上带箭头的图标。多屏时也可按住标题栏，等整扇窗口进入舞台所在屏幕后再松手。窗口太大时直接点图标。 |
+| 移动整个舞台 | 拖动顶栏左侧在线人数或滚动消息区，到目标屏幕后松手。也可以用顶栏的显示器菜单。 |
+| 暂时收起或关闭 | 黄色按钮最小化，重新选择可恢复。红色按钮关闭文稿，有其他可用窗口时会补位。要暂时独立使用，请拖出图标。 |
 
-同时开着 IDE、终端、浏览器、文档、IM 和多个 AI Agent 时，传统桌面有三个反复消耗注意力的痛点：
+手动释放只在当前会话内有效。想结束排版时，在命令面板中选择「归还全部外部窗口」。Stage 会尝试把仍在管理的窗口放回原位。
 
-| 痛点 | 传统桌面 (`⌘Tab` / 手动拖窗) | Stage（MacStage） |
-| :--- | :--- | :--- |
-| **窗口重叠与来回切焦** | 每次切窗都会遮住参考资料，手动拼分屏遇到固定宽 App（计算器、系统设置）直接互相压盖 | **1 / 2 / 3 栏严格等宽零重叠真窗**，保留外缘 `0pt` 贴边与清晰的 **`6pt` 栏间缝隙**；超宽窗口自动居中或优雅降栏 |
-| **新开 App 浮窗打断心流** | 刚排好分屏，从 Dock / Spotlight 新开一个 App（或像 QQ 先弹登录窗再弹主窗），瞬间盖在工作区上错乱不堪 | **外部启动自动接管状态机（Auto-Adoption）** + **登录/启动窗替换自愈**：新开陌生 App 自动平滑入列，旧窗无夹层下沉，不压中转篮 |
-| **多 Agent 进度与额度分散** | 不停点开 Claude / Antigravity / Codex / 终端确认谁跑完了、还剩多少额度 | **统一 `44pt` 右置顶栏**整合本机直读额度（含 `quotas.d` 通用扩展）与多 App 反刷屏动态跑马灯，4 档按需开关 |
+## 从一扇窗口到整个桌面
 
----
+- **单栏中转篮** · 按 `⌃ ⌥ S` 展开右侧中转篮。复制地址后，点图钉可以临时保留。历史和固定项只保留到本次会话结束，重要内容请另存。
+- **触控板** · 在底栏双指滚动未固定的栏位。在舞台模式下，三指左右滑动切换相邻窗口。如果系统切换了桌面，可改用底栏箭头或下方快捷键。
+- **空间模式** · 点击底栏左侧网格查看卡片墙，单击预览，双击进入舞台。使用 AI 工具时，顶栏可显示已识别的活动和本机额度，详见[额度接入](docs/QUOTA_PROVIDERS.md)。
 
-## 真实界面与动图演示
+![单栏编辑和右侧中转篮](docs/images/01-stage-1col-focus.jpg)
 
-> 以下所有截图与动图均在 **macOS 27 Retina 真机实拍**，所有个人会话与浏览页面均已做规范隐私脱敏，呈现当前最新版本（无边缘彩线、顺滑弹簧动效、右置统一 `44pt` 顶栏）的真实观感。
+| Mac 快捷键 | 用途 |
+| --- | --- |
+| `⌃ ⌥ 1` | 空间模式 |
+| `⌃ ⌥ 2` / `⌃ ⌥ 3` / `⌃ ⌥ 4` | 单栏 / 双栏 / 三栏 |
+| `⌃ ⌥ ←` / `⌃ ⌥ →` / `⌃ ⌥ ↑` | 向左 / 向右滚动底栏，或回到最前 |
+| `⌃ ⌥ ,` / `⌃ ⌥ D` | 快捷设置 / 切换外观 |
 
-### 1. 统一舞台：1 栏聚焦中转篮 & 2 / 3 栏严格等宽真窗
+`⌃` 是 Control，`⌥` 是 Option。若全局快捷键没有响应，检查快捷设置中的开关和系统按键冲突。
 
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/01-stage-1col-focus.jpg" alt="1 栏聚焦模式与右侧中转篮" />
-      <br />
-      <strong>1 栏聚焦 + 右侧中转篮（44pt 对称玻璃顶/底栏 · 4pt 抽屉缝）</strong>
-      <br />
-      <sub>左主槽直接平铺真实 OS 窗口，右置中转篮与剪贴板支持跨窗投递；顶栏集成 <code>[访达 | 下载]</code>，底栏采用 <code>[⊞ | 1 | 2 | 3]</code> 合并加宽轨道。</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/02-stage-multi-col.jpg" alt="真 3 栏严格等宽零重叠与固定尺寸居中" />
-      <br />
-      <strong>真 3 栏严格等宽真窗（双 6pt 列缝 · 无边缘彩线）</strong>
-      <br />
-      <sub>文本编辑、脚本编辑器与固定尺寸「计算器」自动等宽零重叠并排，固定尺寸窗口优雅居中，窗口边缘干净无硬框线。</sub>
-    </td>
-  </tr>
-</table>
+<a name="install"></a>
 
-- **真实系统窗口，原汁原味操作**：中间不是远程渲染或伪容器，而是直接通过 macOS Accessibility / Windows Win32 `DeferWindowPos` 调度的**真实原生窗口**——所有原生快捷键、右键菜单、拖拽与输入法 100% 保留。
-- **克制、顺滑的无边缘线视觉动效**：
-  - 彻底移除紧贴 App 边缘的硬彩色边线，`6pt` 列缝中仅保留上下端渐隐的 `0.5pt` 中性微缝；
-  - 全面采用 **Apple Liquid Glass 视觉语言**（Dawn/Dusk 全量 WCAG 2.1 AA/AAA 对比度色板 + 顶部 `1pt` 镜面折光高光边 + `20pt/22pt` 连续圆角）；切窗焦点时，顶栏磨砂玻璃内以 **GPU 原生 `RadialGradient` 环境光斑**（零离屏高斯模糊）随活动列平滑游走，底栏采用**液态滑移玻璃胶囊**连续过渡；
-  - 切换列数或切入舞台时通过 **`12pt` 连续圆角无边框平滑过渡幕**衔接，告别生硬闪切。
+## 安装与更新
 
----
-
-### 2. 新开陌生 App 即时自动接管（告别浮窗错乱）
-
-<div align="center">
-  <img src="docs/images/demo-auto-adopt.gif" alt="外部冷启动计算器自动接管并居中入列动图演示" width="84%" />
-  <br />
-  <sub>▲ <b>真机实拍动图</b>：1 栏舞台正聚焦文档且右侧中转篮展开，从外部冷启动「计算器」后，Stage 在 <code>0.69s</code> 内自动接管并居中落槽，原窗口无夹层退居背景后，右侧中转篮丝毫不被遮挡，底栏玻璃胶囊同步丝滑滑向新 App。</sub>
-</div>
-
-- **零错乱自动接管 FSM（`AdoptionDecision`）**：无论是从 Dock、Spotlight、终端还是快捷方式新开的陌生 App，只要落在舞台所在屏幕，立即自动编入当前槽位并下沉被顶替窗口（`computeBackdropZOrderAction` 零夹层 Z 序修复），同时豁免 Spotlight / 输入法 / 系统悬浮窗与工具面板（`AXFloatingWindow` / `AXPopover`）。
-- **首次打开的登录/启动窗替换自愈（`BUG-101`）**：针对 QQ（NTQQ）、微信、飞书、Steam、IntelliJ 等“首次启动先弹 `320×448` 固定登录/启动窗 → 登录后销毁并新建 `820×580` 主窗”的陌生 App：
-  - `detectTiledWindowReplacement` 实时感知 `wid_login → wid_main` 主窗替换，绝不把新主窗误判为子弹窗；
-  - `WindowCapabilities.reconciledWithLiveWindowSize` 自动丢弃被登录小窗污染的旧尺寸缓存，立刻按新主窗全尺寸自适应铺满；
-  - 对改壳 Electron（`*Helper (Renderer).app` / `app.asar`）自动识别并兜底防逃逸（`detectOutOfSlotMainWindow`），即使渲染器启动 2 秒后自行居中也不会压进中转篮。
-
----
-
-### 3. 统一 `44pt` 右置顶栏（四档自由组合）& Dawn / Dusk 双主题
-
-<div align="center">
-  <img src="docs/images/03-dual-theme-and-topbar.jpg" alt="统一 44pt 右置顶栏四档开关与 Dawn/Dusk 双主题对比" width="92%" />
-  <br />
-  <sub>▲ <b>上</b>：Apple Liquid Glass 统一 <code>44pt</code> 顶栏四档组合（集成右置 <code>[访达 | 下载]</code>）与对称 <code>44pt</code> 合并加宽底栏（<code>[⊞ | 1 | 2 | 3]</code>）；<b>下</b>：Dawn 晨光真 3 栏舞台与 Dusk 暗夜空间墙实拍对比，上下两栏像素级对齐、切换零漂移。</sub>
-</div>
-
-- **空间与舞台双模式合并、顶栏聚焦高频目录**：原顶栏 `[空间 | 舞台]` 迁移合并到底栏左侧统一四态切换器 **`[⊞ | 1 | 2 | 3]`**（空间与舞台共享同宽对称 `44pt` 底栏）；顶栏右侧原位升级为 **`[访达 | 下载]`** 目录工具胶囊（一键唤起访达/常用目录 + Liquid Glass 下载弹窗，支持 `realpath` 防符号链接逃逸校验、一键打开/在访达显示/加入中转篮），与 `[中转篮 · 采集 · 书签耳 · Agent · 任务 · 多屏 · 主题 · ⌘K · 设置]` 整齐右置；左侧至中部留给**实时订阅额度条**与**多 App 通用动态跑马灯**（4 档按需开关）。
-- **零配置通用额度 + 反刷屏跑马灯**：
-  - 直读本机 Claude / Antigravity / Codex 状态，并原生支持开放目录 `~/.stage/quotas.d/*.json`（兼容比例、余额、信用点、`rate_limits`、`tok/s` 等多形态 Schema，详见 [docs/QUOTA_PROVIDERS.md](docs/QUOTA_PROVIDERS.md)）；
-  - 跑马灯支持任意陌生 App 的窗口标题变化、Dock 角标与 `quotas.d` 状态钩子，内置 30 秒合并去重 + 轮询防饿死调度，悬停即停、点击直达对应 App。
-
----
-
-### 4. 空间模式 · 全局卡片墙（总览与舞台一键无缝切换）
-
-<div align="center">
-  <img src="docs/images/04-spatial-wall.jpg" alt="Dusk 暗夜空间模式全局卡片墙（已隐私脱敏）" width="92%" />
-  <br />
-  <sub>▲ <b>空间模式（Dusk 暗夜 · 已脱敏）</b>：与舞台共享完全相同的 <code>44pt</code> Liquid Glass 顶栏（<code>[访达 | 下载]</code>）与常驻 <code>44pt</code> 合并底栏（<code>[⊞ | 1 | 2 | 3]</code>，<code>⊞</code> 高亮），切换 <code>空间 ⇄ 1/2/3</code> 整体窗口大小位置 <code>0.0pt</code> 零漂移，支持「原生 / 实景」与「自动排布 / 手动」。</sub>
-</div>
-
----
-
-## 陌生 App 零配置自适应引擎
-
-Stage **不是只为作者电脑定制的玩具**，而是面向所有用户、所有陌生桌面应用的通用引擎：
-
-| 核心能力 | 实现机制 | 带来的实际体验 |
-| :--- | :--- | :--- |
-| **跨重启持久化能力画像** | SQLite `window_capabilities_v3`（Windows 为 `%LOCALAPPDATA%\Stage\capabilities.json`），按 `(entity/bundle, displayScaleMilli)` 分桶隔离、LRU 256 条、30 天 TTL、坏 JSON 自愈 | 任何固定尺寸（计算器）、固定最小宽（系统设置 `740pt`）、锁宽高比或终端字符网格窗口，学习一次后**重启依然一步到位、零回弹振荡**（Lyapunov `<=3` 步严格收敛） |
-| **多窗口非劫持 & 句柄缓存** | 动态绑定 `_AXUIElementGetWindow` + PID/TTL 校验 LRU 缓存 + 改壳 Electron/CEF/Qt 自动识别 + macOS 27 `pid == -1` 孤立窗恢复 | 同 App 多个无标题/同名窗口（如两个 `TextEdit` 或两个 `Terminal`）绝不互相抢窗，独立编入不同列 |
-| **极速并发平铺波次** | `TilingWavePlanner` 按不同 PID 并发、同 PID 严格 FIFO 串行 + **0-IPC 稳态快速跳过**（`<=1.5pt` 吸收系统取整、绝不侵蚀 `6pt` 列缝）+ 邻窗后台预热 | 3 栏多窗来回切焦无需等待慢 App 拖累整批窗口，热切换低至 **`21–74ms`** |
-| **最小化 / 隐藏 / 原生全屏无损借还** | 借还日志记录原始正常坐标 + `wasMinimized` / `wasHidden`（Windows 额外记录 `GetWindowPlacement` 正常坐标与最大化态）；遇 macOS 原生全屏自动礼让不破坏 Space | 切到最小化/隐藏的陌生窗口自动唤醒入列，退出舞台或右键「归还此窗口」精确还原原位置与最小化状态，崩溃重启亦可按日志恢复 |
-| **`44pt` 全宽对称底栏（空间/舞台统一）** | 顶/底栏严格 **`44pt ↔ 44pt`** 等宽对称；左侧 **`[⊞ \| 1 \| 2 \| 3]`** 一键合并切换空间与 1/2/3 栏；加宽严格单调 App 轨道（无滚动隐藏滑块，占宽达 75%–87%）；单击液态滑移聚焦 · 双击置顶 · 自由拖拽 · **右键菜单**（置顶 / 备注 / 重置自适应尺寸 / 归还单窗 / 破坏性安全**「退出 App」**） | 空间墙与多栏舞台无缝一体，底栏不拥挤、随时可安全释放账本并优雅退出目标 App；绝不修改系统 Dock 配置 |
-
----
-
-## 实测性能与形式化验证
-
-每次验证以当前提交的运行日志为准。[命令与副作用](docs/agents/commands.md) 列出了所需环境。属性测试、源码守卫、有限模型和真机交互分别记录。
-
-| 路径 | 验证入口 | 范围 |
-| :--- | :--- | :--- |
-| Swift | `./scripts/test.sh` | 传统断言、纯逻辑、系统属性。部分历史检查只验证静态结构 |
-| Mac 原生双窗 | `./scripts/test.sh --native-windows` | 同名窗口、跨屏排布、拒绝缩放、部分归还与失败重试 |
-| 模型与源码 | `formal/verify_invariants.py`、`verify_handoff.py`、`test_handoff_guards.py` | 模型约束、预期反例及关键实现的负对照 |
-| Rust 与 Win32 | `cargo test --release`、`.github/workflows/windows.yml` | 核心与模拟操作可跨平台测试。Win32 桌面行为需要 Windows |
-
-以下性能数值来自历史记录，当前版本需要在相同场景重新测量。
-
-| 项目 | 历史结果 | 环境与范围 |
-| :--- | :--- | :--- |
-| **macOS 27 真机响应实测** | **热切 `21–74ms` · 多栏中位 `187ms`（最快 `27ms`）** | 外部冷启自动接管：系统设置 `1.58s`、计算器 `0.69s`、预览 `0.52s`；`verify_stage.py --stranger-apps` 与默认 E2E 双套 `EXIT 0` |
-| **资源占用与泄漏实测** | **后台静默 CPU `0.1%–1.7%` · 内存 `~76–107 MB` · `0` 泄漏** | 失焦自动停流/卸载动画；5 秒连续遥测 `FDs 228/228/228`、线程与端口零增长 |
-
----
-
-## 快速安装与构建
-
-### macOS（macOS 14.0+ · Apple Silicon / Intel）
-
-**环境依赖**：macOS 14.0+、Xcode 16+ 或 Xcode Command Line Tools（Swift 6）。
+**macOS 14 或更高版本** · 使用 Xcode 16 或更新版本，或配套的命令行工具。下面的命令会构建、签名并启动 `/Applications/MacStage.app`。如果已安装，先保存工作并正常退出。更新时在现有仓库运行 `./scripts/build.sh --release`，保持签名身份一致。
 
 ```bash
-# 1. 克隆仓库
 git clone https://github.com/daiyouliang01-bit/stage.git
 cd stage
-
-# 2. 运行单元和属性测试，然后构建独立调试版本
-./scripts/test.sh
-swift build
-
-# 3. 首次构建安装到 /Applications/MacStage.app 并启动
-./scripts/build.sh --bootstrap
-
-# 4. 日常开发修改后：原地替换二进制并重签重启（保留系统辅助功能/录屏权限）
-./scripts/build.sh
+./scripts/build.sh --bootstrap --release
 ```
 
-> [!TIP]
-> **免重复勾选辅助功能权限技巧（[ADR-0001](docs/decisions/0001-in-place-codesign.md)）**：
-> 在「钥匙串访问」创建一个本地自签名代码签名证书，将名称或 SHA-1 写入 `.env.local`（已被 `.gitignore` 忽略）：
-> ```bash
-> echo 'MACSTAGE_SIGN_ID="你的本地证书名称或SHA1"' > .env.local
-> ```
-> 之后每次运行 `./scripts/build.sh` 会自动原地重签，macOS 不会反复吊销辅助功能权限。
+**Windows 10 / 11 x64** · 在 [Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml) 成功的运行中下载 `stage-windows-x64`，解压后运行 `Stage.exe`。也可在仓库根目录用 Rust MSVC 工具链构建。
 
-> [!NOTE]
-> **增量构建与自动化验证**：
-> ```bash
-> # 运行 Z3 和有限模型检查
-> formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
->
-> # 运行真机端到端多栏与陌生 App 验收
-> python3 scripts/verify_stage.py --stranger-apps --max-apps 10
-> python3 scripts/verify_stage.py
-> ```
-
----
-
-### Windows（Windows 10 / 11 x64 · 原生 Rust + Win32 / DWM）
-
-**方式 A：直接下载 GitHub Actions 构建产物**
-前往 [Windows CI Workflows](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml) 下载最新绿灯 Run 中的 `stage-windows-x64` 便携包（解压运行 `Stage.exe` 即可，支持 `--self-test`、`--bench`、`--restore-windows`、`--reset-capabilities`）。
-
-**方式 B：在 Windows 本机或 macOS 上交叉编译**
-```bash
-# 在 Windows (MSVC) 上直接运行测试并编译 Release
-cargo test --release --manifest-path core/Cargo.toml
-cargo test --release --manifest-path windows-app/Cargo.toml
+```powershell
 cargo build --release --manifest-path windows-app/Cargo.toml
-
-# 在 macOS 上一键交叉编译 Windows x64 Stage.exe + 便携 ZIP（需 brew install mingw-w64）
-./scripts/build-windows.sh --release
-# 产物位置：build/windows/Stage.exe 与 build/windows/Stage-windows-x64.zip
+.\windows-app\target\release\Stage.exe
 ```
 
----
+Windows 上按 `Ctrl + Alt + 1` 查看卡片，按 `Ctrl + Alt + 2 / 3 / 4` 选择一至三栏，按 `Ctrl + Alt + M` 换屏，按 `Ctrl + Alt + R` 归还窗口。
 
-## 跨平台架构（macOS + Rust 共享核心 + Windows 原生客户端）
+## 数据、开发与许可
 
-Stage 不做牺牲体验的跨端套壳，而是采用 **双端纯原生 UI/窗口引擎 + Rust 共享核心算法** 的分层架构：
+macOS 数据目录为 `~/Library/Application Support/MacStage/`，Windows 为 `%LOCALAPPDATA%\Stage\`。中转篮在运行时记录剪贴板历史。投递到其他应用前，请核对目标窗口和内容。反馈问题时请隐去文稿、账号和消息。
 
-```mermaid
-flowchart TD
-  subgraph Core["Rust 共享纯逻辑核心 · core/ (macstage-core + C11 ABI)"]
-    L["StageLayout<br/>0pt 贴边 / 6pt 列缝 / 4pt 抽屉缝"]
-    C["WindowCapabilities & CapabilityStore<br/>Lyapunov 零振荡学习 / 缩放分桶 / 网格与宽高比"]
-    Q["QuotaParser & QuotaMatcher & Marquee<br/>多目录模糊额度 / 6 级无碰撞匹配 / 反刷屏调度"]
-    J["BorrowJournal & TilingWavePlanner<br/>借还双射状态机 / 按 PID 并发波次 / 自动接管 FSM"]
-  end
+[开发入口](AGENTS.md) · [窗口恢复机制](docs/decisions/0006-borrow-and-return-windows.md) · [属性测试](docs/BUG_TO_PROPERTY_LEDGER.md) · [验证边界](docs/INVARIANTS_AND_PROOFS.md) · [参与贡献](CONTRIBUTING.md) · [贡献者协议](CLA.md)
 
-  subgraph Mac["macOS 原生客户端 · macos-app/ (SwiftUI + AppKit)"]
-    MApp["MacStageApp + MissionStore<br/>独立遥测/动态子状态（零重绘风暴）"]
-    MPerim["PerimeterStageController<br/>44pt [访达|下载] 顶栏 / 44pt [⊞|1|2|3] 底栏 / 零夹层 Z 序"]
-    MTile["WindowTilingEngine + AXWindowGateway<br/>批量 AX IPC / 0-IPC 跳过 / 有界登录窗替换自愈"]
-    MApp --> MPerim --> MTile
-  end
+个人非商业使用免费，商业用途需另行授权。
 
-  subgraph Win["Windows 原生客户端 · windows-app/ (Rust + Win32 / DWM)"]
-    WApp["Stage.exe + WinEventGuardian<br/>外部新开接管 / UIPI 提权豁免 / UWP 识别"]
-    WChrome["Win32 Perimeter Chrome<br/>Liquid Glass WCAG / 44pt [Explorer|Downloads] + 44pt [⊞|1|2|3] 底栏"]
-    WTile["Atomic DeferWindowPos Tiler<br/>混合 DPI 100%-300% 物理对齐 / 阴影边框补偿"]
-    WApp --> WChrome --> WTile
-  end
-
-  Core -. "算法等价 + Z3/BMC 98 项证明" .-> Mac
-  Core --> Win
-```
-
-延伸技术文档：
-- [形式化不变量与 Z3/BMC 证明清单 (`docs/INVARIANTS_AND_PROOFS.md`)](docs/INVARIANTS_AND_PROOFS.md)
-- [109 个历史漏洞 → 收缩属性测试台账 (`docs/BUG_TO_PROPERTY_LEDGER.md`)](docs/BUG_TO_PROPERTY_LEDGER.md)
-- [通用本地额度接入指南 (`docs/QUOTA_PROVIDERS.md`)](docs/QUOTA_PROVIDERS.md)
-- [跨平台演进架构 (`docs/MULTIPLATFORM_ROADMAP.md`)](docs/MULTIPLATFORM_ROADMAP.md) · [术语表 (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) · [架构决策记录 (`docs/decisions/`)](docs/decisions/)
-
----
-
-## 隐私与安全承诺
-
-- **100% 本地运行，零自有服务器**：无账号登录、无遥测上报、无本地监听端口；所有状态与能力学习缓存仅保存在本机（macOS 位于 `~/Library/Application Support/MacStage/`，Windows 位于 `%LOCALAPPDATA%\Stage\`）。
-- **绝不触碰密钥与 Token**：额度监控只读取本机状态文件或用户手动放入 `quotas.d/*.json` 的公开百分比/余额字段，不读取任何 API Key、Cookie 或 OAuth 凭据。
-- **最小权限边界**：
-  - **辅助功能权限（必需）**：用于读取标准窗口边界与无损平铺/归还外部真实窗口（见 [ADR-0006](docs/decisions/0006-borrow-and-return-windows.md)）；
-  - **屏幕录制权限（可选）**：仅在空间模式开启「实景画面」或自绘聊天软件 OCR 摘要时使用，日常严禁整屏捕获（见 [ADR-0002](docs/decisions/0002-no-display-capture.md)）；
-  - 仅在用户主动开启可选代理延迟探测时，才会向 `https://www.gstatic.com/generate_204` 发送不携带任何数据的轻量 `204` 探针。
-
----
-
-## 参与贡献 / Contributing
-
-欢迎提交 [GitHub Issue](https://github.com/daiyouliang01-bit/stage/issues) 反馈适配问题（附 App 名称与系统版本即可）或通过 Pull Request 参与共建。提交前请参阅：
-- **[CONTRIBUTING.md](CONTRIBUTING.md)**：本地构建、测试命令、ADR 架构规范与 PR 提交流程；
-- **[CLA.md](CLA.md)**：贡献者许可协议。
-
----
-
-## 开源与授权协议（个人免费 · 商用收费）
-
-- **个人 / 教育 / 非商业组织**：遵循 **[PolyForm Noncommercial License 1.0.0](LICENSE)**，可免费查看源码、编译、修改与日常使用。
-- **企业内部部署或商业产品集成**：需购买商业授权，详见 **[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)**。
+[非商业许可](LICENSE) · [商业授权](COMMERCIAL-LICENSE.md)
