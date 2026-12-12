@@ -42,11 +42,16 @@ private enum ProcessGroupSpawner {
     posix_spawn_file_actions_addclose(&fa, errFDs[0])
     posix_spawn_file_actions_addclose(&fa, errFDs[1])
     if let cwd, !cwd.isEmpty {
+      // Xcode 16's SDK has only the _np spelling, even inside #available.
+      #if compiler(>=6.2)
       if #available(macOS 26.0, *) {
         _ = posix_spawn_file_actions_addchdir(&fa, cwd)
       } else {
         _ = posix_spawn_file_actions_addchdir_np(&fa, cwd)
       }
+      #else
+      _ = posix_spawn_file_actions_addchdir_np(&fa, cwd)
+      #endif
     }
 
     var attr: posix_spawnattr_t?
