@@ -94,76 +94,36 @@ pub fn install_crash_and_signal_hooks(journal_path: PathBuf) {
     });
 }
 
-/// Synchronously restores every borrowed window recorded on disk at the registered emergency
-/// journal path and removes the journal file (idempotent).
-pub fn trigger_emergency_restore() -> usize {
-    let path = EMERGENCY_JOURNAL_PATH
-        .get()
-        .and_then(|m| m.lock().ok().map(|g| g.clone()))
-        .unwrap_or_else(default_journal_path);
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub restored: usize,
+    pub gone: usize,
+    pub pending: usize,
+}
 
-    let entries = match WindowJournal::recover_and_clear_file(&path) {
-        Ok(e) => e,
-        Err(_) => return 0,
-    };
-
+/// CLI and signal handlers use the same checked Win32 operations as ordinary returns.
+pub fn restore_windows_from_disk(path: &Path) -> io::Result<RecoveryReport> {
     #[cfg(windows)]
     {
-        let mut restored = 0usize;
-        for entry in &entries {
-            if restore_win32_entry_direct(entry) {
-                restored += 1;
-            }
-        }
-        restored
+        use super::tiler::{RealWin32Ops, StageTiler};
+        StageTiler::recover_with_ops(&mut RealWin32Ops, path)
     }
-
     #[cfg(not(windows))]
     {
-        entries.len()
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Win32 recovery requires Windows"))
     }
 }
 
-/// Direct Win32 window restore used by emergency hooks & `--restore-windows` CLI mode.
-#[cfg(windows)]
-pub fn restore_win32_entry_direct(entry: &JournalEntry) -> bool {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
-        SW_RESTORE, SW_SHOWMINNOACTIVE,
+/// Never wait for a lock held by the interrupted thread in a panic hook.
+pub fn trigger_emergency_restore() -> usize {
+    let Some(path) = EMERGENCY_JOURNAL_PATH
+        .get()
+        .and_then(|m| m.try_lock().ok().map(|g| g.clone()))
+    else {
+        return 0;
     };
-
-    let Some(raw_hwnd) = entry.window_handle else {
-        return false;
-    };
-    if raw_hwnd == 0
-        || !entry.is_valid()
-        || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
-    {
-        return false;
-    }
-    let hwnd = raw_hwnd as usize as HWND;
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return false;
-        }
-        ShowWindow(hwnd, SW_RESTORE);
-        let ok = SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            entry.x.round() as i32,
-            entry.y.round() as i32,
-            entry.width.round().max(1.0) as i32,
-            entry.height.round().max(1.0) as i32,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        ) != 0;
-        if entry.was_maximized == Some(true) {
-            ShowWindow(hwnd, SW_MAXIMIZE);
-        } else if entry.was_minimized == Some(true) {
-            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-        }
-        ok
-    }
+    restore_windows_from_disk(&path).map(|r| r.restored).unwrap_or(0)
 }
 
 /// Windows-side wrapper around `macstage_core::journal::WindowJournal` with bound file path.
@@ -261,12 +221,36 @@ impl StageJournal {
         was_maximized: bool,
         was_minimized: bool,
     ) -> io::Result<bool> {
+        self.record_verified_borrow(
+            entity_id, pid, bundle_id, hwnd, window_title, original_outer_rect,
+            dpi_scale, was_maximized, was_minimized, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_verified_borrow(
+        &mut self,
+        entity_id: impl Into<String>,
+        pid: u32,
+        bundle_id: Option<String>,
+        hwnd: RawHwnd,
+        window_title: impl Into<String>,
+        original_outer_rect: Rect,
+        dpi_scale: f64,
+        was_maximized: bool,
+        was_minimized: bool,
+        process_started_at: Option<u64>,
+    ) -> io::Result<bool> {
+        if hwnd == 0 || pid == 0 || !dpi_scale.is_finite() || dpi_scale <= 0.0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid window identity or scale"));
+        }
         if JournalEntry::is_win32_minimized_sentinel(original_outer_rect) {
             return Ok(false);
         }
         let entry = JournalEntry {
             entity_id: entity_id.into(),
             pid,
+            process_started_at,
             bundle_id,
             window_handle: Some(hwnd),
             window_title: window_title.into(),
@@ -278,62 +262,78 @@ impl StageJournal {
             was_maximized: Some(was_maximized),
             was_minimized: Some(was_minimized),
         };
-        let inserted = self.inner.record_borrow(entry);
-        if inserted {
-            self.inner.save_atomic(&self.path)?;
+        if !entry.is_valid() { return Ok(false); }
+        if let Some(previous) = self.get(&entry.entity_id) {
+            if previous.pid != pid
+                || previous.window_handle != Some(hwnd)
+                || previous.process_started_at.is_some_and(|start| Some(start) != process_started_at)
+                || !WindowJournal::should_allow_restore(previous.bundle_id.as_deref(), entry.bundle_id.as_deref())
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "borrow identity changed"));
+            }
+            if !self.path.is_file() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "missing durable window journal"));
+            }
+            return Ok(self.inner.record_borrow(entry));
         }
+        if self.by_handle(hwnd).is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "window already borrowed"));
+        }
+        self.verify_snapshot()?;
+        let mut next = self.inner.clone();
+        let inserted = next.record_borrow(entry);
+        next.save_atomic(&self.path)?;
+        self.inner = next;
         Ok(inserted)
     }
 
-    /// Generation-guarded return: removes and persists ONLY if no newer generation re-borrowed the window.
+    pub(crate) fn by_handle(&self, hwnd: RawHwnd) -> Option<&JournalEntry> {
+        self.inner.entries().values().find(|e| e.window_handle == Some(hwnd))
+    }
+
+    // A failed startup read or a completed emergency restore must not be
+    // overwritten by an instance carrying an empty or obsolete snapshot.
+    pub(crate) fn verify_snapshot(&self) -> io::Result<()> {
+        let disk = WindowJournal::load_from_disk(&self.path)?;
+        if disk.entries() != self.inner.entries() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "window journal changed on disk"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn return_candidate(&self, id: &str, generation: u64) -> Option<&JournalEntry> {
+        self.inner.return_candidate(id, generation)
+    }
+
+    pub(crate) fn pending(&self) -> Vec<JournalEntry> {
+        let mut entries: Vec<_> = self.inner.entries().values().cloned().collect();
+        entries.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        entries
+    }
+
+    // One atomic snapshot for the entire acknowledged subset.
+    pub(crate) fn acknowledge(&mut self, ids: &[String], generation: u64) -> io::Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        self.verify_snapshot()?;
+        let mut next = self.inner.clone();
+        for id in ids { next.mark_returned_if_generation(id, generation); }
+        next.save_atomic(&self.path)?;
+        self.inner = next;
+        Ok(())
+    }
+
     pub fn mark_returned_if_generation(
-        &mut self,
-        entity_id: &str,
-        expected_generation: u64,
+        &mut self, entity_id: &str, expected_generation: u64,
     ) -> io::Result<Option<JournalEntry>> {
-        let removed = self
-            .inner
-            .mark_returned_if_generation(entity_id, expected_generation);
-        if removed.is_some() {
-            self.inner.save_atomic(&self.path)?;
+        let candidate = self.return_candidate(entity_id, expected_generation).cloned();
+        if let Some(ref entry) = candidate {
+            self.acknowledge(std::slice::from_ref(&entry.entity_id), expected_generation)?;
         }
-        Ok(removed)
+        Ok(candidate)
     }
 
-    /// Cleanly pops a single borrowed entry when the user explicitly closes/quits an app window
-    /// (`ChromeAction::QuitEntity`) so Stage never tries to restore a closed HWND.
-    pub fn pop_for_quit(&mut self, entity_id: &str) -> io::Result<Option<JournalEntry>> {
-        let removed = self.inner.mark_returned(entity_id);
-        if removed.is_some() {
-            self.inner.save_atomic(&self.path)?;
-        }
-        Ok(removed)
-    }
-
-    /// Unconditionally drains all entries for restoration and clears the on-disk journal file.
-    pub fn take_all_and_clear(&mut self) -> io::Result<Vec<JournalEntry>> {
-        let entries = self.inner.take_all_for_restore();
-        self.inner.save_atomic(&self.path)?;
-        Ok(entries)
-    }
-
-    /// Rolls back a freshly recorded borrow entry when the immediately following Win32 move
-    /// fails (e.g., UIPI `ERROR_ACCESS_DENIED` on an elevated window) so `journal.json`
-    /// never retains unmoved windows.
+    /// Roll back only a newly recorded borrow for which no OS effect was applied.
     pub fn rollback_unmoved_borrow(&mut self, entity_id: &str, generation: u64) -> io::Result<bool> {
-        let removed = self
-            .inner
-            .mark_returned_if_generation(entity_id, generation);
-        if removed.is_some() {
-            self.inner.save_atomic(&self.path)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Recovers leftover entries from a previous crash on disk and clears the journal file.
-    pub fn recover_from_disk(path: &Path) -> io::Result<Vec<JournalEntry>> {
-        WindowJournal::recover_and_clear_file(path)
+        Ok(self.mark_returned_if_generation(entity_id, generation)?.is_some())
     }
 }

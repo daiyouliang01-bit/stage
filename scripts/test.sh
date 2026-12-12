@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Stage (MacStage) Test & Property-Based Testing Suite
 # Runs:
-#   1. Pure Core Target (build/macstage-tests): 387+ legacy unit tests + Round 1 & Round 2 Core PBTs
-#   2. Full-Module System PBT Target (build/macstage-system-tests): Round 1 & Round 2 System PBTs
+#   1. Pure Core Target (build/macstage-tests): unit assertions and core properties
+#   2. Full-Module System PBT Target (build/macstage-system-tests): system properties or native window checks
 #
 # Flags:
 #   --pure-only     Run only the fast pure-Swift suite (legacy + Core PBTs)
 #   --system-only   Run only the full-module system PBT suite
+#   --native-windows  Exercise two real AppKit test windows only (requires existing AX access)
 #   --legacy-only   Pass through to macstage-tests to run only legacy unit assertions
 #
 # Environment:
+#   MACSTAGE_TEST_BUILD_DIR  Optional isolated build directory
 #   MACSTAGE_SDK    Override macOS SDK path
 #   PBT_SEED        Deterministic PRNG seed (decimal or 0x hex)
 #   PBT_ITERATIONS  Randomized cases per property (default: 300)
@@ -22,12 +24,14 @@ TESTS="$ROOT/macos-app/Tests"
 ARCH="$(uname -m)"
 TARGET="${MACSTAGE_TARGET:-${ARCH}-apple-macosx14.0}"
 
+NATIVE_WINDOWS=0
 RUN_PURE=1
 RUN_SYSTEM=1
 LEGACY_FLAG=""
 for arg in "$@"; do
   case "$arg" in
     --pure-only) RUN_SYSTEM=0 ;;
+    --native-windows) RUN_PURE=0; NATIVE_WINDOWS=1 ;;
     --system-only) RUN_PURE=0 ;;
     --legacy-only) LEGACY_FLAG="--legacy-only"; RUN_SYSTEM=0 ;;
     *) echo "Unknown flag: $arg" >&2; exit 2 ;;
@@ -126,9 +130,10 @@ compile_with_sdk_fallback() {
   return 1
 }
 
-mkdir -p "$ROOT/build"
+BUILD_DIR="${MACSTAGE_TEST_BUILD_DIR:-$ROOT/build}"
+mkdir -p "$BUILD_DIR"
 
-# 1. Pure Core Suite (Legacy 387+ unit tests + PROP-BUG-001..016)
+# 1. Pure Core Suite
 if [[ "$RUN_PURE" -eq 1 ]]; then
   PURE_SOURCES=(
     "$SRC/Models.swift"
@@ -140,15 +145,15 @@ if [[ "$RUN_PURE" -eq 1 ]]; then
   done
 
   echo "=== [1/2] Building Pure Core + PBT Suite (SDK: $SELECTED_SDK) ==="
-  compile_with_sdk_fallback "$ROOT/build/macstage-tests" -lsqlite3 "${PURE_SOURCES[@]}" "$TESTS"/*.swift
+  compile_with_sdk_fallback "$BUILD_DIR/macstage-tests" -lsqlite3 "${PURE_SOURCES[@]}" "$TESTS"/*.swift
   if [[ -n "$LEGACY_FLAG" ]]; then
-    "$ROOT/build/macstage-tests" "$LEGACY_FLAG"
+    "$BUILD_DIR/macstage-tests" "$LEGACY_FLAG"
   else
-    "$ROOT/build/macstage-tests"
+    "$BUILD_DIR/macstage-tests"
   fi
 fi
 
-# 2. Full-Module System PBT Suite (PROP-BUG-017..050)
+# 2. Full-Module System PBT Suite
 if [[ "$RUN_SYSTEM" -eq 1 && -d "$TESTS/System" ]]; then
   SYSTEM_SOURCES=()
   for f in "$SRC"/*.swift; do
@@ -159,11 +164,29 @@ if [[ "$RUN_SYSTEM" -eq 1 && -d "$TESTS/System" ]]; then
 
   echo ""
   echo "=== [2/2] Building Full-Module System PBT Suite (SDK: $SELECTED_SDK) ==="
-  compile_with_sdk_fallback "$ROOT/build/macstage-system-tests" \
-    -D MACSTAGE_DEBUG_HARNESS \
+  compile_with_sdk_fallback "$BUILD_DIR/macstage-system-tests" \
+    -D MACSTAGE_TESTING -D MACSTAGE_DEBUG_HARNESS \
     -lsqlite3 \
     "${SYSTEM_SOURCES[@]}" \
     "$TESTS/PropertyTestEngine.swift" \
     "$TESTS"/System/*.swift
-  "$ROOT/build/macstage-system-tests"
+  if [[ "$NATIVE_WINDOWS" -eq 1 ]]; then
+    fixture="$BUILD_DIR/StageFixture.app"
+    mkdir -p "$fixture/Contents/MacOS"
+    cp "$BUILD_DIR/macstage-system-tests" "$fixture/Contents/MacOS/StageFixture"
+    cat > "$fixture/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.macstage.WindowFixture</string>
+<key>CFBundleExecutable</key><string>StageFixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+    codesign --force --sign - "$fixture"
+    "$BUILD_DIR/macstage-system-tests" --native-windows
+  else
+    "$BUILD_DIR/macstage-system-tests"
+  fi
 fi

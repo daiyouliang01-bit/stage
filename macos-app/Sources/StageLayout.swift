@@ -38,7 +38,8 @@ struct StageLayout: Equatable {
 
   static func validColumns(_ cols: [CGRect], in slot: CGRect, minGap: CGFloat = 0) -> [CGRect]? {
     guard !cols.isEmpty, isFiniteRect(slot), slot.size.width > 0, slot.size.height > 0, minGap.isFinite, minGap >= 0,
-          cols.allSatisfy({ isFiniteRect($0) && $0.size.width > 0 && $0.size.height > 0 }), cols.first!.minX >= slot.minX, cols.last!.maxX <= slot.maxX else { return nil }
+          cols.allSatisfy({ isFiniteRect($0) && $0.size.width > 0 && $0.size.height > 0 &&
+            $0.minY >= slot.minY && $0.maxY <= slot.maxY }), cols.first!.minX >= slot.minX, cols.last!.maxX <= slot.maxX else { return nil }
     for (a, b) in zip(cols, cols.dropFirst()) { let g = b.minX - a.maxX; if !g.isFinite || g < minGap || b.minX <= a.minX { return nil } }; return cols
   }
   private static func buildColumns(in slot: CGRect, count: Int, colW: CGFloat, minGap: CGFloat) -> [CGRect]? {

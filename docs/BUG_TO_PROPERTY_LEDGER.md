@@ -1,41 +1,34 @@
 # Stage (MacStage) Bug-to-Property Ledger (`BUG-001` .. `BUG-128` + Round 6 Zero-Flicker Monotonic Backdrop, Slot Reservation, Coalescing, 24ms Snapshot Sharing & 0Hz GPU Marquee)
 
-> **Core Engineering Principle**: *"Every bug we fix becomes an executable, shrinking Property-Based Test that runs hundreds of randomized + adversarial inputs on every test run so the entire bug class can never regress."*
+> 每次修复都要留下反例和可复跑的属性测试。历史条目有些只检查一个样例或一段源码，查看结果时应区分生成式测试、穷举、示例和源码检查。
 
 ---
 
-## 1. Architecture & Execution Summary
+## 窗口归还与数据一致性回归
 
-| Layer | Suite | Location | Engine | Coverage |
-| :--- | :--- | :--- | :--- | :--- |
-| **Swift Pure Core** | Legacy Unit Tests + Core PBT (R1–R6) | `macos-app/Tests/{CorePropertyTests,StrangerAppCapabilityTests,UniversalQuotaFeedTests,Round5CorePropertyTests,Round6CorePropertyTests}.swift` | SplitMix64 + Delta-Debug Shrinking (`PropertyTestEngine.swift`) | 407 legacy assertions + 58 Core PBTs (`PROP-BUG-001`..`016`, `051`, `053a/b`, `054-role`, `059`..`061`, `063`..`066`, `074`, `081`, `083`, `084`, `085`, `086`, `088`, `089`, `090-badge`, `091`, `103`, `111`..`116`, `119`, `120`, `121-slot`, `123`, `124-coalescer`, `126-equiv`, `127`, `128` + `PROP-INV-005/006/022/030`) |
-| **Swift Full-Module System** | System PBT (R1–R6) | `macos-app/Tests/System/{SystemPropertyTests,SystemStrangerAppTests,SystemRound4PropertyTests,SystemRound5PropertyTests,SystemRound6PropertyTests}.swift` | SplitMix64 + Async/MainActor + Live Kernel/FSM Checks | 88 System PBTs (`PROP-BUG-017`..`050`, `052`, `053-engine`, `054-sys`, `055`..`058`, `062`, `065`, `067`..`073`, `075`..`077`, `079`..`080`, `082`, `086-ax`, `087`, `090`, `092`, `093-094`, `096`..`102`, `104`..`107`, `107-todo`, `108`..`110`, `113-sys`, `117`, `118`, `121`, `122`, `123-sys`, `124`, `125`, `126`, `127-sys`) |
-| **Rust Shared Core (`core/`)** | Parity + Rust PBT | `core/tests/{parity_tests,property_tests}.rs` | SplitMix64 + Shrinking (`core/src/pbt.rs`) | 62 tests (22 parity + 40 shrinking PBTs covering `BUG-001`..`021`, `BUG-051..066`, `BUG-081..089`, Round 4 44pt symmetry/monotonic bottom rail/BUG-101 self-heal, Round 5 `BUG-111..118`, Round 6 `BUG-119..128` `MonotonicBackdropPolicy`/`PanelFrameDiffCache`/`PanelFadeGuard` non-ABA/`ActivationCoalescer` 0.5-ULP/`SlotReservationStore` cap=16/`SnapshotCachePolicy`, `INV-001d`, `INV-036..073`, DWM/DPI/FFI & all Z3 witnesses) |
-| **Windows Native Client (`windows-app/`)** | Engine + Universal & Round 3/4/5/6 PBT | `windows-app/tests/windows_engine_tests.rs` | SplitMix64 + Win32/DWM/DPI/UIPI Simulation | 35 tests (incl. 24 shrinking PBTs: mixed-DPI `100%..300%` endpoint-rounded `6pt` gutter, symmetric `44pt` top/bottom chrome & always-visible bottom rail, right-grouped `[Explorer\|Downloads]` top bar, Liquid Glass WCAG palette, unified `[⊞\|1\|2\|3]` bijection, persistent `CapabilityStore`, `IsIconic` `-32000` borrow-return bijection, external-launch auto-adoption, safe `QuitEntity`, Round 5 Win32 5-class filtering/lightbox clamp & Windows Notification Center, Round 6 single-batch `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` atomic Z-order, UIPI degradation, `ChromePanelSyncPlanner` & `Ctrl+N` shield) |
-| **Formal Verification (`formal/`)** | Z3 SMT + Exhaustive BMC | `formal/{verify_invariants,proof_universal,proof_round3,proof_round4,proof_round5,proof_round6,verify_source_conformance}.py` | Z3 5.5.0 (`QF_LRA`/`QF_LIA`/`QF_LIRA`/`QF_NIA`/`QF_NRA`/`QF_BV`/`QF_FP`/`QF_S`/`QF_AUFLIA`) + Exhaustive Interleaving/Permutation BMC + Source Conformance | 123 obligations (`INV-001`..`INV-073`): 53 Round 1 + 17 Round 2 + 10 Round 3 + 19 Round 4 + 12 Round 5 + 12 Round 6 proofs & 87/87 live source conformance gates |
+以下按故障路径定位测试。[复跑命令](agents/commands.md) 包含种子与原生桌面前提。下方历史轮次中的计数仅反映对应版本。
 
-### Running & Reproducing Tests
+| 触发条件与预期 | Swift 属性或对应 Rust 测试 |
+| --- | --- |
+| 同名窗口重排、整轮缺席后其他进程出现、卡片未重画时位置改变 | PROP-IDENTITY-01 到 06，Windows restore 06、11、12、15、17 |
+| 移动前写盘失败、保存中断、旧文件损坏、单窗拒绝缩放、令牌被替换 | PROP-DISK-01 到 03、PROP-RETURN-01 到 05，Windows restore 01 到 05、07、08、10、13、14、20 |
+| 取消关闭、手动归还后刷新、切换焦点时旧请求到达 | PROP-RETURN-04，Windows restore 09、18、19 |
+| SQLite 语句借用与损坏隔离、文本及缓存字节往返 | PROP-DATA-01 到 07 |
+| 焦点或剪贴板被换走、草稿修改、历史淘汰、点击时目标变化 | PROP-DELIVERY-01 到 08、PROP-SHELF-01 到 02、prop_shelf_paste_requires_foreground_and_exact_revision |
+| 同秒配额更新、窄栏溢出、通知被遮挡、旧采集回调 | PROP-QUOTA-01、PROP-HEADER-01、PROP-NOTICE-01、PROP-STREAM-01 |
+| 跨屏首次缩放被旧屏限制、列偏出屏幕、窗口发现缓存未失效 | PROP-DISPLAY-01 到 02、NativeWindowChecks、Windows restore 16 |
 
-```bash
-# Run ALL legacy unit tests (407) + ALL 146 Swift Property-Based Tests (PROP-BUG-001..128)
-bash scripts/test.sh
+## 1. 测试入口
 
-# Fast Pure-Core only (407 legacy + 58 Core PBTs)
-bash scripts/test.sh --pure-only
+| 关注点 | 入口 | 提供的证据 |
+| --- | --- | --- |
+| Swift 核心 | `macos-app/Tests/TestMain.swift` | 基础断言、窗口身份、布局、缓存和 SQLite |
+| Swift 系统 | `macos-app/Tests/System/SystemTestMain.swift` | 窗口归还、输入、通知及系统集成。真实窗口需单独运行 `./scripts/test.sh --native-windows` |
+| Rust 核心 | `core/tests/` | 跨端行为对照与生成式测试 |
+| Windows | `windows-app/tests/` | 模拟窗口与命令行路径。Win32 真机需在 Windows 验收 |
+| 形式化检查 | `formal/verify_invariants.py`、`formal/verify_handoff.py`、`formal/test_handoff_guards.py` | 模型、反例和源码检查，适用范围见各脚本 |
 
-# Full-Module System PBT only (88 System PBTs)
-bash scripts/test.sh --system-only
-
-# Reproduce any failure deterministically or increase randomized fuzzing budget
-PBT_SEED=20261210 PBT_ITERATIONS=500 PBT_VERBOSE=1 bash scripts/test.sh
-
-# Rust shared core & Windows native client unit + property tests
-cargo test --manifest-path core/Cargo.toml --release --offline
-cargo test --manifest-path windows-app/Cargo.toml --release --offline
-
-# Formal Z3 + BMC + source-conformance invariant verification (123/123 obligations, 87/87 source gates)
-formal/.venv/bin/python formal/verify_invariants.py --require-zero-counterexamples
-```
+具体命令及依赖见[开发与验收](agents/commands.md)。用失败日志中的种子复跑，例如 `PBT_SEED=238 ./scripts/test.sh`。种子固定生成输入，系统调度和屏幕状态仍可变化。各套件规模以本次运行输出为准。
 
 ---
 

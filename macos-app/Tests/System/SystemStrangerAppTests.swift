@@ -1571,8 +1571,10 @@ enum SystemStrangerAppTests {
         if !engineSrc.contains("toRestore.count > 4") || !engineSrc.contains("min(2.0,") {
           return "WindowTilingEngine.undockAndRestore missing >4-window scaled batchWait up to 2.0s"
         }
-        if !engineSrc.contains("readBackAfterWrite: retryDelayMicros > 0") {
-          return "WindowTilingEngine.restoreWindow missing readBackAfterWrite optimization for urgent quit restores"
+        if !engineSrc.contains("timeoutSeconds: timeoutSeconds, readBackAfterWrite: true") ||
+           !engineSrc.contains("Self.matchesRestoredFrame(CGRect(origin: pos, size: size), expected: clamped)") ||
+           !engineSrc.contains("doneSem.wait(timeout: .now() + batchWait)") {
+          return "Urgent restores require verified geometry and a bounded shutdown wait"
         }
         if !engineSrc.contains("var unrestored: [String: BorrowJournalEntry] = [:]") || !engineSrc.contains("if remaining.isEmpty") {
           return "WindowTilingEngine.undockAndRestore missing partial-restore unrestored journal write-back"

@@ -75,6 +75,7 @@ pub struct StageApp<O: Win32WindowOps> {
     pub pinned_ids: Vec<String>,
     pub ribbon_offset: usize,
     pub active_entity_id: Option<String>,
+    manually_returned: HashMap<String, (u32, RawHwnd)>,
     pub backdrop_columns: Vec<BackdropColumnFrame>,
     pub gutter_dividers: Vec<Rect>,
     pub auto_adopted_count: usize,
@@ -105,6 +106,7 @@ pub struct StageApp<O: Win32WindowOps> {
     pub panel_sync_planner: ChromePanelSyncPlanner,
     /// Round 6 single-cycle window-discovery snapshot cache policy with write invalidation (`INV-072`).
     pub discovery_snapshot_policy: SnapshotCachePolicy,
+    discovery_snapshot: std::sync::Arc<[DiscoveredWindow]>,
     pub should_quit: bool,
 }
 
@@ -148,6 +150,7 @@ impl<O: Win32WindowOps> StageApp<O> {
             pinned_ids: Vec::new(),
             ribbon_offset: 0,
             active_entity_id: None,
+            manually_returned: HashMap::new(),
             backdrop_columns: Vec::new(),
             gutter_dividers: Vec::new(),
             auto_adopted_count: 0,
@@ -173,6 +176,7 @@ impl<O: Win32WindowOps> StageApp<O> {
             guardian: WinEventGuardian::new(self_pid),
             panel_sync_planner: ChromePanelSyncPlanner::new(),
             discovery_snapshot_policy: SnapshotCachePolicy::new(),
+            discovery_snapshot: std::sync::Arc::default(),
             should_quit: false,
         }
     }
@@ -212,6 +216,38 @@ impl<O: Win32WindowOps> StageApp<O> {
         foreground_hwnd: Option<RawHwnd>,
         now_secs: f64,
     ) {
+        self.discovery_snapshot = discovered.into();
+        self.discovery_snapshot_policy.record_capture(now_secs);
+        self.apply_discovery(discovered, foreground_hwnd, now_secs);
+    }
+
+    /// Cache hits reuse the OS result without extending its original capture time.
+    /// A newly announced HWND missing from the snapshot forces fresh enumeration.
+    pub fn poll_windows(
+        &mut self,
+        foreground_hwnd: Option<RawHwnd>,
+        now_secs: f64,
+        enumerate: impl FnOnce() -> Vec<DiscoveredWindow>,
+    ) -> usize {
+        if foreground_hwnd.is_some_and(|h| !self.discovery_snapshot.iter().any(|w| w.hwnd == h)) {
+            self.discovery_snapshot_policy.invalidate();
+        }
+        if !self.discovery_snapshot_policy.check_or_miss(now_secs) {
+            self.discovery_snapshot = enumerate().into();
+            self.discovery_snapshot_policy.record_capture(now_secs);
+        }
+        let snapshot = self.discovery_snapshot.clone();
+        self.apply_discovery(&snapshot, foreground_hwnd, now_secs);
+        snapshot.len()
+    }
+
+    fn apply_discovery(
+        &mut self,
+        discovered: &[DiscoveredWindow],
+        foreground_hwnd: Option<RawHwnd>,
+        now_secs: f64,
+    ) {
+        self.tiler.reconcile_destroyed();
         let classes = self.tiler.update_discovered_windows(discovered, self.self_pid);
         self.guardian.update_window_classes(classes);
 
@@ -229,8 +265,37 @@ impl<O: Win32WindowOps> StageApp<O> {
             project_root: String::new(),
             now: now_secs,
         });
-        self.last_active_at = merged.last_active_at_by_id;
+        // The merger chooses a primary by sort order. Reuse native bindings before
+        // assigning new IDs so removing the primary cannot rename a sibling.
+        // The persisted borrow outlives a transient empty discovery snapshot.
+        let mut bindings: HashMap<_, _> = self.entities.iter()
+            .filter_map(|e| Some(((e.pid, e.window_id?), e.id.clone())))
+            .collect();
+        for entry in self.tiler.journal.pending() {
+            if let Some(hwnd) = entry.window_handle {
+                bindings.insert((entry.pid, hwnd), entry.entity_id);
+            }
+        }
+        let mut used: HashSet<_> = bindings.values().cloned().collect();
         self.entities = merged.entities;
+        for e in &mut self.entities {
+            if let Some(hwnd) = e.window_id {
+                if let Some(id) = bindings.get(&(e.pid, hwnd)) {
+                    e.id.clone_from(id);
+                } else if !used.insert(e.id.clone()) {
+                    e.id = format!("{}#win-{}", e.base_id, hwnd);
+                    if !used.insert(e.id.clone()) {
+                        e.id = format!("{}#pid-{}#win-{}", e.base_id, e.pid, hwnd);
+                        used.insert(e.id.clone());
+                    }
+                }
+                e.is_active = foreground_hwnd == Some(hwnd);
+            }
+            if e.is_active && now_secs.is_finite() {
+                self.last_active_at.insert(e.id.clone(), now_secs);
+            }
+            e.last_active_at = self.last_active_at.get(&e.id).copied().unwrap_or_default();
+        }
         self.entities_by_id = self
             .entities
             .iter()
@@ -287,12 +352,11 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.base_order_ids.push(reserved_key);
             }
         }
-        let _ = self.discovery_snapshot_policy.record_capture(now_secs);
 
-        if let Some(active) = self.entities.iter().find(|e| e.is_active) {
+        if let Some(active) = self.entities.iter().find(|e| e.is_active && !self.manually_returned.contains_key(&e.id)) {
             self.active_entity_id = Some(active.id.clone());
-        } else if self.active_entity_id.is_none() {
-            self.active_entity_id = self.base_order_ids.first().cloned();
+        } else if self.active_entity_id.as_ref().is_none_or(|id| !self.entities_by_id.contains_key(id)) {
+            self.active_entity_id = self.base_order_ids.iter().find(|id| !self.manually_returned.contains_key(*id)).cloned();
         }
 
         // Dynamic universal quota auto-matching across ALL running stranger Windows apps.
@@ -652,12 +716,19 @@ impl<O: Win32WindowOps> StageApp<O> {
         let has_shelf = self.shelf_open && self.desired_columns == 1;
 
         let top_bar_h = self.effective_top_bar_height();
+        // Keep returned windows selectable on the rail, but out of automatic layout.
+        self.manually_returned.retain(|id, (pid, hwnd)| {
+            self.entities_by_id.get(id).is_none_or(|e| e.pid == *pid && e.window_id == Some(*hwnd))
+        });
+        let eligible = |id: &&String| !self.manually_returned.contains_key(*id);
+        let order: Vec<_> = self.base_order_ids.iter().filter(eligible).cloned().collect();
+        let pinned: Vec<_> = self.pinned_ids.iter().filter(eligible).cloned().collect();
         let res = self.tiler.tile_ribbon_stage_with_top_bar(
             &monitor,
             has_shelf,
             top_bar_h,
-            &self.base_order_ids,
-            &self.pinned_ids,
+            &order,
+            &pinned,
             self.desired_columns,
             None,
             self.ribbon_offset,
@@ -714,9 +785,15 @@ impl<O: Win32WindowOps> StageApp<O> {
             .filter(|e| e.is_streaming)
             .map(|e| e.id.clone())
             .collect();
+        let mut rail = res.fitted.viewport.clone();
+        if !self.manually_returned.is_empty() {
+            rail.ordered_ids = RibbonStrip::viewport(
+                &self.base_order_ids, &self.pinned_ids, self.desired_columns, self.ribbon_offset,
+            ).ordered_ids;
+        }
         self.bottom_rail.layout_pills(
             rail_client,
-            &res.fitted.viewport,
+            &rail,
             &labels,
             self.active_entity_id.as_deref(),
             &streaming,
@@ -763,8 +840,12 @@ impl<O: Win32WindowOps> StageApp<O> {
         if self.view_mode != ViewMode::Stage {
             return None;
         }
+        if hwnd == 0 || pid == 0 || pid == self.self_pid { return None; }
+        if self.manually_returned.values().any(|&pair| pair == (pid, hwnd)) { return None; }
         if let Some(wins) = refreshed_windows {
+            let active = self.active_entity_id.clone();
             self.refresh_windows(wins, Some(hwnd), now_secs);
+            self.active_entity_id = active.filter(|id| self.entities_by_id.contains_key(id));
         }
         let visible_tiled_pids: Vec<u32> = self
             .tiler
@@ -789,13 +870,13 @@ impl<O: Win32WindowOps> StageApp<O> {
             .filter(|id| {
                 self.entities_by_id
                     .get(*id)
-                    .is_some_and(|e| e.window_id == Some(hwnd) || !is_same_pid_new)
+                    .is_some_and(|e| e.window_id == Some(hwnd) && e.pid == pid)
             })
             .map(str::to_string)
             .or_else(|| {
                 self.entities
                     .iter()
-                    .find(|e| e.window_id == Some(hwnd))
+                    .find(|e| e.window_id == Some(hwnd) && e.pid == pid)
                     .map(|e| e.id.clone())
             });
         // BUG-121 / INV-069: when a same-PID new main window (`Ctrl+N`) has not yet materialized
@@ -825,16 +906,15 @@ impl<O: Win32WindowOps> StageApp<O> {
                 );
                 return None;
             }
-            None => {
-                if pid == 0 {
-                    return None;
-                }
-                self.entities
-                    .iter()
-                    .find(|e| e.pid == pid && e.window_id.is_some())
-                    .map(|e| e.id.clone())?
-            }
+            None => return None,
         };
+
+        self.discovery_snapshot_policy.invalidate();
+        let monitor = self.active_monitor().cloned();
+        let target = self.entities_by_id.get(&eid)?;
+        if !self.tiler.prepare_window_for_focus(target, monitor.as_ref()) {
+            return None;
+        }
 
         // Reserve slot across splash->main / adoption transition; released once tiling confirms!
         let bundle_for_res = self
@@ -859,7 +939,6 @@ impl<O: Win32WindowOps> StageApp<O> {
             .tiler
             .slot_reservations
             .bind_matching_window(Some(&eid), &bundle_for_res, pid, hwnd, now_secs);
-        self.discovery_snapshot_policy.invalidate();
 
         self.guardian.mark_programmatic_switch(now_secs);
         self.active_entity_id = Some(eid.clone());
@@ -874,10 +953,6 @@ impl<O: Win32WindowOps> StageApp<O> {
         );
         self.ribbon_offset = RibbonStrip::offset_to_include_in_viewport(&eid, &vp);
 
-        let mon_opt = self.active_monitor().cloned();
-        if let Some(ent) = self.entities_by_id.get(&eid).cloned() {
-            let _ = self.tiler.prepare_window_for_focus(&ent, mon_opt.as_ref());
-        }
         let _ = self.sync_stage_tiling(backdrop_hwnd);
         self.auto_adopted_count = self.auto_adopted_count.saturating_add(1);
         self.last_adopted_entity_id = Some(eid.clone());
@@ -961,7 +1036,21 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.rebuild_marquee_segments(now_secs);
             }
             ChromeAction::SelectEntity(id) => {
+                let target = self.entities_by_id.get(&id).cloned();
+                if let Some(ent) = target.as_ref().filter(|e| e.window_id.is_some()) {
+                    if ent.pid == self.self_pid || !self.tiler.can_target(ent) { return; }
+                    self.discovery_snapshot_policy.invalidate();
+                }
+                if self.view_mode == ViewMode::Stage {
+                    let mon = self.active_monitor().cloned();
+                    if let Some(ent) = target.as_ref().filter(|e| e.window_id.is_some()) {
+                        if !self.tiler.prepare_window_for_focus(ent, mon.as_ref()) {
+                            return;
+                        }
+                    }
+                }
                 self.guardian.mark_programmatic_switch(now_secs);
+                self.manually_returned.remove(&id);
                 self.active_entity_id = Some(id.clone());
                 for col in &mut self.backdrop_columns {
                     col.is_active = col.entity_id == id;
@@ -975,16 +1064,11 @@ impl<O: Win32WindowOps> StageApp<O> {
                     self.ribbon_offset,
                 );
                 self.ribbon_offset = RibbonStrip::offset_to_include_in_viewport(&id, &vp);
-                if let Some(ent) = self.entities_by_id.get(&id).cloned() {
-                    if let Some(hwnd) = ent.window_id {
-                        if self.view_mode == ViewMode::Stage {
-                            let mon = self.active_monitor().cloned();
-                            let _ = self.tiler.prepare_window_for_focus(&ent, mon.as_ref());
-                        } else if self.tiler.ops.is_iconic(hwnd) {
-                            let _ = self.tiler.ops.restore_window(hwnd);
-                        }
-                        let _ = self.tiler.ops.set_foreground(hwnd);
+                if let Some(hwnd) = target.filter(|e| self.tiler.can_target(e)).and_then(|ent| ent.window_id) {
+                    if self.view_mode != ViewMode::Stage && self.tiler.ops.is_iconic(hwnd) {
+                        let _ = self.tiler.ops.restore_window(hwnd);
                     }
+                    let _ = self.tiler.ops.set_foreground(hwnd);
                 }
             }
             ChromeAction::TogglePinEntity(id) => {
@@ -1060,13 +1144,25 @@ impl<O: Win32WindowOps> StageApp<O> {
                 // On Windows GUI loop, `win32::write_clipboard_and_paste` delivers this item.
             }
             ChromeAction::ReturnEntity(id) => {
+                self.discovery_snapshot_policy.invalidate();
                 self.guardian.mark_programmatic_switch(now_secs);
                 let cur_gen = self.tiler.journal.current_generation();
-                let _ = self.tiler.return_single_window(&id, cur_gen);
+                let target = self.tiler.journal.get(&id)
+                    .and_then(|e| e.window_handle.map(|h| (e.pid, h)));
+                if let Some(pair) = target {
+                    if self.tiler.return_single_window(&id, cur_gen) {
+                        self.manually_returned.insert(id.clone(), pair);
+                        if self.active_entity_id.as_ref() == Some(&id) {
+                            self.active_entity_id = self.base_order_ids.iter()
+                                .find(|other| !self.manually_returned.contains_key(*other)).cloned();
+                        }
+                    }
+                }
             }
             ChromeAction::QuitEntity(id) => {
+                self.discovery_snapshot_policy.invalidate();
                 if let Some(ent) = self.entities_by_id.get(&id).cloned() {
-                    if ent.pid != 0 && ent.pid != self.self_pid {
+                    if ent.pid != 0 && ent.pid != self.self_pid && self.tiler.can_target(&ent) {
                         if let Some(hwnd) = ent.window_id {
                             self.guardian.mark_programmatic_switch(now_secs);
                             if self
@@ -1143,6 +1239,7 @@ impl<O: Win32WindowOps> StageApp<O> {
                 }
             }
             ChromeAction::RestoreAllWindows => {
+                self.discovery_snapshot_policy.invalidate();
                 self.guardian.mark_programmatic_switch(now_secs);
                 let _ = self.tiler.restore_all_borrowed();
                 self.view_mode = ViewMode::Spatial;

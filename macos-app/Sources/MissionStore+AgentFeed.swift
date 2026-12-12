@@ -6,12 +6,12 @@ struct RawSystemNotification: Equatable, Sendable { let axIdentifier, appName, t
 private struct UncheckedAXBox: @unchecked Sendable { let elem: AXUIElement }
 
 final class SystemNotificationMonitor: @unchecked Sendable {
-  static let ncBundleId = "com.apple.notificationcenterui", axTimeoutSeconds: Float = 0.2, coalesceDelaySeconds: TimeInterval = 0.08, autoDismissDelaySeconds: TimeInterval = 0.22
+  static let ncBundleId = "com.apple.notificationcenterui", axTimeoutSeconds: Float = 0.2, coalesceDelaySeconds: TimeInterval = 0.08
   private let lock = NSLock(), workQueue = DispatchQueue(label: "macstage.notif.ax", qos: .utility)
   private var isEnabled = false, isScreenAsleep = false, isRunning = false, autoDismissBanner = true, attachedPid: pid_t = 0, generation: UInt64 = 0
   private var observer: AXObserver?, runLoop: CFRunLoop?, runLoopSource: CFRunLoopSource?, coalesceWork: DispatchWorkItem?
   private var wsObservers: [NSObjectProtocol] = [], dismissedOrder: [String] = [], dismissedSet: Set<String> = []
-  private var onBaseline: (@Sendable ([String]) -> Void)?, onDeliver: (@Sendable ([RawSystemNotification]) -> Void)?
+  private var onBaseline: (@Sendable ([String]) -> Void)?, onDeliver: (@MainActor @Sendable ([RawSystemNotification]) -> Int?)?
 
   static func findDismissAction(in actionNames: [String]) -> String? { actionNames.first(where: NotificationInbox.isDismissActionName) }
   @discardableResult static func performDismissOnce(actionNames: [String], execute: (String) -> AXError) -> Bool { guard let act = findDismissAction(in: actionNames) else { return false }; return execute(act) == .success }
@@ -26,7 +26,7 @@ final class SystemNotificationMonitor: @unchecked Sendable {
   private func isGenerationCurrent(_ gen: UInt64) -> Bool {
     lock.withLock { isEnabled && !isScreenAsleep && isRunning && generation == gen }
   }
-  func configure(enabled: Bool, autoDismissBanner: Bool, isScreenAsleep: Bool, onBaseline: @escaping @Sendable ([String]) -> Void, onDeliver: @escaping @Sendable ([RawSystemNotification]) -> Void) {
+  func configure(enabled: Bool, autoDismissBanner: Bool, isScreenAsleep: Bool, onBaseline: @escaping @Sendable ([String]) -> Void, onDeliver: @escaping @MainActor @Sendable ([RawSystemNotification]) -> Int?) {
     lock.withLock {
       self.isEnabled = enabled; self.isScreenAsleep = isScreenAsleep
       self.autoDismissBanner = autoDismissBanner; self.onBaseline = onBaseline; self.onDeliver = onDeliver
@@ -140,7 +140,8 @@ final class SystemNotificationMonitor: @unchecked Sendable {
     lock.withLock { guard dismissedSet.insert(key).inserted else { return false }; dismissedOrder.append(key); while dismissedOrder.count > NotificationInbox.maxUUIDHistory { dismissedSet.remove(dismissedOrder.removeFirst()) }; return true }
   }
   private func scanNotificationCenter(pid: pid_t, isBaseline: Bool) {
-    guard AXIsProcessTrusted(), lock.withLock({ isEnabled && !isScreenAsleep }) else { return }
+    let gen = lock.withLock { generation }
+    guard AXIsProcessTrusted(), isGenerationCurrent(gen), lock.withLock({ attachedPid == pid }) else { return }
     let appEl = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(appEl, seconds: Self.axTimeoutSeconds)
     var winRef: CFTypeRef?; guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success, let wins = winRef as? [AXUIElement], !wins.isEmpty else { return }
     let attrs: [CFString] = [kAXRoleAttribute as CFString, kAXSubroleAttribute as CFString, kAXIdentifierAttribute as CFString, kAXDescriptionAttribute as CFString, kAXChildrenAttribute as CFString]
@@ -158,12 +159,29 @@ final class SystemNotificationMonitor: @unchecked Sendable {
         if d < 10 { for c in Self.childElems(m).reversed() { stack.append((c, d + 1)) } }
       }
     }
-    let (baseCb, deliverCb, autoDismiss) = lock.withLock { (onBaseline, onDeliver, autoDismissBanner) }
-    if isBaseline { let ids = found.map(\.0.axIdentifier).filter { !$0.isEmpty }; ids.forEach { _ = rememberDismissed($0) }; baseCb?(ids); return }
-    guard !found.isEmpty else { return }; deliverCb?(found.map(\.0)); guard autoDismiss else { return }
-    for (raw, el) in found where raw.isBanner && !NotificationInbox.isSelfLoopNotification(bundleId: nil, appName: raw.appName, title: raw.title, body: raw.body) {
-      guard rememberDismissed(raw.axIdentifier.isEmpty ? "\(raw.appName)|\(raw.title)|\(raw.body)" : raw.axIdentifier) else { continue }
-      let box = UncheckedAXBox(elem: el); workQueue.asyncAfter(deadline: .now() + Self.autoDismissDelaySeconds) { Self.dismissNativeBannerOnce(box.elem) }
+    let (baseCb, deliverCb) = lock.withLock { (onBaseline, onDeliver) }
+    guard isGenerationCurrent(gen) else { return }
+    if isBaseline {
+      let ids = found.map(\.0.axIdentifier).filter { !$0.isEmpty }
+      ids.forEach { _ = rememberDismissed($0) }
+      baseCb?(ids)
+      return
+    }
+    guard !found.isEmpty, let deliverCb else { return }
+    let batch = found.map(\.0)
+    let handles = found.map { UncheckedAXBox(elem: $0.1) }
+    Task { @MainActor [weak self] in
+      guard let self, self.isGenerationCurrent(gen),
+            let index = deliverCb(batch), batch.indices.contains(index) else { return }
+      let raw = batch[index]
+      guard raw.isBanner, !raw.axIdentifier.isEmpty else { return }
+      let box = handles[index]
+      self.workQueue.async { [weak self] in
+        guard let self, self.isGenerationCurrent(gen), self.lock.withLock({ self.autoDismissBanner }),
+              AXWindowGateway.string(of: box.elem, attribute: kAXIdentifierAttribute as CFString) == raw.axIdentifier,
+              self.isGenerationCurrent(gen), self.rememberDismissed(raw.axIdentifier) else { return }
+        Self.dismissNativeBannerOnce(box.elem)
+      }
     }
   }
 }
@@ -171,8 +189,9 @@ final class SystemNotificationMonitor: @unchecked Sendable {
 private final class NonActivatingBannerPanel: NSPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
 @MainActor final class NotificationBannerPanelController {
   private var panel: NonActivatingBannerPanel?, hosting: NSHostingView<AnyView>?
+  var isVisible: Bool { panel?.isVisible == true }
   func sync(store: MissionStore) {
-    guard store.viewMode == .stage, let item = store.activeNotificationBanner, NotificationInbox.shouldPresentBanner(dndEnabled: store.notificationDndEnabled, hasBlockingModal: store.hasBlockingModal) else { hide(); return }
+    guard !store.isScreenAsleep, store.notificationTakeoverEnabled, store.viewMode == .stage, let item = store.activeNotificationBanner, NotificationInbox.shouldPresentBanner(dndEnabled: store.notificationDndEnabled, hasBlockingModal: store.hasBlockingModal) else { hide(); return }
     let root = AnyView(NotificationBannerCardView(item: item, palette: StagePalette(theme: store.theme), onTap: { [weak store] in store?.focusNotificationSource(item) }, onDismiss: { [weak store] in store?.dismissActiveNotificationBanner() }, onHoverChanged: { [weak store] in store?.setNotificationBannerHovered($0) }).preferredColorScheme(store.theme == .dusk ? .dark : .light))
     let p = panel ?? { let w = NonActivatingBannerPanel(contentRect: NSRect(x: 0, y: 0, width: 344, height: 86), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false); w.level = .floating; w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = false; w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false; w.ignoresMouseEvents = false; w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; panel = w; return w }()
     if let h = hosting { h.rootView = root } else { let h = NSHostingView(rootView: root); hosting = h; p.contentView = h }
@@ -209,7 +228,7 @@ extension MissionStore {
   private nonisolated static let dockBadgeCache = DockBadgeCache()
   func universalAppSignals() -> [UniversalAppSignal] {
     let statusAccs = directQuotaAccounts.filter { $0.statusText?.isEmpty == false }; var matched = Set<String>()
-    var signals: [UniversalAppSignal] = entities.filter { $0.id == $0.baseId && ($0.isRunning || $0.windowCount > 0) }.map { e in
+    var signals: [UniversalAppSignal] = EntityMerger.runningRepresentatives(entities).map { e in
       let snap = transcriptService.snapshot(for: e.id), last = snap?.turns.last { $0.role != .status }
       let updated = snap.flatMap { s in s.availableSessions.first { $0.id == s.activeSessionId }?.updatedAt.timeIntervalSince1970 } ?? 0
       let hit = statusAccs.isEmpty ? nil : QuotaMatcher.bestEntityQuota(QuotaEntityQuery(bundleId: e.bundleId, processName: e.processName, appName: e.name, windowTitle: e.windowTitle, boundProvider: quotaProviderBindings[e.baseId]), in: statusAccs)
@@ -240,10 +259,32 @@ extension MissionStore {
     installSystemSleepObservers()
     syncNotificationMonitorState()
   }
+  nonisolated static func mayDismissNativeBanner(accepted: Bool, visible: Bool, enabled: Bool,
+      sleeping: Bool, blocked: Bool, dnd: Bool, shuttingDown: Bool) -> Bool {
+    accepted && visible && enabled && !sleeping && !blocked && !dnd && !shuttingDown
+  }
   func syncNotificationMonitorState() {
+    if isScreenAsleep || !notificationTakeoverEnabled { dismissActiveNotificationBanner() }
+    #if !MACSTAGE_TESTING
     notificationMonitor.configure(enabled: !hasShutDown && notificationTakeoverEnabled, autoDismissBanner: notificationAutoDismissNativeBanner, isScreenAsleep: isScreenAsleep,
-      onBaseline: { [weak self] ids in Task { @MainActor [weak self] in guard let self, !self.hasShutDown else { return }; self.notificationInbox.seedBaseline(axIdentifiers: ids) } },
-      onDeliver: { [weak self] batch in Task { @MainActor [weak self] in guard let self, !self.hasShutDown else { return }; let now = Date().timeIntervalSince1970; for r in batch { self.receiveSystemNotification(r, now: now) } } })
+      onBaseline: { [weak self] ids in Task { @MainActor [weak self] in
+        guard let self, !self.hasShutDown else { return }
+        self.notificationInbox.seedBaseline(axIdentifiers: ids)
+      } },
+      onDeliver: { [weak self] batch in
+        guard let self, !self.hasShutDown, !self.isScreenAsleep, self.notificationTakeoverEnabled else { return nil }
+        let now = Date().timeIntervalSince1970
+        let inserted = batch.map { self.receiveSystemNotification($0, now: now) }
+        guard let shown = self.activeNotificationBanner,
+              let index = inserted.firstIndex(where: { $0?.id == shown.id }),
+              Self.mayDismissNativeBanner(accepted: batch[index].isBanner,
+                visible: self.viewMode == .stage && self.notificationBannerPanel.isVisible,
+                enabled: self.notificationAutoDismissNativeBanner, sleeping: self.isScreenAsleep,
+                blocked: self.hasBlockingModal, dnd: self.notificationDndEnabled, shuttingDown: self.hasShutDown)
+        else { return nil }
+        return index
+      })
+    #endif
   }
   func stopNotificationTakeoverAndPurge() {
     notificationSleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; notificationSleepObservers.removeAll()

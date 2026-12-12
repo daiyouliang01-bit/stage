@@ -1063,6 +1063,7 @@ fn cross_platform_dwm_journal_learner_and_ffi() {
     let orig = JournalEntry {
         entity_id: s("app-wechat"),
         pid: 1234,
+        process_started_at: None,
         bundle_id: Some(s(BundleId::WECHAT)),
         window_handle: Some(42),
         window_title: s("微信"),
@@ -2720,4 +2721,26 @@ fn parity_round6_monotonic_backdrop_panel_diff_fade_guard_coalescer_reservation_
         );
         let _ = SnapshotCachePolicy::DEFAULT_TTL_SECS;
     }
+}
+
+#[test]
+fn journal_disk_read_keeps_damaged_or_misidentified_snapshots_for_repair() {
+    let path = temp_file_path("journal-corrupt");
+    let record = r#"{"entityId":"a","pid":42,"windowHandle":17,"windowTitle":"x","x":0,"y":-8,"width":700,"height":900}"#;
+    for input in [
+        format!(r#"{{"a":{record},"b":null}}"#),
+        format!(r#"{{"b":{record}}}"#),
+        record.replace("\"width\":700", "\"width\":0"),
+        record[..record.len() - 1].to_string(),
+    ] {
+        fs::write(&path, &input).unwrap();
+        assert!(WindowJournal::load_from_disk(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
+    for input in [record.to_string(), format!(r#"{{"a":{record}}}"#)] {
+        fs::write(&path, &input).unwrap();
+        let journal = WindowJournal::load_from_disk(&path).unwrap();
+        assert_eq!(journal.get("a").unwrap().window_handle, Some(17));
+    }
+    fs::remove_file(path).unwrap();
 }

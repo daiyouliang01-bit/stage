@@ -19,7 +19,7 @@ use macstage_core::model::{ThemeTone, ViewMode};
 
 use stage_win::app::{default_quotas_dir, LaunchConfig};
 use stage_win::engine::journal::{
-    default_journal_path, install_crash_and_signal_hooks, trigger_emergency_restore,
+    default_journal_path, install_crash_and_signal_hooks, restore_windows_from_disk,
 };
 use stage_win::engine::tiler::default_capabilities_path;
 use stage_win::platform::dpi::enable_per_monitor_v2_dpi;
@@ -260,14 +260,19 @@ fn main() -> ExitCode {
             }
         }
         CliCommand::RestoreWindows { journal_path } => {
-            stage_win::engine::journal::register_emergency_journal_path(journal_path.clone());
-            let restored = trigger_emergency_restore();
-            println!(
-                "Stage Windows restore complete: {} window(s) processed from {}",
-                restored,
-                journal_path.display()
-            );
-            ExitCode::SUCCESS
+            match restore_windows_from_disk(&journal_path) {
+                Ok(report) => {
+                    println!(
+                        "Stage Windows recovery: {} restored, {} gone, {} pending",
+                        report.restored, report.gone, report.pending
+                    );
+                    if report.pending == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                Err(error) => {
+                    eprintln!("Stage Windows recovery failed for {}: {}", journal_path.display(), error);
+                    ExitCode::FAILURE
+                }
+            }
         }
         CliCommand::ResetCapabilities {
             capabilities_path,
@@ -335,7 +340,10 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
     let mut app = StageApp::new(self_pid, cfg, RealWin32Ops);
 
     // Recover any windows left borrowed from a previous unclean crash before starting fresh.
-    let _ = app.tiler.recover_crashed_session();
+    if let Err(error) = app.tiler.try_recover_crashed_session() {
+        eprintln!("Cannot safely open the window journal, original retained: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let monitors = enumerate_monitors();
     app.set_monitors(monitors);
@@ -345,9 +353,8 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0)
     };
-    let windows = enumerate_windows(self_pid);
     let fg = unsafe { GetForegroundWindow() as usize as u64 };
-    app.refresh_windows(&windows, if fg != 0 { Some(fg) } else { None }, now_unix());
+    let window_count = app.poll_windows((fg != 0).then_some(fg), now_unix(), || enumerate_windows(self_pid));
     app.refresh_all_windows_quotas(now_unix());
 
     let initial_layout = app
@@ -368,7 +375,7 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
         println!(
             "Stage Windows GUI smoke check active: {} monitor(s), {} discovered window(s), {} entity(ies), auto-exit in {}ms",
             app.monitors.len(),
-            windows.len(),
+            window_count,
             app.entities.len(),
             ms
         );
@@ -467,9 +474,19 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
         let mut needs_sync = false;
         for action in actions {
             if let ChromeAction::PasteShelfItem(ref id) = action {
-                if let Some(item) = app.shelf.get(id) {
-                    if let Some(seq) = write_clipboard_and_paste(&item.payload, true) {
-                        app.shelf.mark_internal_write(seq);
+                let target = app.active_entity_id.as_ref()
+                    .and_then(|key| app.entities_by_id.get(key))
+                    .filter(|entity| entity.pid != self_pid && app.tiler.can_target(entity));
+                if let (Some(item), Some(entity)) = (app.shelf.get(id), target) {
+                    match write_clipboard_and_paste(
+                        host.shelf_hwnd, &item.payload, entity.window_id.unwrap_or_default(),
+                        || app.tiler.can_target(entity),
+                    ) {
+                        Some((seq, dispatched)) => {
+                            app.shelf.mark_internal_write(seq);
+                            if !dispatched { eprintln!("Stage: shelf paste interrupted"); }
+                        }
+                        None => eprintln!("Stage: shelf paste not started"),
                     }
                 }
                 continue;
@@ -526,6 +543,7 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                 };
                 match action {
                     WinEventAction::ClampPopup { hwnd } => {
+                        app.discovery_snapshot_policy.invalidate();
                         let _ = app.tiler.clamp_popup_into_safe_zone_with_top_bar(
                             hwnd, &mon, has_shelf, top_bar_h,
                         );
@@ -535,17 +553,17 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                         pid,
                         entity_id,
                     } => {
-                        let fresh = if entity_id.is_none() {
-                            Some(enumerate_windows(self_pid))
-                        } else {
-                            None
-                        };
+                        if entity_id.is_none() {
+                            let active = app.active_entity_id.clone();
+                            app.poll_windows(Some(hwnd), now_unix(), || enumerate_windows(self_pid));
+                            app.active_entity_id = active.filter(|id| app.entities_by_id.contains_key(id));
+                        }
                         if app
                             .adopt_external_window(
                                 hwnd,
                                 pid,
                                 entity_id.as_deref(),
-                                fresh.as_deref(),
+                                None,
                                 Some(backdrop_raw),
                                 now,
                             )
@@ -555,6 +573,7 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                         }
                     }
                     WinEventAction::SyncZOrder { foreground_hwnd } => {
+                        app.discovery_snapshot_policy.invalidate();
                         if let Some(eid) = app
                             .entities
                             .iter()
@@ -569,6 +588,9 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
                         let _ = app.tiler.sync_z_order_atomic(foreground_hwnd, backdrop_raw);
                     }
                     WinEventAction::PruneDestroyed { .. } => {
+                        app.discovery_snapshot_policy.invalidate();
+                        let fg = unsafe { GetForegroundWindow() as usize as u64 };
+                        app.poll_windows((fg != 0).then_some(fg), now_unix(), || enumerate_windows(self_pid));
                         needs_sync = true;
                     }
                     WinEventAction::None => {}
@@ -579,9 +601,8 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
         if last_poll.elapsed().as_secs() >= 2 {
             last_poll = Instant::now();
             app.set_monitors(enumerate_monitors());
-            let wins = enumerate_windows(self_pid);
             let fg_now = unsafe { GetForegroundWindow() as usize as u64 };
-            app.refresh_windows(&wins, if fg_now != 0 { Some(fg_now) } else { None }, now);
+            app.poll_windows((fg_now != 0).then_some(fg_now), now_unix(), || enumerate_windows(self_pid));
             if app.show_quota_strip {
                 app.refresh_all_windows_quotas(now);
             }
@@ -598,6 +619,10 @@ fn run_gui(cfg: LaunchConfig, smoke_exit_ms: Option<u32>) -> ExitCode {
 
     dwm_thumbs.clear();
     let restored = app.tiler.restore_all_borrowed();
+    if !app.tiler.journal.is_empty() {
+        eprintln!("{} return(s) pending. Retry with --restore-windows.", app.tiler.journal.len());
+        return ExitCode::FAILURE;
+    }
     if smoke_exit_ms.is_some() {
         println!(
             "Stage Windows GUI smoke check PASS: cleanly exited & restored {} borrowed window(s)",

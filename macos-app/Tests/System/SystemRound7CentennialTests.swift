@@ -330,7 +330,7 @@ enum SystemRound7CentennialTests {
         }
       }
 
-      // canSafelyRestoreEntry checks PID, runningApp, bundleId, and launchDate epoch drift (>2.5s)
+      // canSafelyRestoreEntry checks PID, runningApp, bundleId, and launchDate epoch drift (1 ms or more)
       let liveApp = NSWorkspace.shared.runningApplications.first { !$0.isTerminated && $0.bundleIdentifier != nil && $0.launchDate != nil } ?? NSRunningApplication.current
       let appLaunch = liveApp.launchDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
       let goodEntry = BorrowJournalEntry(entityId: "self", pid: Int(liveApp.processIdentifier), bundleId: liveApp.bundleIdentifier ?? "", windowTitle: "T", x: 100, y: 100, width: 800, height: 600, windowId: 1, processLaunchEpoch: appLaunch)

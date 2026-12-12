@@ -21,6 +21,11 @@ pub use crate::ui::theme::WinPalette;
 /// active external app (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`).
 pub const NON_ACTIVATING_PANEL_EX_STYLE: u32 = 0x0800_0000 | 0x0000_0080 | 0x0000_0008;
 
+/// The shelf writes to the clipboard, but may only paste into the original foreground window.
+pub fn may_paste_to_foreground(target: u64, foreground: u64, written: Option<u32>, current: u32) -> bool {
+    target != 0 && target == foreground && current != 0 && written == Some(current)
+}
+
 /// Maximum number of non-pinned clipboard history entries retained in memory.
 pub const MAX_SHELF_HISTORY: usize = 32;
 
@@ -2217,30 +2222,46 @@ pub mod win32 {
         }
     }
 
-    /// Writes text to Windows clipboard and optionally synthesizes `Ctrl+V` via `SendInput`.
-    pub fn write_clipboard_and_paste(text: &str, send_ctrl_v: bool) -> Option<u32> {
+    /// Returns the revision to suppress a shelf echo, independently of key dispatch.
+    pub fn write_clipboard_and_paste(
+        owner: HWND, text: &str, target: u64, still_current: impl Fn() -> bool,
+    ) -> Option<(u32, bool)> {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        if owner.is_null() || text.is_empty() || text.contains('\0') || target == 0 {
+            return None;
+        }
         let wide = to_wide(text);
-        let bytes = wide.len() * size_of::<u16>();
+        let bytes = wide.len().checked_mul(size_of::<u16>())?;
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return None;
-            }
-            EmptyClipboard();
+            if GetForegroundWindow() as usize as u64 != target || !still_current() { return None; }
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem.is_null() {
-                CloseClipboard();
+            if hmem.is_null() { return None; }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
                 return None;
             }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                GlobalUnlock(hmem);
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+            if OpenClipboard(owner) == 0 {
+                GlobalFree(hmem);
+                return None;
             }
-            SetClipboardData(CF_UNICODETEXT as u32, hmem);
-            CloseClipboard();
+            if GetForegroundWindow() as usize as u64 != target || EmptyClipboard() == 0
+                || SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null()
+            {
+                CloseClipboard();
+                GlobalFree(hmem);
+                return None;
+            }
+            // Ownership of hmem has passed to Windows. Capture the revision before releasing the lock.
             let seq = GetClipboardSequenceNumber();
-
-            if send_ctrl_v {
+            let ready = CloseClipboard() != 0 && still_current()
+                && super::may_paste_to_foreground(
+                    target, GetForegroundWindow() as usize as u64, Some(seq), GetClipboardSequenceNumber(),
+                );
+            let dispatched = if ready {
                 let mk_key = |vk: u16, up: bool| INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
@@ -2263,9 +2284,11 @@ pub mod win32 {
                     inputs.len() as u32,
                     inputs.as_ptr(),
                     size_of::<INPUT>() as i32,
-                );
-            }
-            Some(seq)
+                ) == inputs.len() as u32
+            } else {
+                false
+            };
+            Some((seq, dispatched))
         }
     }
 

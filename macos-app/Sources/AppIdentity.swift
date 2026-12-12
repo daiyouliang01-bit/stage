@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+#if MACSTAGE_TESTING
+enum StageTestPaths {
+  static let root: URL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("MacStageTests-" + UUID().uuidString, isDirectory: true)
+}
+#endif
+
 enum EntityID {
   static let antigravity = "agent-antigravity", claude = "agent-claude", omp = "agent-omp", wechat = "app-wechat", chrome = "app-chrome"
   static let defaultRibbon: [String] = [], spatialPriority: [String] = []
@@ -47,8 +54,12 @@ enum AppPaths {
   }
 
   static let recoveryJournalPath: String = {
+    #if MACSTAGE_TESTING
+    return StageTestPaths.root.appendingPathComponent("viewport-journal.json").path
+    #else
     let fm = FileManager.default, base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
     let dir = base.appendingPathComponent("MacStage/Recovery", isDirectory: true); try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir.appendingPathComponent("viewport-journal.json").path
+    #endif
   }()
 }

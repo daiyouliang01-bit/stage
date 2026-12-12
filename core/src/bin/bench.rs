@@ -378,6 +378,7 @@ fn main() {
         let entry = JournalEntry {
             entity_id: "app-chrome".to_string(),
             pid: 4242,
+            process_started_at: None,
             bundle_id: Some("chrome.exe".to_string()),
             window_handle: Some(0xBEEF),
             window_title: "Chrome".to_string(),

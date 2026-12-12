@@ -498,7 +498,7 @@ final class PerimeterStageController: ObservableObject {
     lastRibbonSlotRect = stageSlotRect; let maxCols = max(1, min(3, store.ribbonMaxColumns))
     let fitted = (precomputedFit != nil && prevStageSlotRect == stageSlotRect && prevStageSlotRect.width > 0 ? precomputedFit : nil) ?? store.ribbonFittedLayout(slot: stageSlotRect, offset: store.ribbonOffset, currentCap: max(1, min(maxCols, store.ribbonEffectiveColumns)), anchorId: store.ribbonAnchorEntityId ?? store.activeEntityId)
     let vp = fitted.viewport; setIfChanged(&store.ribbonEffectiveColumns, vp.cap); setIfChanged(&store.ribbonOffset, vp.offset); setIfChanged(&store.ribbonIds, vp.visibleIds)
-    let byId = Dictionary(store.entities.lazy.filter { $0.windowCount > 0 && $0.pid > 0 }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), ribbonList = vp.visibleIds.compactMap { byId[$0] }
+    let byId = Dictionary(store.ribbonWindowedEntities().filter { $0.windowCount > 0 && $0.pid > 0 && !store.tilingEngine.wasReturned($0) }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), ribbonList = vp.visibleIds.compactMap { byId[$0] }
     let fitNote = fitted.isReduced ? "reduced-\(fitted.desiredCap)->\(vp.cap)-\(Int(stageSlotRect.width))" : ""
     if fitNote != lastRibbonFitNote {
       lastRibbonFitNote = fitNote

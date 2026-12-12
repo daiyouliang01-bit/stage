@@ -110,10 +110,12 @@ extension MissionStore {
     case .rejected(let reason):
       showToast("无法安全退出 \(entity.name)（\(reason)）"); return
     }
-    _ = tilingEngine.releaseBorrowedWindowForQuit(entityId: entity.id, pid: pid)
-    _ = tilingEngine.releaseSlotReservation(entityId: entity.id, bundleId: "", pid: pid)
-    if spatialPeekEntityId == entity.id { closeSpatialPeek(restoreWindow: false) }
-    let ok = NSRunningApplication(processIdentifier: pid)?.terminate() ?? false
+    guard let target = NSRunningApplication(processIdentifier: pid) else { return }
+    let ok = target.terminate()
+    if target.isTerminated {
+      _ = tilingEngine.releaseBorrowedWindowForQuit(entityId: entity.id, pid: pid)
+      if spatialPeekEntityId == entity.id { closeSpatialPeek(restoreWindow: false) }
+    }
     showToast(ok ? "已请求退出 \(entity.name)" : "未能退出 \(entity.name)（进程可能已结束）")
     Task { [weak self] in
       try? await Task.sleep(nanoseconds: 350_000_000)
@@ -125,7 +127,7 @@ extension MissionStore {
 
   private func windowedEntityMap() -> (ordered: [StageEntity], byId: [String: StageEntity]) {
     let now = ProcessInfo.processInfo.systemUptime, hasRes = !tilingEngine.slotReservations.isEmpty
-    let alive = entities.filter { e in
+    let alive = entities.compactMap { latestWindow(for: $0) }.filter { e in
       (e.windowCount > 0 && e.pid > 0) || (hasRes && (e.isRunning || e.pid > 0) && tilingEngine.isSlotReserved(entityId: e.id, bundleId: e.bundleId, pid: pid_t(e.pid), now: now))
     }
     let byId = Dictionary(alive.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -143,7 +145,7 @@ extension MissionStore {
   }
   func ribbonFittedLayout(slot: CGRect? = nil, offset: Int? = nil, currentCap: Int? = nil, anchorId: String? = nil) -> RibbonStrip.FittedViewport {
     let (win, byId) = windowedEntityMap()
-    return RibbonStrip.fitViewport(allIds: win.map(\.id), pinnedIds: ribbonPinnedIds, desiredCap: max(1, min(3, ribbonMaxColumns)), currentCap: currentCap, offset: offset ?? ribbonOffset, anchorId: anchorId, slot: slot ?? perimeterStage.lastRibbonSlotRect, minWidthForId: { [weak self] id in guard let self, let e = byId[id] else { return 0 }; return self.tilingEngine.knownMinWidth(for: e) })
+    return RibbonStrip.fitViewport(allIds: win.filter { !tilingEngine.wasReturned($0) }.map(\.id), pinnedIds: ribbonPinnedIds, desiredCap: max(1, min(3, ribbonMaxColumns)), currentCap: currentCap, offset: offset ?? ribbonOffset, anchorId: anchorId, slot: slot ?? perimeterStage.lastRibbonSlotRect, minWidthForId: { [weak self] id in guard let self, let e = byId[id] else { return 0 }; return self.tilingEngine.knownMinWidth(for: e) })
   }
   private func applyFittedRibbon(_ f: RibbonStrip.FittedViewport) { if ribbonEffectiveColumns != f.viewport.cap { ribbonEffectiveColumns = f.viewport.cap }; if ribbonOffset != f.viewport.offset { ribbonOffset = f.viewport.offset }; if ribbonIds != f.viewport.visibleIds { ribbonIds = f.viewport.visibleIds } }
   @discardableResult private func commitRibbonChange(anchorId: String?, offset: Int? = nil, currentCap: Int? = nil, syncCapture: Bool = true) -> RibbonStrip.FittedViewport {
@@ -157,12 +159,14 @@ extension MissionStore {
   }
   func ribbonOrderedEntities() -> [StageEntity] { ribbonDisplaySnapshot().ordered }
   func selectEntity(_ id: String) {
+    tilingEngine.allowReborrow(id)
     if activeEntityId != id { activeEntityId = id }
     recordEntityUse(id)
     if viewMode == .stage { lastManualFocusSelectAt = Date(); ribbonAnchorEntityId = id; perimeterStage.markProgrammaticSwitch(); let fitted = ribbonFittedLayout(currentCap: max(1, min(ribbonMaxColumns, ribbonEffectiveColumns)), anchorId: id); applyFittedRibbon(fitted); bringToFront(id); perimeterStage.syncStageLayout(forceRetile: true, precomputedFit: fitted) }
     else { bringToFront(id) }; syncCaptureTargets()
   }
   func enterStageAndFocus(_ entityId: String, columns: Int) {
+    tilingEngine.allowReborrow(entityId)
     let c = max(1, min(3, columns))
     if spatialPeekEntityId != nil { closeSpatialPeek(restoreWindow: false) }
     pendingDeminiaturizeMode = nil
@@ -241,7 +245,7 @@ extension MissionStore {
   }
   func scrollRibbon(delta: Int, silentAtEdge: Bool = false) { let cur = ribbonViewport(), next = RibbonStrip.step(in: cur, delta: delta); if next == cur.offset { if !silentAtEdge && cur.maxOffset > 0 { showToast(delta < 0 ? "已在连排最前排" : "已在连排最末尾") }; return }; setRibbonOffset(next, focusEdge: delta) }
   func scrollRibbonToFront() { setRibbonOffset(0, focusEdge: -1) }
-  func focusRibbonEntity(_ entityId: String) { if activeEntityId != entityId { activeEntityId = entityId }; ribbonAnchorEntityId = entityId; lastManualFocusSelectAt = Date(); recordEntityUse(entityId); commitRibbonChange(anchorId: entityId) }
+  func focusRibbonEntity(_ entityId: String) { tilingEngine.allowReborrow(entityId); if activeEntityId != entityId { activeEntityId = entityId }; ribbonAnchorEntityId = entityId; lastManualFocusSelectAt = Date(); recordEntityUse(entityId); commitRibbonChange(anchorId: entityId) }
   func capabilityBadge(for entity: StageEntity) -> String? { tilingEngine.capabilityBadge(for: entity) }
   func capabilityBadge(for entityId: String) -> String? { tilingEngine.capabilities(for: entityId, bundleId: entities.first { $0.id == entityId }?.bundleId ?? "").constraintBadgeText }
   func resetWindowCapabilities(for entity: StageEntity) { resetCapability(for: entity.id, bundleId: entity.bundleId, label: entity.windowBadge ?? entity.name) }
@@ -249,8 +253,16 @@ extension MissionStore {
     let e = entities.first { $0.id == entityId }, bid = bundleId ?? e?.bundleId ?? "", name = label ?? e.map { $0.windowBadge ?? $0.name }
     tilingEngine.resetCapabilities(for: entityId, bundleId: bid); showToast(name.map { "已重置「\($0)」的窗口适配学习" } ?? "已重置窗口适配学习"); if viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
   }
-  @discardableResult func returnSingleBorrowedWindow(_ entityId: String) -> Bool { let l = entityLabel(entityId); guard tilingEngine.returnSingleWindow(entityId: entityId) else { showToast("「\(l)」当前没有已借出的原位记录"); return false }; showToast("已将「\(l)」归还到原始位置与尺寸"); return true }
-  func adoptExternalEntity(_ entityId: String) { guard viewMode == .stage, isPerimeterStageActive, entities.contains(where: { $0.id == entityId && $0.windowCount > 0 && $0.pid > 0 }) else { return }; perimeterStage.markProgrammaticSwitch(); focusRibbonEntity(entityId) }
+  @discardableResult func returnSingleBorrowedWindow(_ entityId: String) -> Bool {
+    let label = entityLabel(entityId)
+    let queued = tilingEngine.returnSingleWindow(entityId: entityId) { [weak self] in
+      self?.showToast("「\(label)」归还失败，已保留原位记录，可重试")
+    }
+    if queued && viewMode == .stage { perimeterStage.syncStageLayout(forceRetile: true) }
+    showToast(queued ? "已请求归还「\(label)」" : "「\(label)」当前没有已借出的原位记录")
+    return queued
+  }
+  func adoptExternalEntity(_ entityId: String) { guard viewMode == .stage, isPerimeterStageActive, entities.contains(where: { $0.id == entityId && $0.windowCount > 0 && $0.pid > 0 && !tilingEngine.wasReturned($0) }) else { return }; perimeterStage.markProgrammaticSwitch(); focusRibbonEntity(entityId) }
 
   nonisolated static func compactColdLaunchDelays(_ raw: [TimeInterval], maxSteps: Int = 5, maxTotalSeconds: TimeInterval = 2.4) -> [TimeInterval] {
     let capSteps = max(1, maxSteps)

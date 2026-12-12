@@ -133,6 +133,12 @@ final class WindowVideoSinkLayerHost {
   }
 }
 
+enum StreamCallback {
+  static func belongsToCurrentStream(_ incoming: AnyObject, _ current: AnyObject?, accepting: Bool) -> Bool {
+    accepting && current === incoming
+  }
+}
+
 private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private enum Phase { case idle, starting, running, stopping, stopped }
   private struct State {
@@ -328,7 +334,7 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
   func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
     guard type == .screen else { return }
     let meta: (CGSize, UInt64)? = stateLock.withLock {
-      guard (state.phase == .running || state.phase == .starting), state.stream === stream else { return nil }
+      guard StreamCallback.belongsToCurrentStream(stream, state.stream, accepting: state.phase == .running || state.phase == .starting) else { return nil }
       return (state.windowSize, state.hostGen)
     }
     guard let (winSize, hostGen) = meta,
@@ -340,12 +346,14 @@ private final class ManagedWindowStream: NSObject, SCStreamOutput, SCStreamDeleg
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    let fb: Task<Void, Never>? = stateLock.withLock {
-      guard state.stream === stream || state.phase == .starting || state.phase == .running else { return nil }
+    let stopped: (accepted: Bool, fallback: Task<Void, Never>?) = stateLock.withLock {
+      guard StreamCallback.belongsToCurrentStream(stream, state.stream, accepting: state.phase == .running || state.phase == .starting)
+      else { return (false, nil) }
       let f = state.fallbackTask; state.stream = nil; state.fallbackTask = nil; state.generation &+= 1; state.phase = .stopped
-      return f
+      return (true, f)
     }
-    fb?.cancel()
+    guard stopped.accepted else { return }
+    stopped.fallback?.cancel()
     try? stream.removeStreamOutput(self, type: .screen)
     onDidStop?(error)
   }

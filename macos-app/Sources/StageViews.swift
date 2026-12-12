@@ -255,16 +255,20 @@ private struct SpatialFloatingCard: View {
   }
 }
 private struct SpatialCardInlineComposer: View {
-  @EnvironmentObject var store: MissionStore; let entity: StageEntity; @State private var draft = ""
+  @EnvironmentObject var store: MissionStore; let entity: StageEntity
+  private var draft: Binding<String> { store.delivery.draft(.init(entity)) }
   var body: some View {
-    let p = StagePalette(theme: store.theme), canSend = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let p = StagePalette(theme: store.theme), canSend = !store.delivery.isBusy(entity.id) && !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     HStack(spacing: 6) {
-      TextField("回复 \(entity.name)…", text: $draft).textFieldStyle(.plain).font(.system(size: 11.5)).foregroundColor(p.textPrimary).onSubmit { submit() }
+      TextField("回复 \(entity.name)…", text: draft).textFieldStyle(.plain).font(.system(size: 11.5)).foregroundColor(p.textPrimary).onSubmit { submit() }
       Button(store.sendKeyStyle(for: entity.id).shortLabel) { store.cycleSendKeyStyle(for: entity.id) }.buttonStyle(.plain).stagePill(fg: p.textSecondary, bg: p.inputBg, size: 9.5, design: .monospaced, hPad: 6, vPad: 2.5)
       Button(action: submit) { Image(systemName: "paperplane.fill").font(.system(size: 10, weight: .semibold)).foregroundColor(p.onAccent).padding(5).background(canSend ? p.accent : p.textMuted, in: Circle()) }.buttonStyle(.plain).disabled(!canSend)
     }.padding(.horizontal, 10).frame(maxWidth: .infinity, maxHeight: .infinity).background(p.cardBg.opacity(0.85))
   }
-  private func submit() { let txt = draft.trimmingCharacters(in: .whitespacesAndNewlines); guard !txt.isEmpty else { return }; if store.sendMessage(to: entity, text: txt, autoActivate: false) { draft = "" } }
+  private func submit() {
+    guard !store.delivery.isBusy(entity.id) else { return }
+    store.sendMessage(to: entity, text: draft.wrappedValue, autoActivate: false)
+  }
 }
 
 struct EntityCardContentView: View {

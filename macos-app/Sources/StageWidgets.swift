@@ -107,7 +107,10 @@ private struct ROICropEditorContent: View {
 struct SendPayload { var filePath: String?; var image: NSImage?; var text: String?; var title: String }
 struct SendToTargetPanel: View {
   @EnvironmentObject var store: MissionStore; let payload: SendPayload; var onDone: () -> Void; var onBack: (() -> Void)? = nil
-  @State private var selectedId: String? = nil; @State private var note = ""
+  @State private var selectedId: String? = nil
+  private func note(for entity: StageEntity) -> Binding<String> {
+    store.delivery.draft(.init(entity), attachment: payload.filePath ?? payload.text ?? payload.title)
+  }
   var body: some View {
     let p = StagePalette(theme: store.theme), list = store.entities.filter { $0.windowCount > 0 || $0.hasCliRunner }.sorted { ($0.kind == .agent) != ($1.kind == .agent) ? ($0.kind == .agent) : ($0.name.localizedStandardCompare($1.name) == .orderedAscending) }, chosen = list.first(where: { $0.id == selectedId })
     VStack(alignment: .leading, spacing: 10) {
@@ -130,11 +133,15 @@ struct SendToTargetPanel: View {
           }.buttonStyle(.plain)
         } } }.frame(height: min(240, CGFloat(max(1, list.count)) * 30 + 4))
       }
-      TextField("附带一句话（可选，回车发送）", text: $note, axis: .vertical).textFieldStyle(.roundedBorder).font(.system(size: 11.5)).lineLimit(1...4).onSubmit { if chosen != nil { send(chosen) } }
-      HStack { Spacer(); Button("取消", action: onDone).keyboardShortcut(.cancelAction); Button(chosen.map { "发送到 \($0.name)" } ?? "先选择目标") { send(chosen) }.buttonStyle(.borderedProminent).disabled(chosen == nil) }.font(.system(size: 11.5))
+      TextField("附带一句话（可选，回车发送）", text: chosen.map { note(for: $0) } ?? .constant(""), axis: .vertical).textFieldStyle(.roundedBorder).font(.system(size: 11.5)).lineLimit(1...4).onSubmit { if chosen != nil { send(chosen) } }
+      HStack { Spacer(); Button("取消", action: onDone).keyboardShortcut(.cancelAction); Button(chosen.map { "发送到 \($0.name)" } ?? "先选择目标") { send(chosen) }.buttonStyle(.borderedProminent).disabled(chosen == nil || chosen.map { store.delivery.isBusy($0.id) } == true) }.font(.system(size: 11.5))
     }.padding(14).frame(width: 320).onAppear { if selectedId == nil { selectedId = [store.lastSendTargetId, store.activeEntityId].first(where: { id in list.contains(where: { $0.id == id }) }) ?? list.first?.id } }
   }
-  private func send(_ t: StageEntity?) { guard let t else { return }; store.deliverPayloadToEntity(entity: t, filePath: payload.filePath, image: payload.image, text: payload.text, note: note); onDone() }
+  private func send(_ t: StageEntity?) {
+    guard let t, !store.delivery.isBusy(t.id) else { return }
+    store.deliverPayloadToEntity(entity: t, filePath: payload.filePath, image: payload.image, text: payload.text, note: note(for: t).wrappedValue)
+    onDone()
+  }
 }
 struct SendToButton: View {
   @EnvironmentObject var store: MissionStore; let payload: SendPayload; @State private var open = false; @State private var popoverToken = UUID()
@@ -153,41 +160,30 @@ struct SendToButton: View {
 }
 struct FloatingHUDComposer: View {
   @EnvironmentObject var store: MissionStore; let entity: StageEntity; var compact: Bool = false; var shortPlaceholder: Bool = false; var onDidSend: (() -> Void)? = nil
-  @State private var draftText = ""; @State private var draftsByEntity: [String: String] = [:]
+  private var draftText: Binding<String> { store.delivery.draft(.init(entity)) }
   var body: some View {
-    let p = StagePalette(theme: store.theme), isPureCli = (entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner), keyStyle = store.sendKeyStyle(for: entity.id), canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let p = StagePalette(theme: store.theme), isPureCli = (entity.kind == .agent && entity.windowCount == 0 && entity.hasCliRunner), keyStyle = store.sendKeyStyle(for: entity.id), canSend = !store.delivery.isBusy(entity.id) && !draftText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let ph = shortPlaceholder ? "发给 \(entity.name)…" : (isPureCli ? "直接向 \(entity.name) CLI 下发指令…" : (compact ? "直发到 \(entity.name) 对话框…" : "向 \(entity.name) 输入并\(keyStyle == .pasteOnly ? "填入" : "发送")…"))
     VStack(spacing: 6) {
-      if isPureCli, let latest = store.messages(for: entity).last, latest.role == "assistant" { HStack(spacing: 8) { Circle().fill(latest.status == "streaming" ? p.accent : p.liveGreen).frame(width: 6, height: 6); Text(latest.text).font(.system(size: 11, design: .monospaced)).foregroundColor(p.textPrimary).lineLimit(2); Spacer() }.padding(.horizontal, 12).padding(.vertical, 7).stageSurface(palette: p, radius: 14, fill: p.cardElevatedBg, material: true) }
+      if !shortPlaceholder, isPureCli, let latest = store.messages(for: entity).last, latest.role == "assistant" { HStack(spacing: 8) { Circle().fill(latest.status == "streaming" ? p.accent : p.liveGreen).frame(width: 6, height: 6); Text(latest.text).font(.system(size: 11, design: .monospaced)).foregroundColor(p.textPrimary).lineLimit(2); Spacer() }.padding(.horizontal, 12).padding(.vertical, 7).stageSurface(palette: p, radius: 14, fill: p.cardElevatedBg, material: true) }
       HStack(spacing: 7) {
         RealAppIconView(appPath: entity.appPath, bundleId: entity.bundleId, fallbackName: entity.name, size: compact ? 20 : 22, cornerRadius: 6)
-        TextField(ph, text: $draftText).textFieldStyle(.plain).font(.system(size: compact ? 11.5 : 12.5)).foregroundColor(p.textPrimary).onSubmit { submitDraft() }
+        TextField(ph, text: draftText).textFieldStyle(.plain).font(.system(size: compact ? 11.5 : 12.5)).foregroundColor(p.textPrimary).onSubmit { submitDraft() }
         if !isPureCli {
-          if !store.isAccessibilityAuthorized { Button(compact ? "需辅助权限" : "开启自动发送权限") { store.requestAccessibilityAuth() }.buttonStyle(.plain).stagePill(fg: p.urgentAmber, bg: p.urgentAmber.opacity(0.16), size: 10, weight: .semibold, hPad: 7, vPad: 3.5) }
+          if !store.isAccessibilityAuthorized { Button { store.requestAccessibilityAuth() } label: {
+            if shortPlaceholder { Image(systemName: "accessibility").accessibilityLabel("开启自动发送权限") }
+            else { Text(compact ? "需辅助权限" : "开启自动发送权限") }
+          }.help("开启辅助功能权限以自动发送").buttonStyle(.plain).stagePill(fg: p.urgentAmber, bg: p.urgentAmber.opacity(0.16), size: 10, weight: .semibold, hPad: 7, vPad: 3.5) }
           Button(keyStyle.shortLabel) { store.cycleSendKeyStyle(for: entity.id) }.buttonStyle(.plain).stagePill(fg: p.textSecondary, bg: p.inputBg, size: 10, design: .monospaced, hPad: 7, vPad: 4).help("切换发送快捷键")
         }
         if isPureCli && entity.isStreaming { Button { store.cancelAgentRun(entity.id) } label: { Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold)).foregroundColor(.white).padding(6.5).background(p.dangerRed, in: Circle()) }.buttonStyle(.plain) }
         Button(action: submitDraft) { Image(systemName: "paperplane.fill").font(.system(size: 11, weight: .semibold)).foregroundColor(p.onAccent).padding(compact ? 6 : 7.5).background(canSend ? p.accent : p.textMuted, in: Circle()) }.buttonStyle(.plain).disabled(!canSend)
-      }.padding(.horizontal, compact ? 10 : 12).padding(.vertical, compact ? 6 : 8).stageCapsule(palette: p, fill: p.cardElevatedBg, material: true, border: p.rimHighlight.opacity(0.55))
-    }
-    .onChange(of: entity.id) { oldId, newId in
-      if !oldId.isEmpty {
-        if draftText.isEmpty { draftsByEntity.removeValue(forKey: oldId) }
-        else {
-          if draftsByEntity.count >= 24, let victim = draftsByEntity.keys.first(where: { $0 != oldId && $0 != newId }) { draftsByEntity.removeValue(forKey: victim) }
-          draftsByEntity[oldId] = draftText
-        }
-      }
-      draftText = draftsByEntity[newId] ?? ""
+      }.padding(.horizontal, compact ? 10 : 12).padding(.vertical, shortPlaceholder ? 3 : (compact ? 6 : 8)).stageCapsule(palette: p, fill: p.cardElevatedBg, material: true, border: p.rimHighlight.opacity(0.55))
     }
   }
   private func submitDraft() {
-    let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    let accepted = store.sendMessage(to: entity, text: text)
-    guard accepted else { return }
-    draftText = ""
-    draftsByEntity.removeValue(forKey: entity.id)
+    guard !store.delivery.isBusy(entity.id), store.sendMessage(to: entity, text: draftText.wrappedValue) else { return }
+    // A dispatched shortcut is not a receipt. Keep the text available even if the panel closes.
     if let onDidSend { onDidSend() }
     else if let panel = NSApp.keyWindow as? NSPanel { panel.makeFirstResponder(nil); panel.resignKey() }
   }

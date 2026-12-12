@@ -26,6 +26,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct JournalEntry {
     pub entity_id: String,
     pub pid: u32,
+    /// Windows process creation FILETIME. Legacy records may predate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_at: Option<u64>,
     #[serde(default)]
     pub bundle_id: Option<String>,
     /// Platform window identifier (`CGWindowID` on macOS, `HWND as u64` on Windows).
@@ -142,6 +145,12 @@ impl WindowJournal {
         self.entries.remove(entity_id)
     }
 
+    /// Check the per-window generation before performing any external effects.
+    pub fn return_candidate(&self, id: &str, expected: u64) -> Option<&JournalEntry> {
+        if *self.generations.get(id)? > expected { return None; }
+        self.entries.get(id)
+    }
+
     /// Generation-guarded return: removes the journal entry ONLY if no newer generation re-borrowed
     /// the same window after `expected_generation`.
     pub fn mark_returned_if_generation(
@@ -149,12 +158,8 @@ impl WindowJournal {
         entity_id: &str,
         expected_generation: u64,
     ) -> Option<JournalEntry> {
-        let recorded_gen = self.generations.get(entity_id).copied()?;
-        if recorded_gen > expected_generation {
-            return None;
-        }
-        self.generations.remove(entity_id);
-        self.entries.remove(entity_id)
+        self.return_candidate(entity_id, expected_generation)?;
+        self.mark_returned(entity_id)
     }
 
     /// Drains all entries deterministically (sorted by `entity_id`) for restoration.
@@ -203,13 +208,8 @@ impl WindowJournal {
             return Err(e);
         }
 
-        #[cfg(windows)]
-        {
-            // On Windows, fs::rename fails if target exists; replace cleanly.
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-        }
+        // Never unlink the previous snapshot before replacement. If rename
+        // fails, leave the last committed generation available for recovery.
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
@@ -218,14 +218,30 @@ impl WindowJournal {
     }
 
     /// Loads a journal file from disk, supporting both map format (`{ entityId: JournalEntry }`)
-    /// and legacy single-entry format (`JournalEntry`). Filters out invalid/corrupt entries.
+    /// and legacy single-entry format. A damaged snapshot must never become an empty,
+    /// writable journal and silently overwrite a previous borrow.
     pub fn load_from_disk(path: &Path) -> io::Result<Self> {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(e) => return Err(e),
         };
-        Ok(Self::from_json_bytes(&bytes))
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid window journal");
+        let mut journal = Self::new();
+        if let Ok(map) = serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
+            for (id, entry) in map {
+                if id != entry.entity_id || !journal.record_borrow(entry) {
+                    return Err(invalid());
+                }
+            }
+        } else {
+            let single = serde_json::from_slice::<JournalEntry>(bytes).map_err(|_| invalid())?;
+            if !journal.record_borrow(single) {
+                return Err(invalid());
+            }
+        }
+        Ok(journal)
     }
 
     /// Parses journal JSON bytes (map or legacy single entry), returning an empty journal on corrupt input.
@@ -243,7 +259,8 @@ impl WindowJournal {
         journal
     }
 
-    /// Loads entries for crash recovery and deletes the journal file once captured.
+    /// Destructive ownership transfer for callers explicitly taking custody of all entries.
+    /// OS restore paths must instead load, apply, and acknowledge only confirmed returns.
     pub fn recover_and_clear_file(path: &Path) -> io::Result<Vec<JournalEntry>> {
         let mut journal = Self::load_from_disk(path)?;
         let entries = journal.take_all_for_restore();

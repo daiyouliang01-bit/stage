@@ -211,8 +211,16 @@ extension MissionStore {
   func leaveAutoArrangeForManualEdit() { guard spatialAutoArrange else { return }; setSpatialAutoArrange(false); showToast("已切到手动布局，点右上「自动排布」可恢复") }
 
   private func withEntityAXWindow(_ e: StageEntity, _ body: @escaping @Sendable (AXUIElement?) -> Void) {
-    let pid = pid_t(e.pid), title = e.windowTitle, wid = e.windowId, hint = e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
-    DispatchQueue.global(qos: .userInitiated).async { body(AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: hint, windowId: wid)) }
+    guard let e = latestWindow(for: e), e.pid > 0, let pid = pid_t(exactly: e.pid),
+          let wid = e.windowId, wid > 0, UInt32(exactly: wid) != nil else { body(nil); return }
+    let title = e.windowTitle, hint = e.windowBounds.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+    DispatchQueue.global(qos: .userInitiated).async {
+      var owner: pid_t = 0
+      guard let window = AXWindowGateway.findWindow(pid: pid, windowTitle: title, boundsHint: hint, windowId: wid),
+            AXUIElementGetPid(window, &owner) == .success, owner == pid,
+            AXWindowGateway.windowID(of: window).map(Int.init) == wid else { body(nil); return }
+      body(window)
+    }
   }
   func closeEntityWindow(_ entity: StageEntity) {
     guard entity.pid > 0, entity.windowCount > 0 else { return }
@@ -239,9 +247,7 @@ extension MissionStore {
         guard let self, !self.hasShutDown else { return }
         if ok {
           if self.spatialPeekEntityId == entityId { self.closeSpatialPeek(restoreWindow: false) }
-          _ = self.tilingEngine.releaseBorrowedWindowForQuit(entityId: entityId, pid: pid)
-          _ = self.tilingEngine.releaseSlotReservation(entityId: entityId, bundleId: "", pid: pid)
-          self.showToast("已关闭「\(name)」的窗口")
+          self.showToast("已请求关闭「\(name)」的窗口")
           Task { [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let self, !self.hasShutDown else { return }
@@ -265,12 +271,13 @@ extension MissionStore {
 
   func openSpatialPeek(_ entityId: String) {
     guard viewMode == .spatial, !isPerimeterStageActive, let e = entities.first(where: { $0.id == entityId }) else { return }
-    guard e.windowCount > 0, e.pid > 0 else { showToast("\(e.name) 没有可放大的窗口，双击可进入聚焦"); return }; guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能放大真实窗口"); return }
+    guard let live = latestWindow(for: e), live.windowCount > 0, live.pid > 0 else { showToast("\(e.name) 没有可放大的窗口，双击可进入聚焦"); return }; guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能放大真实窗口"); return }
     guard let vf = (tilingEngine.mainMacStageWindow()?.screen ?? NSScreen.main)?.visibleFrame else { return }
     let w = min(vf.width * 0.78, 1500), h = min(vf.height * 0.86, 1000), rect = NSRect(x: vf.midX - w / 2, y: vf.midY - h / 2, width: w, height: h)
+    tilingEngine.allowReborrow(entityId)
     recordEntityUse(entityId); if activeEntityId != entityId { activeEntityId = entityId }; bringToFront(entityId); spatialPeekEntityId = entityId; tilingEngine.isSpatialPeekActive = true
     if spatialPeekActivateObserver == nil { spatialPeekActivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { guard let self, !self.hasShutDown, self.viewMode == .spatial, !self.isPerimeterStageActive else { return }; self.closeSpatialPeek() } } }
-    tilingEngine.tileRealWindows(slots: [(e, rect)], activeEntityId: entityId, activateTargetApp: true)
+    tilingEngine.tileRealWindows(slots: [(live, rect)], activeEntityId: entityId, activateTargetApp: true)
   }
   func closeSpatialPeek(restoreWindow: Bool = true) {
     guard spatialPeekEntityId != nil else { return }; spatialPeekEntityId = nil; tilingEngine.isSpatialPeekActive = false
