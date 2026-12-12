@@ -32,6 +32,8 @@ enum SystemTestMain {
     QuotaSnapshotProperties.run()
     DeliveryProperties.run()
     RecoveryProperties.run()
+    FitLiveProperties.run()
+    DragLiveProperties.run()
     print("\nSystem PBT: \(PBT.passedProperties)/\(PBT.totalProperties) properties passed (\(PBT.totalCasesRun) randomized+adversarial checks), \(PBT.failures.count) failed")
     for f in PBT.failures {
       print("  FAIL \(f)")

@@ -286,7 +286,7 @@ extension MissionStore {
     _ = tilingEngine.reserveSlot(entityId: curEnt?.id, bundleId: curEnt?.bundleId ?? "", pid: pid, slotIndex: slotIdx)
     windowReplacementTask?.cancel()
     windowReplacementTask = Task { [weak self] in
-      guard let self, !self.hasShutDown else { return }; await self.refreshEntities(); guard !Task.isCancelled, !self.hasShutDown, self.viewMode == .stage, self.isPerimeterStageActive else { return }; let win = self.ribbonWindowedEntities()
+      guard let self, !self.hasShutDown else { return }; await self.refreshEntities(); guard !Task.isCancelled, !self.hasShutDown, self.viewMode == .stage, self.isPerimeterStageActive else { return }; let win = self.ribbonWindowedEntities().filter { !self.tilingEngine.wasReturned($0) }
       if let e = win.first(where: { $0.windowId == newWindowId }) ?? win.first(where: { $0.pid == Int(pid) && self.ribbonDisplayedIds.contains($0.id) }) ?? win.first(where: { $0.pid == Int(pid) }) {
         if newWindowId > 0 { _ = self.tilingEngine.bindSlotReservation(entityId: e.id, bundleId: e.bundleId, pid: pid, windowId: newWindowId) }
         self.tilingEngine.invalidateWindowAndReconcileCapabilities(pid: pid, entityId: e.id, bundleId: e.bundleId, liveSize: newRect.size); self.perimeterStage.markProgrammaticSwitch()

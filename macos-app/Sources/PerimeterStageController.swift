@@ -130,7 +130,8 @@ final class PerimeterStageController: ObservableObject {
         let col = rawCol.standardized
         if col.width > 0, col.height > 0 {
           if escaped(r, col) { return (w.wid, w.pid, r) }
-          if r.width < col.width * 0.55 || r.height < col.height * 0.50 {
+          let undersized = windowSlotRects[w.wid] != nil && max(col.width - r.width, col.height - r.height) > max(m, 12)
+          if undersized || r.width < col.width * 0.55 || r.height < col.height * 0.50 {
             if let rawFit = windowFittedRects[w.wid] ?? settledFittedRects[w.pid], StageLayout.isFiniteRect(rawFit) {
               let fit = rawFit.standardized, tol = max(m, 12)
               if abs(r.minX - fit.minX) <= tol && abs(r.minY - fit.minY) <= tol && abs(r.width - fit.width) <= tol && abs(r.height - fit.height) <= tol { continue }
@@ -266,6 +267,21 @@ final class PerimeterStageController: ObservableObject {
 
   init(store: MissionStore) {
     self.store = store
+    store.tilingEngine.onStageWindowsChanged = { [weak self] lost in
+      guard let self, self.isActive, !self.isStageSuspended else { return }
+      if let anchor = self.store.ribbonAnchorEntityId, lost.contains(anchor) { self.store.ribbonAnchorEntityId = nil }
+      if lost.contains(self.store.activeEntityId) {
+        let remaining = self.store.ribbonDisplayedIds.first { !lost.contains($0) }
+        let next = self.store.ribbonFittedLayout(anchorId: remaining).viewport.visibleIds.first
+        self.store.activeEntityId = remaining ?? next ?? ""
+      }
+      Task { @MainActor [weak self] in
+        guard let self, self.isActive else { return }
+        await self.store.refreshEntities()
+        guard self.isActive, !self.isStageSuspended, !self.store.hasShutDown else { return }
+        self.syncStageLayout(forceRetile: true)
+      }
+    }
     store.tilingEngine.onNativeFullScreenSkipped = { [weak store] _, name in store?.showToast("「\(name)」正处于 macOS 原生全屏，退出全屏后可编入舞台") }
     screenParamsObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.handleScreenParametersChanged() } }
     let specs: [(NSNotification.Name, @MainActor (PerimeterStageController, Notification) -> Void)] = [
@@ -531,7 +547,7 @@ final class PerimeterStageController: ObservableObject {
       applyBackdropTransitionAction(fallbackAction)
     }
     CATransaction.commit()
-    let sig = [store.viewMode.rawValue, "display:\(store.activeStageDisplayID ?? 0)", "top:\(Int(topBarH))", store.activeEntityId, targetSlots.map { "\($0.entity.id):\(Int($0.appKitRect.minX)),\(Int($0.appKitRect.minY)),\(Int($0.appKitRect.width))x\(Int($0.appKitRect.height))" }.joined(separator: ";")].joined(separator: "|")
+    let sig = [store.viewMode.rawValue, "display:\(store.activeStageDisplayID ?? 0)", "top:\(Int(topBarH))", store.activeEntityId, targetSlots.map { "\($0.entity.id):\($0.entity.pid):\($0.entity.windowId ?? 0):\(Int($0.appKitRect.minX)),\(Int($0.appKitRect.minY)),\(Int($0.appKitRect.width))x\(Int($0.appKitRect.height))" }.joined(separator: ";")].joined(separator: "|")
     if let did = resolvedDisplayID { lastFastSyncKey = makeFastSyncKey(screen: screen, displayID: did) }
     guard forceRetile || sig != lastLayoutSignature else { return }; lastLayoutSignature = sig
     let incomingSet = Set(wellIds), colChanged = (lastTiledColumnCount != store.ribbonEffectiveColumns); lastTiledColumnCount = store.ribbonEffectiveColumns
@@ -549,7 +565,15 @@ final class PerimeterStageController: ObservableObject {
     )
     applyBackdropTransitionAction(preTileAction)
     CATransaction.commit()
-    guard !targetSlots.isEmpty else { return }
+    guard !targetSlots.isEmpty else {
+      tiledPids.removeAll()
+      tiledOwnerNames.removeAll()
+      tiledBundleIds.removeAll()
+      tiledAppPathPrefixes.removeAll()
+      relatedPidsDirty = true
+      lastTiledEntityRectById.removeAll()
+      return
+    }
     tiledPids = Set(targetSlots.map { pid_t($0.entity.pid) }); tiledOwnerNames = Set(targetSlots.map(\.entity.name)); tiledBundleIds = Set(targetSlots.compactMap { $0.entity.bundleId.isEmpty ? nil : $0.entity.bundleId })
     tiledAppPathPrefixes = targetSlots.compactMap { $0.entity.appPath.flatMap { $0.hasSuffix(".app") ? $0 + "/" : nil } }; relatedPidsDirty = true
     let targetRects = targetSlots.map(\.appKitRect), activeVeilGen: Int? = needsVeil ? beginMorphVeil(prevSlot: prevStageSlotRect, layout: layout, slots: targetSlots, toRects: targetRects, entityIds: wellIds) : { if panels[.transitionVeil]?.isVisible == true { dismissMorphVeil(generation: veilGeneration, delay: 0) }; return nil }()
@@ -889,6 +913,7 @@ final class PerimeterStageController: ObservableObject {
     var frontPid = frontApp?.processIdentifier ?? 0; let frontBid = frontApp?.bundleIdentifier ?? "", frontName = frontApp?.localizedName ?? ""
     let frontRelated = (frontPid > 0 && relatedPids.contains(frontPid)) || (frontPid <= 0 && ((!frontBid.isEmpty && tiledBundleIds.contains(frontBid)) || (!frontName.isEmpty && tiledOwnerNames.contains(frontName))))
     let mainSet = Set(store.tilingEngine.tiledWindowIds), snapshots = CGWindowSnapshot.captureOnScreen(layerZeroOnly: true)
+    store.tilingEngine.checkBorrowedWindows(visible: Set(snapshots.map { Int($0.wid) }))
     if frontPid > 0 && frontPid != ownPid && evaluateForegroundActivationAndAdopt(frontApp: frontApp, snapshots: snapshots, relatedPids: relatedPids, mainSet: mainSet) { return }
     if relatedPids.isEmpty || snapshots.isEmpty {
       if !popupClampRecords.isEmpty || !hostedLightboxWindowIds.isEmpty || topBarYieldedForPopup || bottomBarYieldedForPopup {
@@ -957,13 +982,13 @@ final class PerimeterStageController: ObservableObject {
     for lb in toHandle { handleStageLightboxIfNeeded(wid: lb.wid, pid: lb.pid, quartzRect: lb.qRect, title: lb.title, ownerName: lb.owner) }
     if NSEvent.pressedMouseButtons == 0, !store.tilingEngine.isTilingInFlight, panels[.transitionVeil]?.isVisible != true, !Self.isInProgrammaticSwitchGrace(now: now, lastSwitchAt: lastProgrammaticSwitchAt, graceSeconds: StageTiming.programmaticSwitchGraceSeconds, isTilingInFlight: false) {
       var colSlotsQ: [pid_t: CGRect] = [:], settledFittedQ: [pid_t: CGRect] = [:], winSlotsQ: [Int: CGRect] = [:], winFittedQ: [Int: CGRect] = [:], dupPids = Set<pid_t>()
-      if lastTiledEntityRectById.count >= 2 {
+      if !lastTiledEntityRectById.isEmpty {
         let entById = Dictionary(store.entities.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for (eid, rect) in lastTiledEntityRectById {
           guard let ent = entById[eid], ent.pid > 0 else { continue }
           let pid = pid_t(ent.pid), qRect = Self.toQuartz(rect, primaryH: primaryH)
           let caps = store.tilingEngine.capabilities(for: eid, bundleId: ent.bundleId)
-          let isConstrained = caps.converged && (caps.fixedW != nil || caps.fixedH != nil || caps.aspectRatio != nil || caps.maxW != nil || caps.maxH != nil || !caps.resizableW || !caps.resizableH)
+          let isConstrained = caps.converged && (caps.fixedW != nil || caps.fixedH != nil || caps.gridStepW != nil || caps.gridStepH != nil || caps.aspectRatio != nil || caps.maxW != nil || caps.maxH != nil || !caps.resizableW || !caps.resizableH)
           let fittedQ: CGRect? = isConstrained ? Self.toQuartz(fitWindowInSlot(slot: rect, capabilities: caps), primaryH: primaryH) : nil
           if let wid = ent.windowId, wid > 0 {
             winSlotsQ[wid] = qRect

@@ -189,7 +189,26 @@ def observation_gaps():
             raise AssertionError(keep_missing)
 
 
+def window_lifecycle():
+    # Independent model of one detection pass. A CG row can survive close.
+    visible, minimized, invalid, missing, retained, current, selected = map(
+        Bool, ["visible", "minimized", "invalidAX", "missingFromAX", "retainedByCG", "current", "userSelected"])
+    close = And(current, Not(visible), Not(minimized), invalid, missing)
+    pause = And(current, Not(visible), minimized)
+    wake = And(current, minimized, selected)
+    check("WL1 retained offscreen CG entry counterexample", And(close, retained), sat)
+    check("WL2 hiding or minimizing cannot alone retire a journal",
+          And(close, Or(visible, minimized, Not(invalid), Not(missing), Not(current))), unsat)
+    check("WL3 passive relayout never wakes a paused document", And(pause, Not(selected), wake), unsat)
+    pid, wid, other_pid, other_wid = map(Int, ["pid", "wid", "otherPID", "otherWID"])
+    sibling = And(pid == other_pid, wid != other_wid)
+    check("WL4 PID-only retirement counterexample", And(close, sibling), sat)
+    check("WL5 matched document retirement cannot affect a sibling",
+          And(close, sibling, pid == other_pid, wid == other_wid), unsat)
+
+
 if __name__ == "__main__":
+    window_lifecycle()
     observation_gaps()
     crash_cuts()
     journal()

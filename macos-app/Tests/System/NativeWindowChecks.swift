@@ -34,7 +34,7 @@ import SwiftUI
     let windows = (0..<2).map { index in
       let window = FixtureWindow(contentRect: NSRect(x: work.minX + 40 + CGFloat(index) * 84,
           y: work.minY + 45 + CGFloat(index) * 76, width: 390, height: 226),
-          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
       window.title = title
       window.contentView = NSHostingView(rootView: VStack(spacing: 16) {
@@ -59,9 +59,11 @@ import SwiftUI
           windows[1].refuseResize = false
           windows[1].minSize = NSSize(width: 100, height: 100)
         case 3: windows[0].close()
+        case 4: windows[1].miniaturize(nil)
+        case 5: windows[1].close()
         default: break
         }
-        let rows = windows.filter(\.isVisible).map { Window(id: $0.windowNumber, frame: $0.frame) }
+        let rows = windows.filter { $0.isVisible && !$0.isMiniaturized }.map { Window(id: $0.windowNumber, frame: $0.frame) }
         guard let value = try? JSONEncoder().encode(rows) else { exit(3) }
         FileHandle.standardOutput.write(value)
       }
@@ -136,6 +138,27 @@ import SwiftUI
     guard pending.count == 2, tiled.count == 2, !tiled[0].frame.intersects(tiled[1].frame),
           zip(tiled, rects).allSatisfy({ WindowTilingEngine.matchesRestoredFrame($0.frame, expected: $1) })
     else { throw Failure.failed("two-column layout or write-ahead journal") }
+    _ = try await read(4)
+    try await Task.sleep(nanoseconds: 650_000_000)
+    guard try await read().map(\.id) == [before[0].id] else { throw Failure.failed("fixture did not minimize B") }
+    engine.checkBorrowedWindows(visible: [before[0].id])
+    try await waitUntil("minimize without a layout request") { engine.wasReturned(b) && !engine.wasReturned(a) }
+    finished = false
+    engine.tileRealWindows(slots: [(a, rects[0]), (b, rects[1])], activeEntityId: a.id, activateTargetApp: false) { _, _ in finished = true }
+    try await waitUntil("passive retile") { finished }
+    try await Task.sleep(nanoseconds: 450_000_000)
+    guard try await read().map(\.id) == [before[0].id], try journal.snapshot() == pending else {
+      throw Failure.failed("passive retile reopened minimized B or lost its original")
+    }
+    guard engine.wasReturned(b), !engine.wasReturned(a), engine.tiledWindowIds == [before[0].id] else { throw Failure.failed("B still occupies a column") }
+    print("PASS minimized B stayed minimized through passive retile")
+    engine.allowReborrow(b.id)
+    finished = false
+    engine.tileRealWindows(slots: [(a, rects[0]), (b, rects[1])], activeEntityId: b.id, activateTargetApp: false) { _, _ in finished = true }
+    try await waitUntil("explicit reselect") { finished }
+    try await Task.sleep(nanoseconds: 550_000_000)
+    guard try await read().count == 2, try journal.snapshot() == pending else { throw Failure.failed("explicit reselect missed B") }
+    print("PASS reselected B without replacing the original")
     _ = try await read(1)
     var refused = false
     guard engine.returnSingleWindow(entityId: b.id, onFailure: { refused = true }) else { throw Failure.failed("B unavailable") }
@@ -163,6 +186,23 @@ import SwiftUI
           try journal.snapshot().isEmpty, !engine.returnSingleWindow(entityId: b.id)
     else { throw Failure.failed("B recovery or duplicate return") }
     print("PASS A restored and closed, B identity stable, retry verified", final[0].frame, "pending 0")
+    engine.allowReborrow(b.id)
+    finished = false
+    engine.tileRealWindows(slots: [(b, slot)], activeEntityId: b.id, activateTargetApp: false) { _, _ in finished = true }
+    try await waitUntil("single window") { finished }
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+    let single = try await read()
+    print("single", single.map(\.frame), "goal", slot, "count", engine.activeJournalCount, engine.lastTileTimingReport)
+    guard single.count == 1, WindowTilingEngine.matchesRestoredFrame(single[0].frame, expected: slot), engine.activeJournalCount == 1 else { throw Failure.failed("single-column fit") }
+    var lost = Set<String>()
+    engine.onStageWindowsChanged = { lost.formUnion($0) }
+    _ = try await read(5)
+    try await waitUntil("closed B journal") {
+      engine.checkBorrowedWindows(visible: [])
+      return engine.activeJournalCount == 0 && (try? journal.snapshot().isEmpty) == true
+    }
+    guard lost == [b.id], engine.tiledWindowIds.isEmpty, child.isRunning else { throw Failure.failed("window closure without app exit") }
+    print("PASS single-column fit and close while process remains running")
   }
 
   static func run() async -> Bool {

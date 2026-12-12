@@ -421,10 +421,11 @@ final class MissionStore: ObservableObject {
           if becameAuthorized { self.tilingEngine.retryPendingJournalRecoveryIfNeeded() }
         }
         self.tilingEngine.hasBlockingModalOrSheet = self.hasBlockingModal; let sys = self.systemService
+        let stageWindows = self.tilingEngine.windowStatuses
         let prevApps = self.runningApps, shouldScanSecondary = (self.telemetryTickCounter % 3 == 0) || self.discoveredAgents.isEmpty
         self.entityRefreshGeneration &+= 1; let gen = self.entityRefreshGeneration
         let snap = await Task.detached(priority: .utility) { () -> ([RunningApp], [DiscoveredAgent]?, [DownloadFile]?) in
-          let a = sys.listRunningApps()
+          let a = sys.listRunningApps(stageWindows: stageWindows)
           let ag: [DiscoveredAgent]? = (shouldScanSecondary || a != prevApps) ? sys.discoverAllAgents(runningApps: a) : nil
           let dl: [DownloadFile]? = shouldScanSecondary ? sys.listDownloads() : nil
           return (a, ag, dl)
@@ -450,7 +451,8 @@ final class MissionStore: ObservableObject {
     AXWindowGateway.invalidateSnapshotCache()
     entityRefreshGeneration &+= 1; let gen = entityRefreshGeneration
     let sys = systemService
-    let (a, g) = await Task.detached(priority: .userInitiated) { let a = sys.listRunningApps(); return (a, sys.discoverAllAgents(runningApps: a)) }.value
+    let stageWindows = tilingEngine.windowStatuses
+    let (a, g) = await Task.detached(priority: .userInitiated) { let a = sys.listRunningApps(stageWindows: stageWindows); return (a, sys.discoverAllAgents(runningApps: a)) }.value
     guard !Task.isCancelled, !hasShutDown, gen == entityRefreshGeneration else { return }
     if runningApps != a { runningApps = a; syncRunningAppBundleIds() }
     if discoveredAgents != g { discoveredAgents = g }
