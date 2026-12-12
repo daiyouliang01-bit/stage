@@ -52,16 +52,23 @@ struct StageWindowKey: Hashable, Sendable {
 
 /// A returned window remains selectable in the rail. A passive refresh cannot borrow it again.
 struct ManualReturns {
-  private var returned: [String: (pid: Int, window: Int)] = [:]
+  private var returned: [StageWindowKey: String] = [:]
+  var isEmpty: Bool { returned.isEmpty }
   mutating func mark(_ entry: BorrowJournalEntry) {
-    if let wid = entry.windowId { returned[entry.entityId] = (entry.pid, wid) }
+    if let wid = entry.windowId { mark(entry.entityId, key: StageWindowKey(pid: entry.pid, window: wid)) }
   }
+  mutating func mark(_ id: String, key: StageWindowKey) { returned[key] = id }
+  func contains(_ key: StageWindowKey) -> Bool { returned[key] != nil }
   func contains(_ id: String, pid: Int, window: Int?) -> Bool {
-    guard let target = returned[id] else { return false }
-    return target.pid == pid && target.window == window
+    guard let window else { return false }
+    return contains(StageWindowKey(pid:pid, window:window))
   }
-  mutating func select(_ id: String) { returned[id] = nil }
-  mutating func forget(pid: Int) { returned = returned.filter { $0.value.pid != pid } }
+  @discardableResult mutating func select(_ id: String, key: StageWindowKey? = nil) -> String? {
+    if let key { return returned.removeValue(forKey:key) }
+    returned = returned.filter { $0.value != id }
+    return id
+  }
+  mutating func forget(pid: Int) { returned = returned.filter { $0.key.pid != pid } }
 }
 
 /// Keep only outstanding restores. Ticket identity stays unique while a worker holds it.
@@ -169,8 +176,10 @@ final class WindowTilingEngine: ObservableObject {
   private var checkingWindows = false
   var onStageWindowsChanged: ((Set<String>) -> Void)?
 
-  func allowReborrow(_ id: String) {
-    manualReturns.select(id)
+  func allowReborrow(_ id: String, key: StageWindowKey? = nil) {
+    // A document may have been relabelled between tear-off and reselection.
+    if let prior = manualReturns.select(id, key:key), prior != id { restores.cancel(prior) }
+    restores.cancel(id)
     paused[id] = nil
     requestedReopen = id
   }
@@ -420,6 +429,62 @@ final class WindowTilingEngine: ObservableObject {
       }
     }
   }
+  /// A tear-off may target a rail item that has never been tiled. Serialize
+  /// with in-flight tiling and prepare its original before the first AX write.
+  @discardableResult func detachWindow(_ entity: StageEntity, to destination: CGRect?,
+                                       completed: @escaping @MainActor (Bool) -> Void) -> Bool {
+    let id = entity.id
+    guard isPerimeterModeActive, !startupRecoveryBlocked, !loadingRecoveryFiles, AXIsProcessTrusted(),
+          let pid = pid_t(exactly:entity.pid), pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+          let wid = entity.windowId, wid > 0, UInt32(exactly:wid) != nil,
+          let app = NSRunningApplication(processIdentifier:pid),
+          Self.shouldRestoreWindow(expectedBundleId:entity.bundleId, runningBundleId:app.bundleIdentifier),
+          !app.isTerminated else { return false }
+    let key = StageWindowKey(pid:entity.pid, window:wid)
+    let original = journalState.activeJournals[id], launch = app.launchDate?.timeIntervalSince1970
+    guard original?.matches(pid:entity.pid, windowId:wid, launch:launch) != false,
+          !closedKeys.contains(key) else { return false }
+    manualReturns.mark(id, key:key)
+    if requestedReopen == id { requestedReopen = nil }
+    bumpGeneration()
+    let ref = dropBorrowedState(entityId:id)
+    tiledWindowIds.removeAll { $0 == wid }
+    _ = slotReservations.release(entityId:id, bundleId:entity.bundleId, pid:pid)
+    let ticket = restores.start(id), screens = currentVisibleQuartzScreens()
+    let title = entity.windowTitle, bundle = entity.bundleId
+    axTilerQueue.async { [weak self, restores, recovery] in
+      let current = { restores.isCurrent(id,ticket) }
+      guard current() else { return }
+      var saved = original
+      let ok: Bool = {
+        if saved == nil {
+          guard let win = AXWindowGateway.findWindow(pid:pid, windowTitle:title, windowId:wid) else { return false }
+          var owner: pid_t = 0
+          let meta = AXWindowGateway.batchInspect(win, pid:pid, includeSettable:false)
+          guard AXUIElementGetPid(win,&owner) == .success, owner == pid, meta.windowId.map(Int.init) == wid,
+                let frame = meta.frame, Self.isJournalEligibleWindow(meta:meta, frame:frame, bundleId:bundle),
+                current() else { return false }
+          let entry = BorrowJournalEntry(entityId:id, pid:Int(pid), bundleId:bundle, windowTitle:title,
+            x:frame.minX, y:frame.minY, width:frame.width, height:frame.height, windowId:wid, processLaunchEpoch:launch)
+          saved = try? recovery.prepare([entry], current:current)[id]
+        }
+        guard let saved, current() else { return false }
+        return Self.restoreWindow(saved, recovery:recovery, ref:ref, allowRehide:false, availableQuartzScreens:screens,
+          releaseArea:destination, isCancelled:{ !current() })
+      }()
+      let record = saved
+      DispatchQueue.main.async {
+        guard let self, restores.finish(id,ticket) else { return }
+        if let record {
+          if ok { _ = self.journalState.acknowledgeRestore(record, succeeded:true, current:true) }
+          else { self.journalState.retainUnrestored(record) }
+        }
+        completed(ok)
+      }
+    }
+    return true
+  }
+
   @discardableResult func returnSingleWindow(entityId: String, onFailure: @escaping @MainActor () -> Void = {}) -> Bool {
     guard let entry = journalState.activeJournals[entityId] else { return false }
     manualReturns.mark(entry)
@@ -512,6 +577,7 @@ final class WindowTilingEngine: ObservableObject {
             }
             continue
           }
+          if self.manualReturns.contains(eid, pid:out.job.pid, window:out.job.windowId) { continue }
           self.borrowedWindowRefs[eid] = out.winRef; guard self.isBorrowingActive else { continue }; self.positionReturnedIds.remove(eid)
           if out.setMs > Self.slowResizeThresholdMs {
             if self.slowResizeEntityIds.count >= 128 { self.slowResizeEntityIds.removeFirst() }
@@ -524,7 +590,10 @@ final class WindowTilingEngine: ObservableObject {
         }
         let dispatchDeparting = { [weak self] in
           guard let self, self.isBorrowingActive, !departing.isEmpty else { return }
-          let toRestore = departing.filter { !(self.tilingGeneration != gen && self.latestIncomingIds.contains($0.entry.entityId)) }; guard !toRestore.isEmpty else { return }
+          let toRestore = departing.filter {
+            !self.manualReturns.contains($0.entry.entityId, pid:$0.entry.pid, window:$0.entry.windowId) &&
+            !(self.tilingGeneration != gen && self.latestIncomingIds.contains($0.entry.entityId))
+          }; guard !toRestore.isEmpty else { return }
           let requests = toRestore.map { (item: $0, ticket: self.restores.start($0.entry.entityId)) }
           self.restoreQueue.async { [weak self] in
             guard let self else { return }
@@ -974,7 +1043,7 @@ final class WindowTilingEngine: ObservableObject {
     return recovery.acknowledge(entry, restored: true) { isCancelled?() != true }
   }
 
-  @discardableResult private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, recovery: WindowRecoveryJournal, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000, allowRehide: Bool = true, availableQuartzScreens: [CGRect] = [], isCancelled: (() -> Bool)? = nil) -> Bool {
+  @discardableResult private nonisolated static func restoreWindow(_ entry: BorrowJournalEntry, recovery: WindowRecoveryJournal, ref: AXUIElement?, positionOnly: Bool = false, timeoutSeconds: Float = 0.6, retryDelayMicros: useconds_t = 20_000, allowRehide: Bool = true, availableQuartzScreens: [CGRect] = [], releaseArea: CGRect? = nil, isCancelled: (() -> Bool)? = nil) -> Bool {
     if isCancelled?() == true { return false }
     guard let pid = pid_t(exactly: entry.pid), pid > 0 else { return false }
     let runApp = NSRunningApplication(processIdentifier: pid)
@@ -996,10 +1065,20 @@ final class WindowTilingEngine: ObservableObject {
                         launch: runApp?.launchDate?.timeIntervalSince1970) else { return false }
     if isCancelled?() == true { return false }
     let rawFrame = CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
-    let clamped = availableQuartzScreens.isEmpty ? rawFrame : clampRestoreFrame(rawFrame, availableQuartzScreens: availableQuartzScreens)
+    let clamped = releaseArea.map { StageHandoff.fit(rawFrame, in:$0) } ??
+      (availableQuartzScreens.isEmpty ? rawFrame : clampRestoreFrame(rawFrame, availableQuartzScreens: availableQuartzScreens))
     let pos = clamped.origin
     if positionOnly { AXWindowGateway.applyTimeout(axWin, seconds: timeoutSeconds); return AXWindowGateway.withEnhancedUIDisabled(pid: pid) { AXWindowGateway.setPosition(of: axWin, to: pos) } == .success }
-    let res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: clamped.size, retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: true)
+    var res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: clamped.size, retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: true)
+    if isCancelled?() == true { return false }
+    if releaseArea != nil, !res.skippedFullScreen, let size = res.actualSize,
+       abs(size.width - clamped.width) > 6 || abs(size.height - clamped.height) > 6 {
+      // AppKit can constrain the first write to the source display.
+      usleep(75_000)
+      guard isCancelled?() != true else { return false }
+      res = AXWindowGateway.applyFrame(of: axWin, pid: pid, position: pos, size: clamped.size,
+        retryDelayMicros: retryDelayMicros, timeoutSeconds: timeoutSeconds, readBackAfterWrite: true)
+    }
     if isCancelled?() == true { return false }
     guard restoreWritesSucceeded(position: res.posErr, size: res.sizeErr, skippedFullScreen: res.skippedFullScreen) else { return false }
     guard let pos = res.actualPos, let size = res.actualSize,

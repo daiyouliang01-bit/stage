@@ -62,7 +62,7 @@ final class PerimeterStageController: ObservableObject {
   private var lastStageSlotRect: NSRect = .zero, lastTiledWellRects: [NSRect] = [], lastTiledEntityRectById: [String: NSRect] = [:], lastTiledColumnWidths: [CGFloat] = [], lastTiledEntityIds: Set<String> = [], lastLayoutSignature = "", lastRibbonFitNote = "", lastTiledColumnCount: Int?
   private var panelFrameCache = PanelFrameDiffCache<StagePanelKind>(), panelFadeGuard = PanelFadeGuard<StagePanelKind>(), lastFastSyncKey: FastStageSyncKey? = nil
   private var pinnedStageScreen: NSScreen?, pinnedStageDisplayID: CGDirectDisplayID?, backdropWindow: StageBackdropWindow?, panels: [StagePanelKind: StageFloatingPanel] = [:]
-  private var veilGeneration = 0, veilDismissStartedGen = -1, backdropRaiseGeneration: UInt64 = 0, lastBackdropAnchorWid: Int? = nil, wheelAccumDelta: CGFloat = 0, lastWheelStepAt: CFAbsoluteTime = 0
+  private var veilGeneration = 0, veilDismissStartedGen = -1, backdropRaiseGeneration: UInt64 = 0, lastBackdropAnchorWid: Int? = nil
   private var lastSandwichedHealAt: CFAbsoluteTime = 0, lastProgrammaticSwitchAt: CFAbsoluteTime = 0, lastExternalAdoptionAt: CFAbsoluteTime = 0, lastWindowReplacementAt: CFAbsoluteTime = 0, lastOutOfSlotHealAt: CFAbsoluteTime = 0
   private var outOfSlotHealCountForSig: [String: Int] = [:], replacementAttemptsByKey: [String: Int] = [:]
   private var pendingSamePidAdoptWid: Int = 0, pendingSamePidAdoptExpiresAt: CFAbsoluteTime = 0, samePidAdoptTask: Task<Void, Never>? = nil
@@ -71,7 +71,7 @@ final class PerimeterStageController: ObservableObject {
   private var lastCompositeSnapshot: (at: Double, ids: [Int], image: NSImage)? = nil
   private let relatedPidsQueue = DispatchQueue(label: "macstage.stage.relatedpids", qos: .utility)
   private let backdropRaiseQueue = DispatchQueue(label: "macstage.stage.raise", qos: .userInitiated)
-  nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?, workspaceObservers: [NSObjectProtocol] = [], distributedObservers: [NSObjectProtocol] = [], ribbonWheelMonitor: Any?
+  nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?, workspaceObservers: [NSObjectProtocol] = [], distributedObservers: [NSObjectProtocol] = []
   private static let transitionIn: TimeInterval = 0.24, transitionOut: TimeInterval = 0.16
   private static func monoNow() -> CFAbsoluteTime { ProcessInfo.processInfo.systemUptime }
   private var isStageSuspended: Bool { isScreenAsleep || isScreenLocked || isSuspendedForFullScreenSpace }
@@ -79,10 +79,6 @@ final class PerimeterStageController: ObservableObject {
     if let o = screenParamsObserver { NotificationCenter.default.removeObserver(o) }
     for o in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
     for o in distributedObservers { DistributedNotificationCenter.default().removeObserver(o) }
-    if let m = ribbonWheelMonitor {
-      if Thread.isMainThread { NSEvent.removeMonitor(m) }
-      else { DispatchQueue.main.async { NSEvent.removeMonitor(m) } }
-    }
   }
 
   nonisolated static func canAttemptWindowReplacement(attempts: Int, maxAttempts: Int = 2) -> Bool { attempts < maxAttempts }
@@ -492,7 +488,9 @@ final class PerimeterStageController: ObservableObject {
     }
     syncPanel(.topBar, show: true, frame: layout.topBar); setIfChanged(&isToastVisible, store.toastMessage != nil)
     syncPanel(.toast, show: isToastVisible, frame: NSRect(x: visible.midX - 240, y: visible.minY + (layout.showsRibbonScrollBar ? 60 : 18), width: 480, height: 36), interactive: false)
-    syncPanel(.ribbonBar, show: layout.showsRibbonScrollBar, frame: layout.ribbonScrollBar); if layout.showsRibbonScrollBar { installRibbonWheelMonitorIfNeeded() }
+    syncPanel(.ribbonBar, show: layout.showsRibbonScrollBar, frame: layout.ribbonScrollBar)
+    if let bar = panels[.ribbonBar] { stageGestures.start(ribbon:bar) }
+    windowDrops.setEnabled(!store.tilingEngine.manualReturns.isEmpty && NSScreen.screens.count > 1)
     if let dp = panels[.rightDrawer] {
       if hasRightDrawer {
         syncPanel(.rightDrawer, show: true, frame: layout.rightDrawer)
@@ -566,12 +564,16 @@ final class PerimeterStageController: ObservableObject {
     applyBackdropTransitionAction(preTileAction)
     CATransaction.commit()
     guard !targetSlots.isEmpty else {
+      if panels[.transitionVeil]?.isVisible == true { dismissMorphVeil(generation:veilGeneration, delay:0) }
       tiledPids.removeAll()
       tiledOwnerNames.removeAll()
       tiledBundleIds.removeAll()
       tiledAppPathPrefixes.removeAll()
       relatedPidsDirty = true
       lastTiledEntityRectById.removeAll()
+      lastTiledEntityIds.removeAll()
+      pendingWellIds.removeAll()
+      lastTiledWellRects.removeAll()
       return
     }
     tiledPids = Set(targetSlots.map { pid_t($0.entity.pid) }); tiledOwnerNames = Set(targetSlots.map(\.entity.name)); tiledBundleIds = Set(targetSlots.compactMap { $0.entity.bundleId.isEmpty ? nil : $0.entity.bundleId })
@@ -647,7 +649,7 @@ final class PerimeterStageController: ObservableObject {
         raisedWids.insert(item.wid)
       }
       if raisedWids.isEmpty || (!raiseSet.isEmpty && raisedWids.count < raiseSet.count) {
-        for pid in fallbackPids where pid > 0 && !AXWindowGateway.isPidCircuitOpen(pid) { Self.raisePrimaryWindowsSync(pid: pid) }
+        for pid in fallbackPids where pid > 0 && !AXWindowGateway.isPidCircuitOpen(pid) { Self.raisePrimaryWindowsSync(pid: pid, allowed:raiseSet) }
       }
       DispatchQueue.main.async { guard let self, self.isActive else { return }; then(self) }
     }
@@ -827,8 +829,14 @@ final class PerimeterStageController: ObservableObject {
     guard isActive, !isStageSuspended, frontPid > 0 else { return false }
     let isRegular = frontApp?.activationPolicy == .regular, now = Self.monoNow(), stageQ = activeStageQuartzBounds, frontRelated = relatedPids.contains(frontPid) || (!frontBid.isEmpty && tiledBundleIds.contains(frontBid))
     let frontSnaps = snapshots.filter { $0.pid == frontPid && $0.alpha > 0.01 }
+    if let top = frontSnaps.first, store.tilingEngine.manualReturns.contains(StageWindowKey(pid:Int(frontPid), window:Int(top.wid))) {
+      return true
+    }
     let cands: [(wid: Int, rect: CGRect)] = frontSnaps.compactMap { s in let v = preAXClassify(layer: s.layer, alpha: s.alpha, sharingState: s.sharingState, bounds: s.bounds, title: s.title, ownerName: s.ownerName, bundleId: frontBid, isOwnApp: frontPid == ownPid, isRegularApp: isRegular, isOnscreen: s.isOnscreen, hasMainSibling: frontRelated); return (v == .rejectSystemOverlay || v == .rejectTransientMenu) ? nil : (Int(s.wid), s.bounds) }
     let sel = Self.selectForegroundCGWindow(candidates: cands, belongsToTiledApp: frontRelated, mainWindowIds: mainSet, stageBounds: stageQ), frontWid = sel?.wid, frontRect = sel?.rect, frontSnap = frontWid.flatMap { wid in frontSnaps.first { Int($0.wid) == wid } }
+    if let frontWid, store.tilingEngine.manualReturns.contains(StageWindowKey(pid:Int(frontPid),window:frontWid)) {
+      return true
+    }
     let isOnStage = frontRect.flatMap { r in stageQ.map { StageLayout.isForeignWindowInStage(windowRect: r, stageBounds: $0) } } ?? (NSScreen.screens.count <= 1 || Self.displayID(for: NSScreen.main) == pinnedStageDisplayID)
     let windowed = store.ribbonWindowedEntities()
     let exactWidMatch = frontWid.flatMap { wid in windowed.first { $0.windowId == wid } }
@@ -930,7 +938,9 @@ final class PerimeterStageController: ObservableObject {
     let protectedPendingWid = activePendingSamePidAdoptWid ?? 0
     var siblingDocWids = Set(store.entities.compactMap(\.windowId).filter { $0 > 0 && !mainSet.contains($0) })
     if protectedPendingWid > 0 { siblingDocWids.insert(protectedPendingWid) }
-    let l0Snapshots: [(wid: Int, pid: pid_t, rect: CGRect)] = snapshots.compactMap { ($0.alpha > 0.01 && Int($0.wid) != bdWid) ? (Int($0.wid), $0.pid, $0.bounds) : nil }, liveMainPids = Set(l0Snapshots.compactMap { mainSet.contains($0.wid) ? $0.pid : nil })
+    let l0Snapshots: [(wid: Int, pid: pid_t, rect: CGRect)] = snapshots.compactMap {
+      if store.tilingEngine.manualReturns.contains(StageWindowKey(pid:Int($0.pid), window:Int($0.wid))) { return nil }
+      return ($0.alpha > 0.01 && Int($0.wid) != bdWid) ? (Int($0.wid), $0.pid, $0.bounds) : nil }, liveMainPids = Set(l0Snapshots.compactMap { mainSet.contains($0.wid) ? $0.pid : nil })
     if !store.tilingEngine.isTilingInFlight, now - lastWindowReplacementAt >= StageTiming.windowReplacementDebounceSeconds, let rep = Self.detectTiledWindowReplacement(cgWindows: l0Snapshots, tiledWindowIds: mainSet, tiledPids: tiledPids, stageBounds: stageQ) {
       let repKey = "\(rep.pid):\(rep.newWid)", count = replacementAttemptsByKey[repKey, default: 0]
       if Self.canAttemptWindowReplacement(attempts: count) {
@@ -943,6 +953,7 @@ final class PerimeterStageController: ObservableObject {
     var sandwichedPids: [pid_t] = [], activeLightboxes: Set<Int> = [], toHandle: [(wid: Int, pid: pid_t, qRect: CGRect, title: String, owner: String)] = [], yieldTop = false, yieldBottom = false, yieldWid: Int?
     for (idx, w) in snapshots.enumerated() {
       let wid = Int(w.wid); if wid == bdWid { seenBd = true; continue }
+      if store.tilingEngine.manualReturns.contains(StageWindowKey(pid:Int(w.pid), window:wid)) { continue }
       let z = total - idx, ownerPid = w.pid, r = w.bounds, isQL = isQuickLookOrPiP(ownerName: w.ownerName, title: w.title), belongs = relatedPids.contains(ownerPid) || (!w.ownerName.isEmpty && tiledOwnerNames.contains(w.ownerName))
       if mainSet.contains(wid) {
         if foreignBelow { foreignBetween = true; if ownerPid > 0 && ownerPid != frontPid && !sandwichedPids.contains(ownerPid) { sandwichedPids.append(ownerPid) } }
@@ -1010,7 +1021,7 @@ final class PerimeterStageController: ObservableObject {
   }
 
   private nonisolated static func copyAppWindows(pid: pid_t, timeout: Float) -> [AXUIElement]? { let app = AXUIElementCreateApplication(pid); AXWindowGateway.applyTimeout(app, seconds: timeout); var ref: CFTypeRef?; return (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &ref) == .success) ? (ref as? [AXUIElement]) : nil }
-  private nonisolated static func raisePrimaryWindowsSync(pid: pid_t) { guard let wins = copyAppWindows(pid: pid, timeout: 0.3) else { return }; for w in wins.prefix(3) { AXWindowGateway.applyTimeout(w, seconds: 0.3); if !AXWindowGateway.isMinimized(of: w), let sz = AXWindowGateway.size(of: w), sz.width >= 200, sz.height >= 140 { _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString); break } } }
+  private nonisolated static func raisePrimaryWindowsSync(pid: pid_t, allowed:Set<Int>) { guard let wins = copyAppWindows(pid: pid, timeout: 0.3) else { return }; for w in wins.prefix(3) { AXWindowGateway.applyTimeout(w, seconds: 0.3); guard let wid = AXWindowGateway.windowID(of:w), allowed.contains(Int(wid)) else { continue }; if !AXWindowGateway.isMinimized(of: w), let sz = AXWindowGateway.size(of: w), sz.width >= 200, sz.height >= 140 { _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString); break } } }
   private func updateBarLevelsForUnresizablePopup(yieldTop: Bool, yieldBottom: Bool, belowWid: Int?, validOnScreenWids: Set<Int>? = nil) {
     let validWid: Int? = belowWid.flatMap { wid in
       guard wid > 0 else { return nil }
@@ -1190,7 +1201,7 @@ final class PerimeterStageController: ObservableObject {
       if let rp = panels[.rightDrawer] { animateOut(rp, role: .rightDrawer) }
       if let bd = backdropWindow { animateOut(bd, role: .backdrop) }
     }
-    removeRibbonWheelMonitor()
+    stageGestures.stop(); windowDrops.setEnabled(false)
     store.tilingEngine.undockAndRestore(reactivateMacStage: reactivateMainWindow, restoreWindows: restoreWindows, waitTimeoutSeconds: waitTimeoutSeconds); if mainWin != nil { NSApp.activate(ignoringOtherApps: true) }
   }
   func shutdown(waitTimeoutSeconds: Double = 0) {
@@ -1200,7 +1211,7 @@ final class PerimeterStageController: ObservableObject {
     for o in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }; workspaceObservers.removeAll()
     for o in distributedObservers { DistributedNotificationCenter.default().removeObserver(o) }; distributedObservers.removeAll()
     pidAppMetaCache.removeAll(); lastCompositeSnapshot = nil
-    removeRibbonWheelMonitor(); for p in panels.values { p.close() }; panels.removeAll(); backdropWindow?.close(); backdropWindow = nil
+    stageGestures.stop(); windowDrops.setEnabled(false); for p in panels.values { p.close() }; panels.removeAll(); backdropWindow?.close(); backdropWindow = nil
   }
 
   private func animateFade(_ window: NSWindow, to alpha: CGFloat, duration: TimeInterval, completion: (@MainActor @Sendable () -> Void)? = nil) { NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = duration; ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1.0); window.animator().alphaValue = alpha }, completionHandler: completion.map { cb in { @Sendable in MainActor.assumeIsolated { cb() } } }) }
@@ -1267,17 +1278,38 @@ final class PerimeterStageController: ObservableObject {
       p.contentView = makeHostView(PerimeterPanelHostView(kind: role, controller: self).environmentObject(store), allowsKey: key); panels[role] = p
     }
   }
-  private func installRibbonWheelMonitorIfNeeded() {
-    guard ribbonWheelMonitor == nil else { return }
-    ribbonWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
-      guard let self, self.isActive, self.store.viewMode == .stage, let bar = self.panels[.ribbonBar], bar.isVisible, e.window === bar else { return e }
-      let raw = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) ? -e.scrollingDeltaX : -e.scrollingDeltaY; guard abs(raw) > 0.5 else { return nil }
-      self.wheelAccumDelta += raw; let now = Self.monoNow()
-      if abs(self.wheelAccumDelta) >= (e.hasPreciseScrollingDeltas ? 28 : 1.5) && now - self.lastWheelStepAt >= 0.22 { let dir = self.wheelAccumDelta > 0 ? 1 : -1; self.wheelAccumDelta = 0; self.lastWheelStepAt = now; self.store.scrollRibbon(delta: dir, silentAtEdge: true) }
-      if e.phase == .ended || e.phase == .cancelled { self.wheelAccumDelta = 0 }; return nil
-    }
+  private var acceptsStageGestures: Bool {
+    isActive && !isStageSuspended && store.viewMode == .stage && !store.hasBlockingModal
   }
-  private func removeRibbonWheelMonitor() { if let m = ribbonWheelMonitor { NSEvent.removeMonitor(m); ribbonWheelMonitor = nil }; wheelAccumDelta = 0 }
+  private lazy var stageGestures = StageGestureController(
+    canHandle: { [weak self] in self?.acceptsStageGestures == true },
+    onStep: { [weak self] in self?.store.scrollRibbon(delta:$0, silentAtEdge:true) },
+    onSwipe: { [weak self] in self?.store.switchStageWindow($0) })
+  private lazy var windowDrops = StageWindowDropMonitor(
+    stageBounds: { [weak self] in
+      guard let self, self.acceptsStageGestures else { return nil }
+      return self.activeStageQuartzBounds
+    },
+    isDetached: { [weak self] in self?.store.tilingEngine.manualReturns.contains($0) == true },
+    onDrop: { [weak self] key in
+      guard let self, let window = self.store.ribbonWindowedEntities().first(where: {
+        key.matches(pid:$0.pid, window:$0.windowId)
+      }) else { return }
+      self.store.focusRibbonEntity(window.id)
+    })
+
+  func placeBehindStage(_ key: StageWindowKey) {
+    guard isActive, !isStageSuspended, let bd = backdropWindow, bd.isVisible,
+          store.tilingEngine.manualReturns.contains(key) else { return }
+    let rows = CGWindowSnapshot.captureOnScreen(layerZeroOnly:true, forceRefresh:true)
+    guard let target = rows.firstIndex(where: { key.matches(pid:Int($0.pid), window:Int($0.wid)) }),
+          let background = rows.firstIndex(where: { Int($0.wid) == bd.windowNumber }),
+          target < background else { return }
+    bd.order(.above, relativeTo:key.window)
+    AXWindowGateway.invalidateSnapshotCache()
+    _ = anchorBackdropBelowTiledWindows(store.tilingEngine.tiledWindowIds)
+  }
+
 }
 
 private struct PerimeterPanelHostView: View {

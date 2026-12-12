@@ -207,7 +207,64 @@ def window_lifecycle():
           And(close, sibling, pid == other_pid, wid == other_wid), unsat)
 
 
+def stage_handoff():
+    # A is a released document, B a sibling of the same process. Project every
+    # possible ordering of release, activation, a delayed completion and entry.
+    # Each window has (manual exclusion, outstanding move). A superseding
+    # selection cancels the old ticket. Completion is allowed only while current.
+    from collections import deque
+    actions = ("detach", "systemDock", "stageDock", "dragInside", "partial",
+               "autoLayout", "step", "success", "refusal", "closed")
+    start = ((False, False), (False, False))
+    work = deque([start])
+    seen = {start}
+    checked = 0
+    while work:
+        pair = work.popleft()
+        for i, action in product(range(2), actions):
+            detached, pending = pair[i]
+            if action == "detach":
+                state = (True, True)
+            elif action in ("stageDock", "dragInside", "closed"):
+                state = (False, False)
+            elif action in ("success", "refusal") and pending:
+                state = (detached, False)
+            else:
+                state = pair[i]
+            after = (state, pair[1]) if i == 0 else (pair[0], state)
+            assert after[1-i] == pair[1-i]
+            assert not state[1] or state[0]
+            if action in ("stageDock", "dragInside"):
+                assert not state[0]
+            if detached and action not in ("stageDock", "dragInside", "closed"):
+                assert state[0], (pair, action, after)
+            if action in ("systemDock", "autoLayout", "partial", "step"):
+                assert pair == after
+            if after not in seen:
+                work.append(after)
+                seen.add(after)
+            checked += 1
+    assert len(seen) == 9 and checked == 180
+    print("Stage handoff", len(seen), "states", checked, "edges")
+    # Before the fix, a relabelled physical window escaped the id-keyed list.
+    pid, wid, label, old, candidate_pid, candidate_wid = map(
+        Int, ["pid", "wid", "label", "old", "otherPID", "otherWID"])
+    same = And(pid == candidate_pid, wid == candidate_wid)
+    check("CE8 label-based exclusion lost", And(pid > 0, wid > 0, same, old != label), sat)
+    # A late move must not be accepted after reselection replaced the ticket.
+    ticket, latest = Int("movingTicket"), Int("latestRequest")
+    eligible = And(pid == candidate_pid, wid == candidate_wid, ticket == latest)
+    check("H1 no sibling or cancelled move", And(eligible, Or(Not(same), latest != ticket)), unsat)
+    # All origins are signed (screens can extend left/above the primary).
+    x, width, requested = Int("screenX"), Int("screenWidth"), Int("requestedWidth")
+    actual = If(requested > width, width, requested)
+    left = x + (width - actual) / 2
+    check("H2 centered release is inside a usable screen", And(width > 0, requested > 0,
+          Or(left < x, left + actual > x + width, actual <= 0)), unsat)
+
+
 if __name__ == "__main__":
+    stage_handoff()
     window_lifecycle()
     observation_gaps()
     crash_cuts()

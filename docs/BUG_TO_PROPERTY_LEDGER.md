@@ -10,6 +10,11 @@
 
 | 触发条件与预期 | Swift 属性或对应 Rust 测试 |
 | --- | --- |
+| 松手在栏外才释放，拉回栏内只排序，按下后列表重排、微抖、无窗口号不能释放别的窗口 | PROP-RAIL-01、02 |
+| 重命名、同进程同名文稿、快速点回、系统 Dock 激活不能误改接管状态 | PROP-OWN-01、03，NativeWindowChecks 的被动重排和立即重选场景 |
+| 多屏有负坐标、单屏无其他目的地、拖入还差一个点、分两次拖入、滑到尽头 | PROP-OWN-02、04、05、07 |
+| 全新配置默认舞台，保留已存空间模式和旧版单栏配置 | PROP-OWN-06 |
+| 触控板惯性、重复事件、四指和纵向手势不能误切窗口 | PROP-GESTURE-01、02 |
 | 同名窗口重排、整轮缺席后其他进程出现、卡片未重画时位置改变 | PROP-IDENTITY-01 到 06，Windows restore 06、11、12、15、17 |
 | 移动前写盘失败、保存中断、旧文件损坏、单窗拒绝缩放、令牌被替换 | PROP-DISK-01 到 03、PROP-RETURN-01 到 05，Windows restore 01 到 05、07、08、10、13、14、20 |
 | 取消关闭、手动归还后刷新、切换焦点时旧请求到达 | PROP-RETURN-04，Windows restore 09、18、19 |
@@ -234,3 +239,7 @@
 | `PROP-INV-022` | `TranscriptIncrementalHelper.stableHashHex` | Exact IETF 64-bit FNV-1a vector conformance (`""`, `"a"`, `"foobar"`) & cross-platform Swift/Rust determinism | `INV-022` | `prop_bug_007_016_incremental_jsonl_equivalence_and_oversized_guard` |
 | `PROP-INV-030` | `AppProfile`, `formatByteSize`, `MarkdownLite.codeBlocks` | Bundle-ID-first locale-agnostic routing, `Int64.min/max` safe byte formatting, and crash-free cached code-fence splitting | `INV-030` | `prop_bug_005_006_entity_merger_uniqueness_and_no_collision` |
 | `INV-041a/b/c` (Windows) | `windows-app/src/platform/{dpi,windows}.rs`, `engine/tiler.rs` | Mixed-DPI (`100%..300%`) endpoint-rounded physical zero-overlap (`150%` 1px overlap witness), UIPI `ERROR_ACCESS_DENIED` journal rollback exactness, and CJK UWP `ApplicationFrameHost` FNV-1a injectivity (`"设置"` vs `"计算器"`) | `INV-041a`, `INV-041b`, `INV-041c` | `prop_dpi_scaling_and_negative_origin_containment`, `prop_z3_round2_counterexamples_all_fixed` |
+
+### 接管模型的边界
+
+运行 `formal/.venv/bin/python formal/verify_handoff.py`。模型把两个同进程文稿分别投影为已接管、释放中、已释放三种状态，穷举 9 个组合的 180 条边。CE8 给出以显示标签作为排除依据时的反例。H1 验证目标身份与当前请求都相符的前提，H2 验证整数坐标下限制尺寸并居中不会越界。这些检查不能保证第三方应用接受尺寸、macOS 派发手势或真机窗口层级正确。

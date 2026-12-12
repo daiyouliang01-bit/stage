@@ -274,7 +274,7 @@ extension MissionStore {
     guard let live = latestWindow(for: e), live.windowCount > 0, live.pid > 0 else { showToast("\(e.name) 没有可放大的窗口，双击可进入聚焦"); return }; guard isAccessibilityAuthorized else { showToast("需要「辅助功能」权限才能放大真实窗口"); return }
     guard let vf = (tilingEngine.mainMacStageWindow()?.screen ?? NSScreen.main)?.visibleFrame else { return }
     let w = min(vf.width * 0.78, 1500), h = min(vf.height * 0.86, 1000), rect = NSRect(x: vf.midX - w / 2, y: vf.midY - h / 2, width: w, height: h)
-    tilingEngine.allowReborrow(entityId)
+    selectStageWindow(entityId)
     recordEntityUse(entityId); if activeEntityId != entityId { activeEntityId = entityId }; bringToFront(entityId); spatialPeekEntityId = entityId; tilingEngine.isSpatialPeekActive = true
     if spatialPeekActivateObserver == nil { spatialPeekActivateObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { guard let self, !self.hasShutDown, self.viewMode == .spatial, !self.isPerimeterStageActive else { return }; self.closeSpatialPeek() } } }
     tilingEngine.tileRealWindows(slots: [(live, rect)], activeEntityId: entityId, activateTargetApp: true)

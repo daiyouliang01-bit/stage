@@ -46,6 +46,7 @@ import SwiftUI
       return window
     }
     // EOF closes both windows even if the test runner exits early.
+    let initialB = windows[1].frame
     let input = FileHandle.standardInput
     input.readabilityHandler = { handle in
       let data = handle.availableData
@@ -61,6 +62,7 @@ import SwiftUI
         case 3: windows[0].close()
         case 4: windows[1].miniaturize(nil)
         case 5: windows[1].close()
+        case 6: windows[1].setFrame(initialB, display:true)
         default: break
         }
         let rows = windows.filter { $0.isVisible && !$0.isMiniaturized }.map { Window(id: $0.windowNumber, frame: $0.frame) }
@@ -138,6 +140,69 @@ import SwiftUI
     guard pending.count == 2, tiled.count == 2, !tiled[0].frame.intersects(tiled[1].frame),
           zip(tiled, rects).allSatisfy({ WindowTilingEngine.matchesRestoredFrame($0.frame, expected: $1) })
     else { throw Failure.failed("two-column layout or write-ahead journal") }
+    // Test a real tear-off, a passive redraw (as after activating from Dock),
+    // and explicit Stage re-entry. Never move any process except our fixture.
+    let screen = NSScreen.screens.first!
+    let other = screen.visibleFrame
+    let area = CGRect(x:other.minX, y:screen.frame.height-other.maxY, width:other.width, height:other.height)
+    var released: Bool?
+    guard engine.detachWindow(b, to:area, completed:{ released = $0 }) else { throw Failure.failed("release not queued") }
+    try await waitUntil("release B") { released != nil }
+    let detached = try await read()
+    guard released == true, engine.wasReturned(b), !engine.wasReturned(a), detached.count == 2,
+          engine.tiledWindowIds == [before[0].id],
+          WindowTilingEngine.matchesRestoredFrame(detached[1].frame, expected:before[1].frame),
+          try journal.snapshot() == [a.id:pending[a.id]!] else { throw Failure.failed("lost a sibling or wrong release geometry") }
+    finished = false
+    engine.tileRealWindows(slots:[(a,rects[0]),(b,rects[1])], activeEntityId:b.id, activateTargetApp:false) { _,_ in finished = true }
+    try await waitUntil("passive redraw") { finished }
+    let redraw = try await read()
+    guard redraw.count == 2, redraw[1].frame == detached[1].frame,
+          engine.tiledWindowIds == [before[0].id] else { throw Failure.failed("passive redraw reclaimed B") }
+    print("PASS released B to", detached[1].frame, "sibling unchanged, passive redraw excluded B")
+
+    // No active journal now. Releasing an untiled icon must still work.
+    let external = monitor.visibleFrame
+    let externalArea = CGRect(x:external.minX, y:screen.frame.height-external.maxY, width:external.width, height:external.height)
+    let bKey = StageWindowKey(pid:pid,window:before[1].id)
+    engine.allowReborrow(b.id,key:bKey)
+    released = nil
+    guard engine.detachWindow(b, to:externalArea, completed:{ released = $0 }) else { throw Failure.failed("untiled release not queued") }
+    try await waitUntil("untiled release") { released != nil }
+    let moved = try await read()
+    guard released == true, moved.count == 2, external.contains(moved[1].frame), engine.wasReturned(b),
+          try journal.snapshot() == [a.id:pending[a.id]!] else { throw Failure.failed("untiled icon release") }
+    print("PASS moved previously untiled B to", moved[1].frame)
+    engine.allowReborrow(b.id,key:bKey)
+    released = nil
+    guard engine.detachWindow(b, to:area, completed:{ released = $0 }) else { throw Failure.failed("release to original screen") }
+    try await waitUntil("return before reselect") { released != nil }
+    guard released == true else { throw Failure.failed("release retry") }
+    let reentry = try await read()
+    guard reentry.count == 2, other.contains(reentry[1].frame) else { throw Failure.failed("wrong screen after second release") }
+    // Restore the exact fixture origin before exercising the old recovery assertions.
+    _ = try await read(6)
+    engine.allowReborrow(b.id,key:bKey)
+    finished = false
+    engine.tileRealWindows(slots:[(a,rects[0]),(b,rects[1])], activeEntityId:b.id, activateTargetApp:false) { _,_ in finished = true }
+    try await waitUntil("reselect B") { finished }
+    try await Task.sleep(nanoseconds: 450_000_000)
+    let selected = try await read()
+    guard selected.count == 2, !engine.wasReturned(b), try journal.snapshot() == pending,
+          WindowTilingEngine.matchesRestoredFrame(selected[1].frame, expected:rects[1]) else { throw Failure.failed("reselect B after release") }
+    print("PASS explicit Stage selection rejoined B")
+    // No yield between the two requests. A late detach must never win.
+    released = nil
+    guard engine.detachWindow(b, to:nil, completed:{ released = $0 }) else { throw Failure.failed("queued release") }
+    engine.allowReborrow(b.id,key:bKey)
+    finished = false
+    engine.tileRealWindows(slots:[(a,rects[0]),(b,rects[1])], activeEntityId:b.id, activateTargetApp:false) { _,_ in finished = true }
+    try await waitUntil("immediate reselect B") { finished }
+    try await Task.sleep(nanoseconds: 450_000_000)
+    let rapid = try await read()
+    guard released == nil, rapid.count == 2, !engine.wasReturned(b), try journal.snapshot() == pending,
+          WindowTilingEngine.matchesRestoredFrame(rapid[1].frame, expected:rects[1]) else { throw Failure.failed("late release won") }
+    print("PASS immediate reselect superseded pending release")
     _ = try await read(4)
     try await Task.sleep(nanoseconds: 650_000_000)
     guard try await read().map(\.id) == [before[0].id] else { throw Failure.failed("fixture did not minimize B") }

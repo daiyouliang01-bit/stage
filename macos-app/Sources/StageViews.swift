@@ -558,7 +558,7 @@ struct RibbonBottomScrollBarView: View {
         ribbonAppTrack(ordered: ordered, vp: vp, isSpatial: isSpatial, p: p)
         if rail.showScrollNav {
           HStack(spacing: 4) { RailArrowButton(systemName: "chevron.left", enabled: vp.canScrollLeft, palette: p, help: "向左滚动未固定栏（⌃⌥←）") { store.scrollRibbon(delta: -1) }; RailArrowButton(systemName: "chevron.right", enabled: vp.canScrollRight, palette: p, help: "向右滚动未固定栏（⌃⌥→）") { store.scrollRibbon(delta: 1) } }
-          RibbonSliderCluster(vp: vp, total: total, currentOffset: store.ribbonOffset, palette: p, showSliderTrack: rail.showSliderTrack, sliderWidth: CGFloat(rail.sliderWidth), showReturnFrontButton: rail.showReturnFrontButton, spacing: 6, onSetOffset: { store.setRibbonOffset($0, focusEdge: $1) }, onReturnFront: { store.scrollRibbonToFront() })
+          RibbonSliderCluster(vp: vp, total: vp.orderedIds.count, currentOffset: store.ribbonOffset, palette: p, showSliderTrack: rail.showSliderTrack, sliderWidth: CGFloat(rail.sliderWidth), showReturnFrontButton: rail.showReturnFrontButton, spacing: 6, onSetOffset: { store.setRibbonOffset($0, focusEdge: $1) }, onReturnFront: { store.scrollRibbonToFront() })
         } else if rail.showReturnFrontButton && vp.offset > 0 {
           Button { store.scrollRibbonToFront() } label: { Image(systemName: "arrow.uturn.left").font(.system(size: 10.5, weight: .semibold)).foregroundColor(p.accent).frame(width: 26, height: 26).background(p.accentSoft, in: Circle()) }.buttonStyle(.plain).help("一键回到前排（⌃⌥↑）")
         }
@@ -593,6 +593,11 @@ struct RibbonBottomScrollBarView: View {
   private func ribbonAppTrack(ordered: [StageEntity], vp: RibbonStrip.Viewport, isSpatial: Bool, p: StagePalette) -> some View {
     RibbonAppTrackView(
       ordered: ordered, vp: vp, activeId: store.activeEntityId, pinnedSet: Set(store.ribbonPinnedIds), isSpatial: isSpatial, palette: p,
+      detachedSet: isSpatial ? [] : Set(ordered.filter { store.isStageWindowDetached($0) }.map(\.id)),
+      onDetach: { window, point in
+        guard store.latestWindow(for: window) != nil, !store.isStageWindowDetached(window) else { return }
+        store.detachStageWindow(window.id, at: point)
+      },
       capabilityBadge: { store.capabilityBadge(for: $0) },
       sameProcessWindowCount: { store.sameProcessWindowCount(for: $0) },
       onReorder: { store.reorderRibbonEntity(id: $0, toIndex: $1) },
@@ -700,12 +705,13 @@ private struct RailArrowButton: View {
 
 private struct RibbonAppTrackView: View {
   let ordered: [StageEntity]; let vp: RibbonStrip.Viewport; let activeId: String; let pinnedSet: Set<String>; let isSpatial: Bool; let palette: StagePalette
+  let detachedSet: Set<String>; let onDetach: (StageEntity, CGPoint) -> Void
   let capabilityBadge: (StageEntity) -> String?; let sameProcessWindowCount: (StageEntity) -> Int
   let onReorder: (String, Int) -> Void; let onFocus, onDoubleTap, onTogglePin, onPinToFront, onReturnWindow: (String) -> Void
   let onResetCapability, onCloseWindow, onEditAlias: (StageEntity) -> Void
   let onRequestQuitApp: (StageEntity, Int) -> Void
   let onContextMenuOpenChanged: (Bool) -> Void
-  @State private var draggingId: String? = nil; @State private var dragActive = false; @State private var optimisticActiveId: String? = nil; @State private var optimisticClearTask: Task<Void, Never>? = nil
+  @State private var optimisticActiveId: String? = nil; @State private var optimisticClearTask: Task<Void, Never>? = nil
   var body: some View {
     let total = ordered.count, visibleSet = Set(vp.visibleIds), frozenSet = Set(vp.frozenIds), effActive = optimisticActiveId ?? activeId
     let idToIndex = Dictionary(ordered.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
@@ -717,29 +723,25 @@ private struct RibbonAppTrackView: View {
         else {
           RibbonTrackInteractionLayer(
             ordered: ordered, idToIndex: idToIndex, visibleSet: visibleSet, pinnedSet: pinnedSet, activeId: effActive, isSpatial: isSpatial, trackW: trackW, segW: segW, palette: palette,
-            draggingId: $draggingId, dragActive: $dragActive, capabilityBadge: capabilityBadge, sameProcessWindowCount: sameProcessWindowCount, onReorder: onReorder,
+            detachedSet: detachedSet, onDetach: onDetach, capabilityBadge: capabilityBadge, sameProcessWindowCount: sameProcessWindowCount, onReorder: onReorder,
             onFocus: { tapped in optimisticActiveId = tapped; optimisticClearTask?.cancel(); optimisticClearTask = Task { @MainActor in try? await Task.sleep(nanoseconds: 450_000_000); if !Task.isCancelled { optimisticActiveId = nil } }; onFocus(tapped) },
             onDoubleTap: onDoubleTap, onTogglePin: onTogglePin, onPinToFront: onPinToFront, onReturnWindow: onReturnWindow,
             onResetCapability: onResetCapability, onCloseWindow: onCloseWindow, onEditAlias: onEditAlias, onRequestQuitApp: onRequestQuitApp,
             onContextMenuOpenChanged: onContextMenuOpenChanged
-          ) { RibbonTrackPillsRow(ordered: ordered, idToIndex: idToIndex, visibleSet: visibleSet, pinnedSet: pinnedSet, frozenSet: frozenSet, frozenCount: vp.frozenCount, activeId: effActive, draggingId: draggingId, dragActive: dragActive, segW: segW, palette: palette) }
+          ) { draggingId in
+            RibbonTrackPillsRow(ordered: ordered, idToIndex: idToIndex, visibleSet: visibleSet, pinnedSet: pinnedSet, frozenSet: frozenSet, detachedSet: detachedSet, frozenCount: vp.frozenCount, activeId: effActive, draggingId: draggingId, segW: segW, palette: palette)
+          }
         }
       }.frame(height: 36)
     }.frame(height: 36)
       .onChange(of: activeId) { _, _ in optimisticActiveId = nil; optimisticClearTask?.cancel(); optimisticClearTask = nil }
-      .onChange(of: ordered.map(\.id)) { _, ids in
-        if let d = draggingId, !ids.contains(d) { draggingId = nil; dragActive = false }
-      }
-      .onDisappear {
-        optimisticClearTask?.cancel(); optimisticClearTask = nil
-        draggingId = nil; dragActive = false
-      }
+      .onDisappear { optimisticClearTask?.cancel(); optimisticClearTask = nil }
   }
 }
 
 private struct RibbonTrackPillsRow: View {
-  let ordered: [StageEntity]; let idToIndex: [String: Int]; let visibleSet, pinnedSet, frozenSet: Set<String>
-  let frozenCount: Int; let activeId: String; let draggingId: String?; let dragActive: Bool; let segW: CGFloat; let palette: StagePalette
+  let ordered: [StageEntity]; let idToIndex: [String: Int]; let visibleSet, pinnedSet, frozenSet, detachedSet: Set<String>
+  let frozenCount: Int; let activeId: String; let draggingId: String?; let segW: CGFloat; let palette: StagePalette
   var body: some View {
     let total = ordered.count, pinTint = palette.ribbonPinTint, selectTint = palette.ribbonSelectTint, activeIdx = idToIndex[activeId], activeIsPinned = !activeId.isEmpty && pinnedSet.contains(activeId), activeTint = activeIsPinned ? pinTint : selectTint
     ZStack(alignment: .leading) {
@@ -749,7 +751,7 @@ private struct RibbonTrackPillsRow: View {
         Capsule().fill(LinearGradient(colors: [activeTint.opacity(topA), activeTint.opacity(botA)], startPoint: .top, endPoint: .bottom))
           .overlay(Capsule().strokeBorder(LinearGradient(colors: [palette.rimHighlight, activeTint.opacity(palette.isDark ? 0.42 : 0.30)], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
           .padding(.vertical, 2.5).padding(.horizontal, 2).frame(width: segW, height: 36).shadow(color: activeTint.opacity(palette.isDark ? 0.24 : 0.15), radius: 6, y: 1)
-          .opacity(dragActive && draggingId == activeId ? 0.25 : 1).offset(x: CGFloat(activeIdx) * segW)
+          .opacity(draggingId == activeId ? 0.25 : 1).offset(x: CGFloat(activeIdx) * segW)
           .animation(.spring(response: 0.32, dampingFraction: 0.82), value: activeIdx).animation(.easeOut(duration: 0.20), value: activeIsPinned)
       }
       HStack(spacing: 0) { ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, ent in
@@ -757,9 +759,15 @@ private struct RibbonTrackPillsRow: View {
         HStack(spacing: 5.5) {
           if isPinned && segW >= 54 { Image(systemName: isFrozen ? "pin.fill" : "pin").font(.system(size: 8.5, weight: .bold)).foregroundColor(isFrozen ? pinTint : pinTint.opacity(0.75)).rotationEffect(.degrees(-25)) }
           RealAppIconView(appPath: ent.appPath, bundleId: ent.bundleId, fallbackName: ent.name, size: 20, cornerRadius: 5).overlay(alignment: .topTrailing) { if isPinned && segW < 54 { Circle().fill(pinTint).frame(width: 5.5, height: 5.5).offset(x: 1.5, y: -1.5) } }.shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5).scaleEffect(isPrimary ? 1.04 : 1).animation(StageMotion.quick, value: isPrimary)
+            .overlay(alignment: .bottomTrailing) {
+              if detachedSet.contains(ent.id) {
+                Image(systemName: "arrow.up.right.circle.fill").font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(palette.textSecondary, palette.panelBg).offset(x: 2, y: 2)
+              }
+            }
           if segW >= 60 { Text(ent.windowBadge ?? ent.name).font(.system(size: 12, weight: (isPrimary || isPinned) ? .semibold : (inVp ? .medium : .regular))).foregroundColor(palette.textPrimary.opacity(isPrimary ? 1 : (isPinned ? 0.96 : (inVp ? 0.90 : 0.78)))).lineLimit(1) }
           if isPrimary && segW >= 82 { Circle().fill(isPinned ? pinTint : selectTint).frame(width: 5, height: 5).transition(.scale.combined(with: .opacity)) }
-        }.padding(.horizontal, 7).frame(width: segW, height: 36).background { pillBg(isPinned: isPinned, isPrimary: isPrimary, isFrozen: isFrozen, inVp: inVp) }.opacity(dragActive && draggingId == ent.id ? 0.25 : 1)
+        }.padding(.horizontal, 7).frame(width: segW, height: 36).background { pillBg(isPinned: isPinned, isPrimary: isPrimary, isFrozen: isFrozen, inVp: inVp) }.opacity(draggingId == ent.id ? 0.25 : 1)
           .overlay(alignment: .leading) { if idx == frozenCount && frozenCount > 0 { RoundedRectangle(cornerRadius: 1).fill(pinTint.opacity(0.65)).frame(width: 1.5, height: 18) } }
           .overlay(alignment: .trailing) { if idx < total - 1 && (idx + 1) != frozenCount && !inVp && !nextVis { Rectangle().fill(palette.rimBorder.opacity(0.28)).frame(width: 0.5, height: 14) } }
       } }.frame(height: 36)
@@ -915,58 +923,101 @@ private final class RibbonRightClickMenuNSView: NSView {
 
 private struct RibbonTrackInteractionLayer<Pills: View>: View {
   let ordered: [StageEntity]; let idToIndex: [String: Int]; let visibleSet, pinnedSet: Set<String>; let activeId: String; let isSpatial: Bool; let trackW, segW: CGFloat; let palette: StagePalette
-  @Binding var draggingId: String?; @Binding var dragActive: Bool
+  let detachedSet: Set<String>; let onDetach: (StageEntity, CGPoint) -> Void
   let capabilityBadge: (StageEntity) -> String?; let sameProcessWindowCount: (StageEntity) -> Int
   let onReorder: (String, Int) -> Void; let onFocus, onDoubleTap, onTogglePin, onPinToFront, onReturnWindow: (String) -> Void
   let onResetCapability, onCloseWindow, onEditAlias: (StageEntity) -> Void
   let onRequestQuitApp: (StageEntity, Int) -> Void
   let onContextMenuOpenChanged: (Bool) -> Void
-  let pills: () -> Pills
-  @State private var hoveredIdx: Int? = nil; @State private var dragX: CGFloat = 0; @State private var lastTapId: String? = nil; @State private var lastTapAt: Date = .distantPast
+  let pills: (String?) -> Pills
+  @State private var hoveredIdx: Int?
+  @State private var drag: RailDrag?
+  @GestureState private var tracking = false
+  @State private var lastTap: (source: RailDrag, time: Date)?
+
+  private func sourceWindow(_ source: RailDrag) -> StageEntity? {
+    guard let index = idToIndex[source.id], ordered.indices.contains(index) else { return nil }
+    let window = ordered[index]
+    return source.matches(id: window.id, pid: window.pid, windowID: window.windowId, spatial: isSpatial) ? window : nil
+  }
+
+  private func move(_ event: DragGesture.Value) {
+    if drag == nil {
+      guard let source = StageViewMath.resolveContextTarget(x: event.startLocation.x, width: trackW, ordered: ordered) else { return }
+      drag = RailDrag(id: source.id, pid: source.pid, windowID: source.windowId, spatial: isSpatial)
+    }
+    drag?.update(at: event.location, start: event.startLocation, width: trackW, barHeight: StageLayout.ribbonScrollBarHeight)
+    if hoveredIdx != nil { hoveredIdx = nil }
+  }
+
+  private func release(_ event: DragGesture.Value) {
+    defer { drag = nil }
+    guard var source = drag, let window = sourceWindow(source) else { lastTap = nil; return }
+    source.update(at: event.location, start: event.startLocation, width: trackW, barHeight: StageLayout.ribbonScrollBarHeight)
+    if source.intent != .tap { lastTap = nil }
+    switch source.intent {
+    case .tap:
+      let now = Date()
+      if let previous = lastTap, previous.source.matches(id: window.id, pid: window.pid, windowID: window.windowId, spatial: isSpatial),
+         now.timeIntervalSince(previous.time) <= max(0.28, min(0.45, NSEvent.doubleClickInterval)) {
+        lastTap = nil
+        onDoubleTap(source.id)
+      } else {
+        lastTap = (source, now)
+        onFocus(source.id)
+      }
+    case .reorder:
+      let target = StageViewMath.trackIndex(x: source.x, width: trackW, count: ordered.count)
+      if idToIndex[source.id] != target { onReorder(source.id, target) }
+    case .detach:
+      guard !detachedSet.contains(source.id) else { return }
+      let point = NSApp.currentEvent.flatMap { e in e.window?.convertPoint(toScreen: e.locationInWindow) } ?? NSEvent.mouseLocation
+      if point.x.isFinite && point.y.isFinite { onDetach(window, point) }
+    case .cancel: break
+    }
+  }
+
   var body: some View {
-    let total = ordered.count, dropIdx = StageViewMath.trackIndex(x: Double(dragX), width: Double(trackW), count: total), fromIdx = draggingId.flatMap { idToIndex[$0] }
-    let showInsertLine = dragActive && total > 1
-    let insertLineX: CGFloat? = (showInsertLine && fromIdx != nil) ? max(1.5, min(trackW - 1.5, CGFloat(dropIdx > fromIdx! ? dropIdx + 1 : dropIdx) * segW)) : nil
-    let ghost = (dragActive && fromIdx != nil && ordered.indices.contains(fromIdx!)) ? ordered[fromIdx!] : nil
+    let total = ordered.count, dragX = drag?.x ?? 0, dragActive = drag?.intent == .detach || drag?.intent == .reorder
+    let ghost = dragActive ? drag.flatMap(sourceWindow) : nil
+    let dropIdx = StageViewMath.trackIndex(x: dragX, width: trackW, count: total)
+    let insertLineX: CGFloat? = ghost.flatMap { idToIndex[$0.id] }.flatMap { from in
+      guard drag?.intent == .reorder, total > 1 else { return nil }
+      return max(1.5, min(trackW - 1.5, CGFloat(dropIdx > from ? dropIdx + 1 : dropIdx) * segW))
+    }
     let hoveredEnt = hoveredIdx.flatMap { ordered.indices.contains($0) ? ordered[$0] : nil }
-    let helpText = hoveredEnt.map { StageViewMath.ribbonPillTooltip(name: $0.name, windowBadge: $0.windowBadge, windowTitle: $0.windowTitle, capabilityBadge: capabilityBadge($0)) } ?? (isSpatial ? "单击预览窗口 · 双击进入舞台 · 拖动排序 · 右键更多" : "单击聚焦 · 双击置顶到第 1 位 · 拖动排序 · 右键更多")
+    let helpText = hoveredEnt.map { ent in
+      let tip = StageViewMath.ribbonPillTooltip(name: ent.name, windowBadge: ent.windowBadge, windowTitle: ent.windowTitle, capabilityBadge: capabilityBadge(ent))
+      if isSpatial { return tip }
+      return tip + (detachedSet.contains(ent.id) ? "\n已释放 · 单击重新接管" : "\n拖出底栏并松开，释放此窗口")
+    } ?? (isSpatial ? "单击预览窗口 · 双击进入舞台 · 拖动排序 · 右键更多" : "单击聚焦 · 双击置顶到第 1 位 · 栏内拖动排序 · 拖出释放 · 右键更多")
     ZStack(alignment: .leading) {
       if !dragActive, let hIdx = hoveredIdx, ordered.indices.contains(hIdx) {
         let ent = ordered[hIdx]
         if !visibleSet.contains(ent.id) && !pinnedSet.contains(ent.id) && ent.id != activeId { Capsule().fill(palette.cardElevatedBg.opacity(0.75)).overlay(Capsule().strokeBorder(palette.rimBorder.opacity(0.6), lineWidth: 0.65)).padding(.vertical, 2.5).padding(.horizontal, 2).frame(width: segW, height: 36).offset(x: CGFloat(hIdx) * segW).animation(.easeOut(duration: 0.10), value: hIdx).allowsHitTesting(false) }
       }
-      pills()
+      pills(ghost?.id)
       if let insertLineX { RoundedRectangle(cornerRadius: 1.25).fill(palette.accent).frame(width: 2.5, height: 30).offset(x: insertLineX - 1.25).allowsHitTesting(false) }
       if let ghost {
-        let hw = min(max(36, segW * 0.45), 78)
-        HStack(spacing: 5) { RealAppIconView(appPath: ghost.appPath, bundleId: ghost.bundleId, fallbackName: ghost.name, size: 20, cornerRadius: 5); Text(ghost.windowBadge ?? ghost.name).font(.system(size: 11.5, weight: .semibold)).foregroundColor(palette.textPrimary).lineLimit(1) }.padding(.horizontal, 10).frame(height: 30).stageCapsule(palette: palette, material: true, border: pinnedSet.contains(ghost.id) ? palette.ribbonPinTint : palette.ribbonSelectTint, lineWidth: 1.1).shadow(color: Color.black.opacity(0.24), radius: 6, y: 2).offset(x: min(max(hw, dragX), max(hw, trackW - hw)) - hw).allowsHitTesting(false)
+        let releasing = drag?.intent == .detach, width = min(trackW, max(116, min(segW, 156)))
+        let label = detachedSet.contains(ghost.id) ? "已释放" : "松开释放"
+        HStack(spacing: 5) {
+          RealAppIconView(appPath: ghost.appPath, bundleId: ghost.bundleId, fallbackName: ghost.name, size: 20, cornerRadius: 5)
+          Text(releasing ? label : (ghost.windowBadge ?? ghost.name))
+            .font(.system(size: 11.5, weight: .semibold)).foregroundColor(palette.textPrimary).lineLimit(1)
+        }.padding(.horizontal, 10).frame(width: width, height: 30)
+          .stageCapsule(palette: palette, material: true, border: releasing ? palette.urgentAmber : palette.ribbonSelectTint, lineWidth: 1.1)
+          .shadow(color: Color.black.opacity(0.24), radius: 6, y: 2)
+          .offset(x: min(max(0, dragX - width/2), trackW - width)).allowsHitTesting(false)
       }
     }.frame(height: 36).contentShape(Rectangle()).help(helpText)
     .onContinuousHover { phase in
       if case .active(let loc) = phase, !dragActive, total > 0 { let idx = StageViewMath.trackIndex(x: Double(loc.x), width: Double(trackW), count: total); if hoveredIdx != idx { hoveredIdx = idx } } else if hoveredIdx != nil { hoveredIdx = nil }
-    }.gesture(DragGesture(minimumDistance: 0).onChanged { v in
-      guard total > 0 else { return }
-      if draggingId == nil {
-        let startIdx = StageViewMath.trackIndex(x: Double(v.startLocation.x), width: Double(trackW), count: total)
-        if ordered.indices.contains(startIdx) { draggingId = ordered[startIdx].id }
-      }
-      dragX = max(0, min(trackW - 1, v.location.x.isFinite ? v.location.x : 0))
-      if v.translation.width.isFinite && abs(v.translation.width) >= 6 { dragActive = true; hoveredIdx = nil }
-    }.onEnded { v in
-      let wasDrag = dragActive, dragged = draggingId; defer { (draggingId, dragActive) = (nil, false) }; guard total > 0 else { return }
-      let endIdx = StageViewMath.trackIndex(x: Double(v.location.x), width: Double(trackW), count: total)
-      if wasDrag, let dragged {
-        (lastTapId, lastTapAt) = (nil, .distantPast)
-        if ordered.contains(where: { $0.id == dragged }) { onReorder(dragged, endIdx) }
-        return
-      }
-      if v.translation.height.isFinite && abs(v.translation.height) > 28 { return }
-      guard ordered.indices.contains(endIdx) else { return }
-      let tapped = (dragged.flatMap { id in ordered.contains(where: { $0.id == id }) ? id : nil }) ?? ordered[endIdx].id
-      let now = Date()
-      if lastTapId == tapped && now.timeIntervalSince(lastTapAt) <= max(0.28, min(0.45, NSEvent.doubleClickInterval)) { (lastTapId, lastTapAt) = (nil, .distantPast); onDoubleTap(tapped) }
-      else { (lastTapId, lastTapAt) = (tapped, now); onFocus(tapped) }
-    })
+    }.gesture(DragGesture(minimumDistance: 0)
+      .updating($tracking) { _, active, _ in active = true }
+      .onChanged(move)
+      .onEnded(release))
+    .onChange(of: tracking) { _, active in if !active { drag = nil } }
     .overlay {
       RibbonRightClickMenuOverlay(
         ordered: ordered, pinnedSet: pinnedSet, sameProcessWindowCount: sameProcessWindowCount,
@@ -976,7 +1027,7 @@ private struct RibbonTrackInteractionLayer<Pills: View>: View {
         onMenuOpenChanged: onContextMenuOpenChanged
       )
     }
-    .onDisappear { hoveredIdx = nil; draggingId = nil; dragActive = false }
+    .onDisappear { hoveredIdx = nil; drag = nil; lastTap = nil }
   }
 }
 
