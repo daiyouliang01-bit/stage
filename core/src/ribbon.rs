@@ -388,7 +388,23 @@ impl RibbonStrip {
         offset: usize,
         anchor_id: Option<&str>,
         slot: Rect,
-        mut min_width_for_id: F,
+        min_width_for_id: F,
+    ) -> FittedViewport
+    where
+        F: FnMut(&str) -> f64,
+    {
+        Self::fit_viewport_with_columns(all_ids, pinned_ids, desired_cap, current_cap, offset,
+            anchor_id, slot, min_width_for_id, |slot, widths| {
+                StageLayout::fit_ribbon_columns_zero_overlap(slot, widths, StageLayout::MIN_RIBBON_COLUMN_WIDTH)
+            })
+    }
+
+    /// Fits the same ribbon viewport using the platform's column placement policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_viewport_with_columns<F>(
+        all_ids: &[String], pinned_ids: &[String], desired_cap: usize, current_cap: Option<usize>,
+        offset: usize, anchor_id: Option<&str>, slot: Rect, mut min_width_for_id: F,
+        fit_columns: impl Fn(Rect, &[f64]) -> Option<Vec<Rect>>,
     ) -> FittedViewport
     where
         F: FnMut(&str) -> f64,
@@ -613,11 +629,7 @@ impl RibbonStrip {
                 }
             }
 
-            if let Some(rects) = StageLayout::fit_ribbon_columns_zero_overlap(
-                slot,
-                &mins_buf,
-                StageLayout::MIN_RIBBON_COLUMN_WIDTH,
-            ) {
+            if let Some(rects) = fit_columns(slot, &mins_buf) {
                 return FittedViewport {
                     viewport: materialize(cand),
                     rects,

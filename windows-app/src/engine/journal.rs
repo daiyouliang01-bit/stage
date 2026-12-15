@@ -313,13 +313,19 @@ impl StageJournal {
 
     // One atomic snapshot for the entire acknowledged subset.
     pub(crate) fn acknowledge(&mut self, ids: &[String], generation: u64) -> io::Result<()> {
-        if ids.is_empty() { return Ok(()); }
+        if ids.is_empty() && (!self.inner.is_empty() || !self.path.is_file()) {
+            return Ok(());
+        }
         self.verify_snapshot()?;
         let mut next = self.inner.clone();
         for id in ids { next.mark_returned_if_generation(id, generation); }
         next.save_atomic(&self.path)?;
         self.inner = next;
         Ok(())
+    }
+
+    pub(crate) fn remove_returned(&mut self, ids: &[String]) -> io::Result<()> {
+        self.acknowledge(ids, self.current_generation())
     }
 
     pub fn mark_returned_if_generation(

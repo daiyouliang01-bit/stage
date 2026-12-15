@@ -71,7 +71,7 @@ if command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
-CARGO_FLAGS=(--target "$TARGET" --bin Stage)
+CARGO_FLAGS=(--target "$TARGET" --bins)
 if [[ "$PROFILE" == "release" ]]; then
   CARGO_FLAGS+=(--release)
 fi
@@ -79,7 +79,7 @@ if [[ $OFFLINE -eq 1 ]]; then
   CARGO_FLAGS+=(--offline)
 fi
 
-echo "▸ Compiling Stage.exe ($PROFILE / $TARGET)..."
+echo "▸ Compiling Stage.exe and Stage-cli.exe ($PROFILE / $TARGET)..."
 (cd "$WIN_DIR" && cargo build "${CARGO_FLAGS[@]}")
 
 # Locate output artifact whether windows-app is standalone or inside a workspace.
@@ -99,10 +99,17 @@ if [[ -z "$BUILT_EXE" ]]; then
   echo "ERROR: Stage.exe not found after build." >&2
   exit 1
 fi
+BUILT_CLI="$(dirname "$BUILT_EXE")/Stage-cli.exe"
+if [[ ! -f "$BUILT_CLI" ]]; then
+  echo "ERROR: Stage-cli.exe not found after build."
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR/portable/config" "$OUT_DIR/portable/packaging"
 cp -f "$BUILT_EXE" "$OUT_DIR/Stage.exe"
+cp -f "$BUILT_CLI" "$OUT_DIR/Stage-cli.exe"
 cp -f "$BUILT_EXE" "$OUT_DIR/portable/Stage.exe"
+cp -f "$BUILT_CLI" "$OUT_DIR/portable/Stage-cli.exe"
 if [[ -f "$ROOT/config/agents.json" ]]; then
   cp -f "$ROOT/config/agents.json" "$OUT_DIR/portable/config/agents.json"
 fi
@@ -118,11 +125,11 @@ Quick Start:
   Stage.exe                       Launch GUI (Spatial Card Wall + Perimeter Stage)
   Stage.exe --columns 3           Launch directly into 3-column equal-width Stage
   Stage.exe --theme dawn          Launch with Dawn light theme (default: dusk)
-  Stage.exe --self-test           Run universal stranger-app geometry/DPI/DWM/journal suite
-  Stage.exe --bench               Run adaptive tiling, quota & 100-app marquee benchmarks
-  Stage.exe --smoke-exit-ms 1500  Run live Win32 GUI smoke check and auto-exit cleanly
-  Stage.exe --restore-windows     Restore all borrowed windows from %LOCALAPPDATA%\Stage\journal.json
-  Stage.exe --reset-capabilities  Clear persisted stranger-app size cache (%LOCALAPPDATA%\Stage\capabilities.json)
+  Stage-cli.exe --self-test       Run universal stranger-app geometry/DPI/DWM/journal suite
+  Stage-cli.exe --bench           Run adaptive tiling, quota & 100-app marquee benchmarks
+  Stage-cli.exe --smoke-exit-ms 1500 Run live Win32 GUI smoke check and auto-exit cleanly
+  Stage-cli.exe --restore-windows Restore borrowed windows from %LOCALAPPDATA%\Stage\journal.json
+  Stage-cli.exe --reset-capabilities Clear persisted stranger-app size cache
   Stage.exe --capabilities <PATH> Override persistent capability cache file path
 
 Universal Quotas (Zero-Config Drop-In JSON):
@@ -147,7 +154,7 @@ if [[ $PACKAGE_ZIP -eq 1 ]] && command -v zip >/dev/null 2>&1; then
   rm -f "$OUT_DIR/Stage-windows-x64.zip"
   (cd "$OUT_DIR/portable" && zip -qr "$OUT_DIR/Stage-windows-x64.zip" .)
   if command -v shasum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && shasum -a 256 Stage.exe Stage-windows-x64.zip > SHA256SUMS.txt)
+    (cd "$OUT_DIR" && shasum -a 256 Stage.exe Stage-cli.exe Stage-windows-x64.zip > SHA256SUMS.txt)
   fi
 fi
 

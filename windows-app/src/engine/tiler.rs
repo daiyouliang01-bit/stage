@@ -1,4 +1,4 @@
-//! Atomic 1/2/3-column strict equal-width zero-overlap Win32 window tiling engine,
+//! Atomic 1/2/3-column zero-overlap Win32 window tiling engine,
 //! universal stranger-app capability learning (`macstage_core::capability::CapabilityRegistry`),
 //! adaptive slot centering with zero resize ping-pong oscillation, automatic column degradation,
 //! UIPI (`ERROR_ACCESS_DENIED`) safe fallback with zero journal corruption, universal child-popup
@@ -31,6 +31,37 @@ use crate::platform::monitors::WinMonitor;
 use crate::platform::windows::{
     classify_discovered_windows, DiscoveredWindow, RawHwnd, WindowStyleProbe,
 };
+
+fn fit_stage_columns(slot: Rect, minimums: &[f64]) -> Option<Vec<Rect>> {
+    let floor = StageLayout::MIN_RIBBON_COLUMN_WIDTH;
+    if let Some(equal) = StageLayout::fit_ribbon_columns_zero_overlap(slot, minimums, floor) {
+        return Some(equal);
+    }
+    let gap = StageLayout::COLUMN_GAP;
+    let available = slot.width - gap * minimums.len().saturating_sub(1) as f64;
+    let minimums: Vec<_> = minimums.iter().map(|width| width.max(floor).ceil()).collect();
+    if minimums.iter().sum::<f64>() > available {
+        return None;
+    }
+    // Reserve space for the wider windows, then split the remaining width evenly.
+    let mut descending = minimums.clone();
+    descending.sort_by(|a, b| b.total_cmp(a));
+    let mut remaining = available;
+    let mut share = 0.0;
+    for (index, minimum) in descending.into_iter().enumerate() {
+        share = remaining / (minimums.len() - index) as f64;
+        if minimum <= share { break; }
+        remaining -= minimum;
+    }
+    let mut x = slot.x;
+    let last = minimums.len().saturating_sub(1);
+    Some(minimums.into_iter().enumerate().map(|(index, minimum)| {
+        let width = if index == last { slot.max_x() - x } else { share.floor().max(minimum) };
+        let column = Rect::new(x, slot.y, width, slot.height);
+        x += width + gap;
+        column
+    }).collect())
+}
 
 /// Resolves the canonical persistent Windows capability cache path (`INV-047`):
 /// 1) `STAGE_CAPABILITIES_PATH` env override if set and non-empty,
@@ -291,12 +322,16 @@ enum RestoreOutcome {
 /// deterministic cross-platform simulation/property tests on macOS/Linux/Windows.
 pub trait Win32WindowOps {
     fn is_window(&self, hwnd: RawHwnd) -> bool;
+    fn window_shown(&self, hwnd: RawHwnd) -> bool { self.is_window(hwnd) }
     /// A denied owner lookup must not be confused with destruction.
     fn window_owner(&self, hwnd: RawHwnd, _pid: u32, _bundle: Option<&str>) -> WindowOwner {
         if self.is_window(hwnd) { WindowOwner::Unknown } else { WindowOwner::Gone }
     }
     fn is_iconic(&self, hwnd: RawHwnd) -> bool;
     fn is_zoomed(&self, hwnd: RawHwnd) -> bool;
+    fn is_moving_or_resizing(&self, _hwnd: RawHwnd) -> bool {
+        false
+    }
     /// Returns true if `DWMWA_CLOAKED != 0` (e.g. another Virtual Desktop or suspended UWP).
     fn is_cloaked(&self, _hwnd: RawHwnd) -> bool {
         false
@@ -310,6 +345,9 @@ pub trait Win32WindowOps {
             .filter(|r| r.is_finite() && r.x > -16_000.0 && r.y > -16_000.0)
     }
     fn restore_window(&mut self, hwnd: RawHwnd) -> bool;
+    fn restore_window_for_tiling(&mut self, hwnd: RawHwnd) -> bool {
+        self.restore_window(hwnd)
+    }
     fn maximize_window(&mut self, hwnd: RawHwnd) -> bool;
     /// Re-minimizes a window without stealing focus (`SW_SHOWMINNOACTIVE`) on Borrow-and-Return.
     fn minimize_window(&mut self, _hwnd: RawHwnd) -> bool {
@@ -320,6 +358,7 @@ pub trait Win32WindowOps {
     fn apply_defer_window_pos_batch(&mut self, commands: &[DeferPosCommand]) -> Vec<RawHwnd>;
     fn set_window_rect_single(&mut self, hwnd: RawHwnd, outer_rect: Rect, no_activate: bool) -> bool;
     fn set_foreground(&mut self, hwnd: RawHwnd) -> bool;
+    fn covered_tile(&self, _bg: RawHwnd, _tiles: &[RawHwnd]) -> Option<RawHwnd> { None }
     fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool;
     /// Deterministically sinks a displaced tiled window strictly behind `backdrop_hwnd` so it
     /// never peeks behind the active app or bleeds through the 6pt inter-column gutter (`BUG-083`).
@@ -384,6 +423,11 @@ impl Win32WindowOps for RealWin32Ops {
         hwnd != 0 && unsafe { IsWindow(hwnd as usize as HWND) != 0 }
     }
 
+    fn window_shown(&self, hwnd: RawHwnd) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        unsafe { IsWindowVisible(hwnd as usize as _) != 0 }
+    }
+
     fn is_iconic(&self, hwnd: RawHwnd) -> bool {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
@@ -394,6 +438,34 @@ impl Win32WindowOps for RealWin32Ops {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
         hwnd != 0 && unsafe { IsZoomed(hwnd as usize as HWND) != 0 }
+    }
+
+    fn is_moving_or_resizing(&self, hwnd: RawHwnd) -> bool {
+        use std::mem::{size_of, zeroed};
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, GUI_INMOVESIZE,
+        };
+
+        unsafe {
+            // Some custom title bars implement dragging without a system move/size loop.
+            // GetCapture only reports this thread's capture. A drag owned by
+            // Stage's rail cannot be a custom title-bar drag in a borrowed app.
+            let local_capture = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture();
+            if (local_capture.is_null() && GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0)
+                || GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0
+            {
+                return true;
+            }
+            let hwnd = hwnd as usize as HWND;
+            let thread = GetWindowThreadProcessId(hwnd, null_mut());
+            let mut info: GUITHREADINFO = zeroed();
+            info.cbSize = size_of::<GUITHREADINFO>() as u32;
+            thread != 0 && GetGUIThreadInfo(thread, &mut info) != 0
+                && info.flags & GUI_INMOVESIZE != 0 && info.hwndMoveSize == hwnd
+        }
     }
 
     fn is_cloaked(&self, hwnd: RawHwnd) -> bool {
@@ -458,20 +530,42 @@ impl Win32WindowOps for RealWin32Ops {
     fn get_normal_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
         use std::mem::{size_of, zeroed};
         use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GetWindowPlacement, GWL_EXSTYLE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        };
         if hwnd == 0 {
             return None;
         }
+        let hwnd = hwnd as usize as HWND;
         let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
         wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-        if unsafe { GetWindowPlacement(hwnd as usize as HWND, &mut wp) } != 0 {
-            let r = Self::to_rect(wp.rcNormalPosition);
-            if r.is_finite() && r.width > 0.0 && r.height > 0.0 && r.x > -16_000.0 && r.y > -16_000.0 {
-                return Some(r);
-            }
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
+            return None;
         }
-        self.get_window_rect(hwnd)
-            .filter(|r| r.is_finite() && r.width > 0.0 && r.height > 0.0 && r.x > -16_000.0 && r.y > -16_000.0)
+        let mut rect = Self::to_rect(wp.rcNormalPosition);
+        let is_tool_window = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+            & WS_EX_TOOLWINDOW
+            != 0;
+        if !is_tool_window {
+            // WINDOWPLACEMENT reports workspace coordinates for ordinary top-level windows.
+            // The journal and SetWindowPos use physical screen coordinates.
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut info: MONITORINFO = unsafe { zeroed() };
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+                return None;
+            }
+            rect.x += f64::from(info.rcWork.left) - f64::from(info.rcMonitor.left);
+            rect.y += f64::from(info.rcWork.top) - f64::from(info.rcMonitor.top);
+        }
+        (rect.is_finite()
+            && rect.width > 0.0
+            && rect.height > 0.0
+            && !JournalEntry::is_win32_minimized_sentinel(rect))
+        .then_some(rect)
     }
 
     fn restore_window(&mut self, hwnd: RawHwnd) -> bool {
@@ -484,6 +578,16 @@ impl Win32WindowOps for RealWin32Ops {
             ShowWindow(hwnd as usize as HWND, SW_RESTORE);
         }
         true
+    }
+
+    fn restore_window_for_tiling(&mut self, hwnd: RawHwnd) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+        if !self.is_window(hwnd) {
+            return false;
+        }
+        unsafe { ShowWindow(hwnd as usize as HWND, SW_SHOWNOACTIVATE) };
+        !self.is_iconic(hwnd) && !self.is_zoomed(hwnd)
     }
 
     fn maximize_window(&mut self, hwnd: RawHwnd) -> bool {
@@ -641,6 +745,11 @@ impl Win32WindowOps for RealWin32Ops {
                     cmd.target_outer_rect.height.round().max(1.0) as i32,
                 )
             };
+            // A translation must not trigger application layout/resize handling.
+            let flags = if !cmd.no_move_resize && self.get_window_rect(cmd.hwnd)
+                .is_some_and(|r| r.width == w as f64 && r.height == h as f64) {
+                flags | SWP_NOSIZE
+            } else { flags };
             let next = unsafe {
                 SetLastError(0);
                 DeferWindowPos(
@@ -706,6 +815,36 @@ impl Win32WindowOps for RealWin32Ops {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
         hwnd != 0 && unsafe { SetForegroundWindow(hwnd as usize as HWND) != 0 }
+    }
+
+    fn covered_tile(&self, bg: RawHwnd, tiles: &[RawHwnd]) -> Option<RawHwnd> {
+        use windows_sys::Win32::Foundation::{HWND, POINT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindow, IsIconic, IsWindowVisible, WindowFromPoint, GW_HWNDNEXT,
+        };
+        // An accepted DeferWindowPos batch does not guarantee that other apps
+        // kept their relative order. Only repair an actual hit on our own backdrop.
+        let bg = bg as usize as HWND;
+        if bg.is_null() || unsafe { IsWindowVisible(bg) } == 0 { return None; }
+        let covered = |&id: &RawHwnd| {
+            let h = id as usize as HWND;
+            let Some(rect) = self.get_window_rect(id) else { return false; };
+            let point = POINT { x: rect.mid_x() as i32, y: rect.mid_y() as i32 };
+            unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 && WindowFromPoint(point) == bg }
+        };
+        let mut hits = tiles.iter().filter(|id| covered(id));
+        let first = *hits.next()?;
+        if hits.next().is_none() { return Some(first); }
+        // Left-to-right pane order need not match the native stacking order.
+        let mut cursor = bg;
+        let mut lowest = None;
+        for _ in 0..256 {
+            cursor = unsafe { GetWindow(cursor, GW_HWNDNEXT) };
+            if cursor.is_null() { break; }
+            let id = cursor as usize as RawHwnd;
+            if tiles.contains(&id) && covered(&id) { lowest = Some(id); }
+        }
+        lowest
     }
 
     fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool {
@@ -1235,6 +1374,10 @@ impl Win32WindowOps for MockWin32Ops {
         }
     }
 
+    fn covered_tile(&self, bg: RawHwnd, tiles: &[RawHwnd]) -> Option<RawHwnd> {
+        self.z_order.iter().rev().copied().find(|h| tiles.contains(h) && self.is_above(bg, *h))
+    }
+
     fn bring_backdrop_behind(&mut self, backdrop_hwnd: RawHwnd, lowest_tiled_hwnd: RawHwnd) -> bool {
         self.separate_z_calls += 1;
         self.backdrop_z_syncs += 1;
@@ -1321,7 +1464,8 @@ pub struct StageTiler<O: Win32WindowOps> {
     pub uipi_blocked_hwnds: HashSet<RawHwnd>,
     /// Tracks the last logical column slot in which a converged window settled to guarantee
     /// zero resize ping-pong oscillation across repeated refresh/poll passes.
-    last_settled_slot: HashMap<RawHwnd, Rect>,
+    // Last slot and actual window bounds in that slot, both in monitor logical coordinates.
+    last_settled_slot: HashMap<RawHwnd, (Rect, Rect)>,
     /// Bounded slot reservations protecting cold-launch / splash->main / Ctrl+N windows (`BUG-121`, `INV-069`).
     pub slot_reservations: SlotReservationStore,
     /// Last monotonically anchored `(backdrop_hwnd, lowest_tiled_hwnd)` pair (`BUG-119/120`, `INV-066`).
@@ -1334,6 +1478,10 @@ pub struct StageTiler<O: Win32WindowOps> {
     /// Snapshot of the last atomic `BeginDeferWindowPos` command plan for diagnostics/verification (`INV-073`).
     pub last_atomic_batch_plan: Vec<DeferPosCommand>,
     pub active_tiled_hwnds: Vec<RawHwnd>,
+    // One-shot fractional viewport, including both partially visible edge panes.
+    pub(crate) pan_layout: Option<FittedViewport>,
+    pub moving_strip: bool,
+    pending_capability_save: bool,
     pub active_tiled_entity_ids: Vec<String>,
     pub return_windows_on_leave: bool,
 }
@@ -1373,6 +1521,9 @@ impl<O: Win32WindowOps> StageTiler<O> {
             last_backdrop_action: BackdropTransitionAction::KeepCurrent,
             last_atomic_batch_plan: Vec::new(),
             active_tiled_hwnds: Vec::new(),
+            pan_layout: None,
+            moving_strip: false,
+            pending_capability_save: false,
             active_tiled_entity_ids: Vec::new(),
             return_windows_on_leave: false,
         }
@@ -1393,6 +1544,16 @@ impl<O: Win32WindowOps> StageTiler<O> {
     ) -> bool {
         self.slot_reservations
             .reserve(key, bundle_id, pid, slot_index, reason, now_secs, ttl_override)
+    }
+
+    /// After Windows has processed the batch, move only our background if it
+    /// intercepted a tile. Never activate, resize or raise an app on a timer.
+    pub fn uncover_tiles(&mut self, bg: RawHwnd) -> bool {
+        if !self.backdrop_visible || self.active_tiled_hwnds.is_empty() { return false; }
+        let Some(anchor) = self.ops.covered_tile(bg, &self.active_tiled_hwnds) else { return false; };
+        if !self.ops.bring_backdrop_behind(bg, anchor) { return false; }
+        self.last_backdrop_anchor = Some((bg, anchor));
+        true
     }
 
     /// Atomically syncs foreground tiled window Z-order + backdrop anchoring in ONE single
@@ -1433,7 +1594,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             lowest_visible_anchor_wid: lowest_anchor,
             current_anchor_wid: current_anchor,
             backdrop_currently_visible: self.backdrop_visible,
-            backdrop_above_any_target: false,
+            backdrop_above_any_target: self.ops.covered_tile(backdrop_hwnd, &ordered).is_some(),
             has_foreign_above_backdrop: order_changed,
         });
         self.last_backdrop_action = action;
@@ -1525,6 +1686,58 @@ impl<O: Win32WindowOps> StageTiler<O> {
         removed
     }
 
+    /// Borrow a real window into a centered Space Wall preview without entering Stage mode.
+    pub fn show_spatial_peek(&mut self, entity: &StageEntity, monitor: &WinMonitor, area: Rect) -> bool {
+        let Some(hwnd) = entity.window_id else { return false };
+        if !self.ops.is_window(hwnd) || self.ops.is_cloaked(hwnd)
+            || self.uipi_blocked_hwnds.contains(&hwnd) || area.is_empty()
+            || self.journal.get(&entity.id).is_some_and(|entry| entry.window_handle != Some(hwnd))
+        {
+            return false;
+        }
+        let minimized = self.ops.is_iconic(hwnd);
+        let maximized = self.ops.is_zoomed(hwnd);
+        let original = if minimized || maximized {
+            self.ops.get_normal_window_rect(hwnd)
+        } else {
+            self.ops.get_window_rect(hwnd)
+        };
+        let Some(original) = original.filter(|rect| !rect.is_empty()
+            && !JournalEntry::is_win32_minimized_sentinel(*rect)) else { return false };
+        let generation = self.journal.bump_generation();
+        let Some(borrowed) = self.borrow_before_move(
+            entity, hwnd, original, monitor.dpi.factor(), maximized, minimized,
+        ) else { return false; };
+        if !self.can_target(entity) { return false; }
+        if (minimized || maximized) && !self.ops.restore_window_for_tiling(hwnd) {
+            if borrowed {
+                let _ = self.journal.rollback_unmoved_borrow(&entity.id, generation);
+            }
+            return false;
+        }
+        let outer = self.ops.get_window_rect(hwnd).unwrap_or(original);
+        let current = self.ops.get_dwm_extended_frame_bounds(hwnd).unwrap_or(outer);
+        let insets = DwmBorderInsets::from_outer_and_visible(outer, current);
+        let scale = monitor.dpi.factor();
+        let width = (area.width * 0.78).min(1500.0 * scale);
+        let height = (area.height * 0.86).min(1000.0 * scale);
+        let target = Rect::new(
+            area.x + (area.width - width) * 0.5,
+            area.y + (area.height - height) * 0.5, width, height,
+        );
+        if !self.ops.set_window_rect_single(hwnd, insets.compensate_target(target), true) {
+            if minimized || maximized {
+                let _ = self.return_single_window(&entity.id, generation);
+            } else if borrowed {
+                let _ = self.journal.rollback_unmoved_borrow(&entity.id, generation);
+            }
+            return false;
+        }
+        self.last_settled_slot.remove(&hwnd);
+        let _ = self.ops.set_foreground(hwnd);
+        true
+    }
+
     /// Prepares a minimized (`IsIconic`) or maximized (`IsZoomed`) stranger window for immediate
     /// focus in Stage mode, capturing its true normal pre-stage rect and recording
     /// `was_minimized` / `was_maximized` in `StageJournal` BEFORE `ShowWindow(SW_RESTORE)` (`INV-048`).
@@ -1559,7 +1772,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         if !was_iconic && !was_maximized {
             return true;
         }
-        if !self.ops.restore_window(hwnd) {
+        if !self.ops.restore_window_for_tiling(hwnd) {
             if inserted {
                 let generation = self.journal.current_generation();
                 let _ = self.journal.rollback_unmoved_borrow(&entity.id, generation);
@@ -1823,7 +2036,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let logical_slot = logical_layout.stage_slot;
 
         // First fit using already-learned min widths + scale-bucketed persisted capability bounds.
-        let mut fitted = self.fit_viewport_with_learner(
+        let panning = self.pan_layout.is_some();
+        let mut fitted = self.pan_layout.take().unwrap_or_else(|| self.fit_viewport_with_learner(
             all_ordered_ids,
             pinned_ids,
             desired_cap,
@@ -1834,7 +2048,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             scale_milli,
             now,
             entities_by_id,
-        );
+        ));
 
         let mut learned = Vec::new();
         let mut warm_hits = Vec::new();
@@ -1864,7 +2078,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             let phys_col_w = monitor.logical_to_physical(p.logical_column_rect).width;
             p.actual_visible_rect.width > phys_col_w + 6.0
         });
-        if feedback_overflow && fitted.viewport.visible_ids.len() > 1 {
+        if !panning && feedback_overflow && fitted.viewport.visible_ids.len() > 1 {
             let mut combined_prev_eids = prev_tiled_entity_ids.clone();
             for id in &fitted.viewport.visible_ids {
                 if !combined_prev_eids.contains(id) {
@@ -1979,7 +2193,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let learner = &self.min_widths;
         let caps_reg = &self.capabilities;
         let cap_store = &self.capability_store;
-        RibbonStrip::fit_viewport(
+        RibbonStrip::fit_viewport_with_columns(
             all_ordered_ids,
             pinned_ids,
             desired_cap,
@@ -2010,6 +2224,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     .unwrap_or(0.0);
                 mw.max(cap_min).max(persisted_min)
             },
+            fit_stage_columns,
         )
     }
 
@@ -2092,7 +2307,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             let Some(hwnd) = entity.window_id else {
                 continue;
             };
-            if !self.ops.is_window(hwnd) || self.ops.is_cloaked(hwnd) {
+            if !self.ops.window_shown(hwnd) || self.ops.is_cloaked(hwnd) {
                 continue;
             }
 
@@ -2150,7 +2365,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             ) else { continue; };
             if was_iconic || was_maximized {
                 if !self.can_target(entity) { continue; }
-                if !self.ops.restore_window(hwnd) {
+                if !self.ops.restore_window_for_tiling(hwnd) {
                     self.handle_uipi_move_failure(
                         entity_id,
                         hwnd,
@@ -2239,7 +2454,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
                         && self
                             .last_settled_slot
                             .get(&hwnd)
-                            .map(|&prev| Self::rects_close(prev, logical_col, 1.5))
+                            .map(|&(prev_slot, prev_window)| {
+                                Self::rects_close(prev_slot, logical_col, 1.5)
+                                    && Self::rects_close(prev_window, current_logical, 1.5)
+                            })
                             .unwrap_or(false)
                         && current_logical.min_x() >= logical_col.min_x() - 2.0
                         && current_logical.min_y() >= logical_col.min_y() - 2.0
@@ -2251,7 +2469,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             }
 
             if already_settled_in_slot {
-                self.last_settled_slot.insert(hwnd, logical_col);
+                self.last_settled_slot.insert(hwnd, (logical_col, current_logical));
                 let _ = self.slot_reservations.complete_and_release(entity_id);
                 let _ = self.slot_reservations.release_by_window_id(hwnd);
                 skipped_settled.push(hwnd);
@@ -2349,7 +2567,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
                 lowest_visible_anchor_wid: lowest_anchor,
                 current_anchor_wid: current_anchor,
                 backdrop_currently_visible: self.backdrop_visible,
-                backdrop_above_any_target: false,
+                backdrop_above_any_target: self.ops.covered_tile(bg, &live_target_hwnds).is_some(),
                 has_foreign_above_backdrop: !displaced_candidates.is_empty()
                     || !moving_by_hwnd.is_empty()
                     || z_set_changed,
@@ -2580,7 +2798,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     item.logical_col,
                 ));
             } else if fits_inside_col {
-                self.last_settled_slot.insert(item.hwnd, item.logical_col);
+                self.last_settled_slot
+                    .insert(item.hwnd, (item.logical_col, actual_logical));
             }
 
             plans_slots[item.slot_idx] = Some(TiledWindowPlan {
@@ -2729,13 +2948,17 @@ impl<O: Win32WindowOps> StageTiler<O> {
                     plan.actual_visible_rect = actual_visible;
                     plan.converged = updated_caps.converged
                         || updated_caps.is_settled_for(actual_logical, target_logical);
-                    self.last_settled_slot.insert(hwnd, logical_col);
+                    self.last_settled_slot.insert(hwnd, (logical_col, actual_logical));
                 }
             }
         }
 
-        if store_dirty {
-            let _ = self.capability_store.save_atomic(&self.capabilities_path);
+        // Do not block live motion on the optional capabilities cache. The
+        // recovery journal is still persisted before every new borrow.
+        self.pending_capability_save |= store_dirty;
+        if !self.moving_strip && self.pending_capability_save
+            && self.capability_store.save_atomic(&self.capabilities_path).is_ok() {
+            self.pending_capability_save = false;
         }
 
         let plans: Vec<TiledWindowPlan> = plans_slots.into_iter().flatten().collect();
@@ -2942,8 +3165,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
 
     fn owner_for(ops: &O, entry: &JournalEntry) -> WindowOwner {
         let Some(hwnd) = entry.window_handle else { return WindowOwner::Unknown; };
-        if hwnd == 0 || !ops.is_window(hwnd) { return WindowOwner::Gone; }
-        if entry.pid == 0 { return WindowOwner::Unknown; }
+        if hwnd == 0 || entry.pid == 0 { return WindowOwner::Unknown; }
+        if !ops.is_window(hwnd) { return WindowOwner::Gone; }
         match ops.window_owner(hwnd, entry.pid, entry.bundle_id.as_deref()) {
             WindowOwner::Verified(start) if entry.process_started_at.is_some_and(|s| s != start) => {
                 WindowOwner::Gone
@@ -2952,13 +3175,14 @@ impl<O: Win32WindowOps> StageTiler<O> {
         }
     }
 
-    fn live_borrow(&self, hwnd: RawHwnd) -> bool {
+    pub(crate) fn live_borrow(&self, hwnd: RawHwnd) -> bool {
         self.journal.by_handle(hwnd).is_some_and(|e| {
             matches!(Self::owner_for(&self.ops, e), WindowOwner::Verified(_))
         })
     }
 
-    fn forget_window(&mut self, entity_id: &str, hwnd: RawHwnd) {
+    pub(crate) fn forget_tiled_window(&mut self, entity_id: &str, hwnd: RawHwnd) {
+        self.last_tiled_z_order.retain(|&h| h != hwnd);
         self.active_tiled_hwnds.retain(|&h| h != hwnd);
         self.active_tiled_entity_ids.retain(|id| id != entity_id);
         self.last_settled_slot.remove(&hwnd);
@@ -2975,7 +3199,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         let ids: Vec<_> = gone.iter().map(|e| e.entity_id.clone()).collect();
         if self.journal.acknowledge(&ids, self.journal.current_generation()).is_ok() {
             for e in gone {
-                if let Some(hwnd) = e.window_handle { self.forget_window(&e.entity_id, hwnd); }
+                if let Some(hwnd) = e.window_handle { self.forget_tiled_window(&e.entity_id, hwnd); }
             }
         }
     }
@@ -2992,7 +3216,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
         {
             return false;
         }
-        if let Some(hwnd) = entry.window_handle { self.forget_window(entity_id, hwnd); }
+        if let Some(hwnd) = entry.window_handle { self.forget_tiled_window(entity_id, hwnd); }
         outcome == RestoreOutcome::Restored
     }
 
@@ -3019,7 +3243,7 @@ impl<O: Win32WindowOps> StageTiler<O> {
             return false;
         }
         self.reconcile_destroyed();
-        self.forget_window(entity_id, hwnd);
+        self.forget_tiled_window(entity_id, hwnd);
         true
     }
 
@@ -3083,9 +3307,10 @@ impl<O: Win32WindowOps> StageTiler<O> {
             WindowOwner::Verified(_) => {}
         }
         let Some(hwnd) = entry.window_handle else { return RestoreOutcome::Retry; };
+        if !ops.window_shown(hwnd) { return RestoreOutcome::Gone; }
         if !entry.is_valid() || JournalEntry::is_win32_minimized_sentinel(entry.bounds())
             || ops.is_cloaked(hwnd)
-            || !ops.restore_window(hwnd)
+            || ((ops.is_iconic(hwnd) || ops.is_zoomed(hwnd)) && !ops.restore_window_for_tiling(hwnd))
             || Self::owner_for(ops, entry) != owner
             || !ops.set_window_rect_single(hwnd, entry.bounds(), true)
             || Self::owner_for(ops, entry) != owner
@@ -3652,12 +3877,17 @@ pub mod win_event_hooks {
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowThreadProcessId, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-        EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
 
     use super::{WinEvent, WinEventKind};
 
     static EVENT_QUEUE: OnceLock<Mutex<Vec<WinEvent>>> = OnceLock::new();
+    static RESIZED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    pub fn completed_moves() -> Vec<u64> {
+        RESIZED.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
 
     pub fn drain_win_events() -> Vec<WinEvent> {
         let cell = EVENT_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
@@ -3678,6 +3908,12 @@ pub mod win_event_hooks {
         _time: u32,
     ) {
         if hwnd.is_null() || id_object != OBJID_WINDOW {
+            return;
+        }
+        if event == EVENT_SYSTEM_MOVESIZEEND {
+            if let Ok(mut q) = RESIZED.lock() {
+                if q.len() < 64 { q.push(hwnd as usize as u64); }
+            }
             return;
         }
         let kind = match event {
@@ -3710,6 +3946,7 @@ pub mod win_event_hooks {
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let specs = [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             ];

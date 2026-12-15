@@ -226,37 +226,75 @@ impl WindowJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(e) => return Err(e),
         };
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid window journal");
-        let mut journal = Self::new();
-        if let Ok(map) = serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
-            for (id, entry) in map {
-                if id != entry.entity_id || !journal.record_borrow(entry) {
-                    return Err(invalid());
-                }
-            }
-        } else {
-            let single = serde_json::from_slice::<JournalEntry>(bytes).map_err(|_| invalid())?;
-            if !journal.record_borrow(single) {
-                return Err(invalid());
-            }
-        }
-        Ok(journal)
+        Self::parse_disk_bytes(&bytes)
     }
 
     /// Parses journal JSON bytes (map or legacy single entry), returning an empty journal on corrupt input.
     pub fn from_json_bytes(bytes: &[u8]) -> Self {
         let mut journal = Self::new();
-        if let Ok(map) = serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
-            for (_, entry) in map {
-                journal.record_borrow(entry);
-            }
-            return journal;
-        }
-        if let Ok(single) = serde_json::from_slice::<JournalEntry>(bytes) {
-            journal.record_borrow(single);
+        for entry in Self::decode_entries(bytes).unwrap_or_default() {
+            journal.record_borrow(entry);
         }
         journal
+    }
+
+    fn decode_entries(bytes: &[u8]) -> Result<Vec<JournalEntry>, serde_json::Error> {
+        match serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
+            Ok(map) => Ok(map.into_values().collect()),
+            Err(map_error) => serde_json::from_slice::<JournalEntry>(bytes)
+                .map(|entry| vec![entry])
+                .map_err(|_| map_error),
+        }
+    }
+
+    fn parse_disk_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let entries = match serde_json::from_slice::<HashMap<String, JournalEntry>>(bytes) {
+            Ok(map) => {
+                if map.iter().any(|(id, entry)| id != &entry.entity_id) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "mismatched journal identity"));
+                }
+                map.into_values().collect::<Vec<_>>()
+            }
+            Err(_) => vec![serde_json::from_slice::<JournalEntry>(bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?],
+        };
+        let mut journal = Self::new();
+        for entry in entries {
+            if !journal.record_borrow(entry) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal contains invalid window bounds, an empty ID, or duplicate window entries",
+                ));
+            }
+        }
+        Ok(journal)
+    }
+
+    /// Restores the entries in a disk journal and removes it only after every restore succeeds.
+    /// Retains the original bytes on parse errors or failed window operations.
+    pub fn restore_from_disk(
+        path: &Path,
+        mut restore: impl FnMut(&JournalEntry) -> bool,
+    ) -> io::Result<usize> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let entries = Self::parse_disk_bytes(&bytes)?.take_all_for_restore();
+        let restored = entries.iter().filter(|entry| restore(entry)).count();
+        if restored != entries.len() {
+            return Err(io::Error::other(format!(
+                "restored {restored} of {} window(s); saved journal retained",
+                entries.len()
+            )));
+        }
+        if fs::read(path)? != bytes {
+            return Err(io::Error::other("journal changed during recovery; saved journal retained"));
+        }
+        fs::remove_file(path)?;
+        Ok(restored)
     }
 
     /// Destructive ownership transfer for callers explicitly taking custody of all entries.

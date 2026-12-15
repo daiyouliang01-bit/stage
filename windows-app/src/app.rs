@@ -26,7 +26,7 @@ use macstage_core::quota::{
 use macstage_core::ribbon::{FocusRailCandidate, FocusRailOrder, FocusUsageStat, RibbonStrip};
 
 use crate::engine::tiler::{StageTiler, TileBatchResult, Win32WindowOps, WinEventGuardian};
-use crate::platform::monitors::{next_stage_monitor, resolve_stage_monitor, WinMonitor};
+use crate::platform::monitors::{next_stage_monitor, resolve_stage_monitor, window_monitor, WinMonitor};
 use crate::platform::windows::{
     process_stem_from_path, windows_to_running_apps, DiscoveredWindow, RawHwnd,
 };
@@ -35,7 +35,10 @@ use crate::ui::chrome::{
     ChromeRenderSnapshot, ClipboardShelf, MarqueeSegment, MarqueeState, NotificationPopoverLayout,
     UnifiedMode,
 };
-use crate::ui::spatial::{compute_spatial_grid, SpatialCardLayout, SpatialGridConfig};
+use crate::ui::spatial::{
+    layout_spatial_grid, SpatialCardLayout, SpatialGridConfig, SpatialLayoutMemory, SpatialScrollbar,
+    SpatialWindow,
+};
 use crate::ui::theme::WinPalette;
 
 /// Launch configuration parsed from CLI flags.
@@ -48,6 +51,22 @@ pub struct LaunchConfig {
     pub capabilities_path: Option<PathBuf>,
     pub agents_config_path: Option<PathBuf>,
     pub quotas_dir: Option<PathBuf>,
+}
+
+struct PanStrip {
+    units: usize,
+    slot: Rect,
+    start: f64,
+    pitch: f64,
+    limit: f64,
+    order: Vec<String>,
+    layout: macstage_core::ribbon::FittedViewport,
+}
+
+struct RibbonScroll {
+    anchor_id: String,
+    toward_front: bool,
+    started_at: f64,
 }
 
 /// Stateful Stage Windows controller (100% testable with `MockWin32Ops` on any host OS).
@@ -73,8 +92,29 @@ pub struct StageApp<O: Win32WindowOps> {
     pub focus_usage: HashMap<String, FocusUsageStat>,
     pub base_order_ids: Vec<String>,
     pub pinned_ids: Vec<String>,
+    detached_windows: HashMap<RawHwnd, u32>,
+    last_tile_monitor: Option<u32>,
     pub ribbon_offset: usize,
     pub active_entity_id: Option<String>,
+    pan: Option<PanStrip>,
+    pan_bounds: HashMap<RawHwnd, Rect>,
+    last_widths: HashMap<RawHwnd, f64>,
+    ribbon_effective_columns: Option<usize>,
+    pending_ribbon_scroll: Option<RibbonScroll>,
+    ribbon_activation_retry: Option<RawHwnd>,
+    pending_stage_focus: Option<String>,
+    // A click can display non-adjacent rail items without reordering the rail itself.
+    selected_slots: Vec<String>,
+    spatial_cards: std::sync::Arc<[SpatialCardLayout]>,
+    spatial_scroll_y: f64,
+    spatial_scroll_max: f64,
+    spatial_scrollbar: Option<SpatialScrollbar>,
+    spatial_original_bounds: HashMap<RawHwnd, Rect>,
+    spatial_keys: HashMap<RawHwnd, String>,
+    spatial_memory: SpatialLayoutMemory,
+    spatial_memory_path: PathBuf,
+    spatial_viewport: Rect,
+    pub spatial_peek_entity: Option<String>,
     manually_returned: HashMap<String, (u32, RawHwnd)>,
     pub backdrop_columns: Vec<BackdropColumnFrame>,
     pub gutter_dividers: Vec<Rect>,
@@ -123,6 +163,8 @@ impl<O: Win32WindowOps> StageApp<O> {
             extra_quota_dirs.push(qdir);
         }
 
+        let spatial_memory_path = cfg.journal_path.with_extension("spatial-layout.json");
+        let spatial_memory = SpatialLayoutMemory::load(&spatial_memory_path);
         let tiler = match cfg.capabilities_path {
             Some(caps_path) => StageTiler::with_capabilities_path(ops, cfg.journal_path, caps_path),
             None => StageTiler::new(ops, cfg.journal_path),
@@ -148,8 +190,28 @@ impl<O: Win32WindowOps> StageApp<O> {
             focus_usage: HashMap::new(),
             base_order_ids: Vec::new(),
             pinned_ids: Vec::new(),
+            detached_windows: HashMap::new(),
+            last_tile_monitor: None,
             ribbon_offset: 0,
             active_entity_id: None,
+            pan: None,
+            pan_bounds: HashMap::new(),
+            last_widths: HashMap::new(),
+            ribbon_effective_columns: None,
+            pending_ribbon_scroll: None,
+            ribbon_activation_retry: None,
+            pending_stage_focus: None,
+            selected_slots: Vec::new(),
+            spatial_cards: Default::default(),
+            spatial_scroll_y: 0.0,
+            spatial_scroll_max: 0.0,
+            spatial_scrollbar: None,
+            spatial_original_bounds: HashMap::new(),
+            spatial_keys: HashMap::new(),
+            spatial_memory,
+            spatial_memory_path,
+            spatial_viewport: Rect::ZERO,
+            spatial_peek_entity: None,
             manually_returned: HashMap::new(),
             backdrop_columns: Vec::new(),
             gutter_dividers: Vec::new(),
@@ -190,6 +252,18 @@ impl<O: Win32WindowOps> StageApp<O> {
     #[inline]
     pub fn effective_top_bar_height(&self) -> f64 {
         StageLayout::effective_top_bar_height(self.show_quota_strip, self.show_activity_marquee)
+    }
+
+    pub fn has_pending_stage_focus(&self) -> bool {
+        self.pending_stage_focus.is_some() || self.pending_ribbon_scroll.is_some()
+    }
+
+    pub fn has_pending_ribbon_scroll(&self) -> bool {
+        self.pending_ribbon_scroll.is_some()
+    }
+
+    pub fn take_ribbon_activation_retry(&mut self) -> Option<RawHwnd> {
+        self.ribbon_activation_retry.take()
     }
 
     /// Resolves the active stage monitor via `macstage_core::layout::StageLayout::resolve_stage_display_id`.
@@ -248,6 +322,15 @@ impl<O: Win32WindowOps> StageApp<O> {
         now_secs: f64,
     ) {
         self.tiler.reconcile_destroyed();
+        self.manually_returned.retain(|_, (pid, hwnd)| {
+            self.tiler.ops.is_window(*hwnd) && !discovered.iter().any(|w| w.hwnd == *hwnd && w.pid != *pid)
+        });
+        let stage = self.active_monitor().map(|monitor| monitor.id);
+        self.detached_windows.retain(|hwnd, pid| discovered.iter().any(|window| {
+            window.hwnd == *hwnd && window.pid == *pid
+                && (window.is_minimized || self.tiler.ops.is_moving_or_resizing(*hwnd)
+                    || window_monitor(&self.monitors, window.visible_rect, stage) != stage)
+        }));
         let classes = self.tiler.update_discovered_windows(discovered, self.self_pid);
         self.guardian.update_window_classes(classes);
 
@@ -276,6 +359,9 @@ impl<O: Win32WindowOps> StageApp<O> {
                 bindings.insert((entry.pid, hwnd), entry.entity_id);
             }
         }
+        for (id, &pair) in &self.manually_returned {
+            bindings.entry(pair).or_insert_with(|| id.clone());
+        }
         let mut used: HashSet<_> = bindings.values().cloned().collect();
         self.entities = merged.entities;
         for e in &mut self.entities {
@@ -296,6 +382,31 @@ impl<O: Win32WindowOps> StageApp<O> {
             }
             e.last_active_at = self.last_active_at.get(&e.id).copied().unwrap_or_default();
         }
+        let live: HashSet<_> = self.entities.iter().filter_map(|entity| entity.window_id).collect();
+        self.spatial_keys.retain(|hwnd, _| live.contains(hwnd));
+        let mut used: HashSet<_> = self.spatial_keys.values().cloned().collect();
+        for entity in &self.entities {
+            let Some(hwnd) = entity.window_id else { continue };
+            self.spatial_keys.entry(hwnd).or_insert_with(|| {
+                let base = format!("{}|{}", entity.bundle_id, entity.window_title.trim());
+                for index in 0.. {
+                    let key = if index == 0 { base.clone() } else { format!("{base}|{index}") };
+                    if used.insert(key.clone()) {
+                        return key;
+                    }
+                }
+                unreachable!()
+            });
+        }
+        let mut previous_bounds = std::mem::take(&mut self.spatial_original_bounds);
+        self.spatial_original_bounds = self.entities.iter().filter_map(|entity| {
+            let hwnd = entity.window_id?;
+            // Resizing a real window for Peek or Stage must not push other cards around.
+            let bounds = previous_bounds.remove(&hwnd).or_else(|| {
+                self.tiler.journal.get(&entity.id).map(|entry| entry.bounds())
+            }).or(entity.window_bounds)?;
+            (!bounds.is_empty()).then_some((hwnd, bounds))
+        }).collect();
         self.entities_by_id = self
             .entities
             .iter()
@@ -319,8 +430,17 @@ impl<O: Win32WindowOps> StageApp<O> {
             })
             .collect();
         let focus_ordered = FocusRailOrder::order(&candidates, &self.focus_usage, now_secs);
-        self.base_order_ids =
-            RibbonStrip::reconcile_base_order(&self.base_order_ids, &focus_ordered);
+        let previous_order = if self.spatial_memory.ribbon_order.is_empty() {
+            self.base_order_ids.clone()
+        } else {
+            let ids_by_key: HashMap<_, _> = self.entities.iter().filter_map(|entity| {
+                Some((self.spatial_keys.get(&entity.window_id?)?.as_str(), entity.id.as_str()))
+            }).collect();
+            self.spatial_memory.ribbon_order.iter()
+                .filter_map(|key| ids_by_key.get(key.as_str()).map(|id| (*id).to_owned()))
+                .chain(self.base_order_ids.iter().cloned()).collect()
+        };
+        self.base_order_ids = RibbonStrip::reconcile_base_order(&previous_order, &focus_ordered);
 
         // Round 6 (`BUG-121`, `INV-069`): atomically bind materialized windows to active
         // cold-launch / splash->main / Ctrl+N slot reservations and prune expired entries.
@@ -353,10 +473,12 @@ impl<O: Win32WindowOps> StageApp<O> {
             }
         }
 
-        if let Some(active) = self.entities.iter().find(|e| e.is_active && !self.manually_returned.contains_key(&e.id)) {
-            self.active_entity_id = Some(active.id.clone());
-        } else if self.active_entity_id.as_ref().is_none_or(|id| !self.entities_by_id.contains_key(id)) {
-            self.active_entity_id = self.base_order_ids.iter().find(|id| !self.manually_returned.contains_key(*id)).cloned();
+        if !self.has_pending_stage_focus() {
+            if let Some(active) = self.entities.iter().find(|e| e.is_active && !self.manually_returned.contains_key(&e.id)) {
+                self.active_entity_id = Some(active.id.clone());
+            } else if self.active_entity_id.as_ref().is_none_or(|id| !self.entities_by_id.contains_key(id)) {
+                self.active_entity_id = self.base_order_ids.iter().find(|id| !self.manually_returned.contains_key(*id)).cloned();
+            }
         }
 
         // Dynamic universal quota auto-matching across ALL running stranger Windows apps.
@@ -676,12 +798,22 @@ impl<O: Win32WindowOps> StageApp<O> {
             phys_layout.ribbon_scroll_bar.width,
             phys_layout.ribbon_scroll_bar.height,
         );
-        let vp = RibbonStrip::viewport(
-            &self.base_order_ids,
-            &self.pinned_ids,
-            self.desired_columns,
-            self.ribbon_offset,
+        let mut vp = RibbonStrip::viewport(
+            &self.base_order_ids, &self.pinned_ids, self.desired_columns, self.ribbon_offset,
         );
+        if self.view_mode == ViewMode::Stage {
+            let (order, pins) = self.ribbon_order();
+            let cap = self.ribbon_effective_columns.unwrap_or(self.desired_columns).min(self.desired_columns);
+            let mut actual = RibbonStrip::viewport(&order, &pins, cap, self.ribbon_offset);
+            actual.ordered_ids = vp.ordered_ids;
+            actual.pinned_count = vp.pinned_count;
+            actual.visible_ids = self.tiler.active_tiled_entity_ids.clone();
+            if let Some(pan) = &self.pan {
+                actual.max_offset = pan.layout.viewport.max_offset;
+                actual.offset = pan.layout.viewport.offset;
+            }
+            vp = actual;
+        }
         let labels: HashMap<String, String> = self
             .entities
             .iter()
@@ -705,37 +837,230 @@ impl<O: Win32WindowOps> StageApp<O> {
         }
     }
 
+    /// Do not retile a destroyed window or reopen one hidden to the tray.
+    pub fn prune_closed_windows(&mut self) -> bool {
+        let mut changed = false;
+        for entity in &self.entities {
+            let Some(h) = entity.window_id else { continue };
+            if self.tiler.ops.window_shown(h) { continue; }
+            changed = true;
+            let id = &entity.id;
+            self.tiler.forget_tiled_window(id, h);
+            if self.tiler.journal.get(id).is_some_and(|entry| entry.window_handle == Some(h)) {
+                let _ = self.tiler.journal.remove_returned(std::slice::from_ref(id));
+            }
+            self.pinned_ids.retain(|pin| pin != id);
+            if self.active_entity_id.as_ref() == Some(id) { self.active_entity_id = None; }
+            if self.pending_stage_focus.as_ref() == Some(id) { self.pending_stage_focus = None; }
+        }
+        changed
+    }
+
+    #[cfg(windows)]
+    pub fn uncover_borrowed_tiles(&mut self, bg: RawHwnd) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        };
+        let tiles = &self.tiler.active_tiled_hwnds;
+        let edges = self.pan_edges();
+        for &tile in tiles {
+            let Some(r) = self.tiler.ops.get_window_rect(tile) else { continue };
+            let sample = edges.iter().find(|(h, _)| *h == tile)
+                .and_then(|(_, area)| area.intersection(r)).unwrap_or(r);
+            let pt = POINT { x: sample.mid_x() as i32, y: sample.mid_y() as i32 };
+            let hit = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+            let h = hit as usize as RawHwnd;
+            if h == 0 || h == bg || tiles.contains(&h) || self.detached_windows.contains_key(&h)
+                || hit == unsafe { GetForegroundWindow() } { continue; }
+            // A previously displaced tile can rise above the requested pane.
+            // Leave unrelated overlays, dialogs and user-moved windows alone.
+            let Some(old) = self.entities.iter().find(|e| e.window_id == Some(h)) else { continue };
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hit, &mut pid); }
+            // Never push a free-floating desktop window back behind Stage.
+            // Only repair a former pane that still occupies this exact slot.
+            let Some(old_rect) = self.tiler.ops.get_window_rect(h) else { continue };
+            if (old_rect.x - r.x).abs() > 20.0 || (old_rect.y - r.y).abs() > 20.0
+                || (old_rect.max_x() - r.max_x()).abs() > 20.0
+                || (old_rect.max_y() - r.max_y()).abs() > 20.0 { continue; }
+            if pid == old.pid && !self.tiler.ops.is_moving_or_resizing(h)
+                && self.tiler.journal.get(&old.id).is_some_and(|entry| entry.window_handle == Some(h))
+            {
+                self.tiler.ops.sink_window_behind_backdrop(h, bg);
+            }
+        }
+    }
+
+    fn stage_order(&self) -> Vec<String> {
+        self.base_order_ids.iter().filter(|id| {
+            !self.manually_returned.contains_key(*id)
+                && !self.entities_by_id.get(*id).and_then(|entity| entity.window_id)
+                .is_some_and(|hwnd| self.detached_windows.contains_key(&hwnd))
+        }).cloned().collect()
+    }
+
+    // Keep all live pins at the head of the strip, including when the pinned
+    // group itself needs more than one screen. In that case pan the whole strip.
+    fn ribbon_order(&self) -> (Vec<String>, Vec<String>) {
+        let mut order = self.stage_order();
+        let mut pins: Vec<_> = self.pinned_ids.iter().filter(|id| order.contains(id)).cloned().collect();
+        if pins.len() >= 3 && self.desired_columns == 3 {
+            order.retain(|id| !pins.contains(id));
+            pins.extend(order);
+            return (pins, Vec::new());
+        }
+        (order, pins)
+    }
+
+    fn select_rail_slot(&mut self, id: &str) {
+        let visible = &self.tiler.active_tiled_entity_ids;
+        if visible.iter().any(|current| current == id) { return; }
+        let has_pin = visible.iter().any(|item| self.pinned_ids.contains(item));
+        if has_pin && visible.len() == self.desired_columns && visible.len() < 3 {
+            self.desired_columns += 1;
+            self.shelf_open = false;
+            self.ribbon_effective_columns = None;
+            self.selected_slots.clone_from(visible);
+            self.selected_slots.push(id.to_owned());
+            return;
+        }
+        if visible.len() < 2 || self.pinned_ids.iter().any(|pin| pin == id) {
+            self.selected_slots.clear();
+            return;
+        }
+        // Keep two pins alongside an ordinary click, even when the user has
+        // panned all the way past the pinned group. Explicit panning stays free.
+        if visible.len() == 3 && self.pinned_ids.len() >= 3 {
+            let order = self.stage_order();
+            self.selected_slots = self.pinned_ids.iter().filter(|pin| order.contains(pin))
+                .take(2).cloned().collect();
+            if self.selected_slots.len() == 2 {
+                self.selected_slots.push(id.to_owned());
+                return;
+            }
+        }
+        self.selected_slots.clone_from(visible);
+        self.selected_slots[visible.len() - 1] = id.to_owned();
+    }
+
+    fn tiling_order(&mut self, order: Vec<String>, pins: &[String]) -> Vec<String> {
+        if self.selected_slots.is_empty() { return order; }
+        let vp = RibbonStrip::viewport(&order, pins, self.desired_columns, self.ribbon_offset);
+        if self.selected_slots.len() != vp.visible_ids.len()
+            || !self.selected_slots.starts_with(&vp.frozen_ids)
+            || self.selected_slots.iter().any(|id| !order.contains(id))
+        {
+            self.selected_slots.clear();
+            return order;
+        }
+        // Fit the requested slots through the usual width/placement engine. The
+        // scroll offset and saved drag order always refer to the original rail.
+        let mut arranged = vp.ordered_ids;
+        for (index, id) in self.selected_slots.iter().enumerate().skip(vp.frozen_count) {
+            if let Some(source) = arranged.iter().position(|item| item == id) {
+                arranged.swap(index + vp.offset, source);
+            }
+        }
+        arranged
+    }
+
+    /// A manual transfer ends Stage's borrow, including for locked ribbon slots.
+    pub fn release_moved_tiles(&mut self) -> bool {
+        if self.view_mode != ViewMode::Stage || self.monitors.len() < 2 { return false; }
+        let Some(origin) = self.last_tile_monitor.filter(|id| self.monitors.iter().any(|m| m.id == *id)) else { return false };
+        let mut changed = false;
+        for id in self.tiler.active_tiled_entity_ids.clone() {
+            let Some(entry) = self.tiler.journal.get(&id) else { continue };
+            let Some(hwnd) = entry.window_handle else { continue };
+            let pid = entry.pid;
+            if !self.tiler.active_tiled_hwnds.contains(&hwnd) || self.tiler.ops.is_iconic(hwnd) { continue; }
+            let Some(rect) = self.tiler.ops.get_window_rect(hwnd) else { continue };
+            // A partially exposed pane may have its centre on the adjacent screen.
+            if self.pan_bounds.get(&hwnd).is_some_and(|old| *old == rect) { continue; }
+            if window_monitor(&self.monitors, rect, Some(origin)).is_none_or(|id| id == origin)
+                || self.tiler.ops.is_moving_or_resizing(hwnd) { continue; }
+            if let Err(err) = self.tiler.journal.remove_returned(std::slice::from_ref(&id)) {
+                eprintln!("Stage could not release the transferred window: {err}");
+                continue;
+            }
+            self.tiler.forget_tiled_window(&id, hwnd);
+            self.detached_windows.insert(hwnd, pid);
+            self.pinned_ids.retain(|p| *p != id);
+            if self.active_entity_id.as_ref() == Some(&id) { self.active_entity_id = None; }
+            self.spatial_original_bounds.insert(hwnd, rect);
+            changed = true;
+        }
+        changed
+    }
+
     /// Executes an atomic tiling pass on the active monitor if currently in `ViewMode::Stage`.
     pub fn sync_stage_tiling(&mut self, backdrop_hwnd: Option<RawHwnd>) -> Option<TileBatchResult> {
         if self.view_mode != ViewMode::Stage {
             self.guardian.stage_active = false;
             return None;
         }
+        self.release_moved_tiles();
+        if self.tiler.active_tiled_hwnds.iter().any(|&h| self.tiler.ops.is_moving_or_resizing(h)) {
+            return None;
+        }
+        let (order, pins) = self.ribbon_order();
+        let order = self.tiling_order(order, &pins);
         let monitor = self.active_monitor()?.clone();
         self.pinned_monitor_id = Some(monitor.id);
         let has_shelf = self.shelf_open && self.desired_columns == 1;
 
         let top_bar_h = self.effective_top_bar_height();
-        // Keep returned windows selectable on the rail, but out of automatic layout.
-        self.manually_returned.retain(|id, (pid, hwnd)| {
-            self.entities_by_id.get(id).is_none_or(|e| e.pid == *pid && e.window_id == Some(*hwnd))
-        });
-        let eligible = |id: &&String| !self.manually_returned.contains_key(*id);
-        let order: Vec<_> = self.base_order_ids.iter().filter(eligible).cloned().collect();
-        let pinned: Vec<_> = self.pinned_ids.iter().filter(eligible).cloned().collect();
+        let scroll = self.pending_ribbon_scroll.take();
+        let anchor = scroll.as_ref().map(|step| step.anchor_id.as_str()).or(self.active_entity_id.as_deref());
+        if let Some(pan) = &self.pan {
+            let slot = monitor.compute_physical_stage_layout_with_top_bar(false, top_bar_h).stage_slot;
+            if slot != pan.slot || pan.order.len() != order.len() || !pan.order.iter().all(|id| order.contains(id)) {
+                self.pan = None;
+            } else {
+                self.pan = self.canvas_layout(pan.order.clone(), &pins, Some(pan.units), None);
+            }
+        }
+        if self.pan.is_none() && order.iter().any(|id| self.saved_width(id).is_some()) {
+            let reveal = self.pending_stage_focus.as_deref().or(scroll.as_ref().map(|s| s.anchor_id.as_str()));
+            self.pan = self.canvas_layout(order.clone(), &pins, None, reveal);
+        }
+        self.tiler.pan_layout = self.pan.as_ref().map(|p| p.layout.clone());
         let res = self.tiler.tile_ribbon_stage_with_top_bar(
             &monitor,
             has_shelf,
             top_bar_h,
             &order,
-            &pinned,
+            &pins,
             self.desired_columns,
-            None,
+            self.ribbon_effective_columns.filter(|_| scroll.is_some()),
             self.ribbon_offset,
-            self.active_entity_id.as_deref(),
+            anchor,
             &self.entities_by_id,
             backdrop_hwnd,
         );
+        // Only park an outgoing fragment if it is still exactly where we left it.
+        // Otherwise a later Alt+Tab would expose a window halfway off-screen.
+        for (hwnd, mut r) in self.pan_bounds.drain() {
+            if res.displaced_sunk_hwnds.contains(&hwnd) && self.tiler.ops.get_window_rect(hwnd) == Some(r)
+                && !self.tiler.ops.is_iconic(hwnd)
+            {
+                let work = monitor.work_area;
+                r.x = r.x.clamp(work.x, (work.max_x() - r.width).max(work.x));
+                self.tiler.ops.set_window_rect_single(hwnd, r, true);
+            }
+        }
+        if let Some(pan) = &self.pan {
+            for &h in &self.tiler.active_tiled_hwnds {
+                if let Some(r) = self.tiler.ops.get_window_rect(h) {
+                    if r.x < pan.slot.x - 12.0 || r.max_x() > pan.slot.max_x() + 12.0 {
+                        self.pan_bounds.insert(h, r);
+                    }
+                }
+            }
+        }
+        self.last_widths = res.plans.iter().map(|p| (p.hwnd, p.actual_visible_rect.width)).collect();
+        self.last_tile_monitor = Some(monitor.id);
         // Any window move/sink invalidates the single-cycle discovery snapshot cache (`INV-072`).
         if !res.displaced_sunk_hwnds.is_empty()
             || res.plans.iter().any(|p| !p.skipped_settled && !p.skipped_elevated)
@@ -743,6 +1068,27 @@ impl<O: Win32WindowOps> StageApp<O> {
             self.discovery_snapshot_policy.invalidate();
         }
         self.ribbon_offset = res.fitted.viewport.offset;
+        self.ribbon_effective_columns = Some(res.fitted.viewport.cap);
+        if !self.selected_slots.is_empty() && self.selected_slots != res.fitted.viewport.visible_ids {
+            self.selected_slots.clear();
+        }
+        self.ribbon_activation_retry = None;
+        if let Some(step) = scroll {
+            let visible = &res.fitted.viewport.visible_ids;
+            if self.active_entity_id.as_ref().is_none_or(|id| !visible.contains(id)) {
+                let can_focus = |id: &str| res.plans.iter().any(|plan| plan.entity_id == id && !plan.skipped_elevated);
+                let mut scrollable = visible.iter().skip(res.fitted.viewport.frozen_count)
+                    .filter(|id| can_focus(id));
+                let next = if step.toward_front { scrollable.next() } else { scrollable.next_back() };
+                self.active_entity_id = visible.iter().find(|id| **id == step.anchor_id && can_focus(id))
+                    .or(next).or_else(|| visible.iter().find(|id| can_focus(id))).cloned();
+                self.pending_stage_focus = self.active_entity_id.clone();
+                if let Some(id) = &self.active_entity_id {
+                    let bumped = FocusRailOrder::bump(self.focus_usage.get(id), step.started_at);
+                    self.focus_usage.insert(id.clone(), bumped);
+                }
+            }
+        }
 
         // Build crisp backdrop active-column focus rings & inter-column gutter dividers (`INV-045`, `BUG-092`).
         let col_phys_pairs: Vec<(String, Rect)> = res
@@ -751,12 +1097,23 @@ impl<O: Win32WindowOps> StageApp<O> {
             .map(|p| {
                 (
                     p.entity_id.clone(),
-                    monitor.logical_to_physical(p.logical_column_rect),
+                    {
+                        let rect = monitor.logical_to_physical(p.logical_column_rect);
+                        self.pan.as_ref().and_then(|pan| {
+                            let mut clip = pan.slot;
+                            if !pan.layout.viewport.frozen_ids.contains(&p.entity_id) {
+                                clip.x += pan.start;
+                                clip.width -= pan.start;
+                            }
+                            rect.intersection(clip)
+                        }).unwrap_or(rect)
+                    },
                 )
             })
             .collect();
+        let phys_layout = monitor.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
         let (backdrop_cols, gutter_divs) = BackdropColumnFrame::build_frames(
-            monitor.work_area,
+            phys_layout.stage_slot,
             &col_phys_pairs,
             self.active_entity_id.as_deref(),
             &self.pinned_ids,
@@ -766,8 +1123,6 @@ impl<O: Win32WindowOps> StageApp<O> {
         self.gutter_dividers = gutter_divs;
 
         // Refresh symmetric 44pt bottom rail pill layout (including matched universal quota badges!).
-        let phys_layout =
-            monitor.compute_physical_stage_layout_with_top_bar(has_shelf, top_bar_h);
         let rail_client = Rect::new(
             0.0,
             0.0,
@@ -785,15 +1140,18 @@ impl<O: Win32WindowOps> StageApp<O> {
             .filter(|e| e.is_streaming)
             .map(|e| e.id.clone())
             .collect();
-        let mut rail = res.fitted.viewport.clone();
-        if !self.manually_returned.is_empty() {
-            rail.ordered_ids = RibbonStrip::viewport(
-                &self.base_order_ids, &self.pinned_ids, self.desired_columns, self.ribbon_offset,
-            ).ordered_ids;
-        }
+        // Keep detached apps reachable by an explicit click, but skip them in automatic tiling.
+        let mut rail_view = res.fitted.viewport.clone();
+        // A width/anchor change can invalidate selected_slots during this very pass.
+        // Never use the temporary tiling permutation as the rail's display order.
+        let canonical = RibbonStrip::viewport(
+            &self.base_order_ids, &self.pinned_ids, self.desired_columns, 0,
+        );
+        rail_view.ordered_ids = canonical.ordered_ids;
+        rail_view.pinned_count = canonical.pinned_count;
         self.bottom_rail.layout_pills(
             rail_client,
-            &rail,
+            &rail_view,
             &labels,
             self.active_entity_id.as_deref(),
             &streaming,
@@ -822,7 +1180,261 @@ impl<O: Win32WindowOps> StageApp<O> {
             res.fitted.viewport.visible_ids.clone(),
             visible_tiled_pids,
         );
+        if let Some(id) = self.pending_stage_focus.take() {
+            if self.active_entity_id.as_deref() == Some(id.as_str()) {
+                if let Some(plan) = res.plans.iter().find(|plan| {
+                    plan.entity_id == id && !plan.skipped_elevated
+                }) {
+                    if self.entities_by_id.get(&id).is_some_and(|e| self.tiler.can_target(e))
+                        && !self.tiler.ops.set_foreground(plan.hwnd) {
+                        self.ribbon_activation_retry = Some(plan.hwnd);
+                    }
+                }
+            }
+        }
         Some(res)
+    }
+
+    // Distances are measured along one continuous strip. Widths are independent
+    // of scroll offset, so rounding can only translate the entire row.
+    fn saved_width(&self, id: &str) -> Option<f64> {
+        let h = self.entities_by_id.get(id)?.window_id?;
+        let key = self.spatial_keys.get(&h)?;
+        self.spatial_memory.pane_widths.iter().find(|(k, _)| k == key).map(|(_, w)| *w)
+    }
+
+    pub fn remember_resize(&mut self, h: RawHwnd) -> bool {
+        if self.view_mode != ViewMode::Stage || self.desired_columns < 2
+            || !self.tiler.active_tiled_hwnds.contains(&h)
+            || self.tiler.ops.is_zoomed(h) || self.tiler.ops.is_iconic(h) { return false; }
+        let Some(key) = self.spatial_keys.get(&h).cloned() else { return false };
+        let Some(m) = self.active_monitor() else { return false };
+        let Some(r) = self.tiler.ops.get_dwm_extended_frame_bounds(h)
+            .or_else(|| self.tiler.ops.get_window_rect(h)) else { return false };
+        if self.last_widths.get(&h).is_none_or(|w| (r.width - w).abs() < 2.0)
+            || window_monitor(&self.monitors, r, Some(m.id)).is_some_and(|id| id != m.id) { return false; }
+        let width = r.width / m.dpi.factor();
+        self.spatial_memory.pane_widths.retain(|(k, _)| *k != key);
+        self.spatial_memory.pane_widths.insert(0, (key, width));
+        self.spatial_memory.pane_widths.truncate(512);
+        self.save_spatial_layout();
+        true
+    }
+
+    fn canvas_layout(&self, order: Vec<String>, pins: &[String], units: Option<usize>, reveal: Option<&str>) -> Option<PanStrip> {
+        if self.view_mode != ViewMode::Stage || self.desired_columns < 2 || order.len() < 2 { return None; }
+        let m = self.active_monitor()?;
+        let slot = m.compute_physical_stage_layout_with_top_bar(false, self.effective_top_bar_height()).stage_slot;
+        let cap = self.desired_columns.min(order.len());
+        let gap = (6.0 * m.dpi.factor()).round();
+        let pitch = (slot.width + gap) / cap as f64;
+        let mut vp = RibbonStrip::viewport(&order, pins, cap, self.ribbon_offset);
+        let regular = pitch.floor() - gap;
+        let widths: Vec<f64> = vp.ordered_ids.iter().map(|id| {
+            self.saved_width(id).map(|v| (v * m.dpi.factor()).round()).unwrap_or(regular)
+                .clamp(1.0, slot.width.max(1.0))
+        }).collect();
+
+        // If pins take the entire screen let excess pins travel with the strip.
+        let mut start = 0.0;
+        let mut fixed = 0;
+        for &w in widths.iter().take(vp.frozen_count.min(widths.len() - 1)) {
+            if start + w + gap > slot.width - pitch.min(160.0) { break; }
+            fixed += 1;
+            start += w + gap;
+        }
+        vp.frozen_count = fixed;
+        vp.frozen_ids = vp.ordered_ids[..fixed].to_vec();
+        vp.scrollable_ids = vp.ordered_ids[fixed..].to_vec();
+        vp.free_slots = cap - fixed;
+        let mut lefts = Vec::with_capacity(order.len());
+        let mut x = 0.0;
+        // Allocate rounding remainders to gutters, never to the app widths.
+        for (i, &width) in widths.iter().enumerate() {
+            lefts.push(x);
+            x += width + gap;
+            if i + 1 < widths.len() {
+                x += (pitch * (i+1) as f64).round() - (pitch * i as f64).round() - pitch.floor();
+            }
+        }
+        start = lefts[fixed];
+        let extent = (x - gap - slot.width).max(0.0);
+        let limit = extent / pitch;
+        let mut offset = units.map(|u| (u as f64 * pitch / 1024.0).round())
+            .unwrap_or_else(|| lefts.get(fixed + self.ribbon_offset).map_or(extent, |x| x - start));
+        if let Some(i) = reveal.and_then(|id| vp.ordered_ids.iter().position(|v| v == id)).filter(|&i| i >= fixed) {
+            offset = offset.max(lefts[i] + widths[i] - slot.width).min(lefts[i] - start);
+        }
+        offset = offset.clamp(0.0, extent);
+        vp.max_offset = limit.ceil() as usize;
+        vp.offset = (offset / pitch).floor() as usize;
+        vp.visible_ids.clear();
+        let mut rects = Vec::new();
+        for (i, id) in vp.ordered_ids.iter().enumerate() {
+            let x = lefts[i] - if i < fixed { 0.0 } else { offset };
+            if i >= fixed && (x + widths[i] <= start || x >= slot.width) { continue; }
+            vp.visible_ids.push(id.clone());
+            rects.push(m.physical_to_logical(Rect::new(slot.x + x, slot.y, widths[i], slot.height)));
+        }
+        let units = (offset / pitch * 1024.0).round() as usize;
+        let layout = macstage_core::ribbon::FittedViewport { viewport: vp, rects, desired_cap: self.desired_columns };
+        Some(PanStrip { units, slot, start, pitch, limit, order, layout })
+    }
+
+    pub fn pan_step(&self, action: &ChromeAction) -> Option<usize> {
+        let pan = self.pan.as_ref()?;
+        let delta = match action {
+            ChromeAction::ScrollRibbonToFront => return Some(0),
+            ChromeAction::ScrollRibbon(d) => *d,
+            _ => return None,
+        };
+        let limit = (pan.limit * 1024.0).round() as usize;
+        Some(pan.units.saturating_add_signed(delta.saturating_mul(1024)).min(limit))
+    }
+
+    fn pan_strip(&mut self, units: usize) -> Option<PanStrip> {
+        let (order, pins) = self.ribbon_order();
+        let order = if let Some(pan) = &self.pan {
+            let mut ids = pan.order.clone();
+            ids.retain(|id| order.contains(id));
+            for id in order { if !ids.contains(&id) { ids.push(id); } }
+            ids
+        } else { self.tiling_order(order, &pins) };
+        self.canvas_layout(order, &pins, Some(units), None)
+    }
+
+    // While membership is unchanged the native batch only needs one delta.
+    // Avoid probing capabilities, updating the journal or rebuilding the rail.
+    pub fn translate_row(&mut self, units: usize) -> bool {
+        use crate::engine::tiler::{DeferPosCommand, DeferZOrder};
+        let Some(next) = self.pan_strip(units) else { return false };
+        let Some(old) = &self.pan else { return false };
+        let vp = &next.layout.viewport;
+        if vp.visible_ids != old.layout.viewport.visible_ids
+            || vp.visible_ids != self.tiler.active_tiled_entity_ids
+            || vp.frozen_count != old.layout.viewport.frozen_count
+            || next.slot != old.slot || next.start != old.start { return false; }
+        let Some(m) = self.active_monitor().cloned() else { return false };
+        let mut commands = Vec::new();
+        let mut columns = Vec::new();
+        let mut clip = next.slot;
+        clip.x += next.start;
+        clip.width -= next.start;
+        for (i, id) in vp.visible_ids.iter().enumerate() {
+            let r = m.logical_to_physical(next.layout.rects[i]);
+            if i < vp.frozen_count {
+                columns.push((id.clone(), r));
+                continue;
+            }
+            let Some(hwnd) = self.entities_by_id.get(id).and_then(|e| e.window_id) else { return false };
+            if !self.tiler.active_tiled_hwnds.contains(&hwnd) || self.tiler.ops.is_iconic(hwnd)
+                || self.tiler.ops.is_moving_or_resizing(hwnd)
+                || !self.tiler.live_borrow(hwnd) { return false; }
+            let prev = m.logical_to_physical(old.layout.rects[i]);
+            if prev.width != r.width || prev.y != r.y || prev.height != r.height { return false; }
+            let Some(mut outer) = self.tiler.ops.get_window_rect(hwnd) else { return false };
+            if (outer.mid_x() - prev.mid_x()).abs() > 12.0 { return false; }
+            outer.x += r.x - prev.x;
+            commands.push(DeferPosCommand::tiled(hwnd, DeferZOrder::Unchanged, outer, r, false));
+            columns.push((id.clone(), r.intersection(clip).unwrap_or(r)));
+        }
+        if self.tiler.ops.apply_defer_window_pos_batch(&commands).len() != commands.len() { return false; }
+        self.pan_bounds.clear();
+        for cmd in commands {
+            let r = cmd.target_outer_rect;
+            if r.x < next.slot.x - 12.0 || r.max_x() > next.slot.max_x() + 12.0 {
+                self.pan_bounds.insert(cmd.hwnd, r);
+            }
+        }
+        (self.backdrop_columns, self.gutter_dividers) = BackdropColumnFrame::build_frames(
+            next.slot, &columns, self.active_entity_id.as_deref(), &self.pinned_ids, m.dpi.factor());
+        self.ribbon_offset = vp.offset;
+        self.pan = Some(next);
+        true
+    }
+
+    /// Windows clips the client region but can still composite the active DWM
+    /// caption across a frozen pane. Lower only that edge behind the overlapping
+    /// pins. Never raise a pin, change foreground, or go behind the backdrop.
+    #[cfg(windows)]
+    pub fn protect_pin_frames(&self, backdrop: RawHwnd) {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindow, SetWindowPos, GW_HWNDNEXT,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOOWNERZORDER,
+        };
+        let Some(pan) = &self.pan else { return };
+        let vp = &pan.layout.viewport;
+        if vp.frozen_count == 0 { return; }
+        let handle = |id: &String| self.entities_by_id.get(id).and_then(|e| e.window_id);
+        let Some(edge) = vp.visible_ids.get(vp.frozen_count).and_then(handle) else { return };
+        if !self.tiler.active_tiled_hwnds.contains(&edge)
+            || unsafe { GetForegroundWindow() as usize as RawHwnd } != edge { return; }
+        let Some(bounds) = self.tiler.ops.get_window_rect(edge) else { return };
+        if bounds.x >= pan.slot.x + pan.start - 12.0 { return; }
+        let pins: Vec<_> = vp.frozen_ids.iter().filter_map(handle).filter(|h| {
+            self.tiler.active_tiled_hwnds.contains(h) && !self.tiler.ops.is_iconic(*h)
+                && self.tiler.ops.get_window_rect(*h).is_some_and(|r| r.intersection(bounds).is_some())
+        }).collect();
+        if pins.is_empty() { return; }
+        unsafe {
+            let hwnd = edge as usize as HWND;
+            let mut current = hwnd;
+            let mut below = None;
+            for _ in 0..128 {
+                current = GetWindow(current, GW_HWNDNEXT);
+                if current.is_null() { return; }
+                let id = current as usize as RawHwnd;
+                if id == backdrop {
+                    if let Some(pin) = below {
+                        if GetForegroundWindow() == hwnd {
+                            SetWindowPos(hwnd, pin, 0, 0, 0, 0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+                        }
+                    }
+                    return;
+                }
+                if pins.contains(&id) { below = Some(current); }
+            }
+        }
+    }
+
+    pub fn pan_edges(&self) -> Vec<(RawHwnd, Rect)> {
+        let Some(pan) = &self.pan else { return Vec::new() };
+        let vp = &pan.layout.viewport;
+        let mut area = pan.slot;
+        area.x += pan.start;
+        area.width -= pan.start;
+        vp.visible_ids.iter().skip(vp.frozen_count).filter_map(|id| {
+            let h = self.entities_by_id.get(id)?.window_id?;
+            self.tiler.active_tiled_hwnds.contains(&h).then_some((h, area))
+        }).collect()
+    }
+
+    fn scroll_ribbon(&mut self, delta: isize, now_secs: f64) {
+        if self.view_mode != ViewMode::Stage { return; }
+        let (mut order, mut pins) = self.ribbon_order();
+        let expand = delta > 0 && self.desired_columns < 3 && pins.len() >= self.desired_columns
+            && order.len() > self.desired_columns;
+        if expand {
+            self.desired_columns += 1;
+            self.shelf_open = false;
+            self.ribbon_effective_columns = None;
+            self.ribbon_offset = 0;
+            (order, pins) = self.ribbon_order();
+        }
+        let cap = self.ribbon_effective_columns.unwrap_or(self.desired_columns).min(self.desired_columns);
+        let current = RibbonStrip::viewport(&order, &pins, cap, self.ribbon_offset);
+        let offset = RibbonStrip::step_in_viewport(&current, delta - isize::from(expand));
+        if !expand && offset == current.offset { return; }
+        let next = RibbonStrip::viewport(&order, &pins, cap, offset);
+        let toward_front = delta < 0;
+        let anchor = if toward_front { next.visible_ids.get(next.frozen_count) } else { next.visible_ids.last() };
+        let Some(anchor_id) = anchor.cloned() else { return; };
+        self.guardian.mark_programmatic_switch(now_secs);
+        self.selected_slots.clear();
+        self.ribbon_offset = next.offset;
+        self.pending_ribbon_scroll = Some(RibbonScroll { anchor_id, toward_front, started_at: now_secs });
     }
 
     /// Immediately auto-adopts a newly opened or externally activated regular Windows app into the
@@ -837,7 +1449,7 @@ impl<O: Win32WindowOps> StageApp<O> {
         backdrop_hwnd: Option<RawHwnd>,
         now_secs: f64,
     ) -> Option<String> {
-        if self.view_mode != ViewMode::Stage {
+        if self.view_mode != ViewMode::Stage || self.detached_windows.get(&hwnd) == Some(&pid) {
             return None;
         }
         if hwnd == 0 || pid == 0 || pid == self.self_pid { return None; }
@@ -941,6 +1553,7 @@ impl<O: Win32WindowOps> StageApp<O> {
             .bind_matching_window(Some(&eid), &bundle_for_res, pid, hwnd, now_secs);
 
         self.guardian.mark_programmatic_switch(now_secs);
+        self.selected_slots.clear();
         self.active_entity_id = Some(eid.clone());
         let bumped = FocusRailOrder::bump(self.focus_usage.get(&eid), now_secs);
         self.focus_usage.insert(eid.clone(), bumped);
@@ -961,32 +1574,259 @@ impl<O: Win32WindowOps> StageApp<O> {
 
     /// Computes Spatial Card Wall card positions for the active monitor.
     pub fn compute_spatial_cards(&self, viewport: Rect, scroll_y: f64) -> Vec<SpatialCardLayout> {
-        compute_spatial_grid(
+        let mut cards = layout_spatial_grid(
             viewport,
             &self.entities,
             self.active_entity_id.as_deref(),
             &self.pinned_ids,
             scroll_y,
             SpatialGridConfig::default(),
-        )
+            |entity| entity.window_id
+                .and_then(|hwnd| self.spatial_original_bounds.get(&hwnd).copied())
+                .or(entity.window_bounds),
+        );
+        let unread_counts: HashMap<_, _> = self.last_universal_signals.iter()
+            .filter(|signal| signal.unread_count > 0)
+            .map(|signal| (signal.entity_id.as_str(), signal.unread_count))
+            .collect();
+        for card in &mut cards {
+            if let Some(&count) = unread_counts.get(card.entity_id.as_str()) {
+                card.unread_count = count;
+            }
+        }
+        cards
+    }
+
+    pub fn prune_closed_spatial_peek(&mut self) {
+        if self.spatial_peek_entity.as_ref().is_some_and(|id| {
+            self.tiler.journal.get(id).and_then(|entry| entry.window_handle)
+                .is_none_or(|hwnd| !self.tiler.ops.is_window(hwnd))
+        }) {
+            self.close_spatial_peek();
+        }
+    }
+
+    pub fn update_spatial_cards(&mut self, viewport: Rect) -> &[SpatialCardLayout] {
+        self.spatial_viewport = viewport;
+        let cfg = SpatialGridConfig::default();
+        let mut cards = self.spatial_canvas(viewport);
+        let content_bottom = cards.iter().map(|card| card.card_rect.max_y())
+            .reduce(f64::max).unwrap_or(viewport.y);
+        let max_scroll = (content_bottom + cfg.padding - viewport.max_y()).max(0.0);
+        self.spatial_scroll_max = max_scroll;
+        self.spatial_scroll_y = self.spatial_scroll_y.clamp(0.0, max_scroll);
+        self.spatial_scrollbar = SpatialScrollbar::new(viewport, max_scroll, self.spatial_scroll_y);
+        let offset = self.spatial_scroll_y.round();
+        cards.retain_mut(|card| {
+            card.offset_y(-offset);
+            viewport.overlaps_strictly(card.card_rect)
+        });
+        self.spatial_cards = cards.into();
+        &self.spatial_cards
+    }
+
+    fn spatial_scale(&self) -> f64 {
+        self.active_monitor().map_or(1.0, |monitor| monitor.dpi.factor())
+    }
+
+    fn spatial_canvas(&self, viewport: Rect) -> Vec<SpatialCardLayout> {
+        let cards = self.compute_spatial_cards(viewport, 0.0);
+        if !self.spatial_memory.manual || viewport.is_empty() {
+            return cards;
+        }
+        let scale = self.spatial_scale();
+        let positions: HashMap<_, _> = self.spatial_memory.cards.iter().enumerate()
+            .map(|(order, (key, rect))| (key.as_str(), (order, *rect))).collect();
+        let mut saved = Vec::new();
+        let mut added = Vec::new();
+        for mut card in cards {
+            let position = card.source_hwnd.and_then(|hwnd| self.spatial_keys.get(&hwnd))
+                .and_then(|key| positions.get(key.as_str()));
+            if let Some(&(order, rect)) = position {
+                let width = (rect.width * scale).clamp(1.0, (viewport.width - 32.0).max(1.0));
+                let height = (rect.height * scale * width / (rect.width * scale)).max(100.0);
+                let max_x = (viewport.width - width - 16.0).max(0.0);
+                card.set_rect(Rect::new(
+                    (rect.x * scale).clamp(0.0, max_x).round(),
+                    (rect.y * scale).clamp(0.0, 24_000.0).round(),
+                    width.round(), height.round(),
+                ));
+                saved.push((order, card));
+            } else {
+                added.push(card);
+            }
+        }
+        if let (Some(bottom), Some(top)) = (
+            saved.iter().map(|(_, card)| card.card_rect.max_y()).reduce(f64::max),
+            added.iter().map(|card| card.card_rect.y).reduce(f64::min),
+        ) {
+            for card in &mut added {
+                card.offset_y((bottom + 14.0 - top).max(0.0));
+            }
+        }
+        saved.sort_by_key(|(order, _)| *order);
+        added.extend(saved.into_iter().map(|(_, card)| card));
+        added
+    }
+
+    fn edit_spatial_card(&mut self, id: &str, dx: i32, dy: i32, resize: bool, commit: bool) {
+        if self.view_mode != ViewMode::Spatial || self.spatial_peek_entity.is_some() {
+            return;
+        }
+        if dx != 0 || dy != 0 {
+            let viewport = self.spatial_viewport;
+            let scale = self.spatial_scale();
+            let canvas = self.spatial_canvas(viewport);
+            let logical = |r: Rect| Rect::new(r.x / scale, r.y / scale, r.width / scale, r.height / scale);
+            let Some(card) = canvas.iter().find(|card| card.entity_id == id) else { return };
+            let Some(key) = card.source_hwnd.and_then(|hwnd| self.spatial_keys.get(&hwnd)).cloned() else { return };
+            if !self.spatial_memory.manual {
+                let starting: Vec<_> = canvas.iter().filter_map(|card| {
+                    let key = self.spatial_keys.get(&card.source_hwnd?)?;
+                    Some((key.clone(), logical(card.card_rect)))
+                }).collect();
+                self.spatial_memory.cards.retain(|(key, _)| !starting.iter().any(|(other, _)| key == other));
+                self.spatial_memory.cards.extend(starting);
+                self.spatial_memory.manual = true;
+            }
+            let mut rect = card.card_rect;
+            if resize {
+                let max_width = (viewport.width - rect.x - 16.0).max(1.0);
+                let new_width = (rect.width + f64::from(dx) + f64::from(dy) * 0.45)
+                    .clamp((220.0 * scale).min(max_width), (1120.0 * scale).min(max_width));
+                let preview_height = (rect.height - card.header_rect.height - 10.0).max(1.0);
+                rect.height = card.header_rect.height + 10.0
+                    + (preview_height * new_width / rect.width).clamp(90.0, 1000.0);
+                rect.width = new_width;
+            } else {
+                rect.x = (rect.x + f64::from(dx)).clamp(0.0, (viewport.width - rect.width - 16.0).max(0.0));
+                rect.y = (rect.y + f64::from(dy)).clamp(0.0, 24_000.0);
+            }
+            self.spatial_memory.cards.retain(|(other, _)| other != &key);
+            self.spatial_memory.cards.push((key, logical(rect)));
+            let excess = self.spatial_memory.cards.len().saturating_sub(512);
+            self.spatial_memory.cards.drain(..excess);
+        }
+        if commit {
+            self.save_spatial_layout();
+        }
+    }
+
+    fn save_spatial_layout(&self) {
+        if let Err(err) = self.spatial_memory.save(&self.spatial_memory_path) {
+            eprintln!("Stage could not save the spatial layout: {err}");
+        }
+    }
+
+    fn close_spatial_peek(&mut self) {
+        if self.release_spatial_peek_on_other_monitor() {
+            return;
+        }
+        if let Some(id) = self.spatial_peek_entity.take() {
+            self.tiler.return_single_window(&id, self.tiler.journal.current_generation());
+        }
+    }
+
+    /// A completed move to another display ends the preview without moving the window again.
+    pub fn release_spatial_peek_on_other_monitor(&mut self) -> bool {
+        let Some(id) = self.spatial_peek_entity.as_ref() else { return false };
+        let Some(hwnd) = self.tiler.journal.get(id).and_then(|entry| entry.window_handle) else {
+            return false;
+        };
+        let Some(stage) = self.active_monitor() else { return false };
+        let Some(bounds) = self.tiler.ops.get_window_rect(hwnd).filter(|rect| !rect.is_empty()) else {
+            return false;
+        };
+        if window_monitor(&self.monitors, bounds, Some(stage.id)).is_none_or(|id| id == stage.id)
+            || self.tiler.ops.is_iconic(hwnd)
+            || self.tiler.ops.is_moving_or_resizing(hwnd)
+        {
+            return false;
+        }
+        // Remove the persisted borrow before dismissing Peek, so neither exit nor recovery
+        // can undo the user's new window position.
+        if let Err(err) = self.tiler.journal.remove_returned(std::slice::from_ref(id)) {
+            eprintln!("Stage could not release the moved preview window: {err}");
+            return false;
+        }
+        if let Some(entity) = self.entities_by_id.get(id) { self.detached_windows.insert(hwnd, entity.pid); }
+        self.spatial_peek_entity = None;
+        self.spatial_original_bounds.insert(hwnd, bounds);
+        self.discovery_snapshot_policy.invalidate();
+        true
+    }
+
+    fn peek_spatial_entity(&mut self, entity: StageEntity) {
+        if self.view_mode != ViewMode::Spatial || self.spatial_peek_entity.as_ref() == Some(&entity.id) {
+            return;
+        }
+        let Some(monitor) = self.active_monitor().cloned() else { return; };
+        self.close_spatial_peek();
+        let layout = monitor.compute_physical_stage_layout_with_top_bar(false, self.effective_top_bar_height());
+        let area = crate::ui::chrome::spatial_window_rect(monitor.work_area, &layout);
+        if self.tiler.show_spatial_peek(&entity, &monitor, area) {
+            self.active_entity_id = Some(entity.id.clone());
+            self.spatial_peek_entity = Some(entity.id);
+        }
+    }
+
+    fn enter_spatial_mode(&mut self) {
+        if self.view_mode == ViewMode::Stage {
+            self.tiler.restore_all_borrowed();
+        }
+        self.view_mode = ViewMode::Spatial;
+        self.pending_stage_focus = None;
+        self.selected_slots.clear();
+        self.pending_ribbon_scroll = None;
+        self.ribbon_effective_columns = None;
+        self.pinned_monitor_id = None;
+        self.guardian.stage_active = false;
+        self.backdrop_columns.clear();
+        self.gutter_dividers.clear();
+        self.sync_bottom_rail_layout();
+    }
+
+    fn spatial_entity(&self, window: SpatialWindow) -> Option<&StageEntity> {
+        self.entities.iter().find(|entity| {
+            entity.window_id == Some(window.hwnd) && entity.pid == window.pid
+        })
     }
 
     /// Applies a UI/hotkey/tray action cleanly and updates stage layout or window restoration.
     pub fn handle_action(&mut self, action: ChromeAction, now_secs: f64) {
+        // Focusing a visible window must not reset the scroll position.
+        let visible_click = matches!(&action, ChromeAction::SelectRailEntity(id) | ChromeAction::SelectEntity(id)
+            if self.pan.as_ref().is_some_and(|pan| pan.layout.viewport.visible_ids.contains(id)));
+        if !visible_click && matches!(action, ChromeAction::SelectUnifiedMode(_) | ChromeAction::SetViewMode(_)
+            | ChromeAction::SetColumns(_) | ChromeAction::SelectEntity(_) | ChromeAction::SelectRailEntity(_)
+            | ChromeAction::CycleMonitor | ChromeAction::ReorderRibbon { .. } | ChromeAction::TogglePinEntity(_)
+            | ChromeAction::ScrollRibbon(_) | ChromeAction::ScrollRibbonToFront | ChromeAction::RestoreAllWindows) {
+            self.pan = None;
+        }
         match action {
+            ChromeAction::ResumeWorkspace => {
+                if self.view_mode != ViewMode::Stage { return; }
+                self.guardian.mark_programmatic_switch(now_secs);
+                self.release_moved_tiles();
+                self.prune_closed_windows();
+                let visible = &self.tiler.active_tiled_entity_ids;
+                let target = self.active_entity_id.as_ref().filter(|id| visible.contains(id))
+                    .or_else(|| visible.first()).cloned();
+                if let Some(id) = target {
+                    self.tiler.last_tiled_z_order.clear();
+                    self.active_entity_id = Some(id.clone());
+                    self.pending_stage_focus = Some(id);
+                } else {
+                    self.enter_spatial_mode();
+                }
+            }
             ChromeAction::SelectUnifiedMode(mode) => {
+                self.close_spatial_peek();
                 self.guardian.mark_programmatic_switch(now_secs);
                 match mode.canonical() {
-                    UnifiedMode::Spatial => {
-                        // Preserves `desired_columns` (`ribbon_max_columns`) across Spatial <-> Stage!
-                        self.view_mode = ViewMode::Spatial;
-                        self.pinned_monitor_id = None;
-                        self.guardian.stage_active = false;
-                        self.backdrop_columns.clear();
-                        self.gutter_dividers.clear();
-                        self.sync_bottom_rail_layout();
-                    }
+                    UnifiedMode::Spatial => self.enter_spatial_mode(),
                     UnifiedMode::Stage(cols) => {
+                        if cols != self.desired_columns { self.selected_slots.clear(); }
                         self.desired_columns = cols.clamp(1, 3);
                         self.view_mode = ViewMode::Stage;
                         if self.desired_columns > 1 {
@@ -997,15 +1837,14 @@ impl<O: Win32WindowOps> StageApp<O> {
                 }
             }
             ChromeAction::SetViewMode(mode) => {
+                self.close_spatial_peek();
                 self.guardian.mark_programmatic_switch(now_secs);
-                self.view_mode = mode;
                 if mode == ViewMode::Spatial {
-                    self.pinned_monitor_id = None;
-                    self.guardian.stage_active = false;
-                    self.backdrop_columns.clear();
-                    self.gutter_dividers.clear();
+                    self.enter_spatial_mode();
+                } else {
+                    self.view_mode = mode;
+                    self.sync_bottom_rail_layout();
                 }
-                self.sync_bottom_rail_layout();
             }
             ChromeAction::SetColumns(cols) => {
                 self.handle_action(
@@ -1035,6 +1874,58 @@ impl<O: Win32WindowOps> StageApp<O> {
                 self.show_activity_marquee = !self.show_activity_marquee;
                 self.rebuild_marquee_segments(now_secs);
             }
+            ChromeAction::ScrollSpatial(delta) => {
+                if self.view_mode == ViewMode::Spatial && self.spatial_peek_entity.is_none() {
+                    // Win32 wheel messages can contain partial detents from a touchpad.
+                    let scale = self.active_monitor().map_or(1.0, |monitor| monitor.dpi.factor());
+                    self.spatial_scroll_y = (self.spatial_scroll_y - f64::from(delta) * (144.0 / 120.0) * scale)
+                        .clamp(0.0, self.spatial_scroll_max);
+                }
+            }
+            ChromeAction::ScrollSpatialTo(fraction) => {
+                if self.view_mode == ViewMode::Spatial && self.spatial_peek_entity.is_none() {
+                    self.spatial_scroll_y = self.spatial_scroll_max * f64::from(fraction) / 1000.0;
+                }
+            }
+            ChromeAction::EditSpatialCard { id, dx, dy, resize, commit } => {
+                self.edit_spatial_card(&id, dx, dy, resize, commit);
+            }
+            ChromeAction::ToggleSpatialLayout => {
+                self.spatial_memory.manual = !self.spatial_memory.manual;
+                self.spatial_scroll_y = 0.0;
+                self.save_spatial_layout();
+            }
+            ChromeAction::PeekSpatialCard(window) => {
+                if let Some(entity) = self.spatial_entity(window).cloned() {
+                    self.peek_spatial_entity(entity);
+                }
+            }
+            ChromeAction::CloseSpatialPeek => self.close_spatial_peek(),
+            ChromeAction::OpenSpatialCard(window) => {
+                if self.view_mode == ViewMode::Spatial && self.tiler.ops.is_window(window.hwnd) {
+                    let Some(id) = self.spatial_entity(window).map(|entity| entity.id.clone()) else { return; };
+                    // The same window goes straight from Peek into the tile. Retain its original
+                    // journal rectangle so the intermediate restore cannot flash on screen.
+                    if self.spatial_peek_entity.as_deref() == Some(id.as_str()) {
+                        self.spatial_peek_entity = None;
+                    }
+                    self.handle_action(ChromeAction::SetColumns(1), now_secs);
+                    self.handle_action(ChromeAction::SelectEntity(id), now_secs);
+                }
+            }
+            ChromeAction::SelectRailEntity(id) => {
+                if self.view_mode == ViewMode::Spatial {
+                    if let Some(entity) = self.entities_by_id.get(&id).cloned() {
+                        self.guardian.mark_programmatic_switch(now_secs);
+                        let usage = FocusRailOrder::bump(self.focus_usage.get(&id), now_secs);
+                        self.focus_usage.insert(id, usage);
+                        self.peek_spatial_entity(entity);
+                    }
+                } else if self.entities_by_id.contains_key(&id) {
+                    self.select_rail_slot(&id);
+                    self.handle_action(ChromeAction::SelectEntity(id), now_secs);
+                }
+            }
             ChromeAction::SelectEntity(id) => {
                 let target = self.entities_by_id.get(&id).cloned();
                 if let Some(ent) = target.as_ref().filter(|e| e.window_id.is_some()) {
@@ -1049,6 +1940,11 @@ impl<O: Win32WindowOps> StageApp<O> {
                         }
                     }
                 }
+                if !self.selected_slots.contains(&id) { self.selected_slots.clear(); }
+                if let Some(hwnd) = self.entities_by_id.get(&id).and_then(|entity| entity.window_id) {
+                    self.detached_windows.remove(&hwnd);
+                }
+                self.pending_ribbon_scroll = None;
                 self.guardian.mark_programmatic_switch(now_secs);
                 self.manually_returned.remove(&id);
                 self.active_entity_id = Some(id.clone());
@@ -1057,24 +1953,41 @@ impl<O: Win32WindowOps> StageApp<O> {
                 }
                 let bumped = FocusRailOrder::bump(self.focus_usage.get(&id), now_secs);
                 self.focus_usage.insert(id.clone(), bumped);
+                let (order, pins) = self.ribbon_order();
                 let vp = RibbonStrip::viewport(
-                    &self.base_order_ids,
-                    &self.pinned_ids,
+                    &order,
+                    &pins,
                     self.desired_columns,
                     self.ribbon_offset,
                 );
-                self.ribbon_offset = RibbonStrip::offset_to_include_in_viewport(&id, &vp);
-                if let Some(hwnd) = target.filter(|e| self.tiler.can_target(e)).and_then(|ent| ent.window_id) {
-                    if self.view_mode != ViewMode::Stage && self.tiler.ops.is_iconic(hwnd) {
+                // Resume wheel navigation relative to the clicked item's actual column.
+                self.ribbon_offset = if visible_click { self.ribbon_offset } else { match (
+                    self.selected_slots.iter().position(|slot| slot == &id),
+                    vp.ordered_ids.iter().position(|item| item == &id),
+                ) {
+                    (Some(slot), Some(index)) if slot >= vp.frozen_count => {
+                        index.saturating_sub(slot).min(vp.max_offset)
+                    }
+                    _ => RibbonStrip::offset_to_include_in_viewport(&id, &vp),
+                }};
+                if self.view_mode == ViewMode::Stage {
+                    // Raising an offstage window before tiling exposes its old bounds while
+                    // the target application handles its resize.
+                    self.pending_stage_focus = Some(id);
+                } else if let Some(hwnd) = self.entities_by_id.get(&id).filter(|e| self.tiler.can_target(e)).and_then(|e| e.window_id) {
+                    if self.tiler.ops.is_iconic(hwnd) {
                         let _ = self.tiler.ops.restore_window(hwnd);
                     }
                     let _ = self.tiler.ops.set_foreground(hwnd);
                 }
             }
             ChromeAction::TogglePinEntity(id) => {
+                self.selected_slots.clear();
                 self.guardian.mark_programmatic_switch(now_secs);
                 let (next_pinned, _) = RibbonStrip::toggle_pin(&id, &self.pinned_ids);
                 self.pinned_ids = next_pinned;
+                self.ribbon_offset = 0;
+                self.pending_ribbon_scroll = None;
             }
             ChromeAction::ReorderRibbon { from_id, to_index } => {
                 self.guardian.mark_programmatic_switch(now_secs);
@@ -1084,50 +1997,37 @@ impl<O: Win32WindowOps> StageApp<O> {
                     &from_id,
                     to_index,
                 );
+                if self.base_order_ids == res.base_order_ids && self.pinned_ids == res.pinned_ids {
+                    return;
+                }
+                self.selected_slots.clear();
                 self.base_order_ids = res.base_order_ids;
                 self.pinned_ids = res.pinned_ids;
+                self.spatial_memory.ribbon_order = self.base_order_ids.iter().filter_map(|id| {
+                    let hwnd = self.entities_by_id.get(id)?.window_id?;
+                    self.spatial_keys.get(&hwnd).cloned()
+                }).take(512).collect();
+                self.save_spatial_layout();
             }
-            ChromeAction::ScrollRibbon(delta) => {
-                self.guardian.mark_programmatic_switch(now_secs);
-                let vp = RibbonStrip::viewport(
-                    &self.base_order_ids,
-                    &self.pinned_ids,
-                    self.desired_columns,
-                    self.ribbon_offset,
-                );
-                self.ribbon_offset = RibbonStrip::step_in_viewport(&vp, delta);
-                let next_vp = RibbonStrip::viewport(
-                    &self.base_order_ids,
-                    &self.pinned_ids,
-                    self.desired_columns,
-                    self.ribbon_offset,
-                );
-                if self
-                    .active_entity_id
-                    .as_deref()
-                    .is_none_or(|aid| !next_vp.visible_ids.iter().any(|v| v == aid))
-                {
-                    self.active_entity_id = next_vp.visible_ids.first().cloned();
+            ChromeAction::PanRibbon { units, finish } => {
+                if let Some(pan) = self.pan_strip(units) {
+                    let vp = &pan.layout.viewport;
+                    self.guardian.mark_programmatic_switch(now_secs);
+                    self.pending_ribbon_scroll = None;
+                    self.selected_slots.clear();
+                    if finish && self.active_entity_id.as_ref().is_none_or(|id| !vp.visible_ids.contains(id)) {
+                        let center = vp.frozen_count + (vp.visible_ids.len() - vp.frozen_count) / 2;
+                        self.active_entity_id = vp.visible_ids.get(center).cloned();
+                        self.pending_stage_focus = self.active_entity_id.clone();
+                    }
+                    self.ribbon_offset = vp.offset;
+                    self.pan = Some(pan);
                 }
             }
-            ChromeAction::ScrollRibbonToFront => {
-                self.guardian.mark_programmatic_switch(now_secs);
-                self.ribbon_offset = 0;
-                let next_vp = RibbonStrip::viewport(
-                    &self.base_order_ids,
-                    &self.pinned_ids,
-                    self.desired_columns,
-                    0,
-                );
-                if self
-                    .active_entity_id
-                    .as_deref()
-                    .is_none_or(|aid| !next_vp.visible_ids.iter().any(|v| v == aid))
-                {
-                    self.active_entity_id = next_vp.visible_ids.first().cloned();
-                }
-            }
+            ChromeAction::ScrollRibbon(delta) => self.scroll_ribbon(delta, now_secs),
+            ChromeAction::ScrollRibbonToFront => self.scroll_ribbon(isize::MIN, now_secs),
             ChromeAction::CycleMonitor => {
+                self.close_spatial_peek();
                 self.guardian.mark_programmatic_switch(now_secs);
                 let cur = self.active_monitor().map(|m| m.id);
                 if let Some(next) = next_stage_monitor(&self.monitors, cur) {
@@ -1152,6 +2052,9 @@ impl<O: Win32WindowOps> StageApp<O> {
                 if let Some(pair) = target {
                     if self.tiler.return_single_window(&id, cur_gen) {
                         self.manually_returned.insert(id.clone(), pair);
+                        self.pending_ribbon_scroll = None;
+                        self.selected_slots.clear();
+                        if self.pending_stage_focus.as_ref() == Some(&id) { self.pending_stage_focus = None; }
                         if self.active_entity_id.as_ref() == Some(&id) {
                             self.active_entity_id = self.base_order_ids.iter()
                                 .find(|other| !self.manually_returned.contains_key(*other)).cloned();
@@ -1241,11 +2144,11 @@ impl<O: Win32WindowOps> StageApp<O> {
             ChromeAction::RestoreAllWindows => {
                 self.discovery_snapshot_policy.invalidate();
                 self.guardian.mark_programmatic_switch(now_secs);
-                let _ = self.tiler.restore_all_borrowed();
-                self.view_mode = ViewMode::Spatial;
-                self.pinned_monitor_id = None;
-                self.backdrop_columns.clear();
-                self.gutter_dividers.clear();
+                if self.view_mode != ViewMode::Stage {
+                    self.tiler.restore_all_borrowed();
+                }
+                self.spatial_peek_entity = None;
+                self.enter_spatial_mode();
             }
             ChromeAction::Quit => {
                 let _ = self.tiler.restore_all_borrowed();
@@ -1312,6 +2215,23 @@ impl<O: Win32WindowOps> StageApp<O> {
                 )
             })
             .unwrap_or_else(|| "Primary Display".to_string());
+        let is_presented = |hwnd| {
+            self.tiler.ops.window_shown(hwnd)
+                && !self.tiler.ops.is_iconic(hwnd)
+                && !self.tiler.ops.is_cloaked(hwnd)
+        };
+        let (stage_windows, preview_id) = match self.view_mode {
+            ViewMode::Stage => (
+                self.tiler.active_tiled_hwnds.iter().copied().filter(|&hwnd| is_presented(hwnd)).collect::<Vec<_>>(),
+                None,
+            ),
+            ViewMode::Spatial => (
+                Vec::new(),
+                self.spatial_peek_entity.as_deref().filter(|id| {
+                    self.tiler.journal.get(id).and_then(|entry| entry.window_handle).is_some_and(is_presented)
+                }),
+            ),
+        };
 
         ChromeRenderSnapshot {
             theme: self.theme,
@@ -1333,9 +2253,38 @@ impl<O: Win32WindowOps> StageApp<O> {
             online_count: self.entities.len(),
             backdrop_columns: self.backdrop_columns.clone(),
             gutter_dividers: self.gutter_dividers.clone(),
+            spatial_peek: self.spatial_peek_entity.is_some(),
+            spatial_manual: self.spatial_memory.manual,
+            spatial_scrollbar: self.spatial_scrollbar,
+            spatial_cards: if self.view_mode == ViewMode::Spatial {
+                self.spatial_cards.clone()
+            } else {
+                Default::default()
+            },
             rail_mode_buttons: self.bottom_rail.mode_buttons.clone(),
             rail_column_buttons: self.bottom_rail.column_buttons.clone(),
-            rail_items: self.bottom_rail.items.clone(),
+            rail_items: self.bottom_rail.items.iter().cloned().map(|mut item| {
+                let entity = self.entities_by_id.get(&item.entity_id);
+                item.app_path = entity.and_then(|entity| entity.app_path.clone());
+                item.is_visible_in_stage = entity.and_then(|entity| entity.window_id)
+                    .is_some_and(|hwnd| stage_windows.contains(&hwnd));
+                let id = Some(item.entity_id.as_str());
+                item.is_active = preview_id == id
+                    || (item.is_visible_in_stage && self.active_entity_id.as_deref() == id);
+                item
+            }).collect(),
+            rail_range: self.bottom_rail.range.filter(|_| self.view_mode == ViewMode::Stage).map(|mut range| {
+                if let Some(pan) = &self.pan {
+                    range.position = (pan.units as f64 / 1024.0).min(pan.limit);
+                    range.pitch = pan.pitch;
+                    range.limit = pan.limit;
+                    range.view = (pan.slot.width - pan.start) / pan.pitch;
+                } else if self.backdrop_columns.len() >= 2 {
+                    range.pitch = (self.backdrop_columns[1].slot_rect.x - self.backdrop_columns[0].slot_rect.x).max(1.0);
+                }
+                range
+            }),
+            stage_visible_columns: self.ribbon_effective_columns.map(|_| stage_windows.len()),
             shelf_items: self.shelf.items().cloned().collect(),
             shelf_open: self.shelf_open && self.desired_columns == 1,
             notifications_open: self.notifications_open,

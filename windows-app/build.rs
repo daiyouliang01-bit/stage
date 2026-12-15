@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/Stage.manifest");
     println!("cargo:rerun-if-changed=assets/Stage.rc");
+    println!("cargo:rerun-if-changed=assets/Stage.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {

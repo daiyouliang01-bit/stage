@@ -290,6 +290,9 @@ fn prop_restore_08_refused_preparation_does_not_publish_focus_or_adoption() {
         };
         t.ops.windows.get_mut(&n).unwrap().is_iconic = true;
         let mut app = StageApp::new(9999, cfg, std::mem::take(&mut t.ops));
+        app.set_monitors(vec![stage_win::platform::monitors::WinMonitor::simulated(
+            "test", Rect::new(0., 0., 1920., 1080.), 40., 100, true,
+        )]);
         app.entities_by_id.insert("a".into(), entity(n));
         app.entities.push(entity(n));
         app.base_order_ids.push("a".into());
@@ -310,6 +313,11 @@ fn prop_restore_08_refused_preparation_does_not_publish_focus_or_adoption() {
         }
         fs::remove_dir(app.tiler.journal.path()).unwrap();
         app.handle_action(ChromeAction::SelectEntity("a".into()), 3.);
+        if !app.has_pending_stage_focus() || app.tiler.ops.foreground_hwnd.is_some()
+            || !app.tiler.journal.path().is_file() {
+            return Err("expected durable original and deferred focus before tiling".into());
+        }
+        app.sync_stage_tiling(None).ok_or("no layout after retry")?;
         if app.tiler.ops.foreground_hwnd != Some(n) || !app.tiler.journal.path().is_file() {
             return Err("selection did not resume".into());
         }

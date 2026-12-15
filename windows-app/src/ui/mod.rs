@@ -4,6 +4,8 @@
 //! shelf, system tray, global hotkeys), and DWM Spatial Card Wall.
 
 pub mod chrome;
+#[cfg(windows)]
+mod pane_transition;
 pub mod spatial;
 pub mod theme;
 

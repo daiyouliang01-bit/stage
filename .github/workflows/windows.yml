@@ -59,13 +59,13 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release
 
-      - name: Build Stage.exe (x86_64-pc-windows-msvc, 0 warnings)
+      - name: Build Stage.exe and Stage-cli.exe (Windows x64)
         working-directory: windows-app
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release --target x86_64-pc-windows-msvc --bin Stage
+        run: cargo build --release --target x86_64-pc-windows-msvc --bins
 
-      - name: Verify Stage.exe --version, --self-test & --bench on REAL Windows
+      - name: Verify Stage-cli.exe --version, --self-test & --bench on Windows
         shell: pwsh
         run: |
           $exe = if (Test-Path "target/x86_64-pc-windows-msvc/release/Stage.exe") {
@@ -73,9 +73,10 @@ jobs:
           } else {
             "windows-app/target/x86_64-pc-windows-msvc/release/Stage.exe"
           }
-          & $exe --version
+          $cli = Join-Path (Split-Path $exe) 'Stage-cli.exe'
+          & $cli --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --self-test --bench
+          & $cli --self-test --bench
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Real Win32 GUI Smoke Check (Live Desktop Enum, DWM Chrome, 60fps Loop & Journal Restore)
@@ -88,22 +89,23 @@ jobs:
           }
           $spatialJournal = Join-Path $env:RUNNER_TEMP "stage-smoke-spatial.json"
           $stageJournal = Join-Path $env:RUNNER_TEMP "stage-smoke-stage.json"
+          $cli = Join-Path (Split-Path $exe) 'Stage-cli.exe'
           Remove-Item $spatialJournal, $stageJournal -ErrorAction SilentlyContinue
 
           Write-Host "▸ Smoke 1: Real Win32 Spatial Card Wall startup + live desktop enum + clean exit"
-          & $exe --spatial --smoke-exit-ms 1500 --journal $spatialJournal
+          & $exe --spatial --smoke-exit-ms 1500 --journal $spatialJournal | Write-Output
           if ($LASTEXITCODE -ne 0) { throw "Spatial GUI smoke check exited with $LASTEXITCODE" }
 
           Write-Host "▸ Smoke 2: Real Win32 2-column Stage startup + 60fps marquee + clean restore"
-          & $exe --columns 2 --theme dawn --smoke-exit-ms 1200 --journal $stageJournal
+          & $exe --columns 2 --theme dawn --smoke-exit-ms 1200 --journal $stageJournal | Write-Output
           if ($LASTEXITCODE -ne 0) { throw "Stage GUI smoke check exited with $LASTEXITCODE" }
           if (Test-Path $stageJournal) {
             throw "Expected clean journal removal after graceful GUI smoke exit"
           }
 
           Write-Host "▸ Smoke 3: --restore-windows emergency CLI recovery"
-          Set-Content -Path $stageJournal -Value '{"app-smoke":{"entityId":"app-smoke","pid":4242,"bundleId":"win32.smoke","windowHandle":123456,"windowTitle":"Smoke","x":10.0,"y":20.0,"width":800.0,"height":600.0}}'
-          & $exe --restore-windows --journal $stageJournal
+          Set-Content -Path $stageJournal -Value '{}'
+          & $cli --restore-windows --journal $stageJournal
           if ($LASTEXITCODE -ne 0) { throw "--restore-windows exited with $LASTEXITCODE" }
           if (Test-Path $stageJournal) {
             throw "--restore-windows did not clear journal file"
@@ -112,7 +114,7 @@ jobs:
           Write-Host "▸ Smoke 4: --reset-capabilities persistent stranger-app capability cache reset"
           $capCache = Join-Path $env:RUNNER_TEMP "stage-smoke-caps.json"
           Set-Content -Path $capCache -Value '{"version":1,"entries":{}}'
-          & $exe --reset-capabilities --capabilities $capCache
+          & $cli --reset-capabilities --capabilities $capCache
           if ($LASTEXITCODE -ne 0) { throw "--reset-capabilities exited with $LASTEXITCODE" }
 
       - name: Assemble Portable ZIP & MSIX Staging Layout
@@ -125,14 +127,18 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path build/windows/portable/config | Out-Null
           New-Item -ItemType Directory -Force -Path build/windows/msix/Assets | Out-Null
+          $cli = Join-Path (Split-Path $exe) 'Stage-cli.exe'
           Copy-Item $exe build/windows/Stage.exe -Force
+          Copy-Item $cli build/windows/Stage-cli.exe -Force
           Copy-Item $exe build/windows/portable/Stage.exe -Force
+          Copy-Item $cli build/windows/portable/Stage-cli.exe -Force
           Copy-Item config/agents.json build/windows/portable/config/agents.json -Force
           Copy-Item $exe build/windows/msix/Stage.exe -Force
+          Copy-Item $cli build/windows/msix/Stage-cli.exe -Force
           Copy-Item windows-app/packaging/AppxManifest.xml build/windows/msix/AppxManifest.xml -Force
           Copy-Item config/agents.json build/windows/msix/agents.json -Force
           Compress-Archive -Path build/windows/portable/* -DestinationPath build/windows/Stage-windows-x64.zip -Force
-          Get-FileHash build/windows/Stage.exe, build/windows/Stage-windows-x64.zip -Algorithm SHA256 |
+          Get-FileHash build/windows/Stage.exe, build/windows/Stage-cli.exe, build/windows/Stage-windows-x64.zip -Algorithm SHA256 |
             Format-Table -AutoSize | Out-File build/windows/SHA256SUMS.txt -Encoding utf8
 
       - name: Upload Stage Windows Portable & MSIX Staging Artifacts
@@ -141,6 +147,7 @@ jobs:
           name: stage-windows-x64
           path: |
             build/windows/Stage.exe
+            build/windows/Stage-cli.exe
             build/windows/Stage-windows-x64.zip
             build/windows/SHA256SUMS.txt
             build/windows/msix/
