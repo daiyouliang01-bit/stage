@@ -96,6 +96,7 @@ fn make_discovered(
 ) -> DiscoveredWindow {
     let style = WindowStyleProbe::standard_resizable();
     DiscoveredWindow {
+        app_display_name: None,
         hwnd,
         pid,
         title: title.to_string(),
@@ -364,7 +365,7 @@ fn unit_window_discovery_filters_cloaked_shell_tiny_and_classifies_runtimes() {
 // ============================================================================
 
 #[test]
-fn prop_atomic_tiler_equal_width_zero_overlap_and_min_width_degradation() {
+fn prop_atomic_tiler_zero_overlap_and_adaptive_column_width() {
     let mut rng = Prng::new(0x711E_0001);
     let win11_insets = DwmBorderInsets { left: 7.0, top: 0.0, right: 7.0, bottom: 7.0 };
 
@@ -430,7 +431,8 @@ fn prop_atomic_tiler_equal_width_zero_overlap_and_min_width_degradation() {
             .collect();
         assert!(!vis_rects.is_empty());
 
-        // Strict equal-width & strict zero-overlap invariant on final visible rects!
+        // Keep equal widths whenever the minimum window sizes allow it. Wider windows
+        // may get additional space, while the remaining columns stay non-overlapping.
         for pair in vis_rects.windows(2) {
             assert!(
                 pair[0].max_x() <= pair[1].min_x() + 1.0,
@@ -439,13 +441,13 @@ fn prop_atomic_tiler_equal_width_zero_overlap_and_min_width_degradation() {
                 pair[0],
                 pair[1]
             );
-            assert!(
-                (pair[0].width - pair[1].width).abs() <= 2.0,
-                "trial {} columns not equal-width: {} vs {}",
-                trial,
-                pair[0].width,
-                pair[1].width
-            );
+        }
+        let equal_width = (logical_w - StageLayout::COLUMN_GAP * vis_rects.len().saturating_sub(1) as f64)
+            / vis_rects.len() as f64;
+        let requires_adaptation = res.plans.iter().any(|plan| plan.hwnd == 5001
+            && app.tiler.ops.windows[&5001].hard_min_visible_width_px > equal_width.floor() * scale);
+        if !requires_adaptation {
+            assert!(vis_rects.windows(2).all(|pair| (pair[0].width - pair[1].width).abs() <= 2.0));
         }
 
         // Cleanup restore & verify idempotence.
@@ -454,6 +456,43 @@ fn prop_atomic_tiler_equal_width_zero_overlap_and_min_width_degradation() {
         assert_eq!(app.tiler.restore_all_borrowed(), 0);
         assert!(!jpath.exists());
     }
+}
+
+#[test]
+fn stage_keeps_three_columns_when_one_window_needs_more_width() {
+    let journal = temp_journal("stage-three-mixed-widths");
+    let mon = WinMonitor::simulated(r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, 100, true);
+    let mut ops = MockWin32Ops::default();
+    let bounds = Rect::new(100.0, 120.0, 1050.0, 620.0);
+    let mut windows = Vec::new();
+    for (index, name) in ["Alpha", "Wide", "Gamma", "Delta"].into_iter().enumerate() {
+        let hwnd = 5050 + index as u64;
+        let mut state = MockWindowState::new(hwnd, bounds, DwmBorderInsets::ZERO);
+        if name == "Wide" { state.hard_min_visible_width_px = 990.0; }
+        ops.insert(state);
+        windows.push(make_discovered(hwnd, 510 + index as u32, name, name, "Chrome_WidgetWin_1", bounds,
+            DwmBorderInsets::ZERO, mon.dpi));
+    }
+    let mut app = StageApp::new(9999, LaunchConfig {
+        theme: ThemeTone::Dusk, columns: 3, initial_mode: ViewMode::Stage, journal_path: journal,
+        capabilities_path: None, agents_config_path: None, quotas_dir: None,
+    }, ops);
+    app.set_monitors(vec![mon]);
+    app.refresh_windows(&windows, Some(5050), 100.0);
+    app.base_order_ids = (5050..5054).map(|hwnd| app.entities.iter()
+        .find(|entity| entity.window_id == Some(hwnd)).unwrap().id.clone()).collect();
+    let mut result = app.sync_stage_tiling(Some(9080)).unwrap();
+    for index in 0..3 {
+        assert_eq!(result.plans.len(), 3, "step {index} fitted {:?}", result.fitted.viewport.visible_ids);
+        let wide = result.plans.iter().find(|plan| plan.hwnd == 5051).unwrap();
+        assert!(wide.actual_visible_rect.width >= 990.0);
+        assert!(result.plans.windows(2).all(|pair| pair[0].actual_visible_rect.max_x() <= pair[1].actual_visible_rect.x));
+        if index < 2 {
+            app.handle_action(ChromeAction::ScrollRibbon(if index == 0 { 1 } else { -1 }), 101.0 + index as f64);
+            result = app.sync_stage_tiling(Some(9080)).unwrap();
+        }
+    }
+    app.tiler.restore_all_borrowed();
 }
 
 #[test]
@@ -493,7 +532,7 @@ fn unit_maximized_window_borrow_and_crash_recovery_preserves_state() {
     // Simulate process crash: extract MockWin32Ops without calling restore, spin up fresh tiler!
     let crashed_ops = app.tiler.ops;
     let mut fresh_tiler = StageTiler::new(crashed_ops, jpath.clone());
-    let recovered = fresh_tiler.recover_crashed_session();
+    let recovered = fresh_tiler.try_recover_crashed_session().unwrap().restored;
     assert_eq!(recovered, 1);
     assert_eq!(fresh_tiler.ops.get_window_rect(3001), Some(orig_outer));
     assert!(fresh_tiler.ops.is_zoomed(3001), "maximized state must be restored after crash recovery");
@@ -695,6 +734,7 @@ fn prop_spatial_dwm_thumbnail_projection_containment_and_lifecycle() {
         next: isize,
         sizes: HashMap<isize, Size>,
         unregistered: usize,
+        projections: Vec<ThumbnailProjection>,
     }
     impl DwmThumbnailBackend for RecBackend {
         fn register(&mut self, _dest: u64, _src: u64) -> Option<isize> {
@@ -710,7 +750,8 @@ fn prop_spatial_dwm_thumbnail_projection_containment_and_lifecycle() {
         fn query_source_size(&self, handle: isize) -> Option<Size> {
             self.sizes.get(&handle).copied()
         }
-        fn update_properties(&mut self, _handle: isize, _proj: ThumbnailProjection) -> bool {
+        fn update_properties(&mut self, _handle: isize, proj: ThumbnailProjection) -> bool {
+            self.projections.push(proj);
             true
         }
     }
@@ -779,14 +820,52 @@ fn prop_spatial_dwm_thumbnail_projection_containment_and_lifecycle() {
     }
     assert_eq!(hit_test_card(&cards, cards[2].card_rect.center()).map(|c| &c.entity_id), Some(&cards[2].entity_id));
 
-    let mut mgr = DwmThumbnailManager::new(RecBackend { next: 1, sizes: HashMap::new(), unregistered: 0 }, 12345);
+    let mut mgr = DwmThumbnailManager::new(RecBackend {
+        next: 1, sizes: HashMap::new(), unregistered: 0, projections: Vec::new(),
+    }, 12345);
     assert_eq!(mgr.sync_cards(&cards, viewport, &HashMap::new()), 6);
     assert_eq!(mgr.active_count(), 6);
     // Shrink to 2 cards -> 4 stale DWM thumbnails unregistered cleanly!
     assert_eq!(mgr.sync_cards(&cards[..2], viewport, &HashMap::new()), 2);
     assert_eq!(mgr.active_count(), 2);
     assert_eq!(mgr.backend().unregistered, 4);
+    let full_projection = compute_thumbnail_projection(
+        Size::new(1600.0, 900.0), CropRoi::FULL, cards[0].preview_rect, 255,
+    );
+    let dst = full_projection.dest_rect;
+    let clip = Rect::new(dst.x, dst.y + dst.height / 2.0, dst.width, dst.height / 2.0);
+    assert_eq!(mgr.sync_cards(&cards, clip, &HashMap::new()), 1);
+    assert_eq!(mgr.active_count(), 1);
+    let clipped = mgr.backend().projections.last().unwrap();
+    assert_eq!(clipped.dest_rect, clip);
+    assert_eq!(clipped.source_rect.x, 0.0);
+    assert_eq!(clipped.source_rect.width, 1600.0);
+    assert!((clipped.source_rect.y - 450.0).abs() < 1e-9);
+    assert!((clipped.source_rect.height - 450.0).abs() < 1e-9);
+    // A card covering the upper right must leave both the left and bottom
+    // of the original preview visible, without stretching either fragment.
+    let mut stack = cards[..2].to_vec();
+    let cover = Rect::new(dst.center().x, dst.y, dst.width, dst.height * 0.5);
+    stack[1].set_rect(cover);
+    for _ in 0..2 {
+        let first = mgr.backend().projections.len();
+        assert_eq!(mgr.sync_cards(&stack, viewport, &HashMap::new()), 2);
+        assert_eq!(mgr.backend().sizes.len(), 3);
+        let exposed: Vec<_> = mgr.backend().projections[first..].iter()
+            .filter(|p| !p.dest_rect.overlaps_strictly(cover)).collect();
+        assert_eq!(exposed.len(), 2);
+        for expected in [Rect::new(0.0, 0.0, 800.0, 450.0), Rect::new(0.0, 450.0, 1600.0, 450.0)] {
+            assert!(exposed.iter().any(|p| {
+                let r = p.source_rect;
+                (r.x - expected.x).abs() < 1e-6 && (r.y - expected.y).abs() < 1e-6
+                    && (r.width - expected.width).abs() < 1e-6 && (r.height - expected.height).abs() < 1e-6
+            }), "{exposed:?}");
+        }
+    }
+    assert_eq!(mgr.sync_cards(&cards[..2], viewport, &HashMap::new()), 2);
+    assert_eq!(mgr.backend().sizes.len(), 2);
     mgr.clear();
+    assert!(mgr.backend().sizes.is_empty());
     assert_eq!(mgr.active_count(), 0);
 }
 
@@ -888,6 +967,15 @@ fn unit_elevated_window_graceful_skip_and_journal_generation_race_guard() {
     // Elevated window untouched; normal sibling tiled cleanly!
     assert_eq!(app.tiler.ops.get_window_rect(8002), Some(orig_s2_outer));
     assert_eq!(app.tiler.active_tiled_hwnds, vec![8001]);
+    let snapshot = app.render_snapshot();
+    assert_eq!(snapshot.stage_visible_columns, Some(1));
+    assert_eq!(snapshot.rail_items.iter().filter(|item| item.is_visible_in_stage).count(), 1);
+    assert_eq!(snapshot.rail_items.iter().filter(|item| item.is_active).count(), 1);
+    app.tiler.ops.windows.get_mut(&8001).unwrap().is_iconic = true;
+    let snapshot = app.render_snapshot();
+    assert_eq!(snapshot.stage_visible_columns, Some(0));
+    assert!(snapshot.rail_items.iter().all(|item| !item.is_visible_in_stage && !item.is_active));
+    app.tiler.ops.windows.get_mut(&8001).unwrap().is_iconic = false;
 
     // Generation-guarded journal cleanup (ADR-0006 race protection):
     // Re-tiling bumps generation; stale older generation cannot drop active journal entry!
@@ -956,8 +1044,365 @@ fn unit_app_actions_cycle_monitor_theme_columns_and_shelf() {
     let _ = std::fs::remove_file(&jpath);
 }
 
+#[cfg(windows)]
+static SESSION_ENTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+#[test]
+fn native_normal_window_bounds_use_screen_coordinates() {
+    use stage_win::engine::tiler::{RealWin32Ops, Win32WindowOps};
+    use stage_win::platform::monitors::enumerate_monitors;
+    use windows_sys::core::w;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWMINNOACTIVE, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPEDWINDOW,
+    };
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    let monitors = enumerate_monitors();
+    assert!(!monitors.is_empty());
+    for monitor in monitors {
+        for extended_style in [0, WS_EX_TOOLWINDOW] {
+            let window = TestWindow(unsafe {
+                CreateWindowExW(
+                    extended_style,
+                    w!("STATIC"),
+                    w!("Stage journal coordinate test"),
+                    WS_OVERLAPPEDWINDOW,
+                    monitor.work_area.x as i32 + 110,
+                    monitor.work_area.y as i32 + 120,
+                    540,
+                    390,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            });
+            assert!(!window.0.is_null());
+            let hwnd = window.0 as usize as u64;
+            let original = RealWin32Ops.get_window_rect(hwnd).unwrap();
+            unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+            assert!(RealWin32Ops.is_iconic(hwnd));
+            assert_eq!(RealWin32Ops.get_normal_window_rect(hwnd), Some(original));
+        }
+    }
+}
+
+#[test]
+fn spatial_scroll_reaches_last_preview_and_clamps_after_windows_close() {
+    let viewport = Rect::new(0.0, 0.0, 1050.0, 470.0);
+    let monitor = WinMonitor::simulated(
+        r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1050.0, 558.0), 0.0, 100, true,
+    );
+    let mut ops = MockWin32Ops::default();
+    let rect = Rect::new(50.0, 70.0, 700.0, 500.0);
+    let windows: Vec<_> = (0..14).map(|index| {
+        let hwnd = 6500 + index;
+        ops.insert(MockWindowState::new(hwnd, rect, DwmBorderInsets::ZERO));
+        make_discovered(hwnd, 250 + index as u32, &format!("Demo{index}"), "Demo fixture",
+            "Win32App", rect, DwmBorderInsets::ZERO, monitor.dpi)
+    }).collect();
+    let mut app = StageApp::new(9999, LaunchConfig {
+        theme: ThemeTone::Dusk, columns: 2, initial_mode: ViewMode::Spatial,
+        journal_path: temp_journal("spatial-scroll"), capabilities_path: None,
+        agents_config_path: None, quotas_dir: None,
+    }, ops);
+    app.set_monitors(vec![monitor]);
+    app.refresh_windows(&windows, None, 100.0);
+    let all = app.compute_spatial_cards(viewport, 0.0);
+    let first = all.first().unwrap().clone();
+    let last = all.last().unwrap().clone();
+    assert!(!app.update_spatial_cards(viewport).iter().any(|card| card.entity_id == last.entity_id));
+
+    app.handle_action(ChromeAction::ScrollSpatial(-30), 101.0);
+    let shifted = app.update_spatial_cards(viewport).iter()
+        .find(|card| card.entity_id == first.entity_id).unwrap();
+    assert_eq!(shifted.card_rect.y, first.card_rect.y - 36.0);
+
+    app.handle_action(ChromeAction::ScrollSpatial(i16::MIN), 102.0);
+    let bottom = app.update_spatial_cards(viewport).last().unwrap().clone();
+    assert_eq!(bottom.entity_id, last.entity_id);
+    assert!(viewport.contains_rect(bottom.card_rect));
+    assert_eq!(app.render_snapshot().spatial_window_at(bottom.preview_rect.center()), last.window());
+    app.handle_action(ChromeAction::ScrollSpatial(i16::MAX), 103.0);
+    assert_eq!(app.update_spatial_cards(viewport)[0].card_rect, first.card_rect);
+
+    app.handle_action(ChromeAction::ScrollSpatial(i16::MIN), 104.0);
+    app.update_spatial_cards(viewport);
+    app.refresh_windows(&windows[..1], None, 105.0);
+    let remaining = app.update_spatial_cards(viewport);
+    assert_eq!(remaining.len(), 1);
+    assert!((remaining[0].card_rect.max_y() - (viewport.max_y() - 18.0)).abs() <= 0.5);
+    let expanded = Rect::new(0.0, 0.0, viewport.width, 900.0);
+    assert_eq!(app.update_spatial_cards(expanded)[0].card_rect.y, first.card_rect.y);
+}
+
+#[test]
+fn spatial_preview_and_header_open_the_matching_live_window() {
+    let path = temp_journal("spatial-card");
+    let caps = temp_journal("spatial-card-caps");
+    let monitor = WinMonitor::simulated(
+        r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true,
+    );
+    let rect = Rect::new(120.0, 160.0, 760.0, 520.0);
+    let hwnd = 6543;
+    let insets = DwmBorderInsets::ZERO;
+    let mut ops = MockWin32Ops::default();
+    ops.insert(MockWindowState::new(hwnd, rect, insets));
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 3,
+            initial_mode: ViewMode::Spatial,
+            journal_path: path,
+            capabilities_path: Some(caps.clone()),
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    let window = make_discovered(
+        hwnd, 213, "Card", "(4) Spatial fixture", "Win32App", rect, insets, monitor.dpi,
+    );
+    app.set_monitors(vec![monitor]);
+    app.refresh_windows(&[window], Some(hwnd), 100.0);
+    let card = app.update_spatial_cards(Rect::new(0.0, 0.0, 1920.0, 900.0))[0].clone();
+    assert!(card.is_running);
+    assert_eq!(card.unread_count, 4);
+    app.sync_bottom_rail_layout();
+    let snapshot = app.render_snapshot();
+    assert_eq!(snapshot.rail_items.len(), 1);
+    assert!(!snapshot.rail_items[0].is_active && !snapshot.rail_items[0].is_visible_in_stage);
+    let header = Point::new(card.header_rect.x + 5.0, card.header_rect.y + 5.0);
+    let preview = Point::new(card.preview_rect.x + 5.0, card.preview_rect.y + 5.0);
+    let window = card.window().unwrap();
+    let action = ChromeAction::OpenSpatialCard(window);
+    assert_eq!(snapshot.spatial_window_at(header), Some(window));
+    assert_eq!(snapshot.spatial_window_at(preview), Some(window));
+    assert_eq!(snapshot.spatial_window_at(Point::new(1.0, 1.0)), None);
+
+    let stale = stage_win::ui::spatial::SpatialWindow { pid: window.pid + 1, ..window };
+    app.handle_action(ChromeAction::PeekSpatialCard(stale), 100.4);
+    assert!(app.spatial_peek_entity.is_none());
+    app.handle_action(ChromeAction::PeekSpatialCard(window), 100.5);
+    assert_eq!(app.view_mode, ViewMode::Spatial);
+    assert_eq!(app.spatial_peek_entity.as_deref(), Some(card.entity_id.as_str()));
+    let snapshot = app.render_snapshot();
+    assert!(snapshot.rail_items[0].is_active && !snapshot.rail_items[0].is_visible_in_stage);
+    assert!(app.tiler.ops.get_window_rect(hwnd).unwrap().width > rect.width);
+    assert!(app.tiler.journal.contains(&card.entity_id));
+    app.handle_action(ChromeAction::CloseSpatialPeek, 100.6);
+    assert!(app.spatial_peek_entity.is_none());
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(rect));
+    assert!(app.tiler.journal.is_empty());
+    app.tiler.ops.foreground_hwnd = None;
+
+    app.handle_action(ChromeAction::OpenSpatialCard(stale), 101.0);
+    assert_eq!(app.view_mode, ViewMode::Spatial);
+    app.handle_action(ChromeAction::PeekSpatialCard(window), 101.5);
+    let peek_bounds = app.tiler.ops.get_window_rect(hwnd);
+    let peek_moves = app.tiler.ops.windows[&hwnd].move_count;
+    app.tiler.ops.foreground_hwnd = None;
+    app.handle_action(action, 102.0);
+    assert_eq!(app.view_mode, ViewMode::Stage);
+    assert_eq!(app.desired_columns, 1);
+    assert_eq!(app.tiler.ops.foreground_hwnd, None);
+    assert!(app.spatial_peek_entity.is_none());
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), peek_bounds);
+    assert_eq!(app.tiler.ops.windows[&hwnd].move_count, peek_moves);
+    assert_eq!(app.tiler.journal.get(&card.entity_id).unwrap().bounds(), rect);
+    let tiled = app.sync_stage_tiling(None).unwrap();
+    assert_eq!(tiled.plans[0].hwnd, hwnd);
+    assert_eq!(app.tiler.ops.foreground_hwnd, Some(hwnd));
+    assert_eq!(app.render_snapshot().spatial_window_at(preview), None);
+    app.handle_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial), 103.0);
+    assert_eq!(app.view_mode, ViewMode::Spatial);
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(rect));
+    assert!(app.tiler.journal.is_empty());
+
+    app.handle_action(ChromeAction::OpenSpatialCard(window), 104.0);
+    app.sync_stage_tiling(None).unwrap();
+    app.tiler.ops.windows.get_mut(&hwnd).unwrap().is_elevated = true;
+    app.handle_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Spatial), 105.0);
+    assert!(app.tiler.journal.contains(&card.entity_id));
+    assert!(app.tiler.journal.path().exists());
+    app.tiler.ops.windows.get_mut(&hwnd).unwrap().is_elevated = false;
+    app.handle_action(ChromeAction::RestoreAllWindows, 106.0);
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(rect));
+    assert!(app.tiler.journal.is_empty());
+
+    app.monitors.push(WinMonitor::simulated(
+        r"\\.\DISPLAY2", Rect::new(-1600.0, 0.0, 1600.0, 900.0), 40.0, 125, false,
+    ));
+    let stage_monitor = app.active_monitor().unwrap().id;
+    app.handle_action(ChromeAction::PeekSpatialCard(window), 107.0);
+    let same_monitor = Rect::new(360.0, 210.0, 980.0, 680.0);
+    app.tiler.ops.set_window_rect_single(hwnd, same_monitor, true);
+    assert!(!app.release_spatial_peek_on_other_monitor());
+    assert!(app.tiler.journal.contains(&card.entity_id));
+
+    let dropped = Rect::new(-1300.0, 135.0, 980.0, 680.0);
+    app.tiler.ops.set_window_rect_single(hwnd, dropped, true);
+    assert!(app.release_spatial_peek_on_other_monitor());
+    assert!(app.spatial_peek_entity.is_none());
+    assert!(app.tiler.journal.is_empty());
+    assert!(!app.tiler.journal.path().exists());
+    assert_eq!(app.active_monitor().unwrap().id, stage_monitor);
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(dropped));
+
+    app.handle_action(ChromeAction::PeekSpatialCard(window), 108.0);
+    assert_eq!(app.tiler.journal.get(&card.entity_id).unwrap().bounds(), dropped);
+    app.handle_action(ChromeAction::CloseSpatialPeek, 109.0);
+    app.handle_action(ChromeAction::Quit, 110.0);
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(dropped));
+    let _ = std::fs::remove_file(caps);
+}
+
+#[test]
+fn rail_click_replaces_only_the_rightmost_slot_and_keeps_the_rail_order() {
+    let original = Rect::new(100.0, 120.0, 500.0, 400.0);
+    let monitor = WinMonitor::simulated(
+        r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 2400.0, 1200.0), 40.0, 100, true,
+    );
+    let mut ops = MockWin32Ops::default();
+    let mut windows = Vec::new();
+    for hwnd in 5100..5106 {
+        ops.insert(MockWindowState::new(hwnd, original, DwmBorderInsets::ZERO));
+        windows.push(make_discovered(
+            hwnd, hwnd as u32, "RailFixture", &format!("Window {hwnd}"), "Win32App",
+            original, DwmBorderInsets::ZERO, monitor.dpi,
+        ));
+    }
+    let capabilities = temp_journal("rail-slots-caps");
+    let mut app = StageApp::new(9999, LaunchConfig {
+        theme: ThemeTone::Dusk,
+        columns: 3,
+        initial_mode: ViewMode::Stage,
+        journal_path: temp_journal("rail-slots"),
+        capabilities_path: Some(capabilities.clone()),
+        agents_config_path: None,
+        quotas_dir: None,
+    }, ops);
+    app.set_monitors(vec![monitor]);
+    app.refresh_windows(&windows, None, 100.0);
+    let order = app.base_order_ids.clone();
+    app.desired_columns = 2;
+    app.active_entity_id = Some(order[0].clone());
+    app.sync_stage_tiling(None).unwrap();
+    app.handle_action(ChromeAction::SelectRailEntity(order[4].clone()), 100.5);
+    app.sync_stage_tiling(None).unwrap();
+    assert_eq!(app.tiler.active_tiled_entity_ids, [order[0].clone(), order[4].clone()]);
+    app.handle_action(ChromeAction::SetColumns(3), 100.8);
+    app.ribbon_offset = 0;
+    app.pinned_ids = vec![order[0].clone()];
+    app.active_entity_id = Some(order[1].clone());
+    app.sync_stage_tiling(None).unwrap();
+    for (click, expected) in [(5, [0, 1, 5]), (0, [0, 1, 5]), (4, [0, 1, 4]), (1, [0, 1, 4])] {
+        app.handle_action(ChromeAction::SelectRailEntity(order[click].clone()), 101.0);
+        app.sync_stage_tiling(None).unwrap();
+        app.sync_stage_tiling(None).unwrap();
+        assert_eq!(app.tiler.active_tiled_entity_ids, expected.map(|i| order[i].clone()));
+        assert_eq!(app.bottom_rail.items.iter().map(|item| &item.entity_id).collect::<Vec<_>>(),
+                   order.iter().collect::<Vec<_>>());
+        assert_eq!(app.tiler.ops.foreground_hwnd, app.entities_by_id[&order[click]].window_id);
+    }
+    // Both slots pinned. Selecting another window expands instead of evicting a pin.
+    app.handle_action(ChromeAction::SetColumns(2), 102.0);
+    app.handle_action(ChromeAction::TogglePinEntity(order[1].clone()), 102.1);
+    app.sync_stage_tiling(None).unwrap();
+    for (click, expected) in [(5, [0, 1, 5]), (3, [0, 1, 3]), (1, [0, 1, 3])] {
+        app.handle_action(ChromeAction::SelectRailEntity(order[click].clone()), 102.2);
+        app.sync_stage_tiling(None).unwrap();
+        assert_eq!(app.desired_columns, 3);
+        assert_eq!(app.tiler.active_tiled_entity_ids, expected.map(|i| order[i].clone()));
+    }
+    let range = app.bottom_rail.range.unwrap();
+    assert_eq!(range.offset_at(range.track.x), 0);
+    assert_eq!(range.offset_at(range.track.max_x()), 3);
+    app.handle_action(ChromeAction::ScrollRibbon(2), 103.0);
+    app.sync_stage_tiling(None).unwrap();
+    assert_eq!(app.tiler.active_tiled_entity_ids, [0, 1, 5].map(|i| order[i].clone()));
+    app.handle_action(ChromeAction::TogglePinEntity(order[5].clone()), 104.0);
+    app.sync_stage_tiling(None).unwrap();
+    for (delta, expected) in [(1, [1, 5, 2]), (2, [2, 3, 4]), (-3, [0, 1, 5])] {
+        app.handle_action(ChromeAction::ScrollRibbon(delta), 105.0);
+        app.sync_stage_tiling(None).unwrap();
+        app.sync_stage_tiling(None).unwrap();
+        assert_eq!(app.tiler.active_tiled_entity_ids, expected.map(|i| order[i].clone()));
+        assert_eq!(app.bottom_rail.items.iter().filter(|item| item.is_pinned)
+            .map(|item| item.entity_id.clone()).collect::<Vec<_>>(), [0, 1, 5].map(|i| order[i].clone()));
+    }
+    app.handle_action(ChromeAction::SelectRailEntity(order[4].clone()), 106.0);
+    app.sync_stage_tiling(None).unwrap();
+    app.sync_stage_tiling(None).unwrap();
+    assert_eq!(app.tiler.active_tiled_entity_ids, [0, 1, 4].map(|i| order[i].clone()));
+    assert_eq!(app.pinned_ids, [0, 1, 5].map(|i| order[i].clone()));
+    app.tiler.restore_all_borrowed();
+    let _ = std::fs::remove_file(capabilities);
+}
+
+#[test]
+fn stage_reselect_retiles_window_that_changed_and_then_focuses_it() {
+    let journal = temp_journal("reselect-tile");
+    let capabilities = temp_journal("reselect-caps");
+    let monitor = WinMonitor::simulated(
+        r"\\.\DISPLAY1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 40.0, 100, true,
+    );
+    let original = Rect::new(100.0, 140.0, 650.0, 450.0);
+    let insets = DwmBorderInsets::ZERO;
+    let hwnd = 5123;
+    let mut ops = MockWin32Ops::default();
+    ops.insert(MockWindowState::new(hwnd, original, insets));
+    let mut app = StageApp::new(
+        9999,
+        LaunchConfig {
+            theme: ThemeTone::Dusk,
+            columns: 1,
+            initial_mode: ViewMode::Stage,
+            journal_path: journal,
+            capabilities_path: Some(capabilities.clone()),
+            agents_config_path: None,
+            quotas_dir: None,
+        },
+        ops,
+    );
+    let discovered = make_discovered(
+        hwnd, 321, "LayoutFixture", "Test window", "Win32App", original, insets, monitor.dpi,
+    );
+    app.set_monitors(vec![monitor]);
+    app.refresh_windows(&[discovered], None, 100.0);
+    let id = app.entities[0].id.clone();
+    app.sync_stage_tiling(None).unwrap();
+    let tiled = app.tiler.ops.get_window_rect(hwnd).unwrap();
+    assert!(tiled.width > original.width);
+    let warm = app.sync_stage_tiling(None).unwrap();
+    assert!(warm.skipped_settled_hwnds.contains(&hwnd));
+
+    assert!(app.tiler.ops.set_window_rect_single(hwnd, original, true));
+    app.handle_action(ChromeAction::SelectEntity(id), 101.0);
+    assert_eq!(app.tiler.ops.foreground_hwnd, None);
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(original));
+    app.sync_stage_tiling(None).unwrap();
+    assert_eq!(app.tiler.ops.get_window_rect(hwnd), Some(tiled));
+    assert_eq!(app.tiler.ops.foreground_hwnd, Some(hwnd));
+
+    assert_eq!(app.tiler.restore_all_borrowed(), 1);
+    let _ = std::fs::remove_file(capabilities);
+}
+
 #[test]
 fn integration_cli_self_test_version_and_restore_windows() {
+    #[cfg(windows)]
+    let _serial = SESSION_ENTRY_TEST_LOCK.lock().unwrap();
     let bin = env!("CARGO_BIN_EXE_Stage");
 
     let ver = std::process::Command::new(bin)
@@ -1024,6 +1469,144 @@ fn integration_cli_self_test_version_and_restore_windows() {
     assert!(sb_out.contains("PASS"));
     assert!(sb_out.contains("adaptive_stranger_tiling_5_archetypes"));
     assert!(sb_out.contains("noisy_100_app_marquee_fairness_60fps"));
+}
+
+#[test]
+fn integration_cli_retains_corrupt_and_failed_recovery_journals() {
+    #[cfg(windows)]
+    let _serial = SESSION_ENTRY_TEST_LOCK.lock().unwrap();
+    let bin = env!("CARGO_BIN_EXE_Stage");
+    let jpath = temp_journal("cli-restore-failure");
+    let cases: &[&[u8]] = &[
+        br#"{"entries":["#,
+        br#"{"entityId":"fixture","pid":0,"windowHandle":0,"windowTitle":"Fixture","x":10,"y":20,"width":800,"height":600}"#,
+    ];
+    for bytes in cases {
+        std::fs::write(&jpath, bytes).unwrap();
+        let result = std::process::Command::new(bin)
+            .arg("--restore-windows")
+            .arg("--journal")
+            .arg(&jpath)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("restore failed"));
+        assert_eq!(std::fs::read(&jpath).unwrap(), *bytes);
+    }
+
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new(bin)
+            .arg("--spatial")
+            .arg("--smoke-exit-ms")
+            .arg("100")
+            .arg("--journal")
+            .arg(&jpath)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("startup: restore failed"));
+        assert_eq!(std::fs::read(&jpath).unwrap(), cases[1]);
+    }
+    std::fs::remove_file(&jpath).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn integration_windows_gui_and_terminal_use_the_correct_subsystems() {
+    let _serial = SESSION_ENTRY_TEST_LOCK.lock().unwrap();
+    let gui = env!("CARGO_BIN_EXE_Stage");
+    let cli = env!("CARGO_BIN_EXE_Stage-cli");
+    let subsystem = |path| {
+        let image = std::fs::read(path).unwrap();
+        assert_eq!(&image[..2], b"MZ");
+        let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&image[pe..pe + 4], b"PE\0\0");
+        let field = pe + 24 + 68;
+        u16::from_le_bytes(image[field..field + 2].try_into().unwrap())
+    };
+    assert_eq!(subsystem(gui), 2, "Stage.exe must start as a Windows GUI");
+    assert_eq!(subsystem(cli), 3, "Stage-cli.exe must behave as a console tool");
+
+    let test = std::process::Command::new(cli)
+        .arg("--self-test")
+        .output()
+        .unwrap();
+    assert!(test.status.success());
+    assert!(String::from_utf8_lossy(&test.stdout).contains("PASS"));
+
+    let path = temp_journal("console-entry-restore");
+    let corrupt = b"{";
+    std::fs::write(&path, corrupt).unwrap();
+    let failure = std::process::Command::new(cli)
+        .arg("--restore-windows")
+        .arg("--journal")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("restore failed"));
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+
+    std::fs::write(&path, b"{}").unwrap();
+    let success = std::process::Command::new(cli)
+        .arg("--restore-windows")
+        .arg("--journal")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(success.status.success());
+    assert!(String::from_utf8_lossy(&success.stdout).contains("restore complete"));
+    assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn integration_session_reservation_rejects_duplicate_launch_and_concurrent_restore() {
+    use stage_win::platform::single_instance::SessionInstance;
+
+    let _serial = SESSION_ENTRY_TEST_LOCK.lock().unwrap();
+    let instance = SessionInstance::try_acquire().unwrap().expect("unused session");
+    let path = temp_journal("guarded-recovery");
+    let payload = b"{}";
+    std::fs::write(&path, payload).unwrap();
+
+    let cli = env!("CARGO_BIN_EXE_Stage-cli");
+    let duplicate = std::process::Command::new(env!("CARGO_BIN_EXE_Stage"))
+        .arg("--spatial")
+        .arg("--smoke-exit-ms=150")
+        .arg("--journal")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(duplicate.status.success());
+    assert_eq!(String::from_utf8_lossy(&duplicate.stdout).trim(), "Stage is already running.");
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+
+    let try_recovery = || {
+        std::process::Command::new(cli)
+            .arg("--restore-windows")
+            .arg("--journal")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let busy = try_recovery();
+    assert_eq!(busy.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("Stage is already running"));
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+
+    let self_test = std::process::Command::new(cli)
+        .arg("--self-test")
+        .output()
+        .unwrap();
+    assert!(self_test.status.success());
+
+    drop(instance);
+    assert!(try_recovery().status.success());
+    assert!(!path.exists());
 }
 
 // ============================================================================
@@ -2452,7 +3035,7 @@ fn prop_inv048_minimized_maximized_cloaked_elevated_borrow_return_bijection() {
         if trial % 3 == 0 {
             let crashed_ops = app.tiler.ops;
             let mut recovered_tiler = StageTiler::new(crashed_ops, jpath.clone());
-            let n = recovered_tiler.recover_crashed_session();
+            let n = recovered_tiler.try_recover_crashed_session().unwrap().restored;
             assert_eq!(n, 2);
             assert!(recovered_tiler.ops.is_iconic(7101), "crash recovery must re-minimize was_minimized window");
             assert_eq!(recovered_tiler.ops.get_window_rect(7101), Some(expected_min_outer));
@@ -3353,11 +3936,13 @@ fn prop_round5_bug116_to_118_windows_notification_center_topbar_and_app_flow() {
     assert!(app.notifications_open);
     assert!(app.active_notification_banner.is_none());
 
-    // ActivateNotificationSource marks read, closes popover, and focuses WeChat entity!
+    // ActivateNotificationSource marks read, closes the popover, and focuses after tiling.
     app.handle_action(ChromeAction::ActivateNotificationSource(notif_id), 1004.0);
     assert!(!app.notifications_open);
     assert_eq!(app.notification_inbox.unread_count(), 0);
     assert_eq!(app.active_entity_id.as_deref(), Some(wechat_eid.as_str()));
+    assert_eq!(app.tiler.ops.foreground_hwnd, None);
+    app.sync_stage_tiling(None).unwrap();
     assert_eq!(app.tiler.ops.foreground_hwnd, Some(5001));
 
     // ToggleNotificationDnd silences future banners while still ingesting silently
@@ -3516,6 +4101,18 @@ fn prop_round6_bug119_120_128_single_batch_atomic_z_order_commit_and_zero_separa
     assert!(app.tiler.sync_z_order_atomic(t3, backdrop_hwnd));
     assert_eq!(app.tiler.ops.separate_z_calls, 0);
     assert!(app.tiler.ops.is_above(t3, t2));
+    assert!(app.tiler.ops.is_above(t2, backdrop_hwnd));
+    assert_eq!(app.tiler.ops.windows[&t2].move_count, moves_t2);
+    assert_eq!(app.tiler.ops.windows[&t3].move_count, moves_t3);
+
+    // The cached anchor still looks clean, but the native backdrop jumped up.
+    assert!(!app.tiler.uncover_tiles(backdrop_hwnd));
+    app.tiler.ops.z_order = vec![backdrop_hwnd, t3, t2, t0, t1];
+    assert!(app.tiler.uncover_tiles(backdrop_hwnd));
+    assert_eq!(app.tiler.ops.z_order, [t3, t2, backdrop_hwnd, t0, t1]);
+    assert!(!app.tiler.uncover_tiles(backdrop_hwnd));
+    app.tiler.ops.z_order = vec![t3, backdrop_hwnd, t2, t0, t1];
+    assert!(app.tiler.sync_z_order_atomic(t3, backdrop_hwnd));
     assert!(app.tiler.ops.is_above(t2, backdrop_hwnd));
     assert_eq!(app.tiler.ops.windows[&t2].move_count, moves_t2);
     assert_eq!(app.tiler.ops.windows[&t3].move_count, moves_t3);

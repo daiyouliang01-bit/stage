@@ -2722,6 +2722,35 @@ fn parity_round6_monotonic_backdrop_panel_diff_fade_guard_coalescer_reservation_
         let _ = SnapshotCachePolicy::DEFAULT_TTL_SECS;
     }
 }
+#[test]
+fn recovery_keeps_original_journal_until_all_windows_are_restored() {
+    use macstage_core::journal::WindowJournal;
+
+    let path = temp_file_path("recovery-partial");
+    let payload = br#"{
+        "one": {"entityId":"one","pid":1,"windowTitle":"One","x":10,"y":20,"width":800,"height":600},
+        "two": {"entityId":"two","pid":2,"windowTitle":"Two","x":10,"y":20,"width":800,"height":600}
+    }"#;
+    std::fs::write(&path, payload).unwrap();
+
+    let error = WindowJournal::restore_from_disk(&path, |entry| entry.entity_id == "one")
+        .unwrap_err();
+    assert!(error.to_string().contains("1 of 2"));
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+
+    let updated = b"{}";
+    assert!(WindowJournal::restore_from_disk(&path, |_| {
+        std::fs::write(&path, updated).unwrap();
+        true
+    }).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), updated);
+
+    let legacy = br#"{"entityId":"legacy","pid":1,"windowTitle":"Legacy","x":10,"y":20,"width":800,"height":600}"#;
+    std::fs::write(&path, legacy).unwrap();
+    assert_eq!(WindowJournal::restore_from_disk(&path, |entry| entry.entity_id == "legacy").unwrap(), 1);
+    assert!(!path.exists());
+    assert_eq!(WindowJournal::restore_from_disk(&path, |_| panic!("no window to restore")).unwrap(), 0);
+}
 
 #[test]
 fn journal_disk_read_keeps_damaged_or_misidentified_snapshots_for_repair() {

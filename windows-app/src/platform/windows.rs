@@ -209,6 +209,8 @@ pub struct DiscoveredWindow {
     pub class_name: String,
     pub process_path: String,
     pub process_name: String,
+    #[serde(default)]
+    pub app_display_name: Option<String>,
     pub bundle_id: String,
     /// Outer window rect from `GetWindowRect` (includes Windows 10/11 invisible drop-shadow border).
     pub outer_rect: Rect,
@@ -271,6 +273,7 @@ impl DiscoveredWindow {
             class_name: class_name.to_string(),
             process_path: format!(r"C:\Apps\{}\{}.exe", process_name, process_name),
             process_name: process_name.to_string(),
+            app_display_name: None,
             bundle_id: canonical_bundle_id(process_name, title),
             outer_rect,
             visible_rect,
@@ -702,7 +705,7 @@ pub fn classify_discovered_windows(
     windows: &[DiscoveredWindow],
     self_pid: u32,
 ) -> HashMap<RawHwnd, WindowClass> {
-    let mut primary_by_pid: HashMap<u32, (RawHwnd, f64, Rect)> = HashMap::new();
+    let mut primary_by_pid: HashMap<(u32, &str), (RawHwnd, f64, Rect)> = HashMap::new();
     for w in windows {
         let single_class = classify_win32_window_class(w, self_pid, false, None);
         if !single_class.is_tileable_main() || is_media_lightbox_title(&w.title) {
@@ -714,12 +717,12 @@ pub fn classify_discovered_windows(
             let l = w.dpi.physical_to_logical_rect(w.visible_rect);
             (l.width * l.height).max(1.0)
         };
-        let replace = match primary_by_pid.get(&w.pid) {
+        let replace = match primary_by_pid.get(&(w.pid, w.bundle_id.as_str())) {
             None => true,
             Some((_, best_area, _)) => area > *best_area,
         };
         if replace {
-            primary_by_pid.insert(w.pid, (w.hwnd, area, w.visible_rect));
+            primary_by_pid.insert((w.pid, w.bundle_id.as_str()), (w.hwnd, area, w.visible_rect));
         }
     }
 
@@ -728,7 +731,7 @@ pub fn classify_discovered_windows(
 
     let mut out = HashMap::with_capacity(windows.len());
     for w in windows {
-        let primary = primary_by_pid.get(&w.pid);
+        let primary = primary_by_pid.get(&(w.pid, w.bundle_id.as_str()));
         let has_main_sibling = primary.map(|(p_hwnd, _, _)| *p_hwnd != w.hwnd).unwrap_or(false);
         let parent_rect = w
             .owner_hwnd
@@ -799,7 +802,9 @@ pub fn windows_to_running_apps(
                 bounds: w.visible_rect,
             })
             .collect();
-        let display_name = if !first.process_name.is_empty()
+        let display_name = if let Some(name) = &first.app_display_name {
+            name.clone()
+        } else if !first.process_name.is_empty()
             && !first
                 .process_name
                 .eq_ignore_ascii_case("ApplicationFrameHost")
@@ -808,11 +813,13 @@ pub fn windows_to_running_apps(
         } else {
             first.title.clone()
         };
+        let bundle_path = bundle_id.strip_prefix("webapp.")
+            .map(|id| format!("shell:AppsFolder\\{id}")).unwrap_or_else(|| first.process_path.clone());
         apps.push(RunningApp {
             pid,
             name: display_name,
             bundle_id,
-            app_path: first.process_path.clone(),
+            app_path: bundle_path,
             is_active,
             window_count: app_windows.len(),
             primary_window_id: Some(first.hwnd),
@@ -822,6 +829,36 @@ pub fn windows_to_running_apps(
         });
     }
     apps
+}
+
+/// Chromium installs a window-specific shell identity for standalone web apps.
+#[cfg(windows)]
+unsafe fn web_app_identity(hwnd: windows::Win32::Foundation::HWND, title: &str) -> Option<(String, String)> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+        PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+    };
+    let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+    let id = store.GetValue(&PKEY_AppUserModel_ID).ok()?.to_string();
+    let key = id.to_ascii_lowercase();
+    if !key.split('.').any(|part| part.starts_with("_crx_") && part.len() > 5) {
+        return None;
+    }
+    if title.is_empty() {
+        // Ownership checks only need the app ID, not the Shell display name.
+        return Some((format!("webapp.{key}"), String::new()));
+    }
+    let path = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+    let item: Option<IShellItem> = SHCreateItemFromParsingName(&path, None).ok();
+    let label = item.and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()).and_then(|value| {
+        let name = value.to_string().ok();
+        CoTaskMemFree(Some(value.0.cast()));
+        name
+    }).filter(|name| !name.is_empty()).unwrap_or_else(|| title.to_owned());
+    Some((format!("webapp.{key}"), label))
 }
 
 #[cfg(windows)]
@@ -874,6 +911,31 @@ mod owner {
 #[cfg(windows)]
 use owner::probe_uwp_core_window;
 
+/// Stage 给外部窗口加边缘裁剪时留在窗口上的属性。属性跟随窗口存在，
+/// Stage 被强制结束后，恢复流程仍能据此找到并清除裁剪。
+#[cfg(windows)]
+pub const EDGE_CLIP_PROP: windows_sys::core::PCWSTR = windows_sys::w!("Stage.EdgeClip");
+
+/// 只清除带 Stage 标记的裁剪。Stage 只裁剪原本没有窗口区域的窗口，
+/// 所以把区域设回空就是原样。
+#[cfg(windows)]
+pub fn release_edge_clip(hwnd: RawHwnd) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetPropW, RemovePropW};
+    let handle = hwnd as usize as HWND;
+    unsafe {
+        if GetPropW(handle, EDGE_CLIP_PROP).is_null() {
+            return true;
+        }
+        if SetWindowRgn(handle, std::ptr::null_mut(), 1) == 0 {
+            return false;
+        }
+        RemovePropW(handle, EDGE_CLIP_PROP);
+    }
+    true
+}
+
 /// Reuse discovery's effective UWP child identity. A missing child or a denied
 /// process query is inconclusive and cannot authorize a change to a live HWND.
 #[cfg(windows)]
@@ -917,7 +979,14 @@ pub(crate) fn current_window_owner(hwnd: RawHwnd) -> Option<(u32, u64, String)> 
         }
         let started = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
         let name = process_stem_from_path(&String::from_utf16_lossy(&image[..len as usize]));
-        Some((pid, started, discovered_bundle_id(&name, "", uwp)))
+        let bundle = if String::from_utf16_lossy(&class[..n as usize]) == "Chrome_WidgetWin_1" {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let app = web_app_identity(windows::Win32::Foundation::HWND(handle), "");
+            if initialized { CoUninitialize(); }
+            app.map(|v| v.0)
+        } else { None };
+        Some((pid, started, bundle.unwrap_or_else(|| discovered_bundle_id(&name, "", uwp))))
     }
 }
 
@@ -1081,6 +1150,10 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
                 process_stem_from_path(&process_path)
             };
             let bundle_id = discovered_bundle_id(&process_name, &title, is_uwp_frame);
+            let web_app = if class_name == "Chrome_WidgetWin_1" {
+                web_app_identity(windows::Win32::Foundation::HWND(hwnd), &title)
+            } else { None };
+            let (bundle_id, app_display_name) = web_app.map_or((bundle_id, None), |(id, name)| (id, Some(name)));
             let runtime_kind = if is_uwp_frame && !is_elevated {
                 WindowRuntimeKind::Uwp
             } else {
@@ -1096,6 +1169,7 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
                 class_name,
                 process_path,
                 process_name,
+                app_display_name,
                 bundle_id,
                 outer_rect,
                 visible_rect,
@@ -1124,7 +1198,10 @@ pub fn enumerate_windows(self_pid: u32) -> Vec<DiscoveredWindow> {
             out: Vec::new(),
         };
         unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             EnumWindows(Some(callback), &mut ctx as *mut EnumCtx as LPARAM);
+            if initialized { CoUninitialize(); }
         }
         ctx.out
     }

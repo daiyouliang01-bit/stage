@@ -244,7 +244,7 @@ pub fn run_self_test() -> SelfTestReport {
         "Failed universal runtime classification or UWP CoreWindow / cloaked filtering",
     );
 
-    // 4. Atomic 3->2 min-width auto-degradation + UIPI elevated skip + ZERO journal corruption.
+    // 4. Refit three columns after learning a minimum width and leave elevated windows untouched.
     let mut ops = MockWin32Ops::default();
     let mk_win = |hwnd: u64,
                   pid: u32,
@@ -354,15 +354,20 @@ pub fn run_self_test() -> SelfTestReport {
         let zero_overlap = vis
             .windows(2)
             .all(|pair| pair[0].max_x() <= pair[1].min_x() + 1.0);
-        let equal_w = vis
-            .windows(2)
-            .all(|pair| (pair[0].width - pair[1].width).abs() <= 2.0);
-        r.degraded_from_feedback && r.fitted.viewport.cap == 2 && zero_overlap && equal_w
+        let wide_window_fits = r
+            .plans
+            .iter()
+            .any(|plan| plan.hwnd == 1002 && plan.actual_visible_rect.width >= 760.0);
+        r.degraded_from_feedback
+            && r.fitted.viewport.cap == 3
+            && vis.len() == 3
+            && zero_overlap
+            && wide_window_fits
     });
     check(
         "atomic_tiling_min_width_learning_and_zero_overlap",
         tiled_ok == Some(true),
-        "Expected 3->2 auto-degradation with strict equal-width zero-overlap visible bounds",
+        "Expected three non-overlapping columns after resizing to the learned minimum width",
     );
 
     // Explicitly verify UIPI elevated window never touched and NEVER entered journal!
@@ -555,16 +560,16 @@ pub fn run_self_test() -> SelfTestReport {
         journal_path.exists() && !app.tiler.journal.is_empty(),
         "Expected active journal.json persisted on disk during stage session",
     );
-    let recovered_count = app.tiler.recover_crashed_session();
+    let recovered_count = app.tiler.try_recover_crashed_session().map(|r| r.restored);
     let recovered_1001 = app.tiler.ops.get_window_rect(1001);
     let recovered_1002 = app.tiler.ops.get_window_rect(1002);
-    let second_recover = app.tiler.recover_crashed_session();
+    let second_recover = app.tiler.try_recover_crashed_session().map(|r| r.restored);
     check(
         "crash_journal_recovery_and_idempotence",
-        recovered_count >= 2
+        recovered_count.is_ok_and(|count| count >= 2)
             && recovered_1001 == Some(orig_1001)
             && recovered_1002 == Some(orig_1002)
-            && second_recover == 0
+            && second_recover.is_ok_and(|count| count == 0)
             && !journal_path.exists(),
         "Crash recovery did not restore exact original rects or was not idempotent",
     );

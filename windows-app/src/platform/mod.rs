@@ -3,6 +3,8 @@
 
 pub mod dpi;
 pub mod monitors;
+#[cfg(windows)]
+pub mod single_instance;
 pub mod windows;
 
 pub use dpi::{enable_per_monitor_v2_dpi, DpiAwarenessStatus, DpiScale, STANDARD_DPI};

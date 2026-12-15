@@ -173,6 +173,15 @@ impl WinMonitor {
     }
 }
 
+/// Like MonitorFromWindow, choose the screen with the largest intersecting area.
+pub fn window_monitor(monitors: &[WinMonitor], bounds: Rect, prefer: Option<u32>) -> Option<u32> {
+    monitors.iter().filter_map(|monitor| {
+        let intersection = monitor.physical_bounds.intersection(bounds)?;
+        Some((monitor.id, intersection.width * intersection.height))
+    }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| (Some(a.0) == prefer).cmp(&(Some(b.0) == prefer))))
+        .map(|(id, _)| id)
+}
+
 /// Deterministic FNV-1a 32-bit hash for stable cross-session display IDs.
 pub fn stable_display_id(device_name: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;

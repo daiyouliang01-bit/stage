@@ -15,6 +15,7 @@ use macstage_core::model::{Point, Rect, ThemeTone, ViewMode};
 use macstage_core::ribbon::{ReorderResult, RibbonStrip, RibbonViewport};
 use serde::{Deserialize, Serialize};
 
+use crate::ui::spatial::{hit_test_card, SpatialCardLayout, SpatialScrollbar, SpatialWindow};
 pub use crate::ui::theme::WinPalette;
 
 /// Win32 extended styles guaranteeing Stage chrome panels NEVER steal keyboard focus from the
@@ -230,6 +231,8 @@ pub fn spatial_window_rect(work_area: Rect, layout: &StageLayout) -> Rect {
 /// High-level user action emitted by chrome panels, tray menu, spatial wall, or global hotkeys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
+    /// Activate the current group from the Windows taskbar without resetting the strip.
+    ResumeWorkspace,
     /// Unified 4-state bottom-rail switcher (`[⊞ | 1 | 2 | 3]`).
     SelectUnifiedMode(UnifiedMode),
     SetViewMode(ViewMode),
@@ -243,9 +246,18 @@ pub enum ChromeAction {
     ToggleQuotaStrip,
     ToggleActivityMarquee,
     SelectEntity(String),
+    SelectRailEntity(String),
+    OpenSpatialCard(SpatialWindow),
+    PeekSpatialCard(SpatialWindow),
+    CloseSpatialPeek,
+    ScrollSpatial(i16),
+    ScrollSpatialTo(i16),
+    EditSpatialCard { id: String, dx: i32, dy: i32, resize: bool, commit: bool },
+    ToggleSpatialLayout,
     TogglePinEntity(String),
     ReorderRibbon { from_id: String, to_index: isize },
     ScrollRibbon(isize),
+    PanRibbon { units: usize, finish: bool },
     ScrollRibbonToFront,
     CycleMonitor,
     PasteShelfItem(String),
@@ -272,13 +284,89 @@ pub enum ChromeAction {
     Quit,
 }
 
+#[derive(Default)]
+#[cfg(windows)]
+pub(crate) struct RailSelectionMotion {
+    from: Option<Rect>,
+    target: Option<Rect>,
+    started: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl RailSelectionMotion {
+    const DURATION: f64 = 0.18;
+
+    fn update(&mut self, next: Option<Rect>, now: std::time::Instant, animated: bool) {
+        if self.target == next && (animated || self.started.is_none()) {
+            return;
+        }
+        self.from = self.frame(now).filter(|_| animated);
+        self.target = next;
+        self.started = self.from.zip(next).map(|_| now);
+    }
+
+    fn frame(&self, now: std::time::Instant) -> Option<Rect> {
+        let target = self.target?;
+        let (Some(from), Some(started)) = (self.from, self.started) else { return Some(target) };
+        let progress = (now.saturating_duration_since(started).as_secs_f64() / Self::DURATION)
+            .clamp(0.0, 1.0);
+        let t = 1.0 - (1.0 - progress).powi(3);
+        Some(Rect::new(
+            from.x + (target.x - from.x) * t, from.y + (target.y - from.y) * t,
+            from.width + (target.width - from.width) * t,
+            from.height + (target.height - from.height) * t,
+        ))
+    }
+
+    fn finish_or_animate(&mut self, now: std::time::Instant) -> bool {
+        let Some(started) = self.started else { return false };
+        if now.saturating_duration_since(started).as_secs_f64() >= Self::DURATION {
+            self.started = None;
+        }
+        true
+    }
+}
+
+#[cfg(all(test, windows))]
+mod rail_selection_tests {
+    use super::{RailSelectionMotion, Rect};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn quick_switch_retargets_without_jumping_and_respects_reduced_motion() {
+        let mut motion = RailSelectionMotion::default();
+        let start = Rect::new(10.0, 24.0, 20.0, 2.0);
+        let next = Rect::new(70.0, 24.0, 28.0, 2.0);
+        let last = Rect::new(170.0, 24.0, 40.0, 2.0);
+        let now = Instant::now();
+        motion.update(Some(start), now, true);
+        motion.update(Some(next), now, true);
+        assert_eq!(motion.frame(now), Some(start));
+
+        let midway = now + Duration::from_millis(60);
+        let current = motion.frame(midway).unwrap();
+        assert!(start.x < current.x && current.x < next.x);
+        motion.update(Some(last), midway, true);
+        assert_eq!(motion.frame(midway), Some(current));
+
+        let complete = midway + Duration::from_millis(180);
+        assert!(motion.finish_or_animate(complete));
+        assert_eq!(motion.frame(complete), Some(last));
+        assert!(!motion.finish_or_animate(complete));
+
+        motion.update(Some(start), complete, false);
+        assert_eq!(motion.frame(complete), Some(start));
+        assert!(!motion.finish_or_animate(complete));
+    }
+}
+
 /// Rendered column frame & active-focus accent ring painted onto the Stage backdrop behind
 /// tiled windows, leveraging the `6pt` inter-column gutter so the focused tiled app stands out
 /// effortlessly in 2/3-col mode (`INV-045`, `INV-050`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackdropColumnFrame {
     pub entity_id: String,
-    /// Column slot rectangle in Backdrop client physical pixels (relative to monitor work_area origin).
+    /// Column slot rectangle in physical pixels relative to the backdrop client origin.
     pub slot_rect: Rect,
     /// Crisp focus accent ring expanding into the gutter (`<= floor(gutter / 2)`) without ever
     /// overlapping an adjacent column's accent ring or escaping the backdrop bounds.
@@ -884,6 +972,10 @@ impl MarqueeState {
 pub struct BottomRailItem {
     pub entity_id: String,
     pub label: String,
+    #[serde(default)]
+    pub app_path: Option<String>,
+    #[serde(default)]
+    pub ordered_index: usize,
     /// Optional matched universal quota badge (e.g. `"82%"`, `"64t/s"`).
     #[serde(default)]
     pub quota_badge: Option<String>,
@@ -895,6 +987,36 @@ pub struct BottomRailItem {
     pub is_streaming: bool,
 }
 
+/// Horizontal navigator for the scrollable portion of a three-pane strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RailRange {
+    pub limit: f64,
+    pub view: f64,
+    pub position: f64,
+    pub pitch: f64,
+    pub track: Rect,
+    pub offset: usize,
+    pub max_offset: usize,
+    pub slots: usize,
+}
+
+impl RailRange {
+    pub fn thumb(&self) -> Rect { self.thumb_at(self.position) }
+
+    fn thumb_at(&self, offset: f64) -> Rect {
+        let width = (self.track.width * self.view / (self.view + self.limit).max(0.001))
+            .max(14.0).min(self.track.width);
+        let travel = self.track.width - width;
+        let x = self.track.x + travel * offset / self.limit.max(0.001);
+        Rect::new(x, self.track.mid_y() - 4.0, width, 8.0)
+    }
+
+    pub fn offset_at(&self, left: f64) -> usize {
+        let travel = (self.track.width - self.thumb().width).max(1.0);
+        RibbonStrip::offset_for_fraction_max((left - self.track.x) / travel, self.max_offset)
+    }
+}
+
 /// Drag-to-reorder, double-click warm-gold pin, and bottom-left unified `[⊞ | 1 | 2 | 3]`
 /// 4-state mode switcher state machine for the `44pt` bottom rail (always visible in BOTH
 /// Spatial and Stage modes, backed directly by `macstage_core::layout::BottomRailPartition`!).
@@ -902,6 +1024,7 @@ pub struct BottomRailItem {
 pub struct BottomRailState {
     /// Latest Round 4 `BottomRailPartition` governing switcher & widened monotonic App track.
     pub partition: BottomRailPartition,
+    pub range: Option<RailRange>,
     /// Unified 4-state `[⊞ | 1 | 2 | 3]` mode switcher buttons anchored at bottom-left.
     pub mode_buttons: Vec<(UnifiedMode, Rect)>,
     /// Stage `1 | 2 | 3` subset of [`Self::mode_buttons`] for column inspection.
@@ -918,6 +1041,7 @@ pub struct BottomRailState {
 impl Default for BottomRailState {
     fn default() -> Self {
         Self {
+            range: None,
             partition: BottomRailPartition::compute(
                 0.0,
                 false,
@@ -968,6 +1092,7 @@ impl BottomRailState {
             has_return_front,
         );
         self.partition = part;
+        self.range = None;
         if rail_client.is_empty() {
             return;
         }
@@ -985,6 +1110,19 @@ impl BottomRailState {
             part.app_track_rect.width,
             part.app_track_rect.height,
         );
+
+        if part.show_slider_track && viewport.cap >= 2 && viewport.max_offset > 0 {
+            // Right-align to keep the drag geometry stable when the return button gains room.
+            self.range = Some(RailRange {
+                track: Rect::new(rail_client.max_x() - part.pad_x - part.slider_width - 26.0,
+                    app_track_rect.y, part.slider_width, app_track_rect.height),
+                position: viewport.offset as f64, pitch: 1.0,
+                limit: viewport.max_offset as f64, view: viewport.free_slots as f64,
+                offset: viewport.offset,
+                max_offset: viewport.max_offset,
+                slots: viewport.free_slots,
+            });
+        }
 
         // Unified 4-state `[⊞ | 1 | 2 | 3]` switcher strictly inside `switcher_rect`.
         let sw_parts = TopBarLayout::split_horizontal(switcher_rect, 4, 2.0);
@@ -1048,17 +1186,18 @@ impl BottomRailState {
             }
             let is_pinned = orig_idx < viewport.pinned_count;
             let is_frozen = viewport.frozen_ids.iter().any(|f| f == id);
-            let is_visible_in_stage = viewport.visible_ids.iter().any(|v| v == id);
             let label = labels.get(id).cloned().unwrap_or_else(|| id.clone());
             self.items.push(BottomRailItem {
                 entity_id: id.clone(),
                 label,
+                app_path: None,
+                ordered_index: orig_idx,
                 quota_badge: None,
                 rect: Rect::new(x, pill_y, clamped_w, pill_h),
-                is_visible_in_stage,
+                is_visible_in_stage: false,
                 is_pinned,
                 is_frozen,
-                is_active: active_id == Some(id.as_str()),
+                is_active: false,
                 is_streaming: streaming_ids.contains(id),
             });
         }
@@ -1084,9 +1223,9 @@ impl BottomRailState {
 
     /// Starts a potential click or drag gesture on mouse-down.
     pub fn on_pointer_down(&mut self, pt: Point) -> Option<String> {
+        self.dragging_id = None;
+        self.drag_moved = false;
         if self.hit_test_mode_button(pt).is_some() {
-            self.dragging_id = None;
-            self.drag_moved = false;
             return None;
         }
         let hit = self.hit_test(pt)?;
@@ -1110,10 +1249,15 @@ impl BottomRailState {
         self.drag_moved
     }
 
+    fn drop_item_at(&self, x: f64) -> Option<&BottomRailItem> {
+        self.items.iter().min_by(|a, b| (a.rect.mid_x() - x).abs().total_cmp(&(b.rect.mid_x() - x).abs()))
+    }
+
     /// Finishes mouse-up: emits `SelectUnifiedMode([⊞|1|2|3])` on bottom-left switcher buttons,
     /// `ReorderRibbon` if dragged across slots, `TogglePinEntity` on double-click (warm-gold pin!),
     /// or `SelectEntity` on single click.
     pub fn on_pointer_up(&mut self, pt: Point, now_ms: u64) -> Option<ChromeAction> {
+        self.on_pointer_move(pt);
         let Some(from_id) = self.dragging_id.take() else {
             return self
                 .hit_test_mode_button(pt)
@@ -1122,18 +1266,14 @@ impl BottomRailState {
         let was_drag = self.drag_moved;
         self.drag_moved = false;
 
-        if was_drag && !self.items.is_empty() {
-            // Find drop index by pill mid-X.
-            let mut to_index = self.items.len().saturating_sub(1) as isize;
-            for (idx, it) in self.items.iter().enumerate() {
-                if pt.x < it.rect.mid_x() {
-                    to_index = idx as isize;
-                    break;
-                }
-            }
+        if was_drag {
             self.last_click_id = None;
-            return Some(ChromeAction::ReorderRibbon { from_id, to_index });
+            let target = self.drop_item_at(pt.x)?;
+            return (target.entity_id != from_id).then_some(ChromeAction::ReorderRibbon {
+                from_id, to_index: target.ordered_index as isize,
+            });
         }
+        self.hit_test(pt).filter(|item| item.entity_id == from_id)?;
 
         // Single click vs double click (warm-gold pin toggle).
         let is_double = self.last_click_id.as_deref() == Some(from_id.as_str())
@@ -1340,9 +1480,15 @@ pub struct ChromeRenderSnapshot {
     pub online_count: usize,
     pub backdrop_columns: Vec<BackdropColumnFrame>,
     pub gutter_dividers: Vec<Rect>,
+    pub spatial_cards: std::sync::Arc<[SpatialCardLayout]>,
+    pub spatial_peek: bool,
+    pub spatial_manual: bool,
+    pub spatial_scrollbar: Option<SpatialScrollbar>,
     pub rail_mode_buttons: Vec<(UnifiedMode, Rect)>,
     pub rail_column_buttons: Vec<(usize, Rect)>,
     pub rail_items: Vec<BottomRailItem>,
+    pub rail_range: Option<RailRange>,
+    pub stage_visible_columns: Option<usize>,
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_open: bool,
     pub notifications_open: bool,
@@ -1350,6 +1496,15 @@ pub struct ChromeRenderSnapshot {
     pub unread_notification_count: usize,
     pub notification_items: Vec<SystemNotificationItem>,
     pub active_notification_banner: Option<SystemNotificationItem>,
+}
+
+impl ChromeRenderSnapshot {
+    pub fn spatial_window_at(&self, point: Point) -> Option<SpatialWindow> {
+        if self.view_mode != ViewMode::Spatial || self.spatial_peek {
+            return None;
+        }
+        hit_test_card(&self.spatial_cards, point)?.window()
+    }
 }
 
 /// One diff-filtered Win32 chrome panel update emitted by [`ChromePanelSyncPlanner`] (`BUG-123`, `INV-067`).
@@ -1467,7 +1622,9 @@ impl ChromePanelSyncPlanner {
             (
                 ChromePanelKind::Backdrop,
                 PanelVisualState {
-                    frame: work_area,
+                    // The backdrop can rise above the bars when Windows reorders tiled
+                    // windows. Keep its hit region entirely inside the content slot.
+                    frame: layout.stage_slot,
                     level: -1,
                     alpha: 238.0 / 255.0,
                     ignores_mouse_events: false,
@@ -1597,24 +1754,28 @@ impl ChromePanelSyncPlanner {
 
 #[cfg(windows)]
 pub mod win32 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use macstage_core::feed::compute_marquee_frame;
     use macstage_core::layout::StageLayout;
     use macstage_core::model::{Point, Rect};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DwmFlush, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-        GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RestoreDC, RoundRect, SaveDC,
-        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        GetDC, GetStockObject, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, ReleaseDC,
+        RestoreDC, RoundRect, SaveDC, BLENDFUNCTION, AC_SRC_OVER, CAPTUREBLT, HGDIOBJ,
+        SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
         DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
         PS_SOLID, SRCCOPY, TRANSPARENT,
@@ -1633,43 +1794,801 @@ pub mod win32 {
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_CONTROL,
+        GetDoubleClickTime, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        GetAsyncKeyState, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_CONTROL,
+        VK_F24, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        AppendMenuW, BeginDeferWindowPos, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DeferWindowPos, DestroyMenu, DestroyWindow, DispatchMessageW, EndDeferWindowPos,
-        GetClientRect, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW,
+        GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageTime, GetMessageW,
+        GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
         PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
-        SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-        CW_USEDEFAULT, GWL_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-        IDI_APPLICATION, LWA_ALPHA, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        UnhookWindowsHookEx, UpdateLayeredWindow, CREATESTRUCTW, HC_ACTION, HHOOK, MSLLHOOKSTRUCT,
+        ULW_ALPHA, WH_MOUSE_LL,
+        GA_ROOT, GWL_EXSTYLE, GWL_USERDATA, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+        IDI_APPLICATION, LWA_ALPHA, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
+        MSG, SM_CXDOUBLECLK,
+        SM_CYDOUBLECLK, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
-        WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+        WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
         WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WindowFromPoint, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use super::{
-        ChromeAction, ChromePanelCommand, ChromePanelKind, ChromePanelSyncPlanner,
-        ChromeRenderSnapshot, HotkeyId, UnifiedMode, NON_ACTIVATING_PANEL_EX_STYLE,
+        BottomRailState, ChromeAction, ChromePanelCommand, ChromePanelKind, ChromePanelSyncPlanner,
+        ChromeRenderSnapshot, HotkeyId, SpatialWindow, UnifiedMode, ViewMode, NON_ACTIVATING_PANEL_EX_STYLE,
     };
     use crate::ui::theme::WinPalette;
 
     pub const WM_STAGE_TRAY: u32 = WM_APP + 42;
+    const WM_STAGE_RIBBON_WHEEL: u32 = WM_APP + 43;
     pub const TIMER_MARQUEE_ID: usize = 1;
     pub const TIMER_POLL_ID: usize = 2;
     pub const TIMER_SMOKE_EXIT_ID: usize = 3;
+    const TIMER_SPATIAL_CLICK: usize = 4;
+    const TIMER_RIBBON_FOCUS: usize = 5;
+    const RIBBON_FOCUS_HOTKEY: i32 = 113;
+
+    #[derive(Default)]
+    struct RibbonWheel {
+        delta: i32,
+        last_event: Option<Instant>,
+    }
+
+    #[derive(Default)]
+    struct RibbonWheelInput {
+        rail: HWND,
+        hook: HHOOK,
+        hook_thread: u32,
+        gesture: RibbonWheel,
+        focus_target: HWND,
+        focus_from: HWND,
+    }
+
+    // Low-level hooks are delivered to their installing thread. Keep this message
+    // pump independent of DWM and cross-process window placement on the UI thread.
+    fn start_ribbon_hook(rail: HWND) -> Option<(HHOOK, u32)> {
+        use std::sync::mpsc::sync_channel;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_NOREMOVE};
+        let rail = rail as usize;
+        let (send, receive) = sync_channel(1);
+        std::thread::Builder::new().name("stage-rail-input".into()).spawn(move || unsafe {
+            RIBBON_WHEEL.with_borrow_mut(|input| input.rail = rail as HWND);
+            let mut msg: MSG = zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(route_ribbon_wheel), GetModuleHandleW(null()), 0);
+            if hook.is_null() { return; }
+            if send.send((hook as usize, GetCurrentThreadId())).is_err() {
+                UnhookWindowsHookEx(hook);
+                return;
+            }
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 { DispatchMessageW(&msg); }
+        }).ok()?;
+        receive.recv().ok().map(|(hook, tid)| (hook as HHOOK, tid))
+    }
+
+    fn sync_ribbon_wheel_hook(stage_active: bool) {
+        RIBBON_WHEEL.with_borrow_mut(|input| unsafe {
+            if stage_active && input.hook.is_null() && !input.rail.is_null() {
+                if let Some((hook, tid)) = start_ribbon_hook(input.rail) {
+                    input.hook = hook;
+                    input.hook_thread = tid;
+                }
+            } else if !stage_active {
+                if !input.hook.is_null() {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                    UnhookWindowsHookEx(input.hook);
+                    PostThreadMessageW(input.hook_thread, WM_QUIT, 0, 0);
+                    input.hook = null_mut();
+                    input.hook_thread = 0;
+                }
+                input.gesture = RibbonWheel::default();
+                if !input.focus_target.is_null() {
+                    KillTimer(input.rail, TIMER_RIBBON_FOCUS);
+                    UnregisterHotKey(input.rail, RIBBON_FOCUS_HOTKEY);
+                    input.focus_target = null_mut();
+                }
+            }
+        });
+    }
+
+    unsafe extern "system" fn route_ribbon_wheel(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+        // Windows can send horizontal scrolling to the foreground app even in hover-routing
+        // mode. Handle only wheel input whose actual hit window is the Stage rail.
+        if code == HC_ACTION as i32 && matches!(message as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+            let rail = RIBBON_WHEEL.with_borrow(|input| input.rail);
+            let event = &*(data as *const MSLLHOOKSTRUCT);
+            if !rail.is_null() && WindowFromPoint(event.pt) == rail
+                && PostMessageW(rail, WM_STAGE_RIBBON_WHEEL, (event.mouseData >> 16) as WPARAM, message as LPARAM) != 0
+            {
+                return 1;
+            }
+        }
+        CallNextHookEx(null_mut(), code, message, data)
+    }
+
+    fn handle_ribbon_wheel(delta: i16, horizontal: bool) {
+        if RANGE_DRAG.get().is_some() || RAIL_POINTER.with_borrow(|pointer| pointer.dragging_id.is_some()) { return; }
+        if let Some(range) = RENDER_STATE.get().and_then(|s| s.lock().ok()?.rail_range) {
+            // Preserve high-resolution wheel deltas. A detent travels at most 160 px.
+            let fg = unsafe { GetForegroundWindow() as usize as u64 };
+            let (pos, target, _, _) = WHEEL_PAN.get().filter(|p| p.3 == fg)
+                .unwrap_or((range.position, range.position, Instant::now(), fg));
+            let amount = if horizontal { delta as f64 } else { -(delta as f64) };
+            let step = (160.0 / range.pitch).min(0.25);
+            let target = (target + amount / 120.0 * step).clamp(0.0, range.limit);
+            if pos != target || WHEEL_PAN.get().is_some() {
+                WHEEL_PAN.set(Some((pos, target, Instant::now(), fg)));
+                advance_wheel_pan();
+            }
+            return;
+        }
+        let step = RIBBON_WHEEL.with_borrow_mut(|input| input.gesture.step(delta, horizontal, Instant::now()));
+        if let Some(step) = step {
+            push_action(ChromeAction::ScrollRibbon(step));
+        }
+    }
+
+    fn advance_wheel_pan() {
+        let Some((pos, target, last, fg)) = WHEEL_PAN.take() else { return };
+        if unsafe { GetForegroundWindow() as usize as u64 } != fg {
+            PAN_POSITION.set(None);
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64().max(0.006);
+        let next = target + (pos - target) * (-dt / 0.032).exp();
+        let finish = (target - next).abs() < 0.001;
+        if !finish { WHEEL_PAN.set(Some((next, target, now, fg))); }
+        PAN_POSITION.set((!finish).then_some(next));
+        let position = if finish { target } else { next };
+        push_action(ChromeAction::PanRibbon { units: (position * 1024.0).round() as usize, finish });
+        RIBBON_WHEEL.with_borrow(|input| unsafe { InvalidateRect(input.rail, null(), 0); });
+    }
+
+    fn finish_ribbon_focus_hotkey() -> (HWND, HWND) {
+        RIBBON_WHEEL.with_borrow_mut(|input| {
+            let target = std::mem::replace(&mut input.focus_target, null_mut());
+            if !target.is_null() {
+                unsafe {
+                    KillTimer(input.rail, TIMER_RIBBON_FOCUS);
+                    UnregisterHotKey(input.rail, RIBBON_FOCUS_HOTKEY);
+                }
+            }
+            (target, input.focus_from)
+        })
+    }
+
+    impl RibbonWheel {
+        fn step(&mut self, delta: i16, horizontal: bool, now: Instant) -> Option<isize> {
+            const DETENT: i32 = 120;
+            const GESTURE_PAUSE: Duration = Duration::from_millis(400);
+            if self.last_event.is_some_and(|last| now.duration_since(last) >= GESTURE_PAUSE) {
+                self.delta = 0;
+            }
+            let delta = if horizontal { i32::from(delta) } else { -i32::from(delta) };
+            self.last_event = Some(now);
+            if self.delta.signum() == -delta.signum() && delta != 0 {
+                self.delta = 0;
+            }
+            self.delta += delta;
+            let steps = self.delta / DETENT;
+            self.delta %= DETENT;
+            (steps != 0).then_some(steps as isize)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ribbon_wheel_preserves_distance_and_reverses_during_a_burst() {
+        let start = Instant::now();
+        let mut wheel = RibbonWheel::default();
+        assert_eq!(wheel.step(-60, false, start), None);
+        assert_eq!(wheel.step(-300, false, start), Some(3));
+        assert_eq!(wheel.step(-120, false, start), Some(1));
+        assert_eq!(wheel.step(-170, true, start), Some(-1));
+        assert_eq!(wheel.step(120, true, start), Some(1));
+        assert_eq!(wheel.step(60, true, start), None);
+        assert_eq!(wheel.step(60, true, start + Duration::from_millis(500)), None);
+    }
+
+    fn fills_stage_work_area(work: Rect, window: &RECT) -> bool {
+        // A frameless fullscreen window may have no IsZoomed state. Compare the physical
+        // bounds and allow for the one-pixel border used by Windows on maximized windows.
+        const BORDER: f64 = 2.0;
+        !work.is_empty() && f64::from(window.left) <= work.x + BORDER
+            && f64::from(window.right) >= work.max_x() - BORDER
+            && f64::from(window.top) <= work.y + BORDER
+            && f64::from(window.bottom) >= work.max_y() - BORDER
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn application_cover_uses_stage_monitor_coordinates_and_excludes_the_content_tile() {
+        let work = Rect::new(-2560.0, 48.0, 2560.0, 1392.0);
+        assert!(fills_stage_work_area(work, &RECT { left: -2568, top: 40, right: 8, bottom: 1448 }));
+        assert!(fills_stage_work_area(work, &RECT { left: -2560, top: 0, right: 0, bottom: 1440 }));
+        assert!(!fills_stage_work_area(work, &RECT { left: -2567, top: 92, right: 7, bottom: 1396 }));
+        assert!(!fills_stage_work_area(work, &RECT { left: -8, top: 40, right: 1928, bottom: 1448 }));
+    }
+
+    #[derive(Default)]
+    struct SpatialPointer {
+        pressed_card: Option<(SpatialWindow, Point, u32)>,
+        ignore_release: bool,
+        scroll_grab: Option<f64>,
+        edit: Option<SpatialEdit>,
+    }
+
+    struct SpatialDoubleClick {
+        window: SpatialWindow,
+        screen_rect: Rect,
+        first_down: u32,
+        interval: u32,
+        expires: Instant,
+    }
+
+    #[derive(Default)]
+    struct SpatialClickTarget {
+        hwnd: HWND,
+        armed: Option<SpatialDoubleClick>,
+    }
+
+    struct SpatialEdit {
+        id: String,
+        last: Point,
+        resize: bool,
+        moved: bool,
+    }
+
+    impl SpatialEdit {
+        fn update(&mut self, at: Point, commit: bool) -> bool {
+            let dx = (at.x - self.last.x).round() as i32;
+            let dy = (at.y - self.last.y).round() as i32;
+            self.moved |= dx.abs().max(dy.abs()) >= 6;
+            if self.moved {
+                self.last = at;
+                push_action(ChromeAction::EditSpatialCard {
+                    id: self.id.clone(), dx, dy, resize: self.resize, commit,
+                });
+            }
+            self.moved
+        }
+    }
+
+    thread_local! {
+        static RANGE_ARROW: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+        static WHEEL_PAN: std::cell::Cell<Option<(f64, f64, Instant, u64)>> = const { std::cell::Cell::new(None) };
+        static PAN_POSITION: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+        static RANGE_DRAG: std::cell::Cell<Option<(super::RailRange, f64, f64)>> = const { std::cell::Cell::new(None) };
+        static RAIL_POINTER: std::cell::RefCell<BottomRailState> = Default::default();
+        static RAIL_DRAG_MOTION: std::cell::RefCell<RailDragMotion> = Default::default();
+        static SPATIAL_POINTER: std::cell::RefCell<SpatialPointer> = Default::default();
+        static RIBBON_WHEEL: std::cell::RefCell<RibbonWheelInput> = Default::default();
+        static SPATIAL_CLICK_TARGET: std::cell::RefCell<SpatialClickTarget> = Default::default();
+        static RAIL_MOTION: std::cell::RefCell<[super::RailSelectionMotion; 2]> = Default::default();
+        static CARD_ICONS: std::cell::RefCell<CardIcons> = Default::default();
+    }
+
+    #[derive(Default)]
+    struct RailDragMotion {
+        pills: HashMap<String, super::RailSelectionMotion>,
+        lifted: Option<String>,
+        press_offset: f64,
+        animate: bool,
+    }
+
+    impl RailDragMotion {
+        fn frame(&self, item: &super::BottomRailItem, now: Instant) -> Rect {
+            self.pills.get(&item.entity_id).and_then(|motion| motion.frame(now)).unwrap_or(item.rect)
+        }
+
+        fn item_at<'a>(&self, items: &'a [super::BottomRailItem], point: Point, now: Instant) -> Option<&'a super::BottomRailItem> {
+            items.iter().find(|item| self.lifted.as_ref() == Some(&item.entity_id) && self.frame(item, now).contains_point(point))
+                .or_else(|| items.iter().rev().find(|item| self.frame(item, now).contains_point(point)))
+        }
+
+        fn preview(&mut self, pointer: &BottomRailState, x: f64, now: Instant) {
+            let Some(from) = pointer.items.iter().position(|item| Some(&item.entity_id) == pointer.dragging_id.as_ref()) else { return };
+            let Some(target) = pointer.drop_item_at(x) else { return };
+            let items = &pointer.items;
+            let to = target.ordered_index - items[0].ordered_index;
+            if self.pills.is_empty() {
+                self.animate = rail_animation_enabled();
+            }
+            if !self.animate {
+                return;
+            }
+            self.lifted = Some(items[from].entity_id.clone());
+            let first = items[0].rect.min_x();
+            let last = items[items.len() - 1].rect.max_x();
+            for (index, item) in items.iter().enumerate() {
+                let motion = self.pills.entry(item.entity_id.clone()).or_default();
+                if motion.target.is_none() {
+                    motion.update(Some(item.rect), now, false);
+                }
+                if index == from {
+                    let mut lifted = item.rect;
+                    lifted.x = (lifted.x + x - pointer.drag_origin_x + self.press_offset)
+                        .clamp(first, (last - lifted.width).max(first));
+                    motion.update(Some(lifted), now, false);
+                } else {
+                    let slot = if from < index && index <= to { index - 1 }
+                        else if to <= index && index < from { index + 1 }
+                        else { index };
+                    motion.update(Some(items[slot].rect), now, true);
+                }
+            }
+        }
+
+        fn settle(&mut self, items: &[super::BottomRailItem], now: Instant) {
+            self.lifted = None;
+            self.pills.retain(|id, motion| {
+                let Some(item) = items.iter().find(|item| &item.entity_id == id) else { return false };
+                motion.update(Some(item.rect), now, true);
+                true
+            });
+        }
+
+        fn tick(&mut self, now: Instant) -> bool {
+            let mut repaint = false;
+            self.pills.retain(|_, motion| {
+                repaint |= motion.finish_or_animate(now);
+                self.lifted.is_some() || motion.started.is_some()
+            });
+            repaint
+        }
+    }
+
+    unsafe fn handle_rail_pointer(hwnd: HWND, msg: u32, point: Point, pressed: bool) {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            let interrupted = WHEEL_PAN.take().and_then(|_| PAN_POSITION.take());
+            if let Some(pos) = interrupted {
+                push_action(ChromeAction::PanRibbon { units: (pos * 1024.0).round() as usize, finish: true });
+            }
+            let range = RENDER_STATE.get().and_then(|cell| {
+                let snap = cell.lock().ok()?;
+                let mut range = snap.rail_range?;
+                if let Some(pos) = interrupted { range.position = pos; }
+                Some((range, snap.rail_items.first()?.rect.x, snap.rail_items.last()?.rect.max_x(), range.pitch))
+            });
+            if let Some((range, left, right, pitch)) = range {
+                let track = range.track;
+                if track.contains_point(point) {
+                    let thumb = range.thumb();
+                    let grab = if (thumb.x..=thumb.max_x()).contains(&point.x) {
+                        point.x - thumb.x
+                    } else { thumb.width * 0.5 };
+                    let scale = range.limit / (track.width - thumb.width).max(1.0);
+                    RANGE_DRAG.set(Some((range, track.x + grab, scale)));
+                    SetCapture(hwnd);
+                } else if (track.x - 26.0..track.max_x() + 26.0).contains(&point.x) {
+                    let step = if point.x < track.x { -1 } else { 1 };
+                    SetCapture(hwnd);
+                    RANGE_ARROW.set(Some(step));
+                    return;
+                } else if point.x >= left && (point.x > right || point.y >= track.max_y()) {
+                    RANGE_DRAG.set(Some((range, point.x + range.position * pitch, -1.0 / pitch)));
+                    SetCapture(hwnd);
+                }
+            }
+        }
+        if let Some(step) = RANGE_ARROW.get() {
+            if msg == WM_CAPTURECHANGED || msg == WM_LBUTTONUP || (msg == WM_MOUSEMOVE && !pressed) {
+                RANGE_ARROW.set(None);
+                if msg != WM_CAPTURECHANGED { ReleaseCapture(); }
+                if msg == WM_LBUTTONUP { push_action(ChromeAction::ScrollRibbon(step)); }
+            }
+            return;
+        }
+        if let Some((range, origin, scale)) = RANGE_DRAG.get() {
+            let cancel = msg == WM_CAPTURECHANGED || (msg == WM_MOUSEMOVE && !pressed);
+            let finish = cancel || msg == WM_LBUTTONUP;
+            let pos = if cancel { range.position } else {
+                ((point.x - origin) * scale).clamp(0.0, range.limit)
+            };
+            PAN_POSITION.set((!finish).then_some(pos));
+            push_action(ChromeAction::PanRibbon { units: (pos * 1024.0).round() as usize, finish });
+            InvalidateRect(hwnd, null(), 0);
+            if finish {
+                RANGE_DRAG.set(None);
+                if msg != WM_CAPTURECHANGED { ReleaseCapture(); }
+            }
+            return;
+        }
+        match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let Some((items, buttons)) = RENDER_STATE.get().and_then(|cell| {
+                    let snapshot = cell.lock().ok()?;
+                    Some((snapshot.rail_items.clone(), snapshot.rail_mode_buttons.clone()))
+                }) else { return; };
+                let captured = RAIL_POINTER.with_borrow_mut(|pointer| {
+                    pointer.items = items;
+                    pointer.mode_buttons = buttons;
+                    let offset = RAIL_DRAG_MOTION.with_borrow_mut(|motion| {
+                        let now = Instant::now();
+                        let offset = motion.item_at(&pointer.items, point, now)
+                            .map(|item| motion.frame(item, now).x - item.rect.x);
+                        motion.press_offset = offset.unwrap_or(0.0);
+                        offset
+                    });
+                    if let Some(offset) = offset {
+                        let logical = Point::new(point.x - offset, point.y);
+                        if pointer.on_pointer_down(logical).is_some() {
+                            pointer.drag_origin_x = point.x;
+                            pointer.drag_current_x = point.x;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if captured { SetCapture(hwnd); }
+            }
+            WM_MOUSEMOVE if pressed => {
+                if RAIL_POINTER.with_borrow_mut(|pointer| {
+                    if !pointer.on_pointer_move(point) { return false; }
+                    RAIL_DRAG_MOTION.with_borrow_mut(|motion| motion.preview(pointer, point.x, Instant::now()));
+                    true
+                }) {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_MOUSEMOVE | WM_CAPTURECHANGED => {
+                let cancelled = RAIL_POINTER.with_borrow_mut(|pointer| {
+                    pointer.drag_moved = false;
+                    let cancelled = pointer.dragging_id.take().is_some();
+                    if cancelled {
+                        RAIL_DRAG_MOTION.with_borrow_mut(|motion| motion.settle(&pointer.items, Instant::now()));
+                    }
+                    cancelled
+                });
+                if cancelled {
+                    if msg == WM_MOUSEMOVE { ReleaseCapture(); }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (action, captured) = RAIL_POINTER.with_borrow_mut(|pointer| {
+                    let captured = pointer.dragging_id.is_some();
+                    let action = RAIL_DRAG_MOTION.with_borrow_mut(|motion| {
+                        let now = Instant::now();
+                        let dragged = pointer.on_pointer_move(point);
+                        let release_point = if dragged {
+                            motion.preview(pointer, point.x, now);
+                            point
+                        } else if let Some(id) = pointer.dragging_id.as_ref() {
+                            let hit = motion.item_at(&pointer.items, point, now).filter(|item| &item.entity_id == id);
+                            let Some(item) = hit else {
+                                pointer.dragging_id = None;
+                                return None;
+                            };
+                            // Translate a click on a pill that's still sliding to its logical slot.
+                            let offset = motion.frame(item, now).x - item.rect.x;
+                            pointer.drag_origin_x -= offset;
+                            Point::new(point.x - offset, point.y)
+                        } else {
+                            point
+                        };
+                        let action = pointer.on_pointer_up(release_point, (GetMessageTime() as u32).into());
+                        // A committed reorder retargets the animation in the next snapshot.
+                        if dragged && !matches!(action, Some(ChromeAction::ReorderRibbon { .. })) {
+                            motion.settle(&pointer.items, now);
+                        }
+                        action
+                    });
+                    (action, captured)
+                });
+                if captured {
+                    ReleaseCapture();
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                if let Some(action) = action {
+                    push_action(match action {
+                        ChromeAction::SelectEntity(id) => ChromeAction::SelectRailEntity(id),
+                        other => other,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn create_spatial_click_target(instance: HINSTANCE) -> HWND {
+        let class = to_wide("StageSpatialDoubleClickWnd");
+        let mut wc: WNDCLASSEXW = zeroed();
+        wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        wc.hInstance = instance;
+        wc.lpfnWndProc = Some(spatial_click_target_proc);
+        wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        wc.hbrBackground = GetStockObject(BLACK_BRUSH as i32);
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            NON_ACTIVATING_PANEL_EX_STYLE | WS_EX_LAYERED, class.as_ptr(), null(),
+            WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null(),
+        );
+        if !hwnd.is_null() && SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
+            DestroyWindow(hwnd);
+            return null_mut();
+        }
+        SPATIAL_CLICK_TARGET.with_borrow_mut(|target| target.hwnd = hwnd);
+        hwnd
+    }
+
+    fn disarm_spatial_double_click() -> Option<SpatialDoubleClick> {
+        let (hwnd, armed) = SPATIAL_CLICK_TARGET.with_borrow_mut(|target| {
+            (target.hwnd, target.armed.take())
+        });
+        if armed.is_some() && !hwnd.is_null() {
+            unsafe {
+                KillTimer(hwnd, TIMER_SPATIAL_CLICK);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        armed
+    }
+
+    unsafe fn arm_spatial_double_click(wall: HWND, window: SpatialWindow, down: Point, first_down: u32) {
+        let interval = GetDoubleClickTime();
+        let elapsed = (GetMessageTime() as u32).wrapping_sub(first_down);
+        if elapsed >= interval { return; }
+        let mut screen = POINT { x: down.x as i32, y: down.y as i32 };
+        if ClientToScreen(wall, &mut screen) == 0 { return; }
+        let dpi = GetDpiForWindow(wall).max(96);
+        let width = GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi).max(1);
+        let height = GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi).max(1);
+        let x = screen.x - width / 2;
+        let y = screen.y - height / 2;
+        let remaining = interval - elapsed;
+        disarm_spatial_double_click();
+        let hwnd = SPATIAL_CLICK_TARGET.with_borrow_mut(|target| {
+            target.armed = Some(SpatialDoubleClick {
+                window, screen_rect: Rect::new(x.into(), y.into(), width.into(), height.into()),
+                first_down, interval, expires: Instant::now() + Duration::from_millis(remaining.into()),
+            });
+            target.hwnd
+        });
+        // Only the system double-click rectangle covers the newly raised preview, and only
+        // until the second click or timeout. The rest of the real window receives input normally.
+        if !hwnd.is_null() {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if SetTimer(hwnd, TIMER_SPATIAL_CLICK, remaining, None) == 0 {
+                disarm_spatial_double_click();
+            }
+        }
+    }
+
+    unsafe fn complete_spatial_double_click(hwnd: HWND, point: Point) -> bool {
+        let mut screen = POINT { x: point.x as i32, y: point.y as i32 };
+        if ClientToScreen(hwnd, &mut screen) == 0 { return false; }
+        let armed = disarm_spatial_double_click();
+        if let Some(click) = armed {
+            let elapsed = (GetMessageTime() as u32).wrapping_sub(click.first_down);
+            if elapsed <= click.interval && click.screen_rect.contains_point(Point::new(screen.x.into(), screen.y.into())) {
+                push_action(ChromeAction::OpenSpatialCard(click.window));
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe extern "system" fn spatial_click_target_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_LBUTTONDOWN => {
+                let point = Point::new((lparam as i16).into(), (((lparam >> 16) & 0xffff) as i16).into());
+                SPATIAL_POINTER.with_borrow_mut(|pointer| pointer.ignore_release = true);
+                complete_spatial_double_click(hwnd, point);
+                0
+            }
+            WM_TIMER if wparam == TIMER_SPATIAL_CLICK => {
+                let remaining = SPATIAL_CLICK_TARGET.with_borrow(|target| target.armed.as_ref()
+                    .map_or(Duration::ZERO, |click| click.expires.saturating_duration_since(Instant::now())));
+                if remaining.is_zero() {
+                    disarm_spatial_double_click();
+                } else {
+                    SetTimer(hwnd, TIMER_SPATIAL_CLICK, remaining.as_millis() as u32 + 1, None);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    #[derive(Default)]
+    struct CardIcons(std::collections::HashMap<String, windows_sys::Win32::UI::WindowsAndMessaging::HICON>);
+
+    impl Drop for CardIcons {
+        fn drop(&mut self) {
+            for icon in self.0.values().copied().filter(|icon| !icon.is_null()) {
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon) };
+            }
+        }
+    }
+
+    unsafe fn shell_app_icon(path: &str) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{SHGetFileInfoW, SHParseDisplayName, SHFILEINFOW, SHGFI_ICON, SHGFI_PIDL, SHGFI_SMALLICON};
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut pidl = null_mut();
+        let mut info = SHFILEINFOW::default();
+        if SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None).is_ok() {
+            SHGetFileInfoW(PCWSTR(pidl.cast()), Default::default(), Some(&mut info), size_of::<SHFILEINFOW>() as u32,
+                SHGFI_PIDL | SHGFI_ICON | SHGFI_SMALLICON);
+            CoTaskMemFree(Some(pidl.cast()));
+        }
+        if initialized { CoUninitialize(); }
+        info.hIcon.0
+    }
+
+    unsafe fn draw_app_icon(hdc: HDC, path: Option<&str>, x: i32, y: i32) {
+        use windows_sys::Win32::UI::Shell::ExtractIconExW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+        CARD_ICONS.with_borrow_mut(|cache| {
+            let mut icon = null_mut();
+            if let Some(path) = path.filter(|path| path.starts_with("shell:AppsFolder\\") || path.as_bytes().get(1) == Some(&b':')
+                && path.get(path.len().saturating_sub(4)..).is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")))
+            {
+                if let Some(&cached) = cache.0.get(path) {
+                    icon = cached;
+                } else if cache.0.len() < 128 {
+                    if path.starts_with("shell:AppsFolder\\") {
+                        icon = shell_app_icon(path);
+                    } else {
+                        let wide = to_wide(path);
+                        ExtractIconExW(wide.as_ptr(), 0, null_mut(), &mut icon, 1);
+                    }
+                    cache.0.insert(path.to_owned(), icon);
+                }
+            }
+            if icon.is_null() {
+                icon = LoadIconW(null_mut(), IDI_APPLICATION);
+            }
+            if !icon.is_null() {
+                DrawIconEx(hdc, x, y, icon, 16, 16, 0, null_mut(), DI_NORMAL);
+            }
+        });
+    }
+
+    fn sync_rail_motion(snapshot: &ChromeRenderSnapshot) {
+        let mode = UnifiedMode::from_state(snapshot.view_mode, snapshot.columns);
+        let next = [
+            snapshot.rail_mode_buttons.iter().find(|(value, _)| *value == mode).map(|(_, rect)| *rect),
+            snapshot.rail_items.iter().find(|item| item.is_active).map(|item| item.rect),
+        ];
+        RAIL_MOTION.with_borrow_mut(|motion| {
+            if motion[0].target == next[0] && motion[1].target == next[1] { return }
+            let animated = rail_animation_enabled();
+            let now = std::time::Instant::now();
+            for (motion, target) in motion.iter_mut().zip(next) {
+                motion.update(target, now, animated);
+            }
+        });
+    }
+
+    fn rail_animation_enabled() -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut enabled = 0i32;
+        let read = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0)
+        };
+        read != 0 && enabled != 0
+    }
+
+    unsafe fn handle_spatial_pointer(hwnd: HWND, msg: u32, point: Point) {
+        let state = RENDER_STATE.get().and_then(|cell| {
+            let snapshot = cell.lock().ok()?;
+            let edit = super::hit_test_card(&snapshot.spatial_cards, point)
+                .filter(|card| card.source_hwnd.is_some())
+                .and_then(|card| {
+                    let resize = card.resize_handle().contains_point(point);
+                    (resize || card.header_rect.contains_point(point)).then(|| SpatialEdit {
+                        id: card.entity_id.clone(), last: point, resize, moved: false,
+                    })
+                });
+            Some((snapshot.spatial_peek, snapshot.spatial_scrollbar, snapshot.spatial_window_at(point), edit))
+        });
+        let Some((peeking, scrollbar, card, edit)) = state else { return };
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && peeking
+            && complete_spatial_double_click(hwnd, point)
+        {
+            SPATIAL_POINTER.with_borrow_mut(|pointer| pointer.ignore_release = true);
+            return;
+        }
+        let mut capture = false;
+        let mut release = false;
+        let mut peek = None;
+        SPATIAL_POINTER.with_borrow_mut(|pointer| {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    pointer.ignore_release = false;
+                    pointer.pressed_card = None;
+                    if !peeking {
+                        let pressed = card.map(|window| (window, point, GetMessageTime() as u32));
+                        if let Some(bar) = scrollbar.filter(|bar| bar.track.contains_point(point)) {
+                            let grab = if bar.thumb.contains_point(point) {
+                                point.y - bar.thumb.y
+                            } else {
+                                bar.thumb.height * 0.5
+                            };
+                            pointer.scroll_grab = Some(grab);
+                            capture = true;
+                            push_action(ChromeAction::ScrollSpatialTo(bar.fraction_at(point.y, grab)));
+                        } else if let Some(edit) = edit {
+                            pointer.pressed_card = if edit.resize { None } else { pressed };
+                            pointer.edit = Some(edit);
+                            capture = true;
+                        } else {
+                            pointer.pressed_card = pressed;
+                        }
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    if let (Some(grab), Some(bar)) = (pointer.scroll_grab, scrollbar) {
+                        push_action(ChromeAction::ScrollSpatialTo(bar.fraction_at(point.y, grab)));
+                    } else if let Some(edit) = &mut pointer.edit {
+                        edit.update(point, false);
+                    }
+                }
+                WM_LBUTTONUP => {
+                    let pressed = pointer.pressed_card.take();
+                    if let Some(grab) = pointer.scroll_grab.take() {
+                        release = true;
+                        if let Some(bar) = scrollbar {
+                            push_action(ChromeAction::ScrollSpatialTo(bar.fraction_at(point.y, grab)));
+                        }
+                        return;
+                    }
+                    if let Some(mut edit) = pointer.edit.take() {
+                        release = true;
+                        if edit.update(point, true) || edit.resize {
+                            return;
+                        }
+                        // A title click within the drag threshold still opens the card.
+                        release = false;
+                    }
+                    let ignore = std::mem::take(&mut pointer.ignore_release);
+                    if release || ignore { return }
+                    if peeking {
+                        push_action(ChromeAction::CloseSpatialPeek);
+                    } else {
+                        peek = pressed.filter(|(window, _, _)| Some(*window) == card);
+                    }
+                }
+                _ => {}
+            }
+        });
+        // These APIs may send WM_CAPTURECHANGED synchronously.
+        if capture {
+            SetCapture(hwnd);
+        }
+        if release || msg == WM_LBUTTONUP && unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture()
+        } == hwnd {
+            ReleaseCapture();
+        }
+        if let Some((window, down, time)) = peek {
+            arm_spatial_double_click(hwnd, window, down, time);
+            push_action(ChromeAction::PeekSpatialCard(window));
+        }
+    }
 
     const MENU_SPATIAL: usize = 2001;
     const MENU_COL1: usize = 2002;
     const MENU_COL2: usize = 2003;
     const MENU_COL3: usize = 2004;
+    const MENU_SPATIAL_LAYOUT: usize = 2038;
     const MENU_THEME: usize = 2005;
     const MENU_SHELF: usize = 2006;
     const MENU_RESTORE: usize = 2007;
@@ -1735,11 +2654,45 @@ pub mod win32 {
             .map(|(_, act)| act.clone())
     }
 
-    pub fn update_render_snapshot(snapshot: ChromeRenderSnapshot) {
+    fn update_render_snapshot(snapshot: ChromeRenderSnapshot) -> bool {
+        sync_rail_motion(&snapshot);
+        if !RAIL_POINTER.with_borrow(|pointer| pointer.drag_moved) {
+            RAIL_DRAG_MOTION.with_borrow_mut(|motion| motion.settle(&snapshot.rail_items, Instant::now()));
+        }
+        if !snapshot.spatial_peek {
+            disarm_spatial_double_click();
+        }
         let cell = RENDER_STATE.get_or_init(|| Mutex::new(snapshot.clone()));
         if let Ok(mut guard) = cell.lock() {
+            let entered_peek = snapshot.spatial_peek && !guard.spatial_peek;
+            let stage_active = snapshot.view_mode == ViewMode::Stage;
+            let mode_changed = snapshot.view_mode != guard.view_mode;
+            let rail_changed = mode_changed || snapshot.theme != guard.theme
+                || snapshot.rail_range != guard.rail_range
+                || snapshot.columns != guard.columns || snapshot.stage_visible_columns != guard.stage_visible_columns
+                || snapshot.rail_mode_buttons != guard.rail_mode_buttons || snapshot.rail_items != guard.rail_items;
+            if snapshot.view_mode != ViewMode::Spatial || snapshot.spatial_manual != guard.spatial_manual {
+                SPATIAL_POINTER.with_borrow_mut(|pointer| {
+                    pointer.pressed_card = None;
+                });
+            }
             *guard = snapshot;
+            drop(guard);
+            if mode_changed {
+                sync_ribbon_wheel_hook(stage_active);
+            }
+            if entered_peek {
+                SPATIAL_CLICK_TARGET.with_borrow(|target| {
+                    if target.armed.is_some() && !target.hwnd.is_null() {
+                        unsafe {
+                            SetWindowPos(target.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                });
+            }
+            return rail_changed;
         }
+        false
     }
 
     pub fn drain_pending_actions() -> Vec<ChromeAction> {
@@ -1752,6 +2705,9 @@ pub mod win32 {
     }
 
     fn push_action(action: ChromeAction) {
+        if !matches!(action, ChromeAction::PanRibbon { .. }) && WHEEL_PAN.take().is_some() {
+            PAN_POSITION.set(None);
+        }
         let cell = PENDING_ACTIONS.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cell.lock() {
             guard.push(action);
@@ -1795,16 +2751,171 @@ pub mod win32 {
         }
     }
 
+    struct WheelTransition {
+        hwnd: HWND,
+        dc: HDC,
+        bitmap: HGDIOBJ,
+        previous: HGDIOBJ,
+        fade_started: Option<Instant>,
+    }
+
+    impl WheelTransition {
+        unsafe fn capture(area: Rect) -> Option<Self> {
+            let position = POINT { x: area.x.round() as i32, y: area.y.round() as i32 };
+            let size = SIZE { cx: area.width.round() as i32, cy: area.height.round() as i32 };
+            if size.cx <= 0 || size.cy <= 0 || i64::from(size.cx) * i64::from(size.cy) > 10_000_000 {
+                return None;
+            }
+            let screen = GetDC(null_mut());
+            if screen.is_null() { return None; }
+            let mut frame = Self {
+                hwnd: null_mut(), dc: null_mut(), bitmap: null_mut(), previous: null_mut(), fade_started: None,
+            };
+            frame.dc = CreateCompatibleDC(screen);
+            frame.bitmap = CreateCompatibleBitmap(screen, size.cx, size.cy);
+            if !frame.dc.is_null() && !frame.bitmap.is_null() {
+                frame.previous = SelectObject(frame.dc, frame.bitmap);
+            }
+            let copied = !frame.previous.is_null() && BitBlt(frame.dc, 0, 0, size.cx, size.cy,
+                screen, position.x, position.y, SRCCOPY | CAPTUREBLT) != 0;
+            ReleaseDC(null_mut(), screen);
+            if !copied { return None; }
+
+            let class = to_wide("STATIC");
+            let title = to_wide("Stage Wheel Transition");
+            frame.hwnd = CreateWindowExW(
+                NON_ACTIVATING_PANEL_EX_STYLE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                class.as_ptr(), title.as_ptr(), WS_POPUP, position.x, position.y, size.cx, size.cy,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            if frame.hwnd.is_null() || !frame.present(255, Some((&position, &size))) { return None; }
+            if SetWindowPos(frame.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0 { return None; }
+            let _ = DwmFlush();
+            Some(frame)
+        }
+
+        unsafe fn present(&self, alpha: u8, placement: Option<(&POINT, &SIZE)>) -> bool {
+            let (position, size) = placement.map_or((null(), null()), |(position, size)| {
+                (position as *const POINT, size as *const SIZE)
+            });
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0,
+            };
+            UpdateLayeredWindow(self.hwnd, null_mut(), position, size, self.dc,
+                &POINT { x: 0, y: 0 }, 0, &blend, ULW_ALPHA) != 0
+        }
+    }
+
+    impl Drop for WheelTransition {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hwnd.is_null() { DestroyWindow(self.hwnd); }
+                if !self.previous.is_null() { SelectObject(self.dc, self.previous); }
+                if !self.bitmap.is_null() { DeleteObject(self.bitmap); }
+                if !self.dc.is_null() { DeleteDC(self.dc); }
+            }
+        }
+    }
+
+    use crate::ui::spatial::{DwmThumbnailManager, SpatialCardLayout, Win32DwmThumbnailBackend};
+    use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+
+    // GDI and DWM can present on different frames. During a move give both
+    // the same local origin and translate only their non-activating owner.
+    thread_local! {
+        static LIFTED_CARD: RefCell<Option<(HWND, SpatialCardLayout)>> = const { RefCell::new(None) };
+    }
+
+    struct CardSurface {
+        hwnd: HWND,
+        thumbs: DwmThumbnailManager<Win32DwmThumbnailBackend>,
+        last_cards: std::sync::Arc<[SpatialCardLayout]>,
+        last_scroll: Option<Rect>,
+    }
+
+    unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCHITTEST, HTTRANSPARENT};
+        match msg {
+            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                paint_panel(hwnd, ChromePanelKind::SpatialWall as isize);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
+    impl CardSurface {
+        unsafe fn create(owner: HWND) -> Option<Self> {
+            let class = to_wide("StageCardDragWnd");
+            let mut wc: WNDCLASSEXW = zeroed();
+            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(card_proc);
+            wc.hInstance = GetModuleHandleW(null());
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), null(),
+                WS_POPUP, 0, 0, 1, 1, owner, null_mut(), wc.hInstance, null());
+            if hwnd.is_null() { return None; }
+            let thumbs = DwmThumbnailManager::new(Win32DwmThumbnailBackend, hwnd as usize as u64);
+            Some(Self { hwnd, thumbs, last_cards: Default::default(), last_scroll: None })
+        }
+
+        unsafe fn move_card(&mut self, wall: HWND, card: &SpatialCardLayout, viewport: Rect) -> bool {
+            let r = card.card_rect;
+            let Some(clip) = r.intersection(viewport).filter(|v| !v.is_empty()) else { return false };
+            let mut at = POINT { x: clip.x as i32, y: clip.y as i32 };
+            if ClientToScreen(wall, &mut at) == 0 { return false; }
+            let mut local = card.clone();
+            local.set_rect(Rect::new(r.x - clip.x, r.y - clip.y, r.width, r.height));
+            let redraw = LIFTED_CARD.with_borrow(|prev| prev.as_ref().is_none_or(|(_, old)| old != &local));
+            let mut rect: RECT = zeroed();
+            GetClientRect(self.hwnd, &mut rect);
+            let width = clip.width as i32;
+            let height = clip.height as i32;
+            let resize = rect.right != width || rect.bottom != height;
+            if SetWindowPos(self.hwnd, null_mut(), at.x, at.y, width, height,
+                SWP_NOACTIVATE | SWP_NOZORDER | if resize { 0 } else { SWP_NOSIZE }) == 0 { return false; }
+            if redraw || resize {
+                if self.thumbs.sync_cards(std::slice::from_ref(&local),
+                    Rect::new(0.0, 0.0, clip.width, clip.height), &HashMap::new()) == 0 {
+                    return false;
+                }
+                LIFTED_CARD.with_borrow_mut(|v| *v = Some((self.hwnd, local)));
+                InvalidateRect(self.hwnd, null(), 0);
+                if IsWindowVisible(self.hwnd) == 0 { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+                UpdateWindow(self.hwnd);
+            }
+            true
+        }
+    }
+
+    impl Drop for CardSurface {
+        fn drop(&mut self) {
+            LIFTED_CARD.with_borrow_mut(|v| *v = None);
+            self.thumbs.clear();
+            unsafe { DestroyWindow(self.hwnd); }
+        }
+    }
+
     /// Native Win32 Chrome Window Host owning Backdrop, TopBar, BottomRail, Shelf, Spatial Wall,
     /// System Tray icon, Global Hotkeys, and Clipboard listener.
     pub struct Win32ChromeHost {
+        card_surface: RefCell<Option<CardSurface>>,
+        wheel_transition: RefCell<Option<WheelTransition>>,
+        pane_transition: RefCell<Option<crate::ui::pane_transition::PaneTransition>>,
         _gdiplus: Option<GdiPlusGuard>,
+        desktop_yielded: std::cell::Cell<bool>,
         pub backdrop_hwnd: HWND,
         pub top_bar_hwnd: HWND,
         pub bottom_rail_hwnd: HWND,
         pub shelf_hwnd: HWND,
         pub spatial_hwnd: HWND,
         pub notification_hwnd: HWND,
+        spatial_click_target_hwnd: HWND,
         tray_added: bool,
         clipboard_listening: bool,
         hotkeys_registered: Vec<HotkeyId>,
@@ -1813,7 +2924,126 @@ pub mod win32 {
     }
 
     impl Win32ChromeHost {
+        pub fn present_wall(&self, snapshot: ChromeRenderSnapshot, viewport: Rect,
+                            dwm: &mut DwmThumbnailManager<Win32DwmThumbnailBackend>, editing: bool) {
+            let cards = snapshot.spatial_cards.clone();
+            let scroll = snapshot.spatial_scrollbar.map(|bar| bar.thumb);
+            let opacity = if snapshot.spatial_peek { 128 } else { 255 };
+            self.update_render_snapshot(snapshot);
+            // Manual edits put the manipulated card last in back-to-front order.
+            let moving = cards.last().filter(|card| opacity == 255 && SPATIAL_POINTER.with_borrow(|p|
+                p.edit.as_ref().is_some_and(|e| e.moved && !e.resize && e.id == card.entity_id)));
+            let mut layer = self.card_surface.borrow_mut();
+            let lifted = moving.is_some_and(|card| unsafe {
+                if layer.is_none() { *layer = CardSurface::create(self.spatial_hwnd); }
+                layer.as_mut().is_some_and(|v| v.move_card(self.spatial_hwnd, card, viewport))
+            });
+            let ending = !lifted && layer.is_some();
+            if ending { LIFTED_CARD.with_borrow_mut(|v| *v = None); }
+            let wall_cards = if lifted { &cards[..cards.len() - 1] } else { &cards[..] };
+            // A pure translation leaves every pixel on the underlying wall intact.
+            // Periodic discovery, scroll and layout changes still refresh the wall.
+            if let Some(surface) = layer.as_mut().filter(|_| lifted) {
+                if editing && surface.last_scroll == scroll
+                    && surface.last_cards.split_last().is_some_and(|(_, rest)| rest == wall_cards)
+                {
+                    return;
+                }
+                surface.last_cards = cards.clone();
+                surface.last_scroll = scroll;
+            }
+            dwm.sync_cards_with_opacity(wall_cards, viewport, &HashMap::new(), opacity);
+            if ending || editing || lifted {
+                unsafe {
+                    InvalidateRect(self.spatial_hwnd, null(), 0);
+                    UpdateWindow(self.spatial_hwnd);
+                }
+            }
+            if ending { layer.take(); }
+        }
+
+        pub fn end_wall_drag(&self) {
+            self.card_surface.borrow_mut().take();
+            let cancelled = SPATIAL_POINTER.with_borrow_mut(|p| p.edit.take().is_some());
+            if cancelled {
+                unsafe {
+                    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.spatial_hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            }
+        }
+
+        pub fn is_panning(&self) -> bool { RANGE_DRAG.get().is_some() || WHEEL_PAN.get().is_some() }
+
+        pub fn begin_pane_transition(&self, area: Rect, previous: &[(u64, Rect)], single: bool) -> bool {
+            finish_ribbon_focus_hotkey();
+            if !rail_animation_enabled() { self.cancel_wheel_transition(); return false; }
+            self.tick_wheel_transition();
+            if single && self.wheel_transition.borrow().is_some() { return false; }
+            self.wheel_transition.borrow_mut().take();
+            self.pane_transition.borrow_mut().as_mut().is_some_and(|p| p.begin(area, previous, single))
+        }
+
+        pub fn finish_pane_transition(&self, targets: &[(u64, Rect)]) {
+            let mut motion = self.pane_transition.borrow_mut();
+            if let Some(p) = motion.as_mut() {
+                if !p.retarget(targets) { p.clear(); }
+            }
+        }
+
+        pub fn begin_wheel_transition(&self, area: Rect) {
+            if let Some(p) = self.pane_transition.borrow_mut().as_mut() { p.clear(); }
+            // A live fade can reveal successive layouts. Replacing it on each detent
+            // would capture the desktop and wait for the compositor again mid-gesture.
+            finish_ribbon_focus_hotkey();
+            self.tick_wheel_transition();
+            if self.wheel_transition.borrow().is_some() || !rail_animation_enabled() {
+                return;
+            }
+            *self.wheel_transition.borrow_mut() = unsafe { WheelTransition::capture(area) };
+        }
+
+        pub fn finish_wheel_transition(&self) {
+            if let Some(frame) = self.wheel_transition.borrow_mut().as_mut() {
+                frame.fade_started.get_or_insert_with(Instant::now);
+            }
+        }
+
+        pub fn cancel_wheel_transition(&self) {
+            self.wheel_transition.borrow_mut().take();
+            if let Some(p) = self.pane_transition.borrow_mut().as_mut() { p.clear(); }
+        }
+
+        fn tick_wheel_transition(&self) {
+            let mut motion = self.pane_transition.borrow_mut();
+            if let Some(p) = motion.as_mut() {
+                if !p.tick() { p.clear(); }
+            }
+            let mut transition = self.wheel_transition.borrow_mut();
+            if let Some(frame) = transition.as_ref() {
+                let Some(start) = frame.fade_started else { return };
+                let progress = start.elapsed().as_secs_f64() / 0.12;
+                let alpha = (255.0 * (1.0 - progress).max(0.0)).round() as u8;
+                if alpha == 0 || !unsafe { frame.present(alpha, None) } {
+                    transition.take();
+                }
+            }
+        }
+
+        pub fn update_render_snapshot(&self, snapshot: ChromeRenderSnapshot) {
+            if update_render_snapshot(snapshot) && !self.bottom_rail_hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(self.bottom_rail_hwnd, null(), 0);
+                    if TASKBAR_GROUP.get() && !self.is_panning() {
+                        windows_sys::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps(self.spatial_hwnd);
+                    }
+                }
+            }
+        }
+
         pub fn create(initial_layout: &StageLayout, initial_snapshot: ChromeRenderSnapshot) -> Option<Self> {
+            let stage_active = initial_snapshot.view_mode == ViewMode::Stage;
             update_render_snapshot(initial_snapshot);
             let gdiplus = GdiPlusGuard::init();
             let hinstance = unsafe { GetModuleHandleW(null()) };
@@ -1856,10 +3086,12 @@ pub mod win32 {
                 hinstance,
                 ChromePanelKind::BottomRail,
                 "Stage Ribbon Rail",
-                panel_ex,
+                NON_ACTIVATING_PANEL_EX_STYLE,
                 WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 initial_layout.ribbon_scroll_bar,
             );
+            RIBBON_WHEEL.with_borrow_mut(|input| input.rail = bottom_rail_hwnd);
+            sync_ribbon_wheel_hook(stage_active);
             let shelf_hwnd = create_panel(
                 hinstance,
                 ChromePanelKind::RightShelf,
@@ -1871,15 +3103,10 @@ pub mod win32 {
             let spatial_hwnd = create_panel(
                 hinstance,
                 ChromePanelKind::SpatialWall,
-                "Stage — Spatial Card Wall",
+                "Stage",
                 WS_EX_APPWINDOW,
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                Rect::new(
-                    CW_USEDEFAULT as f64,
-                    CW_USEDEFAULT as f64,
-                    1280.0,
-                    820.0,
-                ),
+                WS_POPUP | WS_CLIPCHILDREN | windows_sys::Win32::UI::WindowsAndMessaging::WS_MINIMIZEBOX,
+                initial_layout.stage_slot,
             );
 
             let notification_hwnd = create_panel(
@@ -1891,7 +3118,7 @@ pub mod win32 {
                 Rect::new(0.0, 48.0, 360.0, 220.0),
             );
 
-            for hwnd in [top_bar_hwnd, bottom_rail_hwnd, shelf_hwnd, notification_hwnd] {
+            for hwnd in [top_bar_hwnd, shelf_hwnd, notification_hwnd] {
                 if !hwnd.is_null() {
                     unsafe {
                         SetLayeredWindowAttributes(hwnd, 0, 246, LWA_ALPHA);
@@ -1900,6 +3127,10 @@ pub mod win32 {
                     }
                 }
             }
+            if !bottom_rail_hwnd.is_null() {
+                // Keep app content and desktop text from showing through the ribbon.
+                unsafe { apply_dwm_chrome_style(bottom_rail_hwnd, true, false) };
+            }
             if !spatial_hwnd.is_null() {
                 unsafe {
                     apply_dwm_chrome_style(spatial_hwnd, true, true);
@@ -1907,6 +3138,10 @@ pub mod win32 {
             }
 
             let mut host = Self {
+                desktop_yielded: std::cell::Cell::new(false),
+                card_surface: RefCell::new(None),
+                wheel_transition: RefCell::new(None),
+                pane_transition: RefCell::new(crate::ui::pane_transition::PaneTransition::create()),
                 _gdiplus: gdiplus,
                 backdrop_hwnd,
                 top_bar_hwnd,
@@ -1914,6 +3149,7 @@ pub mod win32 {
                 shelf_hwnd,
                 spatial_hwnd,
                 notification_hwnd,
+                spatial_click_target_hwnd: unsafe { create_spatial_click_target(hinstance) },
                 tray_added: false,
                 clipboard_listening: false,
                 hotkeys_registered: Vec::new(),
@@ -1965,7 +3201,7 @@ pub mod win32 {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_STAGE_TRAY;
-            nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+            nid.hIcon = unsafe { stage_icon() };
             let tip = to_wide("Stage — Desktop Stage & Spatial Wall");
             let n = tip.len().min(nid.szTip.len());
             nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -2013,6 +3249,180 @@ pub mod win32 {
             }
         }
 
+        // The wall owns the sole shell button. Keep it minimized while the actual
+        // application windows occupy the stage. Never activate it over a live tile.
+        fn sync_taskbar(&self, stage_active: bool) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+            if TASKBAR_GROUP.replace(stage_active) == stage_active { return; }
+            use windows_sys::Win32::Graphics::Dwm::{
+                DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
+            };
+            unsafe {
+                let enabled = i32::from(stage_active);
+                for attr in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
+                    DwmSetWindowAttribute(self.spatial_hwnd, attr as u32,
+                        (&enabled as *const i32).cast(), size_of::<i32>() as u32);
+                }
+                if stage_active {
+                    ShowWindow(self.spatial_hwnd, SW_SHOWMINNOACTIVE);
+                } else {
+                    ShowWindow(self.spatial_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+
+        pub fn focus_space_wall(&self) {
+            unsafe {
+                if IsIconic(self.spatial_hwnd) != 0 {
+                    ShowWindow(self.spatial_hwnd, SW_SHOWNOACTIVATE);
+                }
+                // On a different monitor the foreground lock can deny activation. Raise the
+                // visible wall in the normal band so a maximized sibling cannot keep its input.
+                SetWindowPos(self.spatial_hwnd, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetForegroundWindow(self.spatial_hwnd);
+            }
+            self.sync_application_chrome_order();
+        }
+
+        /// Retry activation after a rail gesture when Win32 declined the first request.
+        pub fn retry_ribbon_focus(&self, target: u64) {
+            let rail = self.bottom_rail_hwnd;
+            let target = target as usize as HWND;
+            unsafe {
+                let mut cursor: POINT = zeroed();
+                if GetCursorPos(&mut cursor) == 0 || WindowFromPoint(cursor) != rail { return; }
+                if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_F24].into_iter()
+                    .any(|key| GetAsyncKeyState(i32::from(key)) < 0)
+                {
+                    return;
+                }
+                finish_ribbon_focus_hotkey();
+                // Request foreground permission for this user gesture through a private hotkey.
+                // Register it only for this transaction, and only synthesize it if registration succeeded.
+                if RegisterHotKey(rail, RIBBON_FOCUS_HOTKEY, MOD_NOREPEAT, u32::from(VK_F24)) == 0 {
+                    return;
+                }
+                RIBBON_WHEEL.with_borrow_mut(|input| {
+                    input.focus_target = target;
+                    input.focus_from = GetForegroundWindow();
+                });
+                if SetTimer(rail, TIMER_RIBBON_FOCUS, 90, None) == 0 {
+                    finish_ribbon_focus_hotkey();
+                    return;
+                }
+                let keys = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                        wVk: VK_F24, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0,
+                    } },
+                });
+                if SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == 0 {
+                    finish_ribbon_focus_hotkey();
+                }
+            }
+        }
+
+        // A tiled window's invisible resize border can sit over the rail even while
+        // WS_EX_TOPMOST is still set. Check the actual hit after each placement.
+        pub fn restore_bar_hits(&self, tiles: &[u64]) {
+            unsafe {
+                for &tile in tiles {
+                    let tile = tile as usize as HWND;
+                    let mut bounds: RECT = zeroed();
+                    if GetWindowRect(tile, &mut bounds) == 0 { continue; }
+                    for bar in [self.top_bar_hwnd, self.bottom_rail_hwnd] {
+                        let mut r: RECT = zeroed();
+                        if GetWindowRect(bar, &mut r) == 0 || IsWindowVisible(bar) == 0
+                            || GetWindowLongPtrW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0
+                        {
+                            continue;
+                        }
+                        let left = r.left.max(bounds.left);
+                        let right = r.right.min(bounds.right);
+                        let top = r.top.max(bounds.top);
+                        let bottom = r.bottom.min(bounds.bottom);
+                        if left >= right || top >= bottom { continue; }
+                        let hit = WindowFromPoint(POINT { x: (left + right) / 2, y: (top + bottom) / 2 });
+                        if GetAncestor(hit, GA_ROOT) == tile {
+                            SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn yield_desktop(&self, outside: bool) {
+            if self.desktop_yielded.replace(outside) == outside { return; }
+            if outside {
+                WHEEL_PAN.set(None);
+                PAN_POSITION.set(None);
+                finish_ribbon_focus_hotkey();
+                self.cancel_wheel_transition();
+                disarm_spatial_double_click();
+            }
+            self.sync_application_chrome_order();
+        }
+
+        pub fn sync_application_chrome_order(&self) {
+            unsafe {
+                let mut top: RECT = zeroed();
+                let mut rail: RECT = zeroed();
+                if GetWindowRect(self.top_bar_hwnd, &mut top) == 0
+                    || GetWindowRect(self.bottom_rail_hwnd, &mut rail) == 0
+                {
+                    return;
+                }
+                let work = Rect::new(top.left.into(), top.top.into(),
+                    (top.right - top.left).into(), (rail.bottom - top.top).into());
+                let get_bounds = |hwnd: HWND| {
+                    let mut rect: RECT = zeroed();
+                    (!hwnd.is_null() && hwnd != self.backdrop_hwnd
+                        && GetWindowRect(hwnd, &mut rect) != 0).then_some(rect)
+                };
+                let active = GetForegroundWindow();
+                let active_bounds = get_bounds(active);
+                let covering_app = if active == self.spatial_hwnd {
+                    false
+                } else if active_bounds.as_ref().is_some_and(|rect| fills_stage_work_area(work, rect)) {
+                    true
+                } else if active_bounds.is_some_and(|rect| work.contains_point(Point::new(
+                    (f64::from(rect.left) + f64::from(rect.right)) * 0.5,
+                    (f64::from(rect.top) + f64::from(rect.bottom)) * 0.5,
+                ))) {
+                    // A normal or tiled app on this monitor keeps the Stage controls available.
+                    false
+                } else {
+                    // On another display, inspect this display's exposed right edge as well.
+                    let exposed = WindowFromPoint(POINT {
+                        x: top.right - 8, y: top.bottom + (rail.top - top.bottom) / 2,
+                    });
+                    get_bounds(GetAncestor(exposed, GA_ROOT))
+                        .is_some_and(|rect| fills_stage_work_area(work, &rect))
+                };
+                if covering_app {
+                    disarm_spatial_double_click();
+                }
+                for hwnd in [self.top_bar_hwnd, self.bottom_rail_hwnd, self.shelf_hwnd, self.notification_hwnd] {
+                    if IsWindowVisible(hwnd) == 0 { continue; }
+                    let topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0;
+                    let outside = self.desktop_yielded.get();
+                    let mut bar: RECT = zeroed();
+                    let overlaps = outside && GetWindowRect(hwnd, &mut bar) != 0
+                        && active_bounds.as_ref().is_some_and(|r| r.left < bar.right && r.right > bar.left
+                            && r.top < bar.bottom && r.bottom > bar.top);
+                    let lower = covering_app || overlaps;
+                    if outside && !lower { continue; }
+                    if lower == topmost {
+                        let order = if lower { HWND_BOTTOM } else { HWND_TOPMOST };
+                        SetWindowPos(hwnd, order, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+
         /// Positions all changed perimeter chrome panels in ONE atomic `BeginDeferWindowPos` batch,
         /// gated by `PanelFrameDiffCache` + `MonotonicBackdropPolicy` so steady-state frames emit
         /// **0** redundant `SetWindowPos` / `ShowWindow` / `DwmSetWindowAttribute` calls (`INV-066`, `INV-067`)!
@@ -2025,6 +3435,7 @@ pub mod win32 {
             shelf_open: bool,
             is_dark: bool,
         ) {
+            self.sync_taskbar(stage_active);
             let notif_rect = if self.notification_hwnd.is_null() {
                 None
             } else {
@@ -2074,6 +3485,7 @@ pub mod win32 {
                 let pos_cmds: Vec<(HWND, &ChromePanelCommand)> = commands
                     .iter()
                     .filter(|c| c.diff.needs_window_pos())
+                    .filter(|c| c.kind != ChromePanelKind::SpatialWall || !stage_active)
                     .filter_map(|c| {
                         let hwnd = self.hwnd_for_panel(c.kind);
                         (!hwnd.is_null()).then_some((hwnd, c))
@@ -2135,6 +3547,7 @@ pub mod win32 {
                         PostQuitMessage(0);
                         break;
                     }
+                    if is_marquee_tick { advance_wheel_pan(); }
                     let actions = drain_pending_actions();
                     if !actions.is_empty() || is_clipboard || msg.message == WM_TIMER {
                         if !on_tick(&actions, is_clipboard) {
@@ -2142,7 +3555,18 @@ pub mod win32 {
                             break;
                         }
                         if is_marquee_tick {
+                            self.tick_wheel_transition();
+                            self.sync_application_chrome_order();
                             self.invalidate_top_bar();
+                            let now = std::time::Instant::now();
+                            let repaint = RAIL_MOTION.with_borrow_mut(|motion| {
+                                let mode = motion[0].finish_or_animate(now);
+                                motion[1].finish_or_animate(now) || mode
+                            });
+                            let repaint_drag = RAIL_DRAG_MOTION.with_borrow_mut(|motion| motion.tick(now));
+                            if repaint || repaint_drag {
+                                InvalidateRect(self.bottom_rail_hwnd, null(), 0);
+                            }
                         }
                     }
                 }
@@ -2152,6 +3576,12 @@ pub mod win32 {
 
     impl Drop for Win32ChromeHost {
         fn drop(&mut self) {
+            self.end_wall_drag();
+            self.cancel_wheel_transition();
+            sync_ribbon_wheel_hook(false);
+            RIBBON_WHEEL.with_borrow_mut(|input| input.rail = null_mut());
+            disarm_spatial_double_click();
+            SPATIAL_CLICK_TARGET.with_borrow_mut(|target| target.hwnd = null_mut());
             unsafe {
                 if self.clipboard_listening && !self.top_bar_hwnd.is_null() {
                     RemoveClipboardFormatListener(self.top_bar_hwnd);
@@ -2175,6 +3605,7 @@ pub mod win32 {
                     self.shelf_hwnd,
                     self.spatial_hwnd,
                     self.notification_hwnd,
+                    self.spatial_click_target_hwnd,
                 ] {
                     if !hwnd.is_null() {
                         DestroyWindow(hwnd);
@@ -2374,6 +3805,83 @@ pub mod win32 {
         )
     }
 
+    thread_local! {
+        static TASKBAR_GROUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // A minimized wall has no current surface in column mode. Draw the visible
+    // panes in layout order on demand without capturing other desktop windows.
+    unsafe fn draw_workspace_thumbnail(hwnd: HWND, requested: LPARAM) {
+        use windows_sys::Win32::Graphics::Dwm::DwmSetIconicThumbnail;
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateDIBSection, GdiFlush, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DEFAULT_GUI_FONT,
+        };
+        let Some(snap) = RENDER_STATE.get().and_then(|s| s.lock().ok().map(|s| s.clone())) else { return };
+        let width = ((requested >> 16) & 0xffff).min(640) as i32;
+        let height = ((requested & 0xffff) as i32).min(width * 9 / 16);
+        if width < 16 || height < 16 { return; }
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() { return; }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return;
+        }
+        let previous = SelectObject(dc, bitmap);
+        let palette = WinPalette::for_tone(snap.theme);
+        let fill = |area: RECT, color| {
+            let brush = CreateSolidBrush(color);
+            FillRect(dc, &area, brush);
+            DeleteObject(brush);
+        };
+        fill(RECT { left: 0, top: 0, right: width, bottom: height }, palette.canvas_bottom.to_colorref());
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, palette.text_primary.to_colorref());
+        let extent = snap.backdrop_columns.iter().map(|col| col.slot_rect.max_x()).fold(1.0, f64::max);
+        let scale = f64::from(width) / extent;
+        for col in &snap.backdrop_columns {
+            let left = (col.slot_rect.x * scale).round() as i32 + 1;
+            let right = (col.slot_rect.max_x() * scale).round() as i32 - 1;
+            if right <= left { continue; }
+            let pane = RECT { left, top: 2, right, bottom: height - 2 };
+            fill(pane, palette.card_elevated_bg.to_colorref());
+            if col.is_active || col.is_pinned {
+                let color = if col.is_pinned { palette.ribbon_pin_tint } else { palette.ribbon_select_tint };
+                fill(RECT { top: height - 5, ..pane }, color.to_colorref());
+            }
+            let Some(item) = snap.rail_items.iter().find(|i| i.entity_id == col.entity_id) else { continue };
+            if right - left >= 18 {
+                draw_app_icon(dc, item.app_path.as_deref(), (left + right) / 2 - 8, height / 2 - 17);
+            }
+            if right - left >= 40 {
+                let mut text = RECT { left: left + 3, top: height / 2, right: right - 3, bottom: height / 2 + 20 };
+                let label = to_wide(&item.label);
+                DrawTextW(dc, label.as_ptr(), -1, &mut text, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+            }
+        }
+        GdiFlush();
+        for pixel in std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize) {
+            *pixel |= 0xff00_0000;
+        }
+        SelectObject(dc, previous);
+        DwmSetIconicThumbnail(hwnd, bitmap, 0);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+
+    unsafe fn stage_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+        let icon = LoadIconW(GetModuleHandleW(null()), 101usize as *const u16);
+        if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon }
+    }
+
     fn register_panel_class(hinstance: *mut core::ffi::c_void, kind: ChromePanelKind) {
         let class_name = to_wide(kind.window_class());
         unsafe {
@@ -2381,6 +3889,9 @@ pub mod win32 {
             wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
             wc.style = 0x0008; // CS_DBLCLKS for warm-gold double-click pin!
             wc.lpfnWndProc = Some(panel_wnd_proc);
+            if kind == ChromePanelKind::SpatialWall {
+                wc.hIcon = stage_icon();
+            }
             wc.hInstance = hinstance;
             wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
             wc.lpszClassName = class_name.as_ptr();
@@ -2422,6 +3933,22 @@ pub mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_DWMSENDICONICTHUMBNAIL, WM_QUERYOPEN, WM_SYSCOMMAND, SC_RESTORE,
+        };
+        if msg == WM_DWMSENDICONICTHUMBNAIL && TASKBAR_GROUP.get()
+            && GetWindowLongPtrW(hwnd, GWL_USERDATA) == ChromePanelKind::SpatialWall as isize
+        {
+            draw_workspace_thumbnail(hwnd, lparam);
+            return 0;
+        }
+        if TASKBAR_GROUP.get()
+            && (msg == WM_QUERYOPEN || (msg == WM_SYSCOMMAND && wparam & 0xfff0 == SC_RESTORE as usize))
+            && GetWindowLongPtrW(hwnd, GWL_USERDATA) == ChromePanelKind::SpatialWall as isize
+        {
+            push_action(ChromeAction::ResumeWorkspace);
+            return 0;
+        }
         match msg {
             WM_CREATE => {
                 let cs = &*(lparam as *const CREATESTRUCTW);
@@ -2452,6 +3979,13 @@ pub mod win32 {
                 0
             }
             WM_HOTKEY => {
+                if wparam as i32 == RIBBON_FOCUS_HOTKEY {
+                    let (target, previous) = finish_ribbon_focus_hotkey();
+                    if !target.is_null() && GetForegroundWindow() == previous {
+                        SetForegroundWindow(target);
+                    }
+                    return 0;
+                }
                 if let Some(hk) = HotkeyId::from_raw(wparam as i32) {
                     let action = match hk {
                         HotkeyId::SpatialMode => {
@@ -2503,6 +4037,7 @@ pub mod win32 {
                     MENU_COL3 => {
                         push_action(ChromeAction::SelectUnifiedMode(UnifiedMode::Stage(3)))
                     }
+                    MENU_SPATIAL_LAYOUT => push_action(ChromeAction::ToggleSpatialLayout),
                     MENU_THEME => push_action(ChromeAction::ToggleTheme),
                     MENU_SHELF => push_action(ChromeAction::ToggleShelf),
                     MENU_TOGGLE_QUOTA => push_action(ChromeAction::ToggleQuotaStrip),
@@ -2540,6 +4075,54 @@ pub mod win32 {
                 }
                 0
             }
+            WM_CAPTURECHANGED => {
+                let kind = GetWindowLongPtrW(hwnd, GWL_USERDATA);
+                if kind == ChromePanelKind::BottomRail as isize {
+                    handle_rail_pointer(hwnd, msg, Point::new(0.0, 0.0), false);
+                    return 0;
+                }
+                SPATIAL_POINTER.with_borrow_mut(|pointer| {
+                    pointer.scroll_grab = None;
+                    pointer.pressed_card = None;
+                    if let Some(edit) = pointer.edit.take().filter(|edit| edit.moved) {
+                        push_action(ChromeAction::EditSpatialCard {
+                            id: edit.id, dx: 0, dy: 0, resize: edit.resize, commit: true,
+                        });
+                    }
+                });
+                0
+            }
+            WM_STAGE_RIBBON_WHEEL if RENDER_STATE.get().is_some_and(|cell| {
+                cell.lock().is_ok_and(|snapshot| snapshot.view_mode == ViewMode::Stage)
+            }) => {
+                handle_ribbon_wheel(wparam as i16, lparam as u32 == WM_MOUSEHWHEEL);
+                0
+            }
+            WM_TIMER if wparam == TIMER_RIBBON_FOCUS => {
+                finish_ribbon_focus_hotkey();
+                0
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let kind = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                    hwnd, GWL_USERDATA,
+                );
+                if kind == ChromePanelKind::SpatialWall as isize && msg == WM_MOUSEWHEEL {
+                    push_action(ChromeAction::ScrollSpatial((wparam >> 16) as i16));
+                    0
+                } else if kind == ChromePanelKind::BottomRail as isize && RENDER_STATE.get().is_some_and(|cell| {
+                    cell.lock().is_ok_and(|snapshot| snapshot.view_mode == ViewMode::Stage)
+                }) {
+                    let point = POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
+                    // Keep wheel routing local to the visible rail, including when forwarded by Win32.
+                    if WindowFromPoint(point) == hwnd {
+                        handle_ribbon_wheel((wparam >> 16) as i16, msg == WM_MOUSEHWHEEL);
+                        return 0;
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONDBLCLK => {
                 let kind_raw = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                     hwnd,
@@ -2547,9 +4130,7 @@ pub mod win32 {
                 );
                 let x = (lparam & 0xFFFF) as i16 as f64;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
-                if kind_raw == ChromePanelKind::TopBar as isize
-                    || kind_raw == ChromePanelKind::SpatialWall as isize
-                {
+                if kind_raw == ChromePanelKind::TopBar as isize {
                     if msg == WM_LBUTTONUP {
                         if let Some(act) = hit_test_top_bar_action(Point::new(x, y)) {
                             if matches!(act, ChromeAction::OpenSettingsMenu) {
@@ -2559,6 +4140,8 @@ pub mod win32 {
                             }
                         }
                     }
+                } else if kind_raw == ChromePanelKind::SpatialWall as isize {
+                    handle_spatial_pointer(hwnd, msg, Point::new(x, y));
                 } else if kind_raw == ChromePanelKind::NotificationPopover as isize {
                     if msg == WM_LBUTTONUP {
                         if let Some(act) = hit_test_notif_action(Point::new(x, y)) {
@@ -2566,34 +4149,7 @@ pub mod win32 {
                         }
                     }
                 } else if kind_raw == ChromePanelKind::BottomRail as isize {
-                    if let Some(cell) = RENDER_STATE.get() {
-                        if let Ok(snap) = cell.lock() {
-                            let pt = Point::new(x, y);
-                            if msg == WM_LBUTTONUP {
-                                if let Some(&(mode, _)) = snap
-                                    .rail_mode_buttons
-                                    .iter()
-                                    .find(|(_, r)| r.contains_point(pt))
-                                {
-                                    push_action(ChromeAction::SelectUnifiedMode(mode));
-                                    return 0;
-                                }
-                            }
-                            if let Some(hit) = snap
-                                .rail_items
-                                .iter()
-                                .find(|it| it.rect.contains_point(pt))
-                            {
-                                if msg == WM_LBUTTONDBLCLK {
-                                    push_action(ChromeAction::TogglePinEntity(
-                                        hit.entity_id.clone(),
-                                    ));
-                                } else if msg == WM_LBUTTONUP {
-                                    push_action(ChromeAction::SelectEntity(hit.entity_id.clone()));
-                                }
-                            }
-                        }
-                    }
+                    handle_rail_pointer(hwnd, msg, Point::new(x, y), wparam & 1 != 0);
                 }
                 0
             }
@@ -2607,10 +4163,10 @@ pub mod win32 {
                     let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
                     let hit_entity = RENDER_STATE.get().and_then(|cell| {
                         let snap = cell.lock().ok()?;
-                        snap.rail_items
-                            .iter()
-                            .find(|it| it.rect.contains_point(Point::new(x, y)))
-                            .map(|it| (it.entity_id.clone(), it.is_pinned))
+                        RAIL_DRAG_MOTION.with_borrow(|motion| {
+                            motion.item_at(&snap.rail_items, Point::new(x, y), Instant::now())
+                                .map(|item| (item.entity_id.clone(), item.is_pinned))
+                        })
                     });
                     if let Some((eid, is_pinned)) = hit_entity {
                         set_context_menu_entity(Some(eid));
@@ -2621,7 +4177,7 @@ pub mod win32 {
             }
             WM_QUERYENDSESSION => {
                 // Windows logoff/shutdown: restore all borrowed windows synchronously before approving.
-                crate::engine::journal::trigger_emergency_restore();
+                let _ = crate::engine::journal::trigger_emergency_restore();
                 1
             }
             WM_CLOSE => {
@@ -2647,6 +4203,10 @@ pub mod win32 {
             AppendMenuW(menu, MF_STRING, id, w.as_ptr());
         };
         add(MENU_SPATIAL, "Spatial Card Wall (Ctrl+Alt+1)");
+        let manual = RENDER_STATE.get().is_some_and(|cell| {
+            cell.lock().is_ok_and(|snapshot| snapshot.spatial_manual)
+        });
+        add(MENU_SPATIAL_LAYOUT, if manual { "空间墙：切换到自动排布" } else { "空间墙：手动排布" });
         add(MENU_COL1, "Stage: 1-Column Focus (Ctrl+Alt+2)");
         add(MENU_COL2, "Stage: 2-Column Side-by-Side (Ctrl+Alt+3)");
         add(MENU_COL3, "Stage: 3-Column Ribbon (Ctrl+Alt+4)");
@@ -2717,7 +4277,20 @@ pub mod win32 {
         let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
 
-        let snap = RENDER_STATE.get().and_then(|c| c.lock().ok().map(|g| g.clone()));
+        let mut snap = RENDER_STATE.get().and_then(|c| c.lock().ok().map(|g| g.clone()));
+        if kind_raw == ChromePanelKind::SpatialWall as isize {
+            LIFTED_CARD.with_borrow(|lifted| {
+                if let (Some((surface, card)), Some(snapshot)) = (lifted, &mut snap) {
+                    if *surface == hwnd {
+                        snapshot.spatial_cards = vec![card.clone()].into();
+                        snapshot.spatial_scrollbar = None;
+                    } else {
+                        snapshot.spatial_cards = snapshot.spatial_cards.iter()
+                            .filter(|c| c.entity_id != card.entity_id).cloned().collect();
+                    }
+                }
+            });
+        }
         let palette = snap
             .as_ref()
             .map(|s| WinPalette::for_tone(s.theme))
@@ -3267,17 +4840,144 @@ pub mod win32 {
         } else if kind_raw == ChromePanelKind::TopBar as isize {
             draw_top_bar_contents(hdc, rc, snap, palette);
         } else if kind_raw == ChromePanelKind::SpatialWall as isize {
-            let top_rc = RECT {
-                left: rc.left,
-                top: rc.top,
-                right: rc.right,
-                bottom: (rc.top + super::TopBarLayout::HEIGHT.round() as i32).min(rc.bottom),
-            };
-            let bg_br = CreateSolidBrush(palette.panel_bg.to_colorref());
-            FillRect(hdc, &top_rc, bg_br);
-            DeleteObject(bg_br);
-            draw_top_bar_contents(hdc, &top_rc, snap, palette);
+            for card in snap.spatial_cards.iter() {
+                let r = card.card_rect;
+                if r.max_y() <= 0.0 || r.min_y() >= f64::from(rc.bottom) {
+                    continue;
+                }
+                let frame = RECT {
+                    left: r.min_x() as i32,
+                    top: r.min_y() as i32,
+                    right: r.max_x() as i32,
+                    bottom: r.max_y() as i32,
+                };
+                let background = CreateSolidBrush(
+                    if snap.spatial_peek { palette.canvas_bottom } else { palette.card_bg }.to_colorref()
+                );
+                FillRect(hdc, &frame, background);
+                DeleteObject(background);
+                let mut header = RECT {
+                    left: frame.left + 31,
+                    top: frame.top,
+                    right: frame.right - 44,
+                    bottom: card.header_rect.max_y() as i32,
+                };
+                draw_app_icon(hdc, card.app_path.as_deref(), frame.left + 8,
+                    frame.top + (header.bottom - frame.top - 16) / 2);
+                let label = if card.subtitle.is_empty() {
+                    to_wide(&card.title)
+                } else {
+                    to_wide(&format!("{} · {}", card.title, card.subtitle))
+                };
+                let text_color = if snap.spatial_peek {
+                    palette.text_muted
+                } else if card.is_selected {
+                    palette.accent
+                } else {
+                    palette.text_primary
+                };
+                SetTextColor(hdc, text_color.to_colorref());
+                DrawTextW(hdc, label.as_ptr(), -1, &mut header,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let mut status = RECT {
+                    left: frame.right - 42,
+                    top: frame.top,
+                    right: frame.right - 9,
+                    bottom: header.bottom,
+                };
+                let (value, color) = if card.unread_count > 0 {
+                    (if card.unread_count > 99 { "99+".to_owned() } else { card.unread_count.to_string() },
+                        palette.urgent_amber)
+                } else if card.is_running {
+                    ("●".to_owned(), if card.is_streaming { palette.accent } else { palette.live_green })
+                } else {
+                    ("○".to_owned(), palette.text_muted)
+                };
+                let status_text = to_wide(&value);
+                SetTextColor(hdc, color.to_colorref());
+                DrawTextW(hdc, status_text.as_ptr(), -1, &mut status, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if !snap.spatial_peek && card.source_hwnd.is_some() {
+                    let grip = card.resize_handle();
+                    let mut grip_rect = RECT {
+                        left: grip.x as i32, top: grip.y as i32,
+                        right: grip.max_x() as i32, bottom: grip.max_y() as i32,
+                    };
+                    let grip_bg = CreateSolidBrush(palette.input_bg.to_colorref());
+                    FillRect(hdc, &grip_rect, grip_bg);
+                    DeleteObject(grip_bg);
+                    let grip_text = to_wide("◢");
+                    SetTextColor(hdc, palette.text_secondary.to_colorref());
+                    DrawTextW(hdc, grip_text.as_ptr(), -1, &mut grip_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+            if snap.spatial_peek {
+                let text = to_wide("Click outside to close preview");
+                let mut size: SIZE = zeroed();
+                GetTextExtentPoint32W(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+                let width = (size.cx + 28).min(rc.right - rc.left);
+                let left = rc.left + (rc.right - rc.left - width) / 2;
+                let bottom = (rc.bottom - 12).max(rc.top);
+                let mut hint = RECT {
+                    left,
+                    top: (bottom - 28).max(rc.top),
+                    right: left + width,
+                    bottom,
+                };
+                let pen = CreatePen(PS_SOLID, 1, palette.rim_border.to_colorref());
+                let brush = CreateSolidBrush(palette.card_elevated_bg.to_colorref());
+                let old_pen = SelectObject(hdc, pen);
+                let old_brush = SelectObject(hdc, brush);
+                RoundRect(hdc, hint.left, hint.top, hint.right, hint.bottom, 24, 24);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                DeleteObject(pen);
+                DeleteObject(brush);
+                SetTextColor(hdc, palette.text_primary.to_colorref());
+                DrawTextW(hdc, text.as_ptr(), -1, &mut hint,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            } else if let Some(bar) = snap.spatial_scrollbar {
+                for (rect, color, inset) in [
+                    (bar.track, palette.rim_border, 3.0),
+                    (bar.thumb, palette.text_muted, 1.0),
+                ] {
+                    let rect = RECT {
+                        left: (rect.x + inset).round() as i32,
+                        top: rect.y.round() as i32,
+                        right: (rect.max_x() - inset).round() as i32,
+                        bottom: rect.max_y().round() as i32,
+                    };
+                    let brush = CreateSolidBrush(color.to_colorref());
+                    FillRect(hdc, &rect, brush);
+                    DeleteObject(brush);
+                }
+            }
         } else if kind_raw == ChromePanelKind::BottomRail as isize {
+            if let Some(range) = snap.rail_range {
+                let track = range.track;
+                let line = Rect::new(track.x, track.mid_y() - 2.0, track.width, 4.0);
+                for (r, color) in [(line, palette.rim_border), (range.thumb_at(PAN_POSITION.get().unwrap_or(range.position)), palette.ribbon_select_tint)] {
+                    let brush = CreateSolidBrush(color.to_colorref());
+                    let rect = RECT { left: r.x.round() as i32, right: r.max_x().round() as i32,
+                        top: r.y.round() as i32, bottom: r.max_y().round() as i32 };
+                    FillRect(hdc, &rect, brush);
+                    DeleteObject(brush);
+                }
+                for (x, glyph, enabled) in [(track.x - 26.0, "‹", range.position > 0.0),
+                    (track.max_x(), "›", range.position < range.limit)] {
+                    let mut rect = RECT { left: x as i32, right: x as i32 + 26,
+                        top: track.y as i32, bottom: track.max_y() as i32 };
+                    SetTextColor(hdc, if enabled { palette.text_secondary } else { palette.rim_border }.to_colorref());
+                    DrawTextW(hdc, to_wide(glyph).as_ptr(), -1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+            if let Some(pair) = snap.rail_items.windows(2).find(|p| p[0].is_pinned && !p[1].is_pinned) {
+                let x = ((pair[0].rect.max_x() + pair[1].rect.x) * 0.5).round() as i32;
+                let y = pair[0].rect.mid_y().round() as i32;
+                let divider = RECT { left: x - 1, right: x + 1, top: y - 9, bottom: y + 9 };
+                let brush = CreateSolidBrush(palette.ribbon_pin_tint.to_colorref());
+                FillRect(hdc, &divider, brush);
+                DeleteObject(brush);
+            }
             // Bottom-left unified 4-state `[⊞ | 1 | 2 | 3]` mode switcher (only location in chrome!)
             let active_mode = UnifiedMode::from_state(snap.view_mode, snap.columns);
             for &(mode, r) in &snap.rail_mode_buttons {
@@ -3324,7 +5024,12 @@ pub mod win32 {
                         palette.text_secondary.to_colorref()
                     },
                 );
-                let w_lbl = to_wide(mode.label());
+                let label = match (is_sel, mode, snap.stage_visible_columns) {
+                    (true, UnifiedMode::Stage(requested), Some(actual)) if actual < requested =>
+                        format!("{requested}→{actual}"),
+                    _ => mode.label().to_owned(),
+                };
+                let w_lbl = to_wide(&label);
                 DrawTextW(
                     hdc,
                     w_lbl.as_ptr(),
@@ -3333,65 +5038,113 @@ pub mod win32 {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
-            for item in &snap.rail_items {
-                let border_color = if item.is_pinned {
-                    palette.ribbon_pin_tint
-                } else if item.is_active || item.is_visible_in_stage {
-                    palette.ribbon_select_tint
-                } else {
-                    palette.rim_border
-                };
-                let fill = if item.is_pinned || item.is_visible_in_stage {
-                    palette.card_elevated_bg
-                } else {
-                    palette.card_bg
-                };
-                let pen = CreatePen(PS_SOLID, if item.is_pinned { 2 } else { 1 }, border_color.to_colorref());
-                let br = CreateSolidBrush(fill.to_colorref());
-                let old_pen = SelectObject(hdc, pen);
-                let old_br = SelectObject(hdc, br);
-                RoundRect(
-                    hdc,
-                    item.rect.min_x().round() as i32,
-                    item.rect.min_y().round() as i32,
-                    item.rect.max_x().round() as i32,
-                    item.rect.max_y().round() as i32,
-                    10,
-                    10,
-                );
-                SelectObject(hdc, old_pen);
-                SelectObject(hdc, old_br);
-                DeleteObject(pen);
-                DeleteObject(br);
-
-                let prefix = if item.is_pinned { "★ " } else { "" };
-                let label = match item.quota_badge.as_deref() {
-                    Some(badge) if !badge.is_empty() => format!("{}{} · {}", prefix, item.label, badge),
-                    _ => format!("{}{}", prefix, item.label),
-                };
-                let mut tr = RECT {
-                    left: item.rect.min_x().round() as i32 + 8,
-                    top: item.rect.min_y().round() as i32,
-                    right: item.rect.max_x().round() as i32 - 8,
-                    bottom: item.rect.max_y().round() as i32,
-                };
-                SetTextColor(
-                    hdc,
-                    if item.is_pinned {
-                        palette.ribbon_pin_tint.to_colorref()
+            let now = Instant::now();
+            RAIL_DRAG_MOTION.with_borrow(|motion| {
+                let lifted = |item: &&super::BottomRailItem| motion.lifted.as_ref() == Some(&item.entity_id);
+                for item in snap.rail_items.iter().filter(|item| !lifted(item)).chain(snap.rail_items.iter().filter(lifted)) {
+                    let rect = motion.frame(item, now);
+                    let highlighted = item.is_active || item.is_visible_in_stage;
+                    let is_lifted = motion.lifted.as_ref() == Some(&item.entity_id);
+                    let border_color = if is_lifted {
+                        palette.accent
+                    } else if !highlighted {
+                        palette.rim_border
+                    } else if item.is_pinned {
+                        palette.ribbon_pin_tint
                     } else {
-                        palette.text_primary.to_colorref()
-                    },
-                );
-                let w_lbl = to_wide(&label);
-                DrawTextW(
-                    hdc,
-                    w_lbl.as_ptr(),
-                    -1,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            }
+                        palette.ribbon_select_tint
+                    };
+                    let fill = if highlighted || is_lifted {
+                        palette.card_elevated_bg
+                    } else {
+                        palette.card_bg
+                    };
+                    let pen = CreatePen(PS_SOLID, if item.is_pinned && highlighted { 2 } else { 1 }, border_color.to_colorref());
+                    let br = CreateSolidBrush(fill.to_colorref());
+                    let old_pen = SelectObject(hdc, pen);
+                    let old_br = SelectObject(hdc, br);
+                    RoundRect(
+                        hdc,
+                        rect.min_x().round() as i32,
+                        rect.min_y().round() as i32,
+                        rect.max_x().round() as i32,
+                        rect.max_y().round() as i32,
+                        10,
+                        10,
+                    );
+                    SelectObject(hdc, old_pen);
+                    SelectObject(hdc, old_br);
+                    DeleteObject(pen);
+                    DeleteObject(br);
+
+                    let has_icon = rect.width >= 36.0 && rect.height >= 20.0;
+                    if has_icon {
+                        draw_app_icon(hdc, item.app_path.as_deref(), rect.x.round() as i32 + 7,
+                            (rect.mid_y() - 8.0).round() as i32);
+                    }
+
+                    let prefix = if item.is_pinned { "★ " } else { "" };
+                    let label = match item.quota_badge.as_deref() {
+                        Some(badge) if !badge.is_empty() => format!("{}{} · {}", prefix, item.label, badge),
+                        _ => format!("{}{}", prefix, item.label),
+                    };
+                    let mut tr = RECT {
+                        left: rect.min_x().round() as i32 + if has_icon { 28 } else { 8 },
+                        top: rect.min_y().round() as i32,
+                        right: rect.max_x().round() as i32 - 8,
+                        bottom: rect.max_y().round() as i32,
+                    };
+                    SetTextColor(
+                        hdc,
+                        if item.is_pinned {
+                            palette.ribbon_pin_tint.to_colorref()
+                        } else {
+                            palette.text_primary.to_colorref()
+                        },
+                    );
+                    let w_lbl = to_wide(&label);
+                    DrawTextW(
+                        hdc,
+                        w_lbl.as_ptr(),
+                        -1,
+                        &mut tr,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            });
+            RAIL_POINTER.with_borrow(|pointer| {
+                if !pointer.drag_moved { return; }
+                if RAIL_DRAG_MOTION.with_borrow(|motion| motion.lifted.is_some()) { return; }
+                let Some(source) = pointer.items.iter().find(|item| Some(&item.entity_id) == pointer.dragging_id.as_ref()) else { return; };
+                let Some(target) = pointer.drop_item_at(pointer.drag_current_x) else { return; };
+                if target.ordered_index == source.ordered_index { return; }
+                let edge = if target.ordered_index > source.ordered_index { target.rect.max_x() } else { target.rect.min_x() };
+                let x = edge.round() as i32;
+                let indicator = RECT { left: x - 1, right: x + 2, top: target.rect.y.round() as i32,
+                    bottom: target.rect.max_y().round() as i32 };
+                let brush = CreateSolidBrush(palette.accent.to_colorref());
+                FillRect(hdc, &indicator, brush);
+                DeleteObject(brush);
+            });
+            RAIL_MOTION.with_borrow(|motion| {
+                let active_frame = RAIL_DRAG_MOTION.with_borrow(|drag| {
+                    if drag.pills.is_empty() { return motion[1].frame(now); }
+                    snap.rail_items.iter().find(|item| item.is_active).map(|item| drag.frame(item, now))
+                });
+                for (frame, color) in [(motion[0].frame(now), palette.accent), (active_frame, palette.ribbon_select_tint)] {
+                    if let Some(target) = frame {
+                        let rect = RECT {
+                            left: target.x.round() as i32 + 4,
+                            right: target.max_x().round() as i32 - 4,
+                            top: target.max_y().round() as i32 - 3,
+                            bottom: target.max_y().round() as i32 - 1,
+                        };
+                        let brush = CreateSolidBrush(color.to_colorref());
+                        FillRect(hdc, &rect, brush);
+                        DeleteObject(brush);
+                    }
+                }
+            });
         } else if kind_raw == ChromePanelKind::RightShelf as isize {
             let title_w = to_wide("Clipboard Shelf");
             let mut tr = RECT {

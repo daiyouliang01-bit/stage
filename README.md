@@ -247,11 +247,20 @@ cd stage
 **Windows 10 / 11 x64** · 在 [Windows CI](https://github.com/daiyouliang01-bit/stage/actions/workflows/windows.yml) 成功的运行中下载 `stage-windows-x64`，解压后运行 `Stage.exe`。也可在仓库根目录用 Rust MSVC 工具链构建。
 
 ```powershell
-cargo build --release --manifest-path windows-app/Cargo.toml
+cargo build --release --bins --manifest-path windows-app/Cargo.toml
 .\windows-app\target\release\Stage.exe
 ```
 
 Windows 上按 `Ctrl + Alt + 1` 查看卡片，按 `Ctrl + Alt + 2 / 3 / 4` 选择一至三栏，按 `Ctrl + Alt + M` 换屏，按 `Ctrl + Alt + R` 归还窗口。
+
+同一 Windows 会话只运行一个 Stage 窗口控制器。重新打开时会复用已有实例。Stage 运行时，可以用 `Ctrl+Alt+R` 归还窗口；需要从终端恢复时，先退出 Stage，再运行 `Stage-cli.exe --restore-windows`。恢复失败会报告错误并保留原日志。如果日志损坏，或日志里的窗口已经关闭，可以把 `%LOCALAPPDATA%\Stage\journal.json` 移到别处留档，再启动 Stage。
+
+Windows 空间墙按窗口比例排布卡片，支持滚轮和右侧滚动条。单击卡片会立即放大真实窗口，点击周围空白收回。在同一位置双击可直接进入单栏舞台。
+把放大的窗口拖到另一块显示器并松手，Stage 会结束预览，窗口保留在放下的位置。
+拖动卡片标题可以移动卡片，拖动右下角可以调整大小。手动布局会自动保存。顶栏 Menu 可在自动排布和手动排布之间切换。
+当最大化或全屏应用覆盖 Stage 所在屏幕时，Stage 栏会让位给应用。按 `Ctrl+Alt+1` 可回到空间墙。
+在 1、2、3 栏舞台中，把鼠标移到底栏滚动，可沿窗口排列前后切换。向下或向右切到后面的窗口，向上或向左切回前面的窗口。
+底栏显示应用图标，拖动应用可换序，重启后会保留排列。窗口需要额外宽度时，Windows 会按应用分配栏宽。空间确实不足时，底栏会标出实际栏数，例如 `3→2`。
 
 <details>
 <summary><b>开发者选项 · 测试、交叉编译与 Windows 命令行</b></summary>
@@ -271,7 +280,7 @@ cargo test --release --manifest-path windows-app/Cargo.toml
 ./scripts/build-windows.sh --release
 ```
 
-`Stage.exe --self-test` 运行自检，`--bench` 运行基准测试。`--restore-windows` 会尝试移动窗口，`--reset-capabilities` 会清除已学习的尺寸记录。
+`Stage-cli.exe --self-test` 运行自检并返回退出码，`--bench` 运行基准测试。`--restore-windows` 会尝试移动窗口，`--reset-capabilities` 会清除已学习的尺寸记录。
 
 </details>
 
