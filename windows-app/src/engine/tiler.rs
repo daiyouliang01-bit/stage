@@ -349,6 +349,11 @@ pub trait Win32WindowOps {
         self.restore_window(hwnd)
     }
     fn maximize_window(&mut self, hwnd: RawHwnd) -> bool;
+    /// 清除 Stage 给该窗口加的边缘裁剪（只认 Stage 自己留在窗口上的标记）。
+    /// 窗口没有被 Stage 裁剪，或已成功清除时返回 true。
+    fn release_edge_clip(&mut self, _hwnd: RawHwnd) -> bool {
+        true
+    }
     /// Re-minimizes a window without stealing focus (`SW_SHOWMINNOACTIVE`) on Borrow-and-Return.
     fn minimize_window(&mut self, _hwnd: RawHwnd) -> bool {
         false
@@ -578,6 +583,10 @@ impl Win32WindowOps for RealWin32Ops {
             ShowWindow(hwnd as usize as HWND, SW_RESTORE);
         }
         true
+    }
+
+    fn release_edge_clip(&mut self, hwnd: RawHwnd) -> bool {
+        crate::platform::windows::release_edge_clip(hwnd)
     }
 
     fn restore_window_for_tiling(&mut self, hwnd: RawHwnd) -> bool {
@@ -1062,6 +1071,10 @@ pub struct MockWin32Ops {
     pub owner_unavailable: HashSet<RawHwnd>,
     pub explorer_opens: usize,
     pub downloads_opens: usize,
+    /// 模拟 Stage 留在窗口上的边缘裁剪标记（异常退出后依然存在）。
+    pub edge_clipped: HashSet<RawHwnd>,
+    /// 模拟清除裁剪失败的窗口。
+    pub edge_clip_release_fails: HashSet<RawHwnd>,
 }
 
 impl MockWin32Ops {
@@ -1191,6 +1204,14 @@ impl Win32WindowOps for MockWin32Ops {
 
     fn is_cloaked(&self, hwnd: RawHwnd) -> bool {
         self.windows.get(&hwnd).map(|w| w.is_cloaked).unwrap_or(false)
+    }
+
+    fn release_edge_clip(&mut self, hwnd: RawHwnd) -> bool {
+        if self.edge_clip_release_fails.contains(&hwnd) {
+            return false;
+        }
+        self.edge_clipped.remove(&hwnd);
+        true
     }
 
     fn get_window_rect(&self, hwnd: RawHwnd) -> Option<Rect> {
@@ -3312,6 +3333,8 @@ impl<O: Win32WindowOps> StageTiler<O> {
             || ops.is_cloaked(hwnd)
             || ((ops.is_iconic(hwnd) || ops.is_zoomed(hwnd)) && !ops.restore_window_for_tiling(hwnd))
             || Self::owner_for(ops, entry) != owner
+            // Stage 异常退出时裁剪不会随析构还原，恢复时必须一并清除。
+            || !ops.release_edge_clip(hwnd)
             || !ops.set_window_rect_single(hwnd, entry.bounds(), true)
             || Self::owner_for(ops, entry) != owner
         {

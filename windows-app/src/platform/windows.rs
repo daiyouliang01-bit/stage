@@ -911,6 +911,31 @@ mod owner {
 #[cfg(windows)]
 use owner::probe_uwp_core_window;
 
+/// Stage 给外部窗口加边缘裁剪时留在窗口上的属性。属性跟随窗口存在，
+/// Stage 被强制结束后，恢复流程仍能据此找到并清除裁剪。
+#[cfg(windows)]
+pub const EDGE_CLIP_PROP: windows_sys::core::PCWSTR = windows_sys::w!("Stage.EdgeClip");
+
+/// 只清除带 Stage 标记的裁剪。Stage 只裁剪原本没有窗口区域的窗口，
+/// 所以把区域设回空就是原样。
+#[cfg(windows)]
+pub fn release_edge_clip(hwnd: RawHwnd) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetPropW, RemovePropW};
+    let handle = hwnd as usize as HWND;
+    unsafe {
+        if GetPropW(handle, EDGE_CLIP_PROP).is_null() {
+            return true;
+        }
+        if SetWindowRgn(handle, std::ptr::null_mut(), 1) == 0 {
+            return false;
+        }
+        RemovePropW(handle, EDGE_CLIP_PROP);
+    }
+    true
+}
+
 /// Reuse discovery's effective UWP child identity. A missing child or a denied
 /// process query is inconclusive and cannot authorize a change to a live HWND.
 #[cfg(windows)]

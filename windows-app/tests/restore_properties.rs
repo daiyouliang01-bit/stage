@@ -657,3 +657,24 @@ fn prop_shelf_paste_requires_foreground_and_exact_revision() {
         },
     )
 }
+
+#[test]
+fn prop_restore_21_recovery_clears_edge_clip_left_by_terminated_stage() {
+    generated("edge clip recovery", |t, n| {
+        borrow(t, n).unwrap();
+        let path = t.journal.path().to_owned();
+        // Stage 被强制结束：裁剪标记留在窗口上，Clip 的析构没有执行。
+        t.ops.edge_clipped.insert(n);
+        t.ops.edge_clip_release_fails.insert(n);
+        let failed = StageTiler::recover_with_ops(&mut t.ops, &path).unwrap();
+        if failed.pending != 1 || !path.exists() || t.ops.windows[&n].move_count != 0 {
+            return Err("journal acknowledged while the window was still clipped".into());
+        }
+        t.ops.edge_clip_release_fails.remove(&n);
+        let report = StageTiler::recover_with_ops(&mut t.ops, &path).unwrap();
+        if report.restored != 1 || path.exists() || t.ops.edge_clipped.contains(&n) {
+            return Err("recovery left the window clipped".into());
+        }
+        Ok(())
+    });
+}

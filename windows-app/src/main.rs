@@ -411,15 +411,17 @@ mod edge_clip {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, EqualRgn, GetWindowRgn, SetWindowRgn,
-        HRGN, RGN_AND, RGN_COPY,
+        HRGN, RGN_COPY,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, GetWindowThreadProcessId, RemovePropW, SetPropW,
+    };
     use macstage_core::model::Rect;
+    use stage_win::platform::windows::EDGE_CLIP_PROP;
 
     pub struct Clip {
         hwnd: HWND,
         pid: u32,
-        before: HRGN,
         applied: HRGN,
         bounds: RECT,
     }
@@ -435,23 +437,28 @@ mod edge_clip {
                 let width = bounds.right - bounds.left;
                 let right = if multi { (area.max_x().round() as i32 - bounds.left).min(width) } else { width };
                 if left >= right || (left <= 12 && width - right <= 12) { return None; }
-                let mut before = CreateRectRgn(0, 0, 0, 0);
-                if before.is_null() { return None; }
-                if GetWindowRgn(hwnd, before) == 0 {
-                    DeleteObject(before);
-                    before = null_mut();
-                }
+                // 自带窗口区域的应用不裁剪：它的原始区域无法脱离 Stage 进程保存，
+                // Stage 异常退出后就还原不了。
+                let existing = CreateRectRgn(0, 0, 0, 0);
+                if existing.is_null() { return None; }
+                let has_region = GetWindowRgn(hwnd, existing) != 0;
+                DeleteObject(existing);
+                if has_region { return None; }
                 let applied = CreateRectRgn(left, 0, right, bounds.bottom - bounds.top);
                 let region = CreateRectRgn(0, 0, 0, 0);
                 if applied.is_null() || region.is_null()
-                    || (!before.is_null() && CombineRgn(applied, applied, before, RGN_AND) == 0)
                     || CombineRgn(region, applied, null_mut(), RGN_COPY) == 0
-                    || SetWindowRgn(hwnd, region, 1) == 0
+                    || SetPropW(hwnd, EDGE_CLIP_PROP, 1 as _) == 0
                 {
-                    for r in [before, applied, region] { if !r.is_null() { DeleteObject(r); } }
+                    for r in [applied, region] { if !r.is_null() { DeleteObject(r); } }
                     return None;
                 }
-                Some(Self { hwnd, pid, before, applied, bounds })
+                if SetWindowRgn(hwnd, region, 1) == 0 {
+                    RemovePropW(hwnd, EDGE_CLIP_PROP);
+                    for r in [applied, region] { DeleteObject(r); }
+                    return None;
+                }
+                Some(Self { hwnd, pid, applied, bounds })
             }
         }
 
@@ -470,13 +477,15 @@ mod edge_clip {
             unsafe {
                 let mut pid = 0;
                 let now = CreateRectRgn(0, 0, 0, 0);
-                if GetWindowThreadProcessId(self.hwnd, &mut pid) != 0 && pid == self.pid
-                    && !now.is_null() && GetWindowRgn(self.hwnd, now) != 0
-                    && EqualRgn(now, self.applied) != 0 && SetWindowRgn(self.hwnd, self.before, 1) != 0
-                {
-                    self.before = null_mut(); // Windows owns the restored region.
+                if GetWindowThreadProcessId(self.hwnd, &mut pid) != 0 && pid == self.pid {
+                    if !now.is_null() && GetWindowRgn(self.hwnd, now) != 0
+                        && EqualRgn(now, self.applied) != 0
+                    {
+                        SetWindowRgn(self.hwnd, null_mut(), 1);
+                    }
+                    RemovePropW(self.hwnd, EDGE_CLIP_PROP);
                 }
-                for r in [now, self.before, self.applied] { if !r.is_null() { DeleteObject(r); } }
+                for r in [now, self.applied] { if !r.is_null() { DeleteObject(r); } }
             }
         }
     }
